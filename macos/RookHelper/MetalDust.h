@@ -32,6 +32,7 @@
 @property(nonatomic, weak) WKWebView *webView;
 @property(nonatomic, assign) NSUInteger frames;
 @property(nonatomic, assign) BOOL peek;
+@property(nonatomic, assign) BOOL spatialDragging;
 - (void)applySurface:(NSArray *)surface;
 - (void)stop;
 @end
@@ -96,12 +97,13 @@
     if (![layout isKindOfClass:NSDictionary.class]) return NO;
     _lastPush = now;
     _pending = YES;
-    // WebKit passes thread IDs as data, including any quotes and line breaks.
+    // Encode thread IDs as JSON data. Only the drag sampler needs WebKit's async call slot.
     __weak typeof(self) weakSelf = self;
     NSData *sent = _sent;
-    [self.webView callAsyncJavaScript:@"window.RookPresence?._onMetalLayout(layout); return true;"
-                             arguments:@{@"layout": layout} inFrame:nil inContentWorld:WKContentWorld.pageWorld
-                     completionHandler:^(id result, NSError *error) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:layout options:0 error:nil];
+    NSString *script = [NSString stringWithFormat:@"window.RookPresence?._onMetalLayout(%@)",
+                        [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    [self.webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
         (void)result;
         MetalDust *dust = weakSelf;
         if (!dust) return;
@@ -118,10 +120,19 @@
     if (!peek && _engine) [self command:@{@"cmd": @"origin"}];
 }
 
+- (void)setSpatialDragging:(BOOL)active {
+    _spatialDragging = active;
+    if (!active) {
+        [self.layer setAffineTransform:CGAffineTransformIdentity];
+        _surface = nil;
+        if (_engine) [self command:@{@"cmd": @"origin"}];
+    }
+}
+
 - (BOOL)place:(NSRect)rect scale:(CGFloat)scale top:(CGFloat)top {
     CGFloat w = NSWidth(rect), h = NSHeight(rect);
     // A Peek surface covers the two orbit lanes and form, even on a full-screen panel.
-    if (_peek && (w > 1480 || h > 960)) return NO;
+    if ((_peek || _spatialDragging) && (w > 1480 || h > 960)) return NO;
     if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y)) return NO;
     if (!(w > 0 && w <= 8192 && h > 0 && h <= 8192 && scale > 0 && scale <= 4 &&
           top >= 0 && top <= h && round(w * scale) >= 1 && round(w * scale) <= 8192 &&
@@ -144,7 +155,8 @@
     for (id n in surface) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
     NSRect rect = NSMakeRect([surface[0] doubleValue], [surface[1] doubleValue],
                              [surface[2] doubleValue], [surface[3] doubleValue]);
-    if (![self place:rect scale:_scale ?: self.window.backingScaleFactor top:[surface[5] doubleValue]]) return;
+    if (![self place:rect scale:self.window.screen.backingScaleFactor ?: self.window.backingScaleFactor
+                 top:[surface[5] doubleValue]]) return;
     _surface = surface;
     if (_engine) {
         // The surface engine converts this logical origin to physical pixels once.
@@ -156,13 +168,15 @@
     CGFloat w = [config[@"width"] doubleValue], h = [config[@"height"] doubleValue];
     CGFloat scale = [config[@"scale"] doubleValue], top = [config[@"top"] doubleValue];
     if (!(scale > 0 && scale <= 4)) return NO;
-    if (_peek && _surface && !config[@"x"]) {
+    // The serialized drag reply owns both the frame and the origin. A ResizeObserver can trail it.
+    if (_spatialDragging && config[@"x"] && _engine) return YES;
+    if (_peek && !_spatialDragging && _surface && !config[@"x"]) {
         _scale = scale;
         [self applySurface:_surface];
     } else {
         CGFloat x = NSMidX(self.superview.bounds) - w / 2, y = [config[@"compact"] boolValue] ? 10 : 0;
         if (!config[@"x"] && config[@"y"]) y = [config[@"y"] doubleValue];
-        if (_peek && config[@"x"] && config[@"y"]) {
+        if ((_peek || _spatialDragging) && config[@"x"] && config[@"y"]) {
             x = [config[@"x"] doubleValue];
             y = [config[@"y"] doubleValue];
         }

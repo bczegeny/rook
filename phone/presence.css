@@ -335,6 +335,10 @@ body.caption-hover #caption {
   pointer-events: auto;
 }
 
+body.spatial:not(.peek, .docked, .companion) #swarm-hit {
+  inset-block-start: calc(20px + var(--flight-drop, 0px));
+}
+
 #swarm-hit[hidden] {
   display: none;
 }
@@ -872,6 +876,58 @@ body.at-rest:not(.peek, .companion) #answer-panel.quick-mode {
 #diagram-labels > .diagram-title { letter-spacing: var(--track); }
 body.diagram #label { visibility: hidden; }
 
+#snap-dock, #snap-edge {
+  position: absolute;
+  pointer-events: none;
+  box-sizing: border-box;
+  border: 1px solid rgb(100% 89% 64% / 0.55);
+}
+#snap-dock {
+  border-radius: 28px;
+  background: rgb(10% 9% 7% / 0.34);
+}
+#snap-dock.armed {
+  border: 1.5px solid rgb(100% 89% 64% / 0.90);
+  background: rgb(10% 9% 7% / 0.46);
+}
+#snap-edge {
+  inset-block: 0;
+  inset-inline-start: 0;
+  border: 0;
+}
+#snap-edge[data-side="right"] { inset-inline: auto 0; scale: -1 1; }
+#snap-edge::before {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border-radius: 17px;
+  border: 1px solid rgb(100% 89% 64% / 0.75);
+  background: linear-gradient(to right, rgb(10% 9% 7% / 0.46), rgb(88% 69% 35% / 0.16));
+}
+#snap-dock::after, #snap-edge::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: 6px;
+  inset-block-start: calc(50% - 32px);
+  inline-size: 3px;
+  block-size: 64px;
+  background: rgb(100% 91% 71%);
+  border-radius: 2px;
+  box-shadow: 0 0 4px 3px rgb(100% 91% 71% / 0.16), 0 0 8px 8px rgb(100% 91% 71% / 0.06);
+}
+#snap-dock::after {
+  inset-inline: 25%;
+  inset-block: auto -1px;
+  inline-size: auto;
+  block-size: 3px;
+  opacity: 0;
+}
+#snap-dock.armed::after { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  #snap-dock { transition: background-color 90ms, border-color 90ms; }
+  #snap-dock::after { transition: opacity 90ms; }
+}
+
 /* Peek uses logical work-area pixels. The form moves inward while the loop stays parked. */
 body.peek #swarm-hit {
   inset-inline-start: var(--rook-x);
@@ -1025,6 +1081,30 @@ body.companion #permission:not([hidden]), body.companion #answer-panel {
 
 /* The helper draws the dust through the space between the controls and the feed. */
 body.docked #presence-form { transform: scale(var(--dock-scale, 1)); }
+body.spatial.docked #presence-form {
+  transform: translate(calc(var(--dock-x) - 50%), calc(var(--dock-y) - 110px)) scale(var(--dock-scale));
+}
+body.spatial.docked #label { visibility: hidden; }
+body.spatial.docked #panel-dock { grid-template-rows: 120px 0 minmax(0, 1fr) auto; }
+body.spatial.docked:not(.at-rest) #panel-dock,
+body.spatial.docked.diagram #panel-dock { grid-template-rows: 196px 0 minmax(0, 1fr) auto; }
+body.spatial #panel-dock > header {
+  background: transparent;
+  pointer-events: none;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  align-content: center;
+  padding-inline-start: min(126px, 48%);
+}
+body.spatial #panel-dock > header button { pointer-events: auto; }
+body.spatial:not(.at-rest) #panel-dock > header {
+  padding-inline-start: min(180px, 60%);
+  flex-direction: column;
+  align-content: flex-end;
+}
+body.spatial #panel-status { margin-inline: 0; padding: 0; }
+body.spatial.diagram #panel-dock > header { align-content: start; padding-inline-start: 10px; }
+body.spatial.docked #stop { inset-inline-start: calc(50% - 30px); inset-block-start: 198px; }
 body.docked :is(#caption, #read-more) { visibility: hidden; }
 body.docked #permission, body.docked #guide { z-index: 1; }
 body.docked #viewer { z-index: 2; }
@@ -1055,6 +1135,12 @@ body.docked #viewer { z-index: 2; }
   background: var(--surface);
   pointer-events: auto;
   border-inline-start: 1px solid var(--rule);
+}
+
+#panel-dock[data-side="left"] { inset-inline: 0 auto; }
+#panel-dock[data-side="left"] > :is(header, footer, #panel-feed) {
+  border-inline-start: 0;
+  border-inline-end: 1px solid var(--rule);
 }
 
 #panel-dock > :is(header, footer) {

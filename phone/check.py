@@ -100,6 +100,10 @@ def find_browser():
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
         if found := shutil.which(name):
             return found
+    # Playwright installs Chrome for Testing outside PATH on Linux.
+    for chrome in sorted((Path.home() / ".cache/ms-playwright").glob("chromium-*/chrome-linux64/chrome"), reverse=True):
+        if os.access(chrome, os.X_OK):
+            return str(chrome)
     return None
 
 
@@ -977,6 +981,7 @@ def check_presence(phone, scratch):
         """)
         for x in (100, 3740):
             for y in (44, 2116):
+                phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=1920, y=1080)
                 phone.js(f"park({x},{y})")
                 phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
                 assert phone.js("""(() => {
@@ -1073,8 +1078,175 @@ def check_presence(phone, scratch):
             !flock.boxes().length && flock.info().bodies === 1""")
         assert phone.js("!flock.step(2.52, ctx).count && !flock.info().out")
         assert not phone.js("errors"), phone.js("errors")
+        check_spatial(phone, base, pointer)
     finally:
         shutdown()
+
+
+def check_spatial(phone, base, pointer):
+    """Drive the native sample protocol with real pointer capture and a monotonic clock."""
+    phone.page.call("Emulation.setDeviceMetricsOverride", width=1200, height=800, deviceScaleFactor=1, mobile=False)
+    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookSpatial = true")
+    phone.page.call("Page.navigate", url=base + "presence")
+    phone.wait("window.rookPresenceHost?.spatial && rookPresenceHost.info().connected && rookPresenceHost.info().metalV2")
+    phone.js("""
+      const host = rookPresenceHost, el = id => document.getElementById(id);
+      const rect = id => el(id).getBoundingClientRect();
+      const panel = () => events.findLast(e => e.action === "panel_state");
+      const center = () => {const r = rect("swarm-hit"); return [r.x+r.width/2, r.y+r.height/2]};
+      const area = {x:-1200,y:40,w:1200,h:800}, point = (x,y) => ({x:x+area.x,y:y+area.y});
+      const screenInfo = {area, monitor:"7", monitor_name:"Side", width:360, home:point(600,110)};
+      const frames = [{x:-1200,y:0,w:1200,h:840},{x:0,y:0,w:1600,h:900}];
+      const effects = () => commands.filter(c => c.cmd === "shimmer" || c.effect === "shimmer");
+      const layout = capabilities => RookPresence._onMetalLayout({capabilities, form:"loop", open:0, planets:[], offset_y:0});
+      const editor = el("answer-compose");
+      const origin = () => ({mode:host.info().docked ? "panel" : host.info().peek ? "peek" : "overlay",
+        side:el("panel-dock").dataset.side || "right", width:360, demo:"live", displayId:"7"});
+      let gen = 0, seq, start, lastDrop;
+      const begin = (x,y) => {
+        const e = events.findLast(m => m.action === "spatial_start");
+        if (!e || e.request === start?.request) throw Error("No new spatial gesture");
+        seq = 0;
+        start = {request:e.request, revision:e.revision, session:"renderer", gen:++gen, dragToken:"drag"+gen,
+          press:point(x,y), origin:origin(), screen:screenInfo, index:0, frames};
+      };
+      const sample = (x,y,time=1) => ({...start, pointer:point(x,y), time, sampleSeq:++seq});
+      const tick = (...args) => host.spatialTick(sample(...args));
+      const drop = (...args) => {
+        lastDrop = host.spatialDrop(sample(...args));
+        host.spatialFinish(start.dragToken);
+        return lastDrop;
+      };
+      const result = (revision, accepted, snapshot, generation=gen) =>
+        host.apply("mode_result", {session:"renderer",gen:generation,revision,accepted,snapshot});
+      host.apply("overlay",{state:"ready", flights_view:"off"});
+      host.setPeek({on:false, revision:10});
+      layout([]);
+      editor.value = "draft";
+    """)
+
+    def press():
+        x, y = phone.js("center()")
+        pointer("mousePressed", x, y)
+        pointer("mouseMoved", x + 8, y)
+        pointer("mouseReleased", x + 8, y)
+        phone.js(f"begin({x},{y})")
+
+    press()
+    assert phone.js("""tick(688,110).stage[0] > 31 && Math.abs(center()[0] - 631.0588235) < 0.001 &&
+        rect("snap-dock").width === 128 && !el("snap-dock").hidden && getComputedStyle(el("snap-dock")).pointerEvents === "none" &&
+        !panel().hits.some(h => h[2] === 128) && !drop(688,110).commit && host.info().phase === "settling" """)
+    phone.wait("host.info().phase === 'idle' && center()[0] === 600 && el('snap-dock').hidden")
+    assert phone.js("!effects().length && !panel().open && editor.value === 'draft'")
+    press()
+    assert phone.js("tick(689,110).surface.length === 6 && !effects().length && host.info().phase === 'free'")
+    phone.js("""window.oldSample = sample(790,300);
+      el("swarm-hit").dispatchEvent(new MouseEvent("contextmenu",{shiftKey:true,bubbles:true,cancelable:true}))""")
+    assert phone.js("""host.info().phase === "idle" && !host.info().peek && !events.some(e => e.action === "debug_replay") &&
+        host.spatialDrop(oldSample) === null && events.some(e => e.action === "spatial_cancel") """)
+    # The working icon can be far below home. A change of form cannot move the original press.
+    phone.js("""host.apply("overlay",{state:"thinking"});
+      RookPresence._onMetalLayout({form:"rook", open:0, offset_y:180, planets:[], capabilities:[]})""")
+    assert phone.js("center()[1] === 290")
+    press()
+    assert phone.js("tick(622,290) && host.info().phase === 'tether'")
+    phone.js("host.apply('overlay',{state:'speaking'}); layout([])")
+    assert phone.js("tick(630,290) && host.info().phase === 'tether' && !drop(640,290).commit")
+    press()
+    phone.js("tick(820,390); host.apply('overlay',{state:'ready'})")
+    assert phone.js("""new Promise(resolve => setTimeout(() => resolve(host.info().phase === "free" &&
+        host.info().peek && !events.some(e => e.action === "spatial_settled" && e.dragToken === "drag" + (gen-1))), 180))""")
+    phone.js("host.spatialCancel()")
+    phone.js("""
+      layout(["scene_snapshot_v3","shimmer","orbit_fit2"]);
+      webkit.messageHandlers.rookMetalEngine.postMessage = async m => { commands.push(m); return m.effect !== "shimmer"; };
+    """)
+    press()
+    assert phone.js("""tick(689,110).surface && host.spatialTick(oldSample) === null &&
+        host.spatialTick({...sample(2,3),dragToken:"old"}) === null &&
+        tick(800,350,1.1).surface && center()[0] === 800 && center()[1] === 350""")
+    assert phone.js("""effects().length === 1 && effects()[0].kind === "containment_break" &&
+        host.info().metalV2 && !commands.some(c => c.cmd === "stop")""")
+    assert phone.js("""tick(604,110,1.2) && host.info().zone === "dock" && tick(800,350,1.3) &&
+        drop(800,350,1.4).commit.mode === "peek" && host.spatialDrop(sample(3,4)) === null &&
+        effects().length === 1 && lastDrop.commit.origin === "overlay" && lastDrop.commit.event === "mode_commit" &&
+        lastDrop.commit.revision === 10 && lastDrop.commit.monitor === "7" && lastDrop.commit.rx === 800/1200""")
+    phone.js("result(11,true); result(9,false,{},gen-1)")
+    assert phone.js("host.info().revision === 11 && host.info().peek.cy === 390")
+    press()
+    assert phone.js("""tick(1195,350,2) && el("snap-edge").hidden && tick(1195,350,2.2) &&
+        !el("snap-edge").hidden && !host.info().zone && rect("snap-edge").height === 800 &&
+        drop(1195,350,2.36).commit.side === "right" && host.info().docked""")
+    phone.js("""result(12,false,{panel:false,mode:"peek",base:"peek",side:"right",width:360,demo:"live",monitor:"7",
+        peek:{on:true,revision:12,rx:0.5,ry:0.5,monitor:"7"}})""")
+    assert phone.js("!host.info().docked && host.info().peek.cx === -600 && host.info().revision === 12")
+    press()
+    assert phone.js("""drop(5,380).commit.side === "left" && lastDrop.commit.mode === "panel" &&
+        host.info().docked && el("panel-dock").dataset.side === "left" """)
+    phone.js("result(13,true)")
+    phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
+    assert phone.js("""rect("panel-dock").left === 0 && center()[0] < 70 && center()[1] === 60 &&
+        document.elementFromPoint(...center()) === el("swarm-hit") && rect("swarm-hit").right < rect("panel-status").left &&
+        panel().stage[0] < -500 && editor.value === "draft" """)
+    phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
+    assert phone.js("""rect("swarm-hit").right < rect("panel-status").left &&
+        rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
+        events.at(-1).action === "close" && host.info().docked""")
+    phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
+      host.apply("overlay",{state:"ready"})""")
+    phone.js("editor.focus()")
+    press()
+    assert phone.js("""tick(9,90) && host.info().docked && !panel().keys && tick(9,150) &&
+        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170) &&
+        tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
+    phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
+    assert phone.js("host.info().docked && !panel().keys && editor.value === 'draft' && !host.spatialTick(sample(1,1))")
+    press()
+    assert phone.js("""tick(400,260) && host.info().phase === "free" && tick(600,110) &&
+        drop(600,110).commit.mode === "overlay" && lastDrop.commit.origin === "panel" &&
+        lastDrop.commit.gen === gen && !host.info().docked && !host.info().peek && editor.value === "draft" """)
+    phone.js("result(14,true); result(15,false,{},gen-1)")
+    assert phone.js("host.info().revision === 15 && !panel().open && !panel().docked")
+    press()
+    assert phone.js("""drop(930,420).commit.mode === "peek" && lastDrop.commit.revision === 15""")
+    phone.js("result(16,true)")
+    press()
+    assert phone.js("drop(970,500).commit.event === 'peek_parked' && host.info().peek.cy === 540")
+    assert not phone.js("errors"), phone.js("errors")
+
+    # Hold the springs still across three rasterizations. Only the middle frame may differ.
+    pixels = """(() => {
+      const dust = document.getElementById("dust"), gl = RookPresence.stats.gl && dust.getContext("webgl2");
+      let ms = 100;
+      performance.now = () => ms;
+      function frame() {
+        RookPresence.setPeek(null);
+        if (!gl) return dust.getContext("2d").getImageData(0,0,dust.width,dust.height).data;
+        const rgb = new Uint8Array(dust.width * dust.height * 4);
+        gl.readPixels(0,0,dust.width,dust.height,gl.RGBA,gl.UNSIGNED_BYTE,rgb);
+        return rgb;
+      }
+      try {
+        const before = frame();
+        RookPresence.sendCommand({cmd:"shimmer"});
+        ms += 200;
+        const during = frame();
+        ms += 200;
+        const after = frame();
+        return before.some(v => v > 0) && before.some((v,i) => v !== during[i]) &&
+          before.every((v,i) => v === after[i]) && (!gl || gl.getError() === gl.NO_ERROR);
+      } finally { delete performance.now; }
+    })()"""
+    phone.js("host.setPeek({on:false, revision:16}); RookPresence._metalFailed()")
+    phone.wait("RookPresence.stats.gl && RookPresence.stats.frames > 2")
+    assert phone.js(pixels), "The WebGL shimmer must change the icon for 400 ms only."
+    phone.page.call("Emulation.setEmulatedMedia", features=[
+        {"name": "prefers-reduced-motion", "value": "reduce"}, {"name": "prefers-color-scheme", "value": "light"}])
+    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookCheckPresence = 'quiet'")
+    phone.page.call("Page.navigate", url=base + "presence")
+    phone.wait("window.rookPresenceHost?.info().connected && !RookPresence.stats.metal && !RookPresence.stats.gl")
+    assert phone.js(pixels), "The 2D reduced-motion pulse must preserve the icon after 400 ms."
+    assert not phone.js("errors"), phone.js("errors")
 
 
 def outbox(phone, base, items):

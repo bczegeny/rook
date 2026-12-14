@@ -152,9 +152,10 @@ const RookPresence = (() => {
     const dpr = QUIET ? 1 : Math.min(dust || metal ? 4 : 3 * zoom, (window.devicePixelRatio || 1) * zoom);
     // The stage transform scales the whole canvas after layout.
     const companion = document.body.classList.contains("companion");
+    const staged = companion || document.body.classList.contains("docked");
     surfaceTop = companion ? canvas.offsetTop : 0;
-    width = companion ? canvas.offsetWidth : box.width;
-    height = companion ? canvas.offsetHeight : box.height;
+    width = staged ? canvas.offsetWidth : box.width;
+    height = staged ? canvas.offsetHeight : box.height;
     if (metal) {
       const config = { cmd: "configure", width: compact ? 256 : width, height: compact ? 200 : height,
                        scale: dpr, top: compact ? 100 : peek?.surface.origin_y ?? (anchorTop ?? height / 2) - surfaceTop,
@@ -570,6 +571,7 @@ const RookPresence = (() => {
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
     observer.disconnect();
     lightMode.removeEventListener("change", sendTheme);
+    document.getElementById("presence-form")?.prepend(canvas);
     startCanvas();
   }
 
@@ -602,7 +604,22 @@ const RookPresence = (() => {
     return sent;
   }
 
+  let shimmerStart = -Infinity;
   function sendCommand(command) {
+    if (!metal && command.cmd === "shimmer" && data) {
+      shimmerStart = performance.now();
+      if (view.reduce) {
+        const pulse = () => {
+          if (document.hidden) return;
+          draw();
+          if (performance.now() - shimmerStart < 400) view.frame = requestAnimationFrame(pulse);
+          else view.frame = null;
+        };
+        cancelAnimationFrame(view.frame);
+        view.frame = requestAnimationFrame(pulse);
+      } else wake();
+      return true;
+    }
     if (!metal) return;
     const { cmd, ...args } = command;
     switch (cmd) {
@@ -732,12 +749,16 @@ const RookPresence = (() => {
     const left = peek?.surface.origin_x ?? width / 2;
     const top = peek ? peek.surface.origin_y : (anchorTop ?? height / 2) - surfaceTop + extra.offsetY;
     const formY = peek ? (view.form === "loop" ? -REST_Y : peek.fy) : 0;
+    // ContainmentBreak affects emitted colour only. The springs and the flight layer keep their own light.
+    const p = (performance.now() - shimmerStart) / 400;
+    const envelope = p < 1 ? smooth(p / 0.12) * (1 - smooth((p - 0.82) / 0.18)) : 0;
+    const front = envelope ? -112 + 224 * p : 0;
     if (dust) {
       if (data) {
         Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, left, top, formY,
                                intensity: view.intensity * (1 - 0.55 * view.dim), share: view.share, err: view.err,
                                strands: helixStrands(view.clock), extra: extra.rows, extraHues: extra.hues,
-                               extraN: extra.count, light: lightMode.matches });
+                               extraN: extra.count, light: lightMode.matches, front, envelope, reduce: view.reduce });
         dust.draw(drawn);
       }
       stats.frames += 1;
@@ -760,6 +781,18 @@ const RookPresence = (() => {
     }
     const tones = [...data.tones, data.blueTone];
     const grey = view.dim * 0.6;
+    function grain(i, size, r, green, b, alpha) {
+      if (envelope && i < 640) {
+        const d = (x[i] - front) / 15;
+        const shine = envelope * (view.reduce ? 1 : Math.exp(-d * d));
+        const peak = Math.max(r, green, b);
+        const rgb = [r, green, b].map((v, k) => lightMode.matches
+          ? v + (data.look.highlight_target[k] - v) * 0.4 * shine
+          : (v + ([1, 0.89, 0.64][k] * peak - v) * 0.12 * shine) * (1 + 1.15 * shine));
+        ctx.fillStyle = `rgba(${rgb.map(v => Math.round(255 * v)).join(",")},${alpha})`;
+        ctx.fillRect(x[i] - size / 2, y[i] - size / 2, size, size);
+      } else ctx.rect(x[i] - size / 2, y[i] - size / 2, size, size);
+    }
     for (let c = 0; c < 4; c++) {
       let [r, gg, b] = tones[c].map((v, k) => v + (data.ember[k] - v) * view.err);
       const mean = (r + gg + b) / 3;
@@ -767,19 +800,17 @@ const RookPresence = (() => {
       for (let level = 1; level < 8; level++) {
         const bucket = buckets[c * 8 + level];
         if (!bucket.length) continue;
-        ctx.fillStyle = `rgba(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)},${level / 7})`;
         ctx.beginPath();
-        for (const i of bucket) {
-          const s = g.size[i];
-          ctx.rect(x[i] - s / 2, y[i] - s / 2, s, s);
-        }
+        for (const i of bucket) grain(i, g.size[i], r, gg, b, level / 7);
+        ctx.fillStyle = `rgba(${Math.round(r * 255)},${Math.round(gg * 255)},${Math.round(b * 255)},${level / 7})`;
         ctx.fill();
       }
     }
     const [sr, sg, sb] = data.spark;
-    ctx.fillStyle = `rgba(${Math.round(sr * 255)},${Math.round(sg * 255)},${Math.round(sb * 255)},${data.sparkAlpha * view.intensity * (1 - view.dim)})`;
+    const sparkAlpha = data.sparkAlpha * view.intensity * (1 - view.dim);
     ctx.beginPath();
-    for (const i of sparks) ctx.rect(x[i] - 1.8, y[i] - 1.8, 3.6, 3.6);
+    for (const i of sparks) grain(i, 3.6, sr, sg, sb, sparkAlpha);
+    ctx.fillStyle = `rgba(${Math.round(sr * 255)},${Math.round(sg * 255)},${Math.round(sb * 255)},${sparkAlpha})`;
     ctx.fill();
     // The layer's grains as soft squares in gold blended into their tint by its weight, bowed through its bridge as
     // DustGL's tint() is, their light as alpha.
@@ -997,6 +1028,7 @@ layout(location = 3) in float a3;  // tint: 0 Rook's gold, k + w the look's hues
 uniform int spark;
 uniform bool light_mode;
 uniform float intensity, share, scale, err, u_time;
+uniform vec4 shimmer;
 uniform vec2 origin, size_px;
 out vec2 v_uv;
 flat out vec3 v_col;
@@ -1089,6 +1121,13 @@ void main() {
   vec2 p = (centre + offs) / size_px * 2.0 - 1.0;
   gl_Position = vec4(p.x, -p.y, 0.0, 1.0);
   v_uv = vec2(corner.x * ((r_maj + 0.5) / r_maj), corner.y * ((r_min + 0.5) / r_min));
+  if (shimmer.y > 0.0 && float(gid) < shimmer.w) {
+    float d = (a0.x - shimmer.x) / 15.0;
+    float shine = shimmer.y * (shimmer.z > 0.0 ? 1.0 : exp(-d*d));
+    vec3 gold = vec3(1.0, 0.89, 0.64) * max(col.r, max(col.g, col.b));
+    col = light_mode ? mix(col, ${v3(look.highlight_target)}, 0.40 * shine)
+                     : mix(col, gold, 0.12 * shine) * (1.0 + 1.15 * shine);
+  }
   v_col = col;
 }`;
   const GRAIN_FRAG = `#version 300 es
@@ -1358,6 +1397,7 @@ void main() {
     gl.uniform1f(u.scale, s.scale);
     gl.uniform1f(u.err, s.err);
     gl.uniform1f(u.u_time, s.t % 3600);
+    gl.uniform4f(u.shimmer, s.front, s.envelope, Number(s.reduce), Math.min(640, s.N));
     gl.uniform2f(u.origin, origin[0], origin[1]);
     gl.uniform2f(u.size_px, W, H);
     gl.bindVertexArray(grains);
