@@ -390,12 +390,10 @@ const RookPresence = (() => {
     if (m === "waiting") return "question";
     if (m === "error") return "sink";
     if (m === "thinking" && view.kind && view.kind !== "thinking") {
-      const rotation = data.activities[activities[view.kind] ?? view.kind];
+      const rotation = rotationOf(view.kind);
       if (!rotation) return KIND_FORMS[view.kind] ?? "cog2_a";
       if (rotation.includes(view.form)) return view.form;
-      const key = rotation.join(" ");
-      turns[key] = (turns[key] ?? -1) + 1;
-      return rotation[turns[key] % rotation.length];
+      return rotation[((turns[rotation.join(" ")] ?? -1) + 1) % rotation.length];  // enterForm counts it.
     }
     // Plain thinking alternates the rook with each of the theme's thinking forms, as the desktop does.
     if (view.thinkingSince === null) view.thinkingSince = t;
@@ -764,8 +762,17 @@ const RookPresence = (() => {
     }
   }
 
-  // The swarm takes a new form.
+  function rotationOf(kind) {
+    return view.mood === "thinking" && kind && kind !== "thinking" ? data.activities[activities[kind] ?? kind] : null;
+  }
+
+  // The swarm takes a new form. A rotation's next appearance takes its next form.
   function enterForm(form) {
+    const rotation = rotationOf(view.kind);
+    if (rotation?.includes(form) && !rotation.includes(view.form)) {
+      const key = rotation.join(" ");
+      turns[key] = (turns[key] ?? -1) + 1;
+    }
     view.prev = view.form;
     view.form = form;
   }

@@ -173,8 +173,8 @@
   function measureName(name) {
     nameContext ??= document.createElement("canvas").getContext("2d");
     const face = getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
-    nameContext.font = `600 13px ${face}`;
-    return Math.ceil(nameContext.measureText(name).width);
+    nameContext.font = `600 15px ${face}`;  // As #flights > .name draws it, with its 0.15px tracking.
+    return Math.ceil(nameContext.measureText(name).width + 0.15 * [...name].length);
   }
 
   function syncMetalFlights() {
@@ -714,9 +714,11 @@
     if (state.card || state.rook === "permission") return ["waiting", null, null];
     if (state.rook === "thinking") {
       const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
-      // Rook's exact activity picks the desktop's own form, as on Linux; a send keeps its kind for the fan.
-      const exact = presence?.linux(state.linuxActivity).form && state.linuxActivity;
-      return ["thinking", held || exact || state.activity?.kind || null, state.activity?.n, held];
+      if (state.quiet && !held) return ["resting", null, null];  // A quiet turn rests on the loop, as on Linux.
+      // Rook's exact activity picks the desktop's own form, as on Linux. A send shows its form only with its fan.
+      const exact = presence?.linux?.(state.linuxActivity).form && state.linuxActivity;
+      const kind = ["sending", "launching"].includes(state.activity?.kind) ? null : state.activity?.kind;
+      return ["thinking", held || exact || kind || null, state.activity?.n, held];
     }
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
     if (["listening", "transcribing", "speaking", "error"].includes(state.rook)) return [state.rook, null, null];
@@ -743,7 +745,7 @@
     } else if (state.quiet || state.card) {
       // Nothing to show.
     } else if (state.rook === "thinking" && (state.activity || state.linuxActivity)) {  // Only while thinking, as on Linux.
-      const linux = presence?.linux(state.linuxActivity);  // A send's label goes with its fan, as on Linux.
+      const linux = presence?.linux?.(state.linuxActivity);  // A send's label goes with its fan, as on Linux.
       text = ((linux?.form && linux.label) || state.activity?.label || STATE_LABELS.thinking).replace(/\.$/, "");
       detail = state.activity?.detail || "";
     } else {
@@ -1207,7 +1209,10 @@
     state.rook = data.state;
     if (state.rook !== "thinking") state.quiet = false;
     if (state.rook !== "permission") permission.hidden = true;
-    if (state.rook !== "thinking") state.activity = null;
+    if (state.rook !== "thinking") {
+      state.activity = null;
+      state.linuxActivity = "";  // Linux drops the activity with the thinking state.
+    }
   }
 
   // Metal can skip unchanged layouts. Check the fan until it releases the latest live activity.
@@ -1304,9 +1309,10 @@
         hit.classList.add("replay");
       }
       if (o.toggle_answer === true) toggleAnswer();
-      if (typeof o.activity === "string") state.linuxActivity = o.activity;  // "" clears it, as on Linux.
       if ("guide" in o) showGuide(o.guide);
       updateState(o);
+      // After the state, as on Linux; "" clears it. Only thinking shows it.
+      if (typeof o.activity === "string") state.linuxActivity = o.activity;
       if (o.state === "permission") showPermission(o);
       else if ("count" in o && !permission.hidden) cardCount(o.count);
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;

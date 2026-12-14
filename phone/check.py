@@ -1235,8 +1235,8 @@ def check_voice(phone, base, hook):
     phone.wait("app.connected && RookPresence.forms().length > 0", why="The presence did not load its forms.")
     assert not phone.js("RookPresence.stats.gl"), "The check's presence is not the quiet one."
     forms = set(phone.js("RookPresence.forms()"))
-    assert {"loop", "halo", "helix", "rows", "lattice", "rook", "sphere", "question", "send_turbine", "send_array",
-            "prompt", "page"} <= forms, forms
+    assert {"loop", "helix", "rows", "lattice", "rook", "sphere", "question", "sink", "prompt2_c", "read7_a",
+            "git4_d"} <= forms, forms
     hook({"do": "set", "answer_delay": 0.6, "tone_seconds": 0.35, "hold": False})
 
     # Every form a mood or an activity can take draws in the quiet mode: the grains reach the canvas.
@@ -1247,7 +1247,7 @@ def check_voice(phone, base, hook):
     moods = [("resting", None, "loop"), ("listening", None, "helix"), ("resting", None, "loop"),
              ("listening", None, "helix"), ("transcribing", None, "rows"), ("speaking", None, "sphere"),
              ("waiting", None, "question"), ("error", None, "sink"), ("thinking", "sending", "breath"),
-             ("thinking", "reading", "page"), ("thinking", "launching", "send_genesis")]
+             ("thinking", "reading", "read7_a"), ("thinking", "launching", "send_genesis")]
     moods += [("thinking", kind, None) for kind in ("reading", "searching", "running", "editing", "launching",
                                                      "waiting", "showing", "drawing", "timing", "game", "tool")]
     for mood, kind, form in moods:
@@ -1270,11 +1270,11 @@ def check_voice(phone, base, hook):
     phone.js("clearInterval(saying)")
     phone.js("RookPresence.set('resting'); renderPresence = keptRender; renderPresence()")
 
-    # The right form for each state: resting is the loop, a desk turn's thinking the lattice, a card the question.
+    # The right form for each state: resting is the loop, a desk turn's thinking the rook, a card the question.
     phone.wait("RookPresence.form() === 'loop'", timeout=15, why="Resting is not the loop.")
     assert phone.js(text_of("#presence-label")) == ""
     live(hook, "state", state="thinking")
-    phone.wait("RookPresence.form() === 'lattice' && document.getElementById('presence-label').textContent === 'Thinking'")
+    phone.wait("RookPresence.form() === 'rook' && document.getElementById('presence-label').textContent === 'Thinking'")
     hook({"do": "open_card", "card": {"id": "card-v", "turn": "t-101", "tool": "Bash", "question": "ls", "options": []}})
     phone.wait("RookPresence.form() === 'question'")
     hook({"do": "close_card", "id": "card-v"})

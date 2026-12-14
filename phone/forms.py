@@ -165,7 +165,7 @@ def desktop(out, scale=3):
     import cairo
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    overlay.FORM_FOR_STATE["listening"] = "halo"  # The ring the owner calls "the circular thing that says listening".
+    overlay.FORM_FOR_STATE["listening"] = "helix"  # Listening is the helix on the desktop and the phone.
     for name, script, at in DESKTOP_STATES:
         scene, t = overlay._simulate(script, at, overlay._phrase if name == "listening" else overlay._speech, 0)
         w, h = overlay.ORB_W, overlay.ORB_H
