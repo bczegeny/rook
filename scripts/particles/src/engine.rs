@@ -1144,7 +1144,7 @@ unsafe extern "C" fn rook_engine_layout(
         };
         if let Some(ref saved) = h.pending_layout {
             let ok = EngineHandle::copy_layout(saved, out, cap, len);
-            if ok {
+            if ok && !out.is_null() {
                 h.pending_layout = None;
             }
             return ok;

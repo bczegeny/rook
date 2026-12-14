@@ -1841,6 +1841,9 @@ fn dmabuf_and_async_ring_export() {
             .chunks_exact(4)
             .any(|p| p[2] > 0 && p[3] > 0)
     );
+    let data = Json::parse(&layout[..len]).unwrap();
+    assert_eq!(data["offset_y"].number(), Some(if w == 191 { 0. } else { 3. }));
+    assert_eq!(handle.output_allocations(), 3);
     assert!(!unsafe {
         rook_engine_step_render_async_rgba(
             h,
@@ -1860,10 +1863,12 @@ fn dmabuf_and_async_ring_export() {
             ptr::null_mut(),
         )
     });
-    // Short layout buffer on an async ready frame still sets out_ready/dims and serves the exact frame layout.
+    // Short layout buffer on an async ready frame still sets out_ready/dims, preserves pending_layout across
+    // a NULL size probe, serves the exact older frame layout even after live state changes, and clears it.
     handle.command(br#"{"cmd":"offset_y","value":7}"#).unwrap();
     let mut short = [0u8; 8];
     let mut need = 0usize;
+    let (mut sw, mut sh, mut sready) = (0u32, 0u32, false);
     let start_short = Instant::now();
     loop {
         let ok = unsafe {
@@ -1877,31 +1882,40 @@ fn dmabuf_and_async_ring_export() {
                 64.,
                 pixels.as_mut_ptr(),
                 pixels.len(),
-                &mut w,
-                &mut height,
-                &mut ready,
+                &mut sw,
+                &mut sh,
+                &mut sready,
                 short.as_mut_ptr(),
                 short.len(),
                 &mut need,
             )
         };
         assert!(!ok && need > short.len());
-        if ready {
-            assert_eq!(height, 128);
+        if sready {
+            assert_eq!((sw, sh), (256, 128));
+            handle.command(br#"{"cmd":"offset_y","value":11}"#).unwrap();
+            let mut probe = 0usize;
+            assert!(unsafe { rook_engine_layout(h, ptr::null_mut(), 0, &mut probe) });
+            assert_eq!(probe, need);
             let mut full = vec![0u8; need];
             let mut got = 0usize;
             assert!(unsafe { rook_engine_layout(h, full.as_mut_ptr(), full.len(), &mut got) });
             assert_eq!(got, need);
             let recovered = Json::parse(&full[..got]).unwrap();
-            assert!(recovered["offset_y"].number().is_some());
+            assert_ne!(recovered["offset_y"].number(), Some(11.));
+            // Subsequent call serves live layout (offset_y == 11) now that pending_layout was cleared.
+            let mut live_buf = vec![0u8; need + 64];
+            let mut live_len = 0usize;
+            assert!(unsafe {
+                rook_engine_layout(h, live_buf.as_mut_ptr(), live_buf.len(), &mut live_len)
+            });
+            let live = Json::parse(&live_buf[..live_len]).unwrap();
+            assert_eq!(live["offset_y"].number(), Some(11.));
             break;
         }
         assert!(start_short.elapsed() < Duration::from_secs(2));
         std::thread::yield_now();
     }
-    let data = Json::parse(&layout[..len]).unwrap();
-    assert_eq!(data["offset_y"].number(), Some(if w == 191 { 0. } else { 3. }));
-    assert_eq!(handle.output_allocations(), 3);
     let caps = data["capabilities"].list().unwrap();
     for name in ["gpu_labels_v3", "async_ring_v3", "pooled_targets_v3"] {
         assert!(caps.iter().any(|c| c.text() == Some(name)));
