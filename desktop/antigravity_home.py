@@ -13,6 +13,7 @@ The tables hold the only Claude-only strings. Each entry must still be in its so
 one fails loudly at launch. Run `python3 antigravity_home.py check` to test them.
 """
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -105,7 +106,7 @@ def load_policy(path=GUARD_POLICY):
     """guard_policy.json's data, checked field by field. A missing, unreadable, malformed or unknown file gives
     NO_POLICY: the static policy, never a wider one."""
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as handle:  # A FIFO must not hang the hook.
+        with os.fdopen(desk.open_file(path, os.O_RDONLY | desk.O_NONBLOCK), "rb") as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 return dict(NO_POLICY)
             data = json.loads(handle.read(65537))
@@ -235,6 +236,9 @@ def words_of(text, depth=2, code=False):
     note's sentence, stays one word."""
     try:
         lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        if desk.IS_WINDOWS or re.search(r"[A-Za-z]:\\|\\\\|\\(?:Run|Rook)\b", text, re.I):
+            lexer.escape = ""  # Backslashes separate Windows path components.
+            lexer.commenters = ""
         lexer.whitespace_split = True
         tokens = list(lexer)
     except ValueError:
@@ -247,9 +251,9 @@ def words_of(text, depth=2, code=False):
             words += words_of(token, depth - 1, code=True)
         else:
             words.append(token)
-        name = os.path.basename(token)
-        runner = runner or name in ("bash", "sh", "zsh") or name.startswith("python")
-        dash_c = dash_c or runner and bool(re.fullmatch(r"-\w*c\w*", token))
+        name = program_name(token)
+        runner = runner or name in ("bash", "sh", "zsh", "cmd", "powershell", "pwsh") or name.startswith("python")
+        dash_c = dash_c or runner and bool(re.fullmatch(r"-\w*c\w*|/c", token, re.I))
     return words
 
 
@@ -268,7 +272,9 @@ def subcommand(words):
 
 def denied_words(words):
     for at, word in enumerate(words):
-        program, sub = os.path.basename(word), subcommand(words[at + 1:])
+        program, sub = program_name(word), subcommand(words[at + 1:])
+        if desk.IS_WINDOWS:
+            sub = [arg.lower() for arg in sub]
         unknown = any("$" in part or "`" in part for part in sub[:2])  # A variable may name anything.
         if (program == "t3" and (unknown or any(sub[:len(form)] == form for form in T3_DENIED))
                 or program == "gh" and (unknown or sub[:2] == ["pr", "merge"]
@@ -310,7 +316,7 @@ def _own_forge_dirs():
 
 
 def _is_own_forge_script(raw, cwd=None):
-    word = re.sub(r"^\$(HOME\b|\{HOME\})", str(Path.home()), re.sub(r"^file://", "", str(raw)))
+    word = re.sub(r"^\$(HOME\b|\{HOME\})", lambda _: str(Path.home()), re.sub(r"^file://", "", str(raw)))
     if not word or "\n" in word or "$" in word or "`" in word:
         return False
     if os.path.basename(word) not in FORGE_SCRIPTS:
@@ -359,9 +365,9 @@ def denied_forge(command, cwd=None):
     cur_cwd = cwd or os.getcwd()
     is_forge = False
     for prog_raw, args in _split_simple_commands(words):
-        prog = os.path.basename(prog_raw)
+        prog = program_name(prog_raw)
         if prog == "cd" and args and not args[0].startswith("-"):
-            target = re.sub(r"^\$(HOME\b|\{HOME\})", str(Path.home()), args[0])
+            target = re.sub(r"^\$(HOME\b|\{HOME\})", lambda _: str(Path.home()), args[0])
             if "$" not in target and "`" not in target:
                 cur_cwd = os.path.realpath(os.path.join(cur_cwd, os.path.expanduser(target)))
             continue
@@ -407,6 +413,16 @@ LAUNCHCTL_READS = {"print", "print-cache", "print-disabled", "list", "blame"}
 OPERATORS = (";", "&&", "||", "|", "&", "(", ")")
 
 
+def program_name(word):
+    return ntpath.basename(word).lower().removesuffix(".exe").removesuffix(".cmd")
+
+
+def unsupported_shell(command):
+    """The automatic policy understands only a single literal Windows command."""
+    return any(char in command for char in "&|;<>$(){}^%!@~\x60\n\r") or any(
+        program_name(name) in ("cmd", "powershell", "pwsh", "invoke-expression", "iex") for name in words_of(command))
+
+
 def commands(command):
     """Each simple command of a line, as (program name, its words after it), through sudo, xargs, bash -c and the
     like. Words inside quotes are arguments, so a quoted sentence such as 'kill the rook timer' runs nothing."""
@@ -414,11 +430,11 @@ def commands(command):
     for word in words_of(command.replace("\n", " ; ")):
         if word in OPERATORS:
             program = True
-        elif program and (re.match(r"\w+=", word) or word.startswith("-")
-                          or os.path.basename(word) in WRAPPERS | {"bash", "sh", "zsh"}):
+        elif program and (re.match(r"\w+=", word) or word.startswith("-") or word.lower() in ("/c", "/k", "/d")
+                          or program_name(word) in WRAPPERS | {"bash", "sh", "zsh", "cmd", "powershell", "pwsh"}):
             continue  # An assignment, a wrapper or its option: the program comes after it.
         elif program:
-            found.append((os.path.basename(word), []))
+            found.append((program_name(word), []))
             program = False
         else:
             found[-1][1].append(word)
@@ -431,6 +447,15 @@ def stops_rook(command):
     for name, args in commands(command):
         verb = next((arg for arg in args if not arg.startswith("-")), "")
         rook = any("rook" in arg.lower() for arg in args)
+        if (name in ("taskkill", "stop-process", "spps", "schtasks")
+                or name in ("stop-service", "restart-service", "suspend-service", "set-service", "remove-service",
+                            "unregister-scheduledtask", "disable-scheduledtask", "stop-scheduledtask") and rook
+                or name in ("sc", "net") and rook and verb.lower() in ("stop", "delete", "disable", "config", "pause")
+                or name == "reg" and verb.lower() in ("add", "delete", "import", "restore", "copy")
+                and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))
+                or name in ("remove-item", "del", "erase", "rd", "rmdir", "ri", "rm", "set-itemproperty",
+                            "remove-itemproperty", "new-itemproperty") and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))):
+            return True
         hidden = any("$" in arg or "`" in arg for arg in args) or name == "kill" and not args  # A pid from elsewhere.
         if (name == "systemctl" and rook and verb not in SYSTEMCTL_READS
                 # Rook's job, its <label>.daily restart, or a glob with rook in it that the shell may expand to them.
@@ -485,15 +510,33 @@ def rook_path(word, cwd=None, roots=None):
     """Whether a word names a path inside Rook's code or a protected root, also through a link, a file:// URI, ~ or
     $HOME. A relative path counts from cwd; with no cwd, only an absolute one counts. roots is _roots(), worked out
     once by a caller that checks many words."""
-    word = re.sub(r"^\$(HOME\b|\{HOME\})", str(Path.home()), re.sub(r"^file://", "", word))
+    if word.lower().startswith("file://"):
+        from urllib.parse import unquote, urlsplit
+        uri = urlsplit(word)
+        word = unquote(("//" + uri.netloc if uri.netloc else "") + uri.path)
+        word = re.sub(r"^/([a-zA-Z]:)", r"\1", word)
+    word = re.sub(r"^(?:\$(?:HOME\b|\{HOME\}|env:USERPROFILE\b)|%USERPROFILE%|~(?=[\\/]))",
+                  lambda _: str(Path.home()), word, flags=re.I)
+    roots = roots if roots is not None else _roots()
+    if desk.IS_WINDOWS or ntpath.splitdrive(word)[0] or cwd and ntpath.splitdrive(cwd)[0]:
+        if not word or "\n" in word or not (ntpath.isabs(word) or cwd):
+            return False
+        path = ntpath.join(cwd or "", word)
+        if desk.IS_WINDOWS:
+            path = ntpath.realpath(path)
+        path = ntpath.normcase(ntpath.normpath(path))
+        path = path.replace("\\\\?\\unc\\", "\\\\").removeprefix("\\\\?\\")
+        return any(path == base or path.startswith(base + "\\") for base in
+                   (ntpath.normcase(ntpath.normpath(root)) for root in roots))
     if not word or "\n" in word or not (word.startswith(("/", "~")) or cwd):
         return False
     path = Path(os.path.realpath(os.path.join(cwd or "/", os.path.expanduser(word))))
-    return any(path == root or root in path.parents for root in (roots if roots is not None else _roots()))
+    return any(path == root or root in path.parents for root in roots)
 
 
 def _roots():
-    return _rook_code_roots() + _protected_roots()
+    state = (desk.state_dir() / "rook", desk.runtime_dir(), desk.data_dir() / "rook/live") if desk.IS_WINDOWS else ()
+    return _rook_code_roots() + _protected_roots() + state
 
 
 def strings_in(value):
@@ -513,7 +556,8 @@ def writes_rook(args, cwd=None):
 
 
 # Shell programs that write: any path they name, or for the second set only the last, their destination.
-WRITERS = {"tee", "rm", "mv", "touch", "chmod", "truncate", "patch", "dd"}
+WRITERS = {"tee", "rm", "mv", "touch", "chmod", "truncate", "patch", "dd", "remove-item", "del", "erase",
+           "rd", "rmdir", "ri", "move-item", "set-content", "add-content", "out-file", "rename-item"}
 DESTINATION_WRITERS = {"cp", "install", "ln", "rsync"}
 GIT_READS = {"status", "log", "diff", "show", "grep", "blame", "rev-parse", "ls-files", "fetch", "rev-list", "describe",
              "shortlog", "cat-file", "for-each-ref", "merge-base"}
@@ -589,14 +633,14 @@ def skills(target, wow=False):
             if file.suffix != ".md":
                 shutil.copyfile(file, out)
                 continue
-            text = (file.read_text().replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
+            text = (file.read_text(encoding="utf-8").replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
                     .replace("${CLAUDE_PLUGIN_ROOT}", str(ROOT / "plugin")))
             if rel.name == "SKILL.md":  # Claude Code's permission syntax. It means nothing to Antigravity.
                 text = re.sub(r"(?m)^allowed-tools:.*\n", "", text, count=1)
-            text = harness.bare_skill_names(owned(edit(text, edits.pop(str(rel), []), f"{source.relative_to(ROOT)}/{rel}")))
+            text = harness.bare_skill_names(owned(edit(text, edits.pop(rel.as_posix(), []), f"{source.relative_to(ROOT)}/{rel}")))
             if left := [name for name in CLAUDE_ONLY if name in text]:
                 raise ValueError(f"{source.relative_to(ROOT)}/{rel} still names {left}. Add an entry to SKILLS in {__file__}.")
-            out.write_text(text)
+            out.write_text(text, encoding="utf-8")
     if edits:
         raise ValueError(f"skills/ has no {sorted(edits)}. Update SKILLS in {__file__}.")
 
@@ -620,7 +664,7 @@ def dcg_path():
     """Return the DCG binary path when installed, else None."""
     if DCG.is_file() and os.access(DCG, os.X_OK):
         return str(DCG)
-    return shutil.which("dcg")
+    return shutil.which("dcg.exe" if desk.IS_WINDOWS else "dcg")
 
 
 def skills_entries(rook_dir=None, shared_dirs=None, plugin_dirs=None, host_skills=None):
@@ -664,8 +708,13 @@ def refresh_skills(wow=False):
 
 def build(wow=False):
     """Build HOME/config and return HOME, the folder for agy's --gemini-dir."""
-    config = HOME / "config"
+    desk.ensure_dir(HOME)
+    config = desk.ensure_dir(HOME / "config")
     plugin = config / "plugins/rook"
+    if desk.IS_WINDOWS:
+        for path in (plugin, config / "skills.json", config / "projects/default-cli-project.json",
+                     config / "hooks.json", config / "guard_policy.json"):
+            desk.reject_reparse(path)
     if plugin.exists():
         shutil.rmtree(plugin)  # The render from Rook's last start.
     skills(plugin / "skills", wow=wow)
@@ -678,7 +727,8 @@ def build(wow=False):
     (config / "projects").mkdir(exist_ok=True)
     (config / "projects/default-cli-project.json").write_text(json.dumps(
         {"id": "default-cli-project", "name": "CLI Project", "projectResources": {}}, indent=2) + "\n")
-    guard_command = f"{desk.python3_exe()} -I {shlex.quote(str(Path(__file__).resolve()))} guard"
+    quote = subprocess.list2cmdline if desk.IS_WINDOWS else shlex.join
+    guard_command = quote([desk.python3_exe(), "-I", str(Path(__file__).resolve()), "guard"])
     (config / "hooks.json").write_text(json.dumps({"dcg": {"PreToolUse": [
         {"matcher": ".*",  # Every tool. agy's matcher is a regular expression.
          "hooks": [{"type": "command", "command": guard_command, "timeout": 30}]}]}}))
@@ -706,7 +756,8 @@ def memory(workspace):
     if not hook.is_file():
         return ""
     try:
-        done = subprocess.run(["bash", str(hook)], cwd=workspace, timeout=10,
+        done = subprocess.run(["bash.exe" if desk.IS_WINDOWS else "bash", str(hook)], cwd=workspace, timeout=10,
+                              **desk.subprocess_kwargs(),
                               input=json.dumps({"cwd": str(workspace)}), capture_output=True, text=True)
     except (OSError, subprocess.TimeoutExpired):
         return ""
@@ -739,12 +790,11 @@ def owned(text):
 
 
 def guard():
-    """agy's PreToolUse hook. Every call gets a decision. The guard fails open: a tool call it cannot read, such as
-    a path with a NUL byte or input that is not JSON, is allowed, never left with a traceback."""
+    """On Windows the guard denies unreadable calls. POSIX keeps the original behavior for malformed input."""
     try:
         _guard()
-    except Exception:  # Fails open on any call it cannot read, such as args that are not an object.
-        print(json.dumps({"decision": "allow", "reason": ""}))
+    except Exception:
+        print(json.dumps({"decision": "deny" if desk.IS_WINDOWS else "allow", "reason": ""}))
 
 
 def _guard():
@@ -803,6 +853,7 @@ def _guard():
                                                               "stopping Rook are ⟦owner⟧'s or the build thread's to do. "
                                                               "Tell ⟦him⟧ so.")}))
         return
+    review = desk.IS_WINDOWS and unsupported_shell(args.get("CommandLine", ""))
     dcg = dcg_path()
     if dcg is None:
         marker = HOME / ".dcg-warned"
@@ -813,17 +864,18 @@ def _guard():
                     marker.touch()
                 except OSError:
                     pass
-        print(json.dumps({"decision": "allow", "reason": ""}))
+        print(json.dumps({"decision": "ask" if review else "allow", "reason": ""}))
         return
     ask = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
            "tool_input": {"command": args.get("CommandLine", "")},
            "cwd": args.get("Cwd") or (call.get("workspacePaths") or [os.getcwd()])[0]}
     try:
-        done = subprocess.run([dcg], input=json.dumps(ask), capture_output=True, text=True, timeout=20)
+        done = subprocess.run([dcg], input=json.dumps(ask), capture_output=True, text=True, timeout=20,
+                              **desk.subprocess_kwargs())
         if done.returncode:
             raise RuntimeError(f"dcg exited with {done.returncode}")
         verdict = json.loads(done.stdout).get("hookSpecificOutput", {}) if done.stdout.strip() else {}
-        decision = {"deny": "deny", "ask": "ask"}.get(verdict.get("permissionDecision"), "allow")
+        decision = {"deny": "deny", "ask": "ask"}.get(verdict.get("permissionDecision"), "ask" if review else "allow")
         answer = {"decision": decision, "reason": verdict.get("permissionDecisionReason", "")}
     except Exception as error:  # DCG stays on: a command it cannot check does not run.
         answer = {"decision": "deny", "reason": f"Rook's command guard, DCG, could not check this command: {error}"}
@@ -833,6 +885,20 @@ def _guard():
 def check():
     """Test the three tables against today's skills/, rook.py and harness.py, and the guard against DCG."""
     import tempfile
+    from unittest.mock import patch
+    with patch.dict(os.environ, HOME=r"C:\Users\jesse", USERPROFILE=r"C:\Users\jesse"):
+        roots = (r"C:\Users\jesse\.codex", r"\\server\share\rook\live")
+        for path in (r"$HOME\.CODEX\auth.json", "file:///c:/users/jesse/.codex/a", r"\\Server\SHARE\Rook/live/x"):
+            assert rook_path(path, roots=roots), path
+        assert rook_path(r"..\.codex\auth.json", r"C:\Users\JESSE\other", roots)
+        assert not rook_path(r"C:\Users\jesse\.codex-other\auth.json", roots=roots)
+        assert not denied_forge("cd $HOME && python other.py")
+    for command in (r"C:\Windows\System32\TASKKILL.EXE /F /IM rook-helper.exe", "Stop-Process -Id 23",
+                    "schtasks /Delete /TN Rook", r"reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v test",
+                    'powershell -Command "Stop-Service Rook"', r"del C:\Users\jesse\ROOK\state\db",
+                    r"Remove-Item -Recurse \\server\share\Rook\live", "cmd /c sc.exe stop Rook"):
+        assert denied_command(command), command
+    assert not denied_command('echo "Stop-Process -Name rook"')
     has_wow_skill = (ROOT / "wow/skills/wow/SKILL.md").is_file()
     has_wow_server = "wow" in ROOK_SERVERS
     with tempfile.TemporaryDirectory() as scratch:
@@ -911,7 +977,7 @@ def check():
                                              "own code")):
         if command == "git reset --hard" and dcg_path() is None:
             continue  # Without DCG installed, this check's no-DCG block below verifies the fallback.
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": tool, "args": {"CommandLine": command}}, "workspacePaths": ["/tmp"]}))
         answer = json.loads(done.stdout)
         assert answer["decision"] == decision and reason in answer["reason"], (command, answer)
@@ -926,14 +992,14 @@ def check():
         )
         fake_dcg.chmod(0o755)
         fake_env = {**os.environ, "PATH": f"{fake_dcg_dir}:/usr/bin:/bin", "HOME": fake_dcg_dir}
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, env=fake_env,
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, env=fake_env,
                               input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --hard"}},
                                                 "workspacePaths": ["/tmp"]}))
         answer = json.loads(done.stdout)
         assert answer["decision"] == "deny" and "BLOCKED by dcg" in answer["reason"], answer
     for server, name, decision in (("t3", "pull_request_merge", "deny"), ("t3", "t3_thread_read", "allow"),
                                    ("wow", "pull_request_merge", "allow" if has_wow_server else "deny")):  # agy's lazy form, through call_mcp_tool.
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": server, "ToolName": name}}}))
         assert json.loads(done.stdout)["decision"] == decision, (server, name, done.stdout)
     # A variable as an argument, or in a send's brief, is no hidden program.
@@ -1021,7 +1087,7 @@ def check():
                 ({"toolCall": {"name": "run_command", "args": {"CommandLine": "t3 project remove demo"}},
                   "workspacePaths": [scratch]}, "deny"),
             ):
-                done = subprocess.run(hook_cmd, cwd=scratch, env=hook_env, capture_output=True, text=True,
+                done = subprocess.run(hook_cmd, **desk.subprocess_kwargs(), cwd=scratch, env=hook_env, capture_output=True, text=True,
                                       input=json.dumps(payload))
                 assert done.returncode == 0, (hook_cmd, done.returncode, done.stderr)
                 answer = json.loads(done.stdout)
@@ -1093,22 +1159,22 @@ def check():
             (fake_rt / "rook-antigravity").mkdir(parents=True)
             fake_home.mkdir()
             env = {**os.environ, "HOME": str(fake_home), "XDG_RUNTIME_DIR": str(fake_rt), "PATH": "/usr/bin:/bin"}
-            quiet = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, env=env,
+            quiet = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, env=env,
                                    input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
                                                      "workspacePaths": ["/tmp"]}))
             assert "not installed" not in quiet.stderr, quiet.stderr  # A person who never set DCG up hears nothing.
             (fake_home / ".config/dcg").mkdir(parents=True)
-            first = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, env=env,
+            first = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, env=env,
                                    input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
                                                      "workspacePaths": ["/tmp"]}))
             assert json.loads(first.stdout) == {"decision": "allow", "reason": ""}, first.stdout
             assert "not installed" in first.stderr, first.stderr
-            second = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, env=env,
+            second = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, env=env,
                                     input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --hard"}},
                                                       "workspacePaths": ["/tmp"]}))
             assert json.loads(second.stdout) == {"decision": "allow", "reason": ""}, second.stdout
             assert second.stderr == "", second.stderr
-            denied = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, env=env,
+            denied = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, env=env,
                                     input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "t3 project remove demo"}},
                                                       "workspacePaths": ["/tmp"]}))
             assert json.loads(denied.stdout)["decision"] == "deny", denied.stdout
@@ -1151,20 +1217,20 @@ def check():
                                  ("call_mcp_tool", {"ServerName": "t3", "ToolName": "t3_queue",
                                                     "Arguments": {"action": "list"}}, "allow"),
                                  ("mcp_t3_t3_thread_read", {}, "allow")):
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": name, "args": args}}))
         assert json.loads(done.stdout)["decision"] == decision, (name, args, done.stdout)
     assert not set(T3_TOOLS) & set(T3_DENIED_TOOLS) and set(T3_EAGER) <= set(T3_TOOLS)
     # Review 2, fix 8: the server's and tool's names count whatever their case or spaces.
     for args in ({"ServerName": "T3", "ToolName": "pull_request_merge"}, {"ServerName": " t3", "ToolName": "X"},
                  {"serverName": "t3", "toolName": " Pull_Request_Merge "}):
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": "call_mcp_tool", "args": args}}))
         assert json.loads(done.stdout)["decision"] == "deny", (args, done.stdout)
     # Review 3, fix 9: each refused T3 tool hears the right route.
     for name, args, words in (("mcp_t3_create_threads", {}, "t3_thread_launch"),
                               ("mcp_t3_t3_queue", {"action": "cancel"}, owned("⟦hers⟧ to do"))):
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": name, "args": args}}))
         assert words in json.loads(done.stdout)["reason"], (name, done.stdout)
     # Review of t3/neon-file-tools, B1: each protected root is refused through both file tools and the shell guard;
@@ -1184,14 +1250,14 @@ def check():
     for name, args in (("WRITE_FILE", {"TargetFile": str(code_root / "desktop/rook.py")}),
                        ("write_file", {"TargetFile": str(HOME / "config/hooks.json")}),
                        ("edit_file", {"Files": [f"{Path.home()}/.config/dcg/config.toml"]})):
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": name, "args": args}, "workspacePaths": [str(Path.home() / "Work")]}))
         answer = json.loads(done.stdout)
         assert answer["decision"] == "deny" and owned("That is ⟦owner⟧'s to do") in answer["reason"], (name, answer)
     # One-time global skill reads: reading ~/.agents/skills/<name>/SKILL.md passes the guard while writes stay denied.
     skill_path = f"{Path.home()}/.agents/skills/some-skill/SKILL.md"
     for tool in ("read_file", "view_file"):
-        done = subprocess.run([sys.executable, __file__, "guard"], capture_output=True, text=True, input=json.dumps(
+        done = subprocess.run([sys.executable, __file__, "guard"], **desk.subprocess_kwargs(), capture_output=True, text=True, input=json.dumps(
             {"toolCall": {"name": tool, "args": {"Path": skill_path}}, "workspacePaths": [str(Path.home() / "Work")]}))
         assert json.loads(done.stdout)["decision"] == "allow", (tool, done.stdout)
     # Review 3, fix 6: a server other than Rook's own, by call_mcp_tool or by name, is refused.

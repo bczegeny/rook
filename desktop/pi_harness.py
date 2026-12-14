@@ -14,8 +14,8 @@ changed in a session, so a local server's prompt cache holds. Every other tool i
 scripts (docs/codemode.md), loaded without its models global. Rook records each call a script makes as a direct call
 of that tool; the script itself is not a tool to Rook, and a failed script is one failed record.
 
-Pi runs self-contained: a private agent folder holds only links to the person's models.json, auth.json and
-mcp-auth.json, plus Rook's own settings.json, and the flags keep out context files, project files and extensions.
+Pi uses a private agent folder with Rook's settings.json. POSIX links models.json, auth.json and mcp-auth.json.
+Windows synchronizes them at launch, turn boundaries and exit, including a sign-in that creates a missing file.
 
 Pi has no permission modes: it runs every tool without asking (Pi's docs/security.md). So Rook maps no mode and adds
 no layer. An extension's confirm or select dialog becomes a Rook card.
@@ -50,7 +50,7 @@ CODEMODE = "codemode"
 ABORTED = "MCP request aborted"  # Pi's whole result for a server call it cut off.
 SERVER_NOTES = {"t3": "T3 Code: threads, projects and pull requests.", "render": "Rook's gold-dust diagrams on screen.",
                 "wow": "World of Warcraft game data."}
-PERSON_FILES = ("models.json", "auth.json", "mcp-auth.json")  # Linked, never copied, so sign-ins stay the person's.
+PERSON_FILES = ("models.json", "auth.json", "mcp-auth.json")  # Windows synchronizes these at launch and each turn.
 # The person's settings that carry over: documented keys (Pi 1.6.1 docs/settings.md) that load nothing. A key that
 # is not here, such as packages, extensions, skills or one a later Pi adds, is left behind.
 CARRIED_KEYS = ("defaultProvider", "defaultModel", "defaultThinkingLevel", "modelThinkingLevels", "thinkingBudgets",
@@ -76,7 +76,10 @@ NEEDS_ATTENTION = "MCP servers need attention:"  # Pi's one notice after startup
 
 
 def agent_dir():
-    return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser().resolve()
+    path = Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi/agent").expanduser()
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(path)
+    return path.resolve()
 
 
 def default_model():
@@ -129,13 +132,13 @@ def person_settings():
 
 
 def agent_home(target):
-    """Rook's private Pi agent folder: links to the person's own files and Rook's settings.json, nothing else. The
-    folder is Rook's alone, so it is made again at each launch: it holds only Rook's links and settings, and what
-    Pi itself writes there for Rook's session, such as its model list cache."""
+    """Rebuild Pi's private folder. On Windows launch() supplies the person's files after the settings are ready."""
     person = agent_dir()
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(target)
     shutil.rmtree(target, ignore_errors=True)  # Unlinks the links; their targets stay.
-    target.mkdir(mode=0o700, parents=True)
-    if person.is_dir():
+    desk.ensure_dir(target)
+    if person.is_dir() and not desk.IS_WINDOWS:
         for name in PERSON_FILES:  # Linked even when missing: Pi then makes the file in the person's folder.
             (target / name).symlink_to(person / name)
     own = person_settings()
@@ -145,7 +148,7 @@ def agent_home(target):
              if os.environ.get("PI_CODING_AGENT_DIR") else "unset PI_CODING_AGENT_DIR")
     own_prefix = own.get("shellCommandPrefix")
     keep["shellCommandPrefix"] = child + (f"\n{own_prefix}" if isinstance(own_prefix, str) and own_prefix else "")
-    descriptor = os.open(target / "settings.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = desk.open_file(target / "settings.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     with os.fdopen(descriptor, "w") as file:
         json.dump(keep, file)
     return target
@@ -180,6 +183,7 @@ class Pi(Harness):
     name = short = "Pi"
     marks_tools_first = True  # toolcall_start streams before the tool runs.
     model = effort = None  # Pi's own defaults.
+    process = None
     setup_quiet, setup_limit = 45, 90  # A local model may load slowly.
 
     steps = ()  # The usage of each assistant message of the running turn.
@@ -190,7 +194,7 @@ class Pi(Harness):
         self.model = model or default_model() or "default"
 
     def ready(self):
-        return None if shutil.which("pi") else "pi is not installed. Install Pi, or ask Rook to use Claude Code."
+        return None if plugin_loader.cli("pi") else "pi is not installed. Install Pi, or ask Rook to use Claude Code."
 
     def refresh_skills(self):
         if self.rendered_skills:  # Pi reads the owner's own skills where they are; only Rook's are copies.
@@ -217,13 +221,15 @@ class Pi(Harness):
                 if self.keep_sessions else ["--no-session"])
         # mcp__* keeps every server tool callable and keeps Pi's resource tools out. Naming single MCP tools would
         # drop all the others. The extension declares the core ones itself.
-        return ["env", f"PI_CODING_AGENT_DIR={home}", f"ROOK_PI_SERVERS={json.dumps(pi_servers(servers, denied))}",
-                f"ROOK_PI_CORE={json.dumps(tools)}", f"BROWSER={desk.false_exe()}",
-                "pi", "--mode", "rpc", *kept, "--no-context-files", "--no-approve", "--no-extensions",
+        env = {"PI_CODING_AGENT_DIR": str(home), "ROOK_PI_SERVERS": json.dumps(pi_servers(harness.native_servers(servers), denied)),
+               "ROOK_PI_CORE": json.dumps(tools), "BROWSER": desk.false_exe()}
+        credentials = [(agent_dir() / name, home / name) for name in PERSON_FILES] if desk.IS_WINDOWS else []
+        argv = ["pi", "--mode", "rpc", *kept, "--no-context-files", "--no-approve", "--no-extensions",
                 "-e", "builtin:mcp", "-e", str(EXTENSION), "--tools", ",".join([*CORE, "mcp__*"]), "--no-skills",
                 *(arg for folder in folders for arg in ("--skill", str(folder))),
                 *(["--model", self.chosen] if self.chosen else []), *(["--thinking", self.effort] if self.effort else []),
                 "--append-system-prompt", prompt]
+        return self.launch(argv, env, credentials)
 
     def resumable(self, resume_id):
         """Whether resume_id names a session file Pi kept in Rook's RAM folder."""
@@ -252,12 +258,14 @@ class Pi(Harness):
         if self.keep_sessions:  # The session file's path is the resume id.
             send(process, {"id": "rook-state", "type": "get_state"})
         self.start(uuid, text, [])
+        self.launched()
 
     def start(self, uuid, text, images):
         self.running = uuid
         send(self.process, {"id": uuid, "type": "prompt", "message": text, "images": images})
 
     def turn(self, process, session, uuid, text, shots, steer):
+        self.refresh_credentials()
         images = [{"type": "image", "data": base64.b64encode(shot).decode(), "mimeType": image_type(shot)} for shot in shots]
         if self.running is None:
             self.start(uuid, text, images)
@@ -289,10 +297,17 @@ class Pi(Harness):
         send(process, {"type": "extension_ui_response", "id": dialog, **reply})
 
     async def read(self, messages):
-        async for event in messages:
-            self.heard = time.monotonic()
-            for message in self.handle(event):
-                yield message
+        process = self.process
+        try:
+            async for event in messages:
+                self.heard = time.monotonic()
+                for message in self.handle(event):
+                    if message["type"] == "result":
+                        self.refresh_credentials()
+                    yield message
+        finally:
+            if self.process is process:
+                self.finish_launch()
 
     def close_text(self):
         if self.texting:
@@ -409,6 +424,72 @@ class Pi(Harness):
             self.start(*self.queue.pop(0))
 
 
+def check_windows(base):
+    """Exercise Windows launch policy with real private files and Linux filesystem operations."""
+    from unittest.mock import Mock, patch
+    windows = Mock(wraps=desk, IS_WINDOWS=True)
+    script = base / "bin/entry.js"
+    script.write_text("process.exit(0)")
+    for name in ("pi.cmd", "node.exe"):
+        (base / "bin" / name).write_text('"node" "%dp0%/entry.js" %*')
+        (base / "bin" / name).chmod(0o700)
+    with (patch.object(harness, "desk", windows), patch.object(plugin_loader, "_desk", return_value=windows),
+          patch.object(harness, "directory_link", Path.symlink_to)):
+        prefix = [str(base / "bin/node.exe"), str(script)]
+        assert plugin_loader.cli("pi") == prefix
+        assert harness.native_servers({"t3": {"command": "pi", "args": ["mcp"]}})["t3"] == {
+            "command": prefix[0], "args": [prefix[1], "mcp"]}
+        (base / "bin/pi.cmd").write_text('echo "%dp0%/../outside.js" %*')
+        (base / "outside.js").touch()
+        assert not plugin_loader.cli("pi")
+        exe = base / "bin/pi.exe"
+        exe.touch(mode=0o700)
+        (base / "bin/claude.exe").touch(mode=0o700)
+        assert plugin_loader.cli("pi") == [str(exe)]
+        assert harness.command_units(["a b", "🙂"]) == 9
+        for agent, flag in ((Pi(), "--append-system-prompt"), (harness.Claude(), "--append-system-prompt-file")):
+            prompt = "a full Claude Code session".ljust(40000, "🙂")
+            argv = agent.command(prompt, {"t3": {"command": "pi"}}, "s", codex_harness.ROOT / "plugin", ("delete",))
+            path = Path(argv[argv.index(flag) + 1])
+            expected = prompt if isinstance(agent, harness.Claude) else prompt.replace("Claude Code", "Pi") + TOOLS_LINE
+            assert path.is_absolute() and path.read_text(encoding="utf-8") == expected
+            assert path.stat().st_mode & 0o777 == 0o600 and harness.command_units(argv) < 8192 and argv[0] != "env"
+            agent.launched()
+            del argv
+            assert path.exists()
+            agent.finish_launch()
+            assert not path.exists()
+        failed = Pi().launch(["pi", "--append-system-prompt", "prompt"])
+        path = Path(failed[-1])
+        del failed  # The caller never reached begin().
+        assert not path.exists()
+        try:
+            Pi().launch(["pi", "--append-system-prompt", "short", "--mcp-config", '"' * 20000])
+        except ValueError:
+            assert not list((desk.runtime_dir() / "rook-prompts").iterdir())
+        else:
+            raise AssertionError("Accepted an oversized quoted command")
+    source, private = base / "first-login/auth.json", base / "session.json"
+    account = harness.Credential(source, private)
+    assert not private.exists() and not source.exists()
+    harness._replace_private(private, b'{"token":1}')
+    account.refresh()
+    assert source.read_bytes() == private.read_bytes() and source.stat().st_mode & 0o777 == 0o600
+    harness._replace_private(source, b'{"token":2}')
+    harness._replace_private(private, b'{"token":3}')
+    account.refresh()
+    assert private.read_bytes() == source.read_bytes() == b'{"token":2}'
+    harness._replace_private(private, b'{"partial":')
+    account.refresh()
+    assert source.read_bytes() == b'{"token":2}'
+    source.unlink()
+    account.refresh()
+    assert not private.exists()
+    harness._replace_private(private, b'{"token":4}')
+    account.close()
+    assert not private.exists() and source.read_bytes() == b'{"token":4}'
+
+
 def check():
     """The harness against a stand-in pi that speaks RPC mode, then the real pi against a stand-in model and tool
     server. No real model, window or sound."""
@@ -442,6 +523,7 @@ def check():
         standin.write_text(f"#!{sys.executable}\n" + STANDIN)
         standin.chmod(0o755)
         os.environ["PATH"] = f"{base / 'bin'}:{os.environ['PATH']}"
+        check_windows(base)
         os.environ["PI_CODING_AGENT_DIR"] = str(base / "agent")
         (base / "agent").mkdir()
         (base / "agent/settings.json").write_text(json.dumps({"defaultModel": "llamacpp", "extensions": ["x.ts"], "packages": ["y"],
@@ -501,7 +583,7 @@ def check():
         async def run(mode, steps):
             pi = Pi()
             process = await asyncio.create_subprocess_exec(
-                str(standin), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                str(standin), **desk.subprocess_kwargs(), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 env={**os.environ, "STANDIN_MODE": mode})
             pi.begin(process, "s", "setup", "Setup")
             out, reader = [], None
@@ -706,7 +788,7 @@ def real_check(real_pi, base):
                "XDG_DATA_HOME": str(base / "data"), "XDG_STATE_HOME": str(base / "state"), "XDG_CACHE_HOME": str(base / "cache"),
                "XDG_RUNTIME_DIR": str(base / "run"), "PI_OFFLINE": "1", "STUB_DELAY": str(delay), "ROOK_PI_WAIT_MS": str(wait_ms),
                "ROOK_PI_SCRIPT_MS": "1500"}
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        process = subprocess.Popen(argv, **desk.subprocess_kwargs(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    env=env, cwd=work)
         settled = threading.Semaphore(0)
         events = []

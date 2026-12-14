@@ -1,0 +1,64 @@
+name: Windows checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Parse the PowerShell scripts and preview installation
+        run: |
+          foreach ($file in Get-ChildItem install/*.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { throw ($errors | Out-String) }
+          }
+          $env:XDG_DATA_HOME = "$env:RUNNER_TEMP\rook dry run"
+          .\install\install.ps1 -DryRun
+          .\install\install.ps1 --dry-run --yes --agent codex --service no
+          if (Test-Path -LiteralPath $env:XDG_DATA_HOME) { throw 'The dry run wrote user data.' }
+      - name: Install the pinned Windows wheels
+        run: |
+          uv venv --python 3.12.14
+          if ($LASTEXITCODE) { throw 'Python installation failed.' }
+          uv pip install --require-hashes --only-binary :all: -r install/requirements-rook-windows.txt
+          if ($LASTEXITCODE) { throw 'Wheel installation failed.' }
+          uv pip install --no-deps 'airtype @ git+https://github.com/topmass/airtype-for-omarchy@fe4815a480e40a68b220dadc8b23d61dbd4c3340'
+      - name: Check imports, TCP inbox authentication, locks, ACLs and PID liveness
+        run: |
+          $python = "$pwd\.venv\Scripts\python.exe"
+          $env:PYTHONPATH = "$pwd\desktop"
+          $scratch = New-Item -ItemType Directory "$env:RUNNER_TEMP\rook checks"
+          New-Item -ItemType File "$scratch\.rook-check-scratch" | Out-Null
+          $env:HOME = $env:USERPROFILE = $scratch.FullName
+          Set-Location $scratch
+          & $python -c "import desk, settings, relay, rook, deploy, airtype.pipeline, numpy, onnxruntime, sherpa_onnx, sounddevice, soundfile"
+          if ($LASTEXITCODE) { throw 'The core imports failed.' }
+          & $python "$env:GITHUB_WORKSPACE\desktop\desk.py" --check
+          if ($LASTEXITCODE) { throw 'The desk checks failed.' }
+          & $python -c "import desk, pathlib, subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'pass']); p.wait(); assert not desk.pid_alive(p.pid); desk.ensure_dir(pathlib.Path('private'))"
+          if ($LASTEXITCODE) { throw 'The process or directory check failed.' }
+          $acl = Get-Acl private
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          if (!$acl.AreAccessRulesProtected -or $acl.Access.Count -ne 1 -or
+              $acl.Access[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]) -ne $sid) {
+            throw 'Another account has access to the private folder.'
+          }
+      - name: Test and build rook-helper
+        working-directory: windows/rook-helper
+        run: |
+          cargo test --locked
+          if ($LASTEXITCODE) { throw 'The helper tests failed.' }
+          cargo build --release --locked

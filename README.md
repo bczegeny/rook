@@ -12,6 +12,7 @@ Rook runs on a coding agent that you already use: Claude Code, Codex, Antigravit
 
 - Linux with Hyprland. Rook is built and tested on Omarchy, an Arch setup with Hyprland. Other Linux desktops are not supported yet.
 - Or an Apple Silicon Mac. The one-command install supports it. It is tested in a scratch home folder only, not on a fresh Mac yet.
+- Or 64-bit Windows 10 version 2004 or later, including Windows 11. The [Windows preview](windows/README.md) uses the small voice.
 - One agent CLI, installed and signed in: Claude Code (`claude`), Codex (`codex`), Antigravity (`agy`), or Pi (`pi`).
 - A microphone and speakers.
 - ffmpeg for speech. On macOS, run `brew install ffmpeg`. The Linux package list includes it.
@@ -20,13 +21,32 @@ Rook runs on a coding agent that you already use: Claude Code, Codex, Antigravit
 
 ## Install
 
+### Windows 10/11 (x86_64)
+
+**Ask your coding agent** to "Install Rook from https://github.com/topmass/rook on Windows. Follow the Windows section of INSTALL.md and verify my first voice turn."
+
+**For a manual install**, open PowerShell as your normal user. Install [the prerequisites](INSTALL.md#windows-1011-x86_64) first.
+
+```powershell
+irm https://raw.githubusercontent.com/topmass/rook/main/install/get.ps1 | iex
+```
+
+**Check the installation** after Rook starts. The [Windows instructions](INSTALL.md#windows-1011-x86_64) cover the unsigned helper, microphone access, updates and removal.
+
+```powershell
+$rook = "$HOME\.local\share\rook"
+& "$rook\venv\Scripts\python.exe" "$rook\live\desktop\relay.py" verify
+```
+
+### Linux and macOS
+
 Paste this into your coding agent: "install Rook from https://github.com/topmass/rook". It follows [INSTALL.md](INSTALL.md) with you: the install, each permission and sign-in, and a check that every piece works, ending with your first spoken turn. Without an agent, run `curl -fsSL https://raw.githubusercontent.com/topmass/rook/main/install/get.sh | sh`, then `relay.py verify` as the install prints it, and fix each row it marks.
 
 The installer picks the medium voice when this computer can run it. To keep the small voice, add `--voice small`. [INSTALL.md](INSTALL.md#models-and-licences) lists every model Rook downloads and its licence.
 
 ## First run
 
-Once your coding agent has proved every piece, hold the talk key and say hello. The talk key is Right Control on Linux and Right Option on a Mac. On a new install, Rook then gets to know you by voice, in a few minutes, and saves only your preferences:
+Once your coding agent has proved every piece, hold the talk key and say hello. The talk key is Right Control on Linux and Windows and Right Option on a Mac. On a new install, Rook then gets to know you by voice, in a few minutes, and saves only your preferences:
 
 1. What to call you, which pronouns to use, and a name for Rook if you want one.
 2. The key that wakes Rook.

@@ -366,3 +366,12 @@ unsafe extern "C" fn rook_frame_v1(
 #[cfg(target_os = "macos")]
 #[path = "metal_layer.rs"]
 mod metal_layer;
+
+#[cfg(any(target_os = "macos", windows))]
+#[path = "surface_engine.rs"]
+mod surface_engine;
+#[cfg(windows)]
+#[path = "visual_layer.rs"]
+mod visual_layer;
+#[cfg(windows)]
+pub use visual_layer::VisualEngine;

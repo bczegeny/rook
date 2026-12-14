@@ -65,7 +65,11 @@ TALK_KEY_NAMES = ("RightAlt", "RightCtrl", "RightShift", "RightMeta", "CapsLock"
                   *(f"F{n}" for n in range(13, 25)))
 CHORD_KEYS = ("RightAlt",)
 MAC_TALK_KEY = "RightAlt"  # The Mac default, Right Option, and the key a Mac falls back to: never none.
-HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else "RightCtrl,F15,F14"  # rook.py's --hold-key default.
+WINDOWS_TALK_KEY = "RightCtrl"
+WINDOWS_TALK_KEY_NAMES = ("RightCtrl", "RightAlt", "RightShift", "RightMeta", *(f"F{n}" for n in range(13, 25)))
+if desk.IS_WINDOWS:
+    TALK_KEY_NAMES = WINDOWS_TALK_KEY_NAMES
+HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else WINDOWS_TALK_KEY if desk.IS_WINDOWS else "RightCtrl,F15,F14"
 # The talk keys RookHelper hears on a Mac. Right Shift works, but onboarding does not offer it.
 MAC_TALK_KEY_NAMES = ("RightAlt", "RightMeta", "RightCtrl", "RightShift", *(f"F{n}" for n in range(13, 21)))
 # Where Rook hands coding work: T3 Code (the default), Herdr, Pi, or none yet.
@@ -404,6 +408,8 @@ def atomic_write_text(path, text, mode=0o600):
     """Atomically write text to path via a unique sibling temp file, preserving mode.
     When path is a symlink, writes through to its target so the symlink stays intact.
     Refuses to replace an existing target that is not writable (for example mode 0444)."""
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(path)
     target = path.resolve() if path.is_symlink() else path
     if target.exists():
         st = target.stat()
@@ -419,7 +425,7 @@ def atomic_write_text(path, text, mode=0o600):
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w") as out:
-            os.fchmod(out.fileno(), mode)
+            desk.fchmod(out.fileno(), mode)
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
@@ -491,8 +497,8 @@ def voice_python(data_dir=None):
     """Return the small-voice (Phonon) Python executable: Rook's data folder first, WoWFriend's second, or None."""
     base = DATA if data_dir is None else Path(data_dir)
     # Keep the legacy wowfriend fallback: the owner's machine still holds its Phonon runtime there.
-    for rel in ("rook/voice-phonon/bin/python", "wowfriend/voice-phonon/bin/python"):
-        candidate = base / rel
+    for rel in ("rook/voice-phonon", "wowfriend/voice-phonon"):
+        candidate = desk.venv_python(base / rel)
         if candidate.exists():
             return candidate
     return None
@@ -506,7 +512,7 @@ def voices():
         return None, f"Could not read the voice catalogue: no local Phonon voice runtime under {DATA / 'rook/voice-phonon'}."
     try:
         listed = subprocess.run([str(python), "-c", "import json, ptts; print(json.dumps(ptts.catalog_voices()))"],
-                                capture_output=True, text=True, timeout=120)
+                                capture_output=True, text=True, timeout=120, **desk.subprocess_kwargs())
         catalogue = json.loads(listed.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return None, f"Could not read the voice catalogue: {error}"
@@ -888,9 +894,16 @@ def talk_keys_in_force(saved, flag):
     return [name.strip() for name in (flag or "").split(",") if name.strip()], "--hold-key"
 
 
+def helper_talk_keys(names):
+    allowed = WINDOWS_TALK_KEY_NAMES if desk.IS_WINDOWS else MAC_TALK_KEY_NAMES
+    return [name for name in names if name in allowed] or [WINDOWS_TALK_KEY if desk.IS_WINDOWS else MAC_TALK_KEY]
+
+
 def key_words(name):
     """A talk key name as a person says it, such as Right Control, or on a Mac Right Option and Right Command."""
     words = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name).replace("Ctrl", "Control")
+    if desk.IS_WINDOWS:
+        return words.replace("Meta", "Windows")
     return words.replace("Alt", "Option").replace("Meta", "Command") if desk.IS_MAC else words
 
 

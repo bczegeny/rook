@@ -40,13 +40,156 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from uuid import uuid4
+import weakref
+
+if __name__ == "__main__":  # The Windows launcher runs in isolated mode.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import desk
 import plugin_loader
 import settings
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
+
+
+def directory_link(link, target):
+    """Junctions need no Developer Mode. Never replace an existing name or redirect a private parent."""
+    if not desk.IS_WINDOWS:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    import _winapi
+    target = link.parent / target
+    desk.reject_reparse(link)
+    desk.reject_reparse(target)
+    if not target.is_dir() or link.exists():
+        raise OSError(f"Cannot link {link} to {target}")
+    _winapi.CreateJunction(str(target.absolute()), str(link.absolute()))
+
+
+def unlink_link(path):
+    """Remove only the link itself, including a junction whose target disappeared."""
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(path.parent)
+        if os.path.isjunction(path):
+            path.rmdir()
+            return
+    if path.is_symlink():
+        path.unlink()
+
+
+def native_argv(argv, env=None):
+    if not desk.IS_WINDOWS:
+        return argv
+    prefix = plugin_loader.cli(argv[0], env)
+    if not prefix:
+        raise FileNotFoundError(f"No native executable or Node entry point for {argv[0]}")
+    return [*prefix, *argv[1:]]
+
+
+def native_servers(servers):
+    if not desk.IS_WINDOWS:
+        return servers
+    result = {}
+    for name, spec in servers.items():
+        if "command" in spec:
+            command, *args = native_argv([spec["command"], *spec.get("args", [])])
+            spec = {**spec, "command": command, "args": args}
+        result[name] = spec
+    return result
+
+
+def command_units(argv):
+    """CreateProcessW counts the quoted command line and its final NUL in UTF-16 code units."""
+    return len(subprocess.list2cmdline(argv).encode("utf-16-le", "surrogatepass")) // 2 + 1
+
+
+def _windows_agent():
+    """Apply the child's environment without a shell. Killing this launcher must also stop the agent."""
+    import ctypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION on win_amd64. Assign before spawning so the child inherits the job.
+    limits = (ctypes.c_uint32 * 36)()
+    limits[4] = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (not job or not kernel.SetInformationJobObject(job, 9, limits, ctypes.sizeof(limits))
+            or not kernel.AssignProcessToJobObject(job, ctypes.c_void_p(-1))):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return subprocess.run(sys.argv[3:], env={**os.environ, **json.loads(sys.argv[2])},
+                          stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, **desk.subprocess_kwargs()).returncode
+
+
+def _credential(path):
+    try:
+        with os.fdopen(desk.open_file(path, os.O_RDONLY), "rb") as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def _remove_private(path):
+    desk.reject_reparse(path)
+    path.unlink(missing_ok=True)
+
+
+def _replace_private(path, data, *, expected=...):
+    """Publish a complete credential with a private ACL, including the first sign-in."""
+    desk.reject_reparse(path)
+    if data is None:
+        _remove_private(path)
+        return
+    temp = path.with_name(f".{path.name}.{uuid4()}.tmp")
+    with contextlib.ExitStack() as cleanup:
+        with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as stream:
+            cleanup.callback(_remove_private, temp)
+            stream.write(data)
+        if expected is ... or _credential(path) == expected:
+            temp.replace(path)
+
+
+class Credential:
+    """Windows agents can replace a link itself when refreshing. Track only named credentials in private homes.
+
+    A missing file stays absent until sign-in. The owner's change wins a conflict. A disappearing private
+    file never deletes the owner's sign-in. At exit publish the last refresh and remove the private file.
+    """
+    def __init__(self, source, private):
+        self.source, self.private = Path(source), Path(private)
+        original = _credential(self.source)
+        self.digest = self._digest(original)
+        _replace_private(self.private, original)
+
+    @staticmethod
+    def _digest(data):
+        return hashlib.sha256(data).digest() if data is not None else None
+
+    def refresh(self):
+        current = _credential(self.source)
+        if self._digest(current) != self.digest:
+            _replace_private(self.private, current)
+        elif (updated := _credential(self.private)) is not None and updated != current:
+            try:
+                if not isinstance(json.loads(updated), dict):
+                    return
+            except ValueError:
+                return  # A writer may still be filling this file.
+            if not self.source.parent.exists():
+                desk.ensure_dir(self.source.parent)
+            _replace_private(self.source, updated, expected=current)
+            current = updated
+        self.digest = self._digest(current)
+
+    def close(self):
+        try:
+            self.refresh()
+        finally:
+            _remove_private(self.private)
+
+
+class LaunchArgs(list):
+    """Keep private launch files alive until begin takes ownership, or discard them if spawn fails."""
 
 
 def image_type(shot):
@@ -90,7 +233,7 @@ def _rendered_skills(folder, copies):
     try:
         files = [file for file in sorted(folder.rglob("*"))
                  if file.is_file() and "__pycache__" not in file.relative_to(folder).parts]
-        raw = {file: file.read_text() for file in files if file.suffix == ".md"}
+        raw = {file: file.read_text(encoding="utf-8") for file in files if file.suffix == ".md"}
         texts = {file: settings.render(text.replace("${CLAUDE_SKILL_DIR}", str(folder / file.relative_to(folder).parts[0]))
                                        .replace("${CLAUDE_PLUGIN_ROOT}", str(Path(__file__).resolve().parent.parent / "plugin")))
                  for file, text in raw.items()}
@@ -101,7 +244,7 @@ def _rendered_skills(folder, copies):
         for file in files:
             out = target / file.relative_to(folder)
             out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            out.write_text(texts[file]) if file in texts else shutil.copy2(file, out)
+            out.write_text(texts[file], encoding="utf-8") if file in texts else shutil.copy2(file, out)
         return target
     except (OSError, ValueError) as error:  # Rook still starts, with the skills as written.
         print(f"plugin skills: rendering {folder} failed ({type(error).__name__})", file=sys.stderr)
@@ -193,11 +336,11 @@ def write_claude_files(runtime_dir=None, claude_dir=None, skills_dir=None, plugi
     """Write Rook's private Claude Code settings file and custom plugin folder. Return (settings_path, plugin_dir).
     With skills from user plugins, the folder's skills is a folder of links to each skill, the user's own first."""
     runtime = claude_runtime_dir() if runtime_dir is None else Path(runtime_dir)
-    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(runtime)
     settings_path = runtime / "settings.json"
     temp = settings_path.with_suffix(".tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w") as out:
+        desk.fchmod(out.fileno(), 0o600)
         json.dump(claude_settings_data(claude_dir, host_skills), out, indent=2)
     temp.replace(settings_path)
     skills = rook_skills_dir() if skills_dir is None else Path(skills_dir)
@@ -206,25 +349,26 @@ def write_claude_files(runtime_dir=None, claude_dir=None, skills_dir=None, plugi
     if skills.is_dir() or extra:
         custom_plugin = runtime / "plugin"
         manifest_dir = custom_plugin / ".claude-plugin"
-        manifest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        desk.ensure_dir(manifest_dir)
         (manifest_dir / "plugin.json").write_text(json.dumps({
             "name": "rook-user",
             "version": "0.1.0",
             "description": "User skills for Rook.",
         }, indent=2) + "\n")
         link = custom_plugin / "skills"
-        if link.is_symlink() or link.is_file():
+        unlink_link(link)
+        if link.is_file():
             link.unlink()
         elif link.is_dir():
             shutil.rmtree(link)
         if not extra:
-            link.symlink_to(skills)
+            directory_link(link, skills)
             return settings_path, custom_plugin
         link.mkdir(mode=0o700)
         for folder in (skills, *extra):
             for entry in sorted(folder.iterdir()) if folder.is_dir() else ():
                 if not entry.name.startswith(".") and (entry / "SKILL.md").is_file() and not (link / entry.name).exists():
-                    (link / entry.name).symlink_to(entry)
+                    directory_link(link / entry.name, entry)
     return settings_path, custom_plugin
 
 
@@ -235,13 +379,13 @@ def owned_plugin(plugin):
     source, runtime = Path(plugin), claude_runtime_dir()
     files = [file for file in sorted(source.rglob("*"))
              if file.is_file() and "__pycache__" not in file.relative_to(source).parts]
-    if all(settings.render(file.read_text()) == file.read_text() for file in files if file.suffix == ".md"):
+    if all(settings.render(text) == text for text in (file.read_text(encoding="utf-8") for file in files if file.suffix == ".md")):
         return plugin
     try:
         if source.resolve().is_relative_to(runtime.resolve()):
             for file in files:
                 if file.suffix == ".md":
-                    file.write_text(settings.render(file.read_text()))
+                    file.write_text(settings.render(file.read_text(encoding="utf-8")), encoding="utf-8")
             return plugin
         return _write_owned_plugin(source, runtime / "rook-owned", files)
     except OSError as error:  # Rook still starts, with the skills as written.
@@ -254,24 +398,27 @@ def _write_owned_plugin(source, target, files):
     target.mkdir(mode=0o700, parents=True)
     for entry in source.resolve().parent.iterdir():  # The repository's other folders, as links.
         if entry.name != source.name:
-            (target / entry.name).symlink_to(entry)
+            if entry.is_dir():
+                directory_link(target / entry.name, entry)
+            elif not desk.IS_WINDOWS:
+                (target / entry.name).symlink_to(entry)
     for file in files:
         out = target / source.name / file.relative_to(source)
         out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if file.suffix == ".md":
-            out.write_text(settings.render(file.read_text()))
+            out.write_text(settings.render(file.read_text(encoding="utf-8")), encoding="utf-8")
         else:
             shutil.copyfile(file, out)
     return target / source.name
 
 
 def swap_folder(link, fill):
-    """Make a folder with fill(folder) in link's next numbered sibling, such as skills.3, then point the link at it in
-    one rename. A reader sees the old copy or the new one, never one half built: a rename cannot replace a folder that
+    """Make a folder with fill(folder) in link's next numbered sibling, such as skills.3, then point the link at it.
+    Windows needs two renames. A reader never sees a half-built copy. A rename cannot replace a folder that
     holds files, so the name a reader uses is a link. The previous copy stays for a reader still inside it, and older
     ones go. A real folder an older Rook left at link goes just before the first switch. Returns link."""
     link = Path(link)
-    link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(link.parent)
 
     def number(path):
         tail = path.name[len(link.name) + 1:]
@@ -279,17 +426,27 @@ def swap_folder(link, fill):
     copies = sorted((n, path) for path in link.parent.iterdir() if (n := number(path)) is not None)
     target = link.with_name(f"{link.name}.{copies[-1][0] + 1 if copies else 1}")
     target.mkdir(mode=0o700)
+    temp = link.with_name(f".{link.name}.{os.getpid()}.link")
+    previous = None
     try:
         fill(target)
+        unlink_link(temp)
+        directory_link(temp, target.name)
+        if desk.IS_WINDOWS and (os.path.isjunction(link) or link.is_symlink()):
+            previous = link.rename(link.with_name(f".{link.name}.{uuid4()}.old"))
+        elif link.is_dir() and not link.is_symlink():
+            desk.reject_reparse(link)
+            shutil.rmtree(link)
+        os.replace(temp, link)
     except BaseException:
+        if previous:
+            previous.rename(link)
         shutil.rmtree(target, ignore_errors=True)
         raise
-    temp = link.with_name(f".{link.name}.{os.getpid()}.link")
-    temp.unlink(missing_ok=True)
-    temp.symlink_to(target.name)
-    if link.is_dir() and not link.is_symlink():
-        shutil.rmtree(link)
-    os.replace(temp, link)
+    finally:
+        unlink_link(temp)
+    if previous:
+        unlink_link(previous)
     for _, old in copies[:-1]:
         shutil.rmtree(old, ignore_errors=True)
     return link
@@ -303,7 +460,7 @@ def _write_wow_plugin(plugin, runtime_dir=None, wow=True):
     sources = skill_sources(wow=wow)
     runtime = claude_runtime_dir() if runtime_dir is None else Path(runtime_dir)
     target = runtime / "rook-plugin"
-    (target / ".claude-plugin").mkdir(mode=0o700, parents=True, exist_ok=True)
+    desk.ensure_dir(target / ".claude-plugin")
     shutil.copyfile(plugin / ".claude-plugin/plugin.json", target / ".claude-plugin/plugin.json")
 
     def fill(skills):
@@ -315,9 +472,9 @@ def _write_wow_plugin(plugin, runtime_dir=None, wow=True):
                 out = skills / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
                 if file.suffix == ".md":
-                    text = (file.read_text().replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
+                    text = (file.read_text(encoding="utf-8").replace("${CLAUDE_SKILL_DIR}", str(source / rel.parts[0]))
                             .replace("${CLAUDE_PLUGIN_ROOT}", str(plugin)))
-                    out.write_text(settings.render(text))
+                    out.write_text(settings.render(text), encoding="utf-8")
                 else:
                     shutil.copy2(file, out)
     swap_folder(target / "skills", fill)
@@ -382,6 +539,55 @@ class Harness(ABC):
 
     def __init__(self, model=None, effort=None):
         self.model, self.effort = model or self.model, effort or self.effort
+
+    def launch(self, argv, env=None, credentials=()):
+        """Keep rook.py's argv interface. Windows has no env utility and cannot run npm batch shims safely."""
+        argv = native_argv(argv)
+        if env:
+            if desk.IS_WINDOWS:
+                argv = [sys.executable, "-I", str(Path(__file__).resolve()), "--agent", json.dumps(env), *argv]
+            else:
+                argv = ["env", *(f"{key}={value}" for key, value in env.items()), *argv]
+        if not desk.IS_WINDOWS:  # rook.py handles MAX_ARG_STRLEN and the retry on Linux.
+            return argv
+        args = LaunchArgs(argv)
+        with contextlib.ExitStack() as cleanup:
+            if "--append-system-prompt" in args:
+                at = args.index("--append-system-prompt")
+                folder = desk.ensure_dir(desk.runtime_dir() / "rook-prompts")
+                path = folder.absolute() / f"{uuid4()}.txt"
+                with os.fdopen(desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as out:
+                    cleanup.callback(_remove_private, path)
+                    out.write(args[at + 1].encode("utf-8"))
+                if isinstance(self, Claude):
+                    args[at] += "-file"
+                args[at + 1] = str(path)
+            if command_units(args) > 32767:
+                raise ValueError("The agent command exceeds the Windows limit of 32,767 UTF-16 units.")
+            args.credentials = []
+            for source, target in credentials:
+                account = Credential(source, target)
+                args.credentials.append(account)
+                cleanup.callback(account.close)
+            args.close = weakref.finalize(args, cleanup.pop_all().close)
+            self._pending = weakref.ref(args)
+        return args
+
+    def launched(self):
+        """The caller still holds argv here. Transfer cleanup to the stream reader."""
+        if pending := getattr(self, "_pending", None):
+            self._active = pending()
+            self._pending = None
+
+    def finish_launch(self):
+        if active := getattr(self, "_active", None):
+            self._active = None
+            active.close()
+
+    def refresh_credentials(self):
+        if active := getattr(self, "_active", None):
+            for account in active.credentials:
+                account.refresh()
 
     def preload(self):
         """The setup turn's skill bodies: Rook's delegate skill as this agent reads it, and the person's own workspace
@@ -491,15 +697,15 @@ def login_command(agent):
     """The full sign-in command for agent, with the tool's own path, for printed fixes only (a spoken line says
     LOGIN's plain words), or None when the agent has none or is not on PATH. It runs nothing."""
     program, words = LOGIN.get(agent, (None, None))
-    found = program and shutil.which(program)
-    return f"{found} {words}" if found else None
+    found = program and plugin_loader.cli(program)
+    return f"{subprocess.list2cmdline(found)} {words}" if found else None
 
 
 def status_run(argv, env=None, timeout=10):
     """Run a tool's own status command with no input, for at most timeout seconds: (exit code, output) or None."""
-    import subprocess
     try:
-        done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(native_argv(argv, env), env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout, **desk.subprocess_kwargs())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.returncode, done.stdout + done.stderr
@@ -520,8 +726,8 @@ class Claude(Harness):
         fields are read; the rest of the output is dropped. A sign-in that cannot be refreshed for another reason (a
         keychain the service cannot read) still reads as "in": only a real turn shows that."""
         from datetime import datetime, timezone
-        program = shutil.which("claude", path=(env if env is not None else os.environ).get("PATH"))
-        ran = program and status_run([program, "auth", "status", "--json"], env=env)
+        program = plugin_loader.cli("claude", env)
+        ran = program and status_run([*program, "auth", "status", "--json"], env=env)
         if not ran:
             return "unknown", None
         try:
@@ -530,7 +736,7 @@ class Claude(Harness):
             return "unknown", None
         if not isinstance(data, dict) or not isinstance(data.get("loggedIn"), bool):
             return "unknown", None
-        login = f"{program} auth login"
+        login = f"{subprocess.list2cmdline(program)} auth login"
         if not data["loggedIn"]:
             return "out", signin_sentence(self.name, login)
         try:
@@ -559,7 +765,7 @@ class Claude(Harness):
             *([self.rendered_skills / "delegate"] if self.rendered_skills else []), rook_skills_dir() / "workspace")))
         kept = self.keep_sessions and self.link_sessions()  # Transcripts go to RAM, or nowhere.
         self.resume_id = (self.resume or session) if kept else None
-        return [
+        return self.launch([
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
             *self.permission_flags(), "--permission-prompt-tool", "stdio",
@@ -582,14 +788,14 @@ class Claude(Harness):
             *(["--settings", str(settings_path)] if settings_path else []),
             # Claude Code would otherwise keep every screenshot in its session history on disk.
             *([] if kept else ["--no-session-persistence"]),
-            *(["--mcp-config", json.dumps({"mcpServers": servers})] if servers else []),
-        ]
+            *(["--mcp-config", json.dumps({"mcpServers": native_servers(servers)})] if servers else []),
+        ])
 
     def sessions_link(self):
         """(link, target): Claude Code's transcript folder for the agent's working folder, and Rook's RAM folder for it.
         None when the folder name would be cut and hashed, which Rook does not work out."""
         slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(getattr(self, "workspace", None) or os.getcwd()))
-        if len(slug) > 200:
+        if desk.IS_WINDOWS or len(slug) > 200:  # The Windows runtime is on disk. Never keep transcripts there.
             return None
         return claude_config_dir() / "projects" / slug, desk.runtime_dir() / "rook-claude-sessions" / slug
 
@@ -609,9 +815,9 @@ class Claude(Harness):
             target.mkdir(mode=0o700, parents=True, exist_ok=True)
             if not link.is_symlink() or os.readlink(link) != str(target):
                 temp = link.with_name(f".{link.name}.{os.getpid()}.link")
-                temp.unlink(missing_ok=True)
+                unlink_link(temp)
                 link.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                temp.symlink_to(target)
+                directory_link(temp, target)
                 os.replace(temp, link)
         except OSError as error:
             print(f"claude: no kept session ({type(error).__name__})", file=sys.stderr)
@@ -644,8 +850,8 @@ class Claude(Harness):
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
-                *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL)
+                *native_argv(argv, env), cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, **desk.subprocess_kwargs())
             out, _ = await process.communicate(text.encode())
             try:
                 data = json.loads(out)
@@ -694,6 +900,7 @@ class Claude(Harness):
         """Send the setup turn. The first result on this process belongs to it."""
         send(process, {"type": "user", "session_id": self.resume_id or session, "parent_tool_use_id": None,
                        "uuid": uuid, "message": {"role": "user", "content": text}})
+        self.launched()
 
     def turn(self, process, session, uuid, text, shots, steer):
         """Send one turn: the images, then the text. steer folds it into the running turn."""
@@ -723,6 +930,13 @@ class Claude(Harness):
         """Rook's messages from the agent's parsed stdout. Claude's stream is the contract, so it passes through. Item 10
         adds two facts: each rate_limit_event also comes as a quota message, and a failed result names its failure_kind
         when the stream said it, by the rate limit's status or the assistant message's error field. No text is read."""
+        try:
+            async for message in self._read(messages):
+                yield message
+        finally:
+            self.finish_launch()
+
+    async def _read(self, messages):
         refused = kind = None
         async for message in messages:
             if message.get("type") == "rate_limit_event":
@@ -735,6 +949,7 @@ class Claude(Harness):
             elif message.get("type") == "assistant" and isinstance(message.get("error"), str):
                 kind = CLAUDE_FAILURES.get(message["error"])
             elif message.get("type") == "result":
+                self.finish_launch()  # Claude has consumed the prompt.
                 if message.get("is_error") and (refused or kind):
                     message = {**message, "failure_kind": "quota" if refused else kind}
                 refused = kind = None
@@ -790,3 +1005,7 @@ def pick(settings):
         chosen, problem = Claude(), f"{name.title()} could not start: {problem.rstrip('.')}."
     chosen.permission_mode = settings.get("permission_mode") or Harness.permission_mode
     return chosen, problem
+
+
+if __name__ == "__main__" and desk.IS_WINDOWS and sys.argv[1:2] == ["--agent"]:
+    sys.exit(_windows_agent())

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 
+import desk
 import agent_inbox
 import watch
 import settings  # noqa: E402
@@ -290,23 +291,30 @@ def _chmod_private(path):
     """Keep the database file and its WAL sidecars mode 0600."""
     for target in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
         try:
-            os.chmod(target, 0o600)
-        except OSError:
+            if desk.IS_WINDOWS:
+                desk.ensure_private_file(target)
+            else:
+                os.chmod(target, 0o600)
+        except FileNotFoundError:
             pass
+        except OSError:
+            if desk.IS_WINDOWS:
+                raise
 
 
 def _create_database(path):
     """Create a fresh private mailbox database atomically without overwriting an existing file."""
     try:
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(path.parent, 0o700)
+        desk.ensure_dir(path.parent)
     except OSError as exc:
         raise Unavailable(f"The mailbox is unavailable: cannot create {path.parent} ({exc}).") from None
     temp = path.with_name(f".{path.name}.init.{os.getpid()}.{threading.get_ident()}")
     try:
-        fd = os.open(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        os.fchmod(fd, 0o600)
-        os.close(fd)
+        fd = desk.open_file(temp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            desk.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
         conn = sqlite3.connect(str(temp), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -388,6 +396,9 @@ def _connect(path=None, *, create=True):
             yield None
             return
         _create_database(target)
+    if desk.IS_WINDOWS:
+        desk.ensure_dir(target.parent)
+        _chmod_private(target)
     _validate_existing_file(target)
     conn = None
     try:
@@ -1894,7 +1905,7 @@ def short_age(ts, now):
 
 
 def _clock_label(ts):
-    return time.strftime("%-I:%M %p", time.localtime(ts)).lower()
+    return time.strftime("%I:%M %p", time.localtime(ts)).lstrip("0").lower()
 
 
 def item_source_failed(item, failed_sources):
@@ -3254,6 +3265,5 @@ def _run_check_body(root, now, relay_script):
         assert get(r_open["id"], now=now + 8100, path=db_rem)["resolution"] == settings.render(f"told {OWNER}")
 
 if __name__ == "__main__":
-    import desk
     desk.refuse_real_state()
     check()

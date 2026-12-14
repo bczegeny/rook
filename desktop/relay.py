@@ -440,12 +440,9 @@ def ask_rook(command, body="", wait=300):
     if len(data) > SOCKET_LIMIT:
         return {"ok": False, "error": f"The request is too large: {len(data) // 1024} KB, and Rook takes at most "
                                       f"{SOCKET_LIMIT // 1024} KB."}
-    sock = socket.socket(socket.AF_UNIX)
     try:
-        sock.settimeout(10)
-        sock.connect(str(INBOX))
+        sock = desk.connect_inbox(INBOX, timeout=10)
     except OSError:
-        sock.close()
         return None  # Only a connection that fails means Rook is not running.
     try:
         with sock:
@@ -492,8 +489,10 @@ def companion_screen_said(value):
         return mon, ""
     listed = "; ".join(f"{m.get('name')} ({m.get('description') or 'no description'})"
                        for m in (monitors if isinstance(monitors, list) else []) if isinstance(m, dict))
+    missing = ("Rook could not list the connected monitors." if desk.IS_WINDOWS else
+               "Rook could not ask Hyprland for its monitors.")
     return None, (f" No monitor that matches {value!r} is connected now, so Rook follows the focused monitor until one "
-                  "is. " + (f"Connected monitors: {listed}." if listed else "Rook could not ask Hyprland for its monitors."))
+                  "is. " + (f"Connected monitors: {listed}." if listed else missing))
 
 
 def settings_command(argv):
@@ -501,7 +500,8 @@ def settings_command(argv):
     if command == "screens":
         monitors = desk.hyprland_json("monitors")
         if not isinstance(monitors, list) or not monitors:
-            leave("Rook could not ask Hyprland for its monitors, so it cannot list them.")
+            leave("Rook could not list the connected monitors." if desk.IS_WINDOWS else
+                  "Rook could not ask Hyprland for its monitors, so it cannot list them.")
         pinned = desk.companion_screen_monitor(monitors, companion_screen_in_force(read_settings()[0])[0])
         for mon in monitors:
             mark = " (companion screen)" if mon is pinned else ""
@@ -1047,10 +1047,14 @@ def settings_command(argv):
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             elif change:
                 held = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0]
-                if desk.IS_MAC:  # A change starts from the keys Rook really armed.
-                    held = [k for k in held if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
+                if desk.uses_helper():
+                    held = settings.helper_talk_keys(held)
                 fit = held + fit if change == "+" else [k for k in held if k not in fit]
             value = list(dict.fromkeys(fit))
+        if desk.IS_WINDOWS and key == "side_keys" and value:
+            leave("The Windows helper does not support side keys.")
+        if desk.IS_WINDOWS and key == "talk_keys" and not value:
+            leave("Windows needs at least one talk key.")
         if desk.IS_MAC and key == "side_keys" and value:
             leave("Side keys are not supported on a Mac yet.")
         if desk.IS_MAC and key == "talk_keys":  # The list saved, previous included, is the list RookHelper arms.
@@ -1251,7 +1255,7 @@ def settings_command(argv):
         return
     if key == "talk_keys":
         keys = applied.get("talk_keys") or []
-        keys = list(map(settings.key_words, keys)) if desk.IS_MAC else keys
+        keys = list(map(settings.key_words, keys)) if desk.uses_helper() else keys
         utter(f"Rook now listens while {' or '.join(keys)} is held." if keys else "Rook now has no talk key.")
         return
     if key == "recording_minutes":
@@ -1521,7 +1525,7 @@ def pi_command(argv):
                 continue
             first = next((text for role, text in messages if role == "user"), "")
             lines.append(f"{sid[:8]} | {name or ' '.join(first.split())[:60] or 'untitled'} | "
-                         f"{herdr.short_path(cwd)} | {datetime.fromtimestamp(at):%-d %b} {time_of_day(at)}")
+                         f"{herdr.short_path(cwd)} | {desk.local_date('{day} %b', at)} {time_of_day(at)}")
         print("\n".join(lines) or f"Pi has no saved sessions in {herdr.short_path(str(herdr.PI_SESSIONS))}.")
         return
     if verb == "read" and args:
@@ -1556,13 +1560,14 @@ def pi_command(argv):
                                       / "mcp.json").read_text())["mcpServers"]
         except (OSError, ValueError, KeyError, TypeError):
             own = False
-        if not own and subprocess.run(["pi", "mcp", "add", "t3", "--url", url], stdout=subprocess.DEVNULL).returncode:
+        if not own and subprocess.run(["pi", "mcp", "add", "t3", "--url", url], stdout=subprocess.DEVNULL,
+                                      **desk.subprocess_kwargs()).returncode:
             sys.exit("pi mcp add failed, so Pi is not signed in.")
         try:
-            code = subprocess.run(["pi", "mcp", "login", "t3"]).returncode
+            code = subprocess.run(["pi", "mcp", "login", "t3"], **desk.subprocess_kwargs()).returncode
         finally:
             if not own:
-                subprocess.run(["pi", "mcp", "remove", "t3"], stdout=subprocess.DEVNULL)
+                subprocess.run(["pi", "mcp", "remove", "t3"], stdout=subprocess.DEVNULL, **desk.subprocess_kwargs())
         if code:
             sys.exit(code)
         print("Pi is signed in to T3's tools. Restart Rook to use them.")
@@ -2437,7 +2442,7 @@ def span(seconds):
 def time_of_day(at=None, seconds=False):
     """A wall-clock time on the 12-hour clock, such as 2:21 pm, for text that reaches Rook's model. Now when at is
     None. Commands take this form too, and 24-hour times."""
-    return time.strftime("%-I:%M:%S %p" if seconds else "%-I:%M %p", time.localtime(at)).lower()
+    return time.strftime("%I:%M:%S %p" if seconds else "%I:%M %p", time.localtime(at)).lstrip("0").lower()
 
 
 def clock_time(args):
@@ -2665,7 +2670,7 @@ def forge_command(argv):
     if not forge_script.is_file():
         sys.exit(f"Forge script missing: {forge_script}")
     env = {**os.environ, "SDL_AUDIODRIVER": "dummy", "PULSE_SERVER": "/dev/null", "AUDIODEV": "null"}
-    done = subprocess.run([sys.executable, str(forge_script), *argv], env=env)
+    done = subprocess.run([sys.executable, str(forge_script), *argv], env=env, **desk.subprocess_kwargs())
     if done.returncode:
         sys.exit(done.returncode)
 
@@ -2989,7 +2994,7 @@ def clip_command(argv):
         sys.exit(f"Text is too long to copy ({len(text)} characters, max {CLIP_MAX}).")
     if "\x00" in text:
         sys.exit("Text cannot hold a null byte.")
-    if desk.IS_MAC:
+    if desk.IS_MAC or desk.IS_WINDOWS:
         if error := desk.copy_clipboard(text):
             sys.exit(error)
         one_line = " ".join(text.splitlines())
@@ -3038,13 +3043,13 @@ def restart_note_lock():
     """Hold the restart note's lock, as work.changing does for the work list: relay.py note, a restart that joins and
     Rook's own stop all write the note, and a start reads it. Use it in a with statement."""
     import contextlib
-    import fcntl
 
     @contextlib.contextmanager
     def held():
         desk.ensure_dir(RESTART_NOTE.parent)
-        with os.fdopen(os.open(RESTART_NOTE.with_name("rook-restart-note.lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        path = RESTART_NOTE.with_name("rook-restart-note.lock")
+        with os.fdopen(desk.open_file(path, os.O_WRONLY | os.O_CREAT), "w") as lock:
+            desk.lock_file(lock)
             yield
     return held()
 
@@ -3198,7 +3203,7 @@ def daily_note():
 
 def unit_state(unit):
     """A user unit's ActiveState, such as active, activating, or inactive."""
-    if desk.IS_MAC:
+    if desk.IS_MAC or desk.IS_WINDOWS:
         return desk.service_state(unit)
     return subprocess.run([SYSTEMCTL, "--user", "show", "-p", "ActiveState", "--value", unit],
                           capture_output=True, text=True).stdout.strip()
@@ -3206,7 +3211,7 @@ def unit_state(unit):
 
 def unit_queued(unit):
     """Whether systemd holds a job for a user unit, such as the start half of a restart. A Mac answers False."""
-    if desk.IS_MAC:
+    if desk.IS_MAC or desk.IS_WINDOWS:
         return False
     return bool(subprocess.run([SYSTEMCTL, "--user", "show", "-p", "Job", "--value", unit],
                                capture_output=True, text=True).stdout.strip())
@@ -3344,9 +3349,9 @@ def daily_restart():
             ask_handoff(granted_token)
         write_note(note)
         # try-restart restarts Rook only while it runs, so a Rook stopped meanwhile stays stopped.
-        if desk.IS_MAC:
+        if desk.IS_MAC or desk.IS_WINDOWS:
             rc, detail = desk.service_restart(try_only=True)
-            mgr = "launchctl"
+            mgr = "rook-helper" if desk.IS_WINDOWS else "launchctl"
         else:
             done = subprocess.run([SYSTEMCTL, "--user", "try-restart", "rook.service"], capture_output=True, text=True)
             rc, detail, mgr = done.returncode, (done.stderr or done.stdout or "").strip(), "systemctl"
@@ -3584,6 +3589,15 @@ def mac_access_command(argv):
         pass
 
 
+def _finish_update(new, note):
+    import deploy
+    lines = []
+    code = deploy.run(new, ROOT, deploy_steps("1h", note), always_restart=True, skip_probe=True,
+                      say=lines.append)
+    if code and lines:
+        ask_rook("tell", "\n".join(lines), wait=10)
+
+
 def update_command(argv):
     """relay.py update [TAG|COMMIT]: fetch Rook's source, move this install's checkout to the new commit, run
     install/install.sh again when the requirements changed, and restart Rook through the idle restart grant.
@@ -3613,16 +3627,21 @@ def update_command(argv):
     if os.environ.get("ROOK_AGENT") and not install:
         sys.exit("Rook updates itself only with relay.py update --install, when its owner asks.")
     try:
-        entries = json.loads((desk.data_dir() / "rook/install-manifest.json").read_text()).get("entries") or []
+        manifest = json.loads((desk.data_dir() / "rook/install-manifest.json").read_text(encoding="utf-8-sig"))
+        entries = manifest.get("entries") or []
     except (OSError, ValueError, AttributeError):
-        entries = []
-    if not any(isinstance(e, dict) and e.get("created") is True and isinstance(e.get("path"), str)
-               and os.path.realpath(e["path"]) == str(ROOT) for e in entries):
+        manifest, entries = {}, []
+    if desk.IS_WINDOWS:
+        if not (manifest.get("version") == 1 and manifest.get("prefix") == str(ROOT)
+                and str(ROOT) in (manifest.get("created") or [])):
+            sys.exit(f"The Windows installer does not own {ROOT}. Update it with git.")
+    elif not any(isinstance(e, dict) and e.get("created") is True and isinstance(e.get("path"), str)
+                 and os.path.realpath(e["path"]) == str(ROOT) for e in entries):
         sys.exit(f"{ROOT} was not made by install/install.sh, so relay.py update leaves it alone. Update it with git.")
 
     def git(*args):
         return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True,
-                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, **desk.subprocess_kwargs())
 
     if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
         sys.exit(f"{ROOT} has local changes, so Rook did not update it.")
@@ -3643,9 +3662,10 @@ def update_command(argv):
     if new == old:
         print(f"Rook is already at {new[:7]}.")
         return
-    changed = git("diff", "--name-only", old, new, "--", "install/requirements-rook.txt",
-                  "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
-                  "install/requirements-voice-macos.txt").stdout.split()
+    requirements = ("install/requirements-rook-windows.txt", "install/requirements-voice-windows.txt") if desk.IS_WINDOWS else (
+        "install/requirements-rook.txt", "install/requirements-voice.txt", "install/requirements-rook-macos.txt",
+        "install/requirements-voice-macos.txt")
+    changed = git("diff", "--name-only", old, new, "--", *requirements).stdout.split()
     # On a Mac, new helper sources need a new Rook.app. The installer's own build step rebuilds and signs it with the
     # same identity, so the permission grants survive. It leaves a Rook.app it did not make as it is. An install made
     # with --service no has neither Rook.app nor its launchd agent in the manifest, and the update keeps that choice.
@@ -3654,9 +3674,26 @@ def update_command(argv):
     note = settings.render(f"{OWNER_START} asked you to install the update, so Rook moved from {old[:7]} to {new[:7]}. "
                            f"Tell {OWNER} in one short sentence that the update is in, and name {new[:7]}.")
 
+    def spawn_detached_windows(command, env=None):
+        """Break out of the expiring generation's Job Object so deploy/upgrade survives exit 75."""
+        kwargs = desk.subprocess_kwargs(new_group=True)
+        flags = kwargs.get("creationflags", 0)
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            return subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **{**kwargs, "creationflags": flags | breakaway})
+        except PermissionError:
+            return subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, **kwargs)
+
     def detached(job):
-        """The agent's turn holds Rook busy, so the wait for the grant runs in a detached child. It is a fork, not a
-        command, so the agent has no relay verb that restarts Rook on its own."""
+        """A child waits for the grant so the agent can end its turn and release Rook."""
+        if desk.IS_WINDOWS:
+            # Break away from the generation's Job Object so deploy waits for the new Rook and rolls back on failure.
+            code = "import sys; sys.path.insert(0, sys.argv[1]); import relay; relay._finish_update(*sys.argv[2:])"
+            spawn_detached_windows([sys.executable, "-I", "-c", code, str(SCRIPT.parent), new, note])
+            print("Rook will restart after this turn ends.")
+            return
         if os.fork():
             print("Rook restarts at the next quiet moment, once this turn ends, and reports the new version when it is "
                   "back.")
@@ -3670,20 +3707,30 @@ def update_command(argv):
         finally:
             os._exit(0)
 
+    if desk.IS_WINDOWS and (changed or git("diff", "--name-only", old, new, "--", "windows/rook-helper",
+                                          "scripts/particles", "install/install.ps1").stdout):
+        # The installer moves to this exact revision, stages .exe.new and requests one launcher restart.
+        command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(ROOT / "install/install.ps1"),
+                   "-Prefix", str(ROOT), "-Upgrade", "-Yes"]
+        env = {**os.environ, "ROOK_REF": new, "GIT_TERMINAL_PROMPT": "0"}
+        if install:
+            # The installer requests the authorized update restart after the agent's turn releases its grant.
+            env.pop("ROOK_AGENT", None)
+            spawn_detached_windows(command, env=env)
+            print("The Windows installer will update Rook and restart it when idle.")
+            return
+        done = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, **desk.subprocess_kwargs())
+        if done.returncode:
+            sys.exit("The Windows upgrade failed. Check the installer output before retrying.")
+        return
     # A plain move goes through relay.py deploy: it probes first, and moves back if the new Rook never gets ready.
-    if not (changed or helper):
+    if desk.IS_WINDOWS or not (changed or helper):
         import deploy
         if install:
             if problem := deploy.preflight(new, ROOT, deploy_steps("1h", note)):
                 sys.exit(problem)
 
-            def finish_update():
-                lines = []
-                code = deploy.run(new, ROOT, deploy_steps("1h", note), always_restart=True, skip_probe=True,
-                                  say=lines.append)
-                if code and lines:
-                    ask_rook("tell", "\n".join(lines), wait=10)
-            return detached(finish_update)
+            return detached(lambda: _finish_update(new, note))
         sys.exit(deploy.run(new, ROOT, deploy_steps(), always_restart=True))
     # A new requirement must be installed between the move and the restart, which the probe cannot do. A rollback
     # cannot undo it either, so this path moves, installs and restarts as before.
@@ -3821,9 +3868,9 @@ def restart_command(argv, note=None):
             ask_handoff(token)
         if note and "noted" not in active:  # A note this request left as Rook stopped is not written twice.
             write_note(note)
-        if desk.IS_MAC:
+        if desk.IS_MAC or desk.IS_WINDOWS:
             rc, detail = desk.service_restart(try_only=False)
-            mgr = "launchctl"
+            mgr = "rook-helper" if desk.IS_WINDOWS else "launchctl"
         else:
             done = subprocess.run([SYSTEMCTL, "--user", "restart", "rook.service"], capture_output=True, text=True)
             rc, detail, mgr = done.returncode, (done.stderr or done.stdout or "").strip(), "systemctl"
@@ -3899,6 +3946,8 @@ def rail_command(argv):
         sys.exit(usage)
     if width is not None:
         msg["width"] = width
+    if desk.IS_WINDOWS:
+        sys.exit("The panel is unavailable on Windows.")
     path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-rail.sock")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -3954,8 +4003,8 @@ def device_command(argv):
         if argv == ["list"]:
             devices = store.list_devices()
             for device in devices:
-                utter(f"{device.name}: paired {time_of_day(device.created_at)} {datetime.fromtimestamp(device.created_at):%-d %B}, "
-                      f"last seen {time_of_day(device.last_seen)} {datetime.fromtimestamp(device.last_seen):%-d %B}. "
+                utter(f"{device.name}: paired {time_of_day(device.created_at)} {desk.local_date('{day} %B', device.created_at)}, "
+                      f"last seen {time_of_day(device.last_seen)} {desk.local_date('{day} %B', device.last_seen)}. "
                       f"[{device.id}]")
             if not devices:
                 utter("No device is paired.")
@@ -4157,7 +4206,7 @@ def handoff_command(argv):
         return
     try:
         sent = subprocess.run(["t3", "thread", "send", build_thread, "-"], input=message, text=True,
-                              capture_output=True)
+                              capture_output=True, **desk.subprocess_kwargs())
     except OSError as error:
         record_send(journal.settle, journal.CLIENT, key, "failed", type(error).__name__)
         sys.exit(f"Could not run t3: {error}")

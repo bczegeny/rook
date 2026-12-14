@@ -2,7 +2,9 @@
 
 A person pasted something like "install Rook from https://github.com/topmass/rook" into you, their coding agent (Claude Code, Codex, Antigravity or Pi). Set Rook up with them, step by step, until `relay.py verify` says every piece works. After that, Rook's own voice onboarding only asks their preferences.
 
-Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/python" "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/desktop/relay.py"`.
+**On Windows**, follow the rules and the [Windows steps](#windows-1011-x86_64) only.
+
+On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/python" "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/desktop/relay.py"`.
 
 ## Rules
 
@@ -15,7 +17,56 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
 - Never click, approve or script a permission for the person. Tell them what to click, and wait.
 - Offer each optional extra once. Install it only after a clear yes.
 
-## Steps
+## Windows 10/11 (x86_64)
+
+**Use a normal PowerShell window** on Windows 10 build 19041 or later. The installer refuses Administrator sessions.
+
+1. **Check the prerequisites.** Run `Get-Command git, uv, ffmpeg, claude, codex, pi -ErrorAction SilentlyContinue`. Rook needs one signed-in agent. Ask the person to sign in with `claude auth login` or `codex login` if needed. Pi also works with `-Agent pi`.
+
+2. **Install missing tools** with the commands below. The person handles any elevation prompts. Open a new PowerShell window after installation. Git for Windows includes the required `sh.exe`.
+
+   ```powershell
+   winget install --id Git.Git -e
+   winget install --id astral-sh.uv -e
+   winget install --id Gyan.FFmpeg -e
+   winget install --id Microsoft.EdgeWebView2Runtime -e
+   ```
+
+3. **Install Rook** with the first available CLI in this order, Claude Code, Codex, then Pi. Tell the person the installer downloads about 1 GB and starts Rook at login.
+
+   ```powershell
+   irm https://raw.githubusercontent.com/topmass/rook/main/install/get.ps1 | iex
+   ```
+
+   **To select a specific agent**, use these commands instead. Replace `codex` with the person's choice.
+
+   ```powershell
+   git clone --depth 1 https://github.com/topmass/rook.git rook-source
+   .\rook-source\install\install.ps1 -Yes -Agent codex -Service yes
+   ```
+
+   **The preview helper is unsigned.** If Defender or SmartScreen warns, pause for the person to review the source and release checksum. Never disable protection or approve a warning for them. If the release lacks a Windows ZIP, follow the [local build instructions](windows/README.md).
+
+4. **Verify the installation** after Rook starts. Repeat the check after each fix.
+
+   ```powershell
+   $rook = "$HOME\.local\share\rook"
+   $python = "$rook\venv\Scripts\python.exe"
+   $relay = "$rook\live\desktop\relay.py"
+   & $python $relay verify
+   ```
+
+   - **A blank panel** can indicate a missing WebView2 Evergreen Runtime. Install it with the command above and restart Rook.
+   - **For microphone access**, open `Start-Process ms-settings:privacy-microphone`. Ask the person to allow desktop apps and select the correct input under Sound.
+   - **For a silent talk key**, run `& $python $relay get talk_keys`. Check for conflicting shortcuts and confirm `Get-Process rook-helper` finds the helper.
+
+5. **Test a voice turn.** Ask the person to hold Right Control, say hello, then release it. Run `& $python $relay verify --only talk` with a three-minute timeout. Confirm they heard the answer. Stop here on Windows.
+
+**For an update**, run `& "$rook\live\install\install.ps1" -Upgrade -Yes`. A running launcher swaps the staged helper when Rook restarts.
+
+**To remove Rook**, run `& "$rook\live\install\uninstall.ps1" -DryRun` from outside the checkout. Review the paths, then repeat without `-DryRun`. Add `-KeepData` to retain models. Rook keeps settings, notes and logs.
+
+## Linux and macOS steps
 
 1. **System.** Run `uname -sm`, and on Linux `cat /etc/os-release`. Rook runs on Arch Linux with Hyprland, and on an Apple Silicon Mac. On anything else, stop and say so.
 
@@ -70,7 +121,7 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
 
 **To package a release**, run `scripts/package-particles.sh --version 0.1.0 --out dist`. Use `--check` to inspect the target without Cargo. The script creates `rook-particles-<version>-<target>.tar.gz` and, when zstd is available, a `.tar.zst` archive. Each archive contains the stripped library, its `SHA256SUMS.txt`, and `particles-manifest.json`. The manifest records ABI 2, the target, version, filename, SHA-256 and raw and gzipped library sizes. The external manifest also lists each archive's size in bytes.
 
-**Push a `particles-v<version>` tag** or select that tag in the release workflow. The workflow publishes both targets with one manifest and one checksum list. Copy the gzip archive hashes into `install/install.sh` alongside the matching `PARTICLES_VERSION`. The installer verifies the archive before it reads the manifest and verifies the library before installation.
+**Push a `particles-v<version>` tag** or select that tag in the release workflow. The workflow publishes both library archives and the Windows helper ZIP with one manifest and one checksum list. Copy the gzip archive hashes into `install/install.sh` alongside the matching `PARTICLES_VERSION`. The installer verifies the archive before it reads the manifest and verifies the library before installation.
 
 ## Python package storage
 

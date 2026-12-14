@@ -529,9 +529,21 @@ fn offscreen_abi() {
         assert_eq!(rook_engine_hit_test(h, 0., 0.), -1);
         assert!(frame(1.2, 0).0["planets"].list().unwrap().is_empty());
         assert!(command(r#"{"cmd":"diagram"}"#));
-        assert_eq!(frame(1., 768).0["form"].text(), Some("render"));
+        let diagram = frame(1., 768).0;
+        assert_eq!(diagram["form"].text(), Some("render"));
+        let labels = diagram["labels"].list().unwrap();
+        assert_eq!(labels[0]["text"].text(), Some("browser"));
+        assert_eq!(labels[0]["lit"].flag(), Some(false));
+        assert!(
+            labels
+                .iter()
+                .all(|l| l["x"].number().is_some() && l["y"].number().is_some())
+        );
         assert!(command(r#"{"cmd":"step","index":1}"#));
-        frame(0.5, 768);
+        assert_eq!(
+            frame(0.5, 768).0["labels"].list().unwrap()[0]["lit"].flag(),
+            Some(true)
+        );
         let mut size = 0;
         assert!(!rook_engine_layout(h, &mut 0, 1, &mut size));
         assert!(size > 1);
@@ -652,4 +664,26 @@ fn crescent_hover_fades_out() {
     let swirling = Json::parse(h.layout().as_bytes()).unwrap();
     assert_eq!(swirling["closing"].flag(), Some(true));
     assert!(swirling["open"].number().unwrap() > 0.7);
+}
+
+#[test]
+fn diagram_label_layout() {
+    let plan = Json::parse(
+        br#"{"labels":[{"text":"a\"b","x":-55,"y":18,"lead":false},
+        {"text":"two","x":55,"y":18,"lead":true}],"links":[[0,1,true]],
+        "lines":[[[[-60,0,0],[-50,0,1]]],[[[50,0,0],[60,0,1]]],[[[-40,0,0],[40,0,1]]]]}"#,
+    )
+    .unwrap();
+    let mut diagram = Diagram::from_plan(&plan).unwrap();
+    diagram.step(2, 1.);
+    let mut out = String::from(r#"{"form":"render""#);
+    diagram.layout(&mut out, 4.);
+    out.push('}');
+    let layout = Json::parse(out.as_bytes()).unwrap();
+    let labels = layout["labels"].list().unwrap();
+    assert_eq!(labels[0]["text"].text(), Some("a\"b"));
+    assert_eq!(labels[0]["x"].number(), Some(-55.));
+    assert_eq!(labels[0]["y"].number(), Some(22.));
+    assert_eq!(labels[0]["lit"].flag(), Some(false));
+    assert_eq!(labels[1]["lit"].flag(), Some(true));
 }

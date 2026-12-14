@@ -26,7 +26,7 @@ def declared_sizes(command, env):
                     "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rook", "version": "1"}}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
-    server = subprocess.Popen(command, cwd=tempfile.gettempdir(), env={**os.environ, **env}, text=True,
+    server = subprocess.Popen(command, **desk.subprocess_kwargs(), cwd=tempfile.gettempdir(), env={**os.environ, **env}, text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:  # stdin stays open until the answer: a server may stop at the end of its input before it answers.
         server.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
@@ -1049,6 +1049,12 @@ def check():
     assert list(errored.stalled())[-1]["result"] == "Antigravity failed: Quota exceeded (RESOURCE_EXHAUSTED)."
     # Full permission: what the strict policy carded passes, every denial stays, and a question still asks the owner.
     PERMISSIONS = "full"
+    from unittest.mock import patch
+    with patch.object(desk, "IS_WINDOWS", True), patch.object(shutil, "which", return_value=r"C:\Tools\ls.exe"):
+        assert program_of("c:/TOOLS/LS.EXE") == "ls"
+        assert program_of(r"\\server\share\ls.exe") is None and program_of(r".\ls.exe") is None
+        assert bash("ls $(Get-Process)") != "allow" and bash("ls & echo hi") == "ask"
+        assert bash("cmd.exe /c dir") == "ask" and bash("taskkill /pid 12") == "deny"
     assert [bash(c) for c in ("touch x", "rm -rf /tmp/x", "git push", "t3 thread send abc - --json; rm x",
                               f"{relay} note gone", "agy --help", "grep -r foo ~/.config")] == ["allow"] * 7
     assert {decide(name, {}, ()) for name in ("Edit", "Write", "mcp__t3__t3_thread_organize", "ask_permission")
