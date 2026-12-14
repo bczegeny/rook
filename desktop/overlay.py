@@ -6746,7 +6746,7 @@ class Scene:
                             self.prev, self.prev_at, self.form_at = self.form, self.form_at, now
                         start = self.form_at if self.form in devs_pack.SEND_FORMS else now
                         lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
-                    ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
+                    ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.is_home(now)), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new or idle thread is not in flight yet.
                         fl = self.flights
@@ -18688,10 +18688,15 @@ class Overlay(Gtk.Application):
         tall when the monitor is not known), and nothing on a fault, which turns flights off. Docked, the Panel's orrery
         runs down the hero to its stage's foot, past the window's usual height."""
         try:
-            grow = self.scene.flights.extra_height()
-            if getattr(self, "rail_open", False) and self.companion_stage is None and (
-                    box := self.scene.flights.flock.stage.box):
-                grow = max(grow, math.ceil(box[2] + self.scene.rest_pad - self.scene.lift - ORB_H))
+            fl = self.scene.flights
+            grow = fl.extra_height()
+            if fl.flock is not None and (box := fl.flock.stage.box):
+                if getattr(self, "rail_open", False) and self.companion_stage is None:
+                    grow = max(grow, math.ceil(box[2] + self.scene.rest_pad - self.scene.lift - ORB_H))
+                elif self.companion_stage is None and not getattr(self, "_peek", None):
+                    # Overlay Orrery/Crescent extends below cy = lift + ORB/2 by flights_y_offset() + box[2].
+                    need = self.scene.lift + ORB // 2 + self.scene.flights_y_offset() + box[2]
+                    grow = max(grow, math.ceil(need - (self.scene.lift + ORB_H)))
         except Exception as error:
             self.scene.flights_fault("size", error)
             return 0
@@ -18716,8 +18721,8 @@ class Overlay(Gtk.Application):
             win_w = WIDTH
         elif self.scene.dispatch_active(now):
             win_w = self.scene.dispatch_canvas_width()
-            fl = getattr(self.scene, "flights", None)  # Docked, the Panel's orrery stays out round a send.
-            grow = self._flights_grow() if getattr(self, "rail_open", False) and fl is not None and fl.visible() else 0
+            fl = getattr(self.scene, "flights", None)  # Overlay & Panel Orrery both need room below cy for the Big Bang.
+            grow = self._flights_grow() if fl is not None and fl.visible() else 0
             size = (win_w, self.scene.lift + ORB_H + grow)
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.

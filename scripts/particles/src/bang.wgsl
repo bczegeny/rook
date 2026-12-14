@@ -117,7 +117,7 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     let origin = vec2f(0.0, icon.form_y);
     let radial = p.xy - origin;
     let velocity = (6.0+10.0*(1.0-u))*(radial/max(length(radial), 1e-4));
-    var light = 1.4*(1.0-0.35*u)*smoothstep(0.0, 0.05, age)*(1.0-smoothstep(0.28, 0.42, age));
+    var light = 1.85*(1.0-0.35*u)*smoothstep(0.0, 0.05, age)*(1.0-smoothstep(0.28, 0.42, age));
     light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band)*window_fade(a);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
     let xy = mix(origin,p.xy,spread*(1.0-0.02*band));
