@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import time
 import tomllib
 
@@ -24,6 +25,7 @@ DIFFERS = {"checker": "build", "pr_review": "build", "plan_review": "plan_lead"}
 EXTRA_EFFORTS = {"claudeAgent": ("ultrathink",), "codex": ("ultra",)}  # Above max, as models.md's voice rules name them.
 EFFORT_OPTIONS = ("effort", "reasoningEffort", "thought_level")
 LIVE_MODEL_CAP = 12  # Max live T3 model slugs printed per provider in the injected prompt block.
+_CACHE_LOCK = threading.Lock()
 USAGE = ("Usage: relay.py models | models pick ROLE|FAMILY[:EFFORT] [--for t3|herdr] | models brief | "
          "models table | models set ROLE \"FAMILY:EFFORT,...\"")
 
@@ -155,8 +157,10 @@ def read_t3_userdata(userdata=None):
     }
 
 
-def parse_capabilities(payload):
-    """Parse an orchestrator_capabilities MCP tool result (dict, JSON string, or MCP content blocks) into a live snapshot."""
+def parse_capabilities(payload, partial=False):
+    """Parse an orchestrator_capabilities MCP tool result (dict, JSON string, or MCP content blocks) into a live snapshot.
+    When partial=True (e.g. a search-filtered query), empty models without an explicit disabled constraint leave
+    enabled=None so callers preserve existing provider state."""
     data = payload
     if isinstance(data, list):
         parts = [b.get("text", "") for b in data if isinstance(b, dict) and b.get("type") == "text"]
@@ -176,8 +180,7 @@ def parse_capabilities(payload):
         if not isinstance(pid, str) or not pid:
             continue
         constraints = [str(c).lower() for c in (prow.get("constraints") or ())]
-        disabled = any("disabled" in c for c in constraints) or (
-            prow.get("canRunChildTask") is False and not prow.get("models"))
+        explicit_disabled = any("disabled" in c for c in constraints)
         models_out, options_out = [], {}
         for mrow in prow.get("models") or ():
             if not isinstance(mrow, dict) or not isinstance(mrow.get("id"), str):
@@ -189,8 +192,13 @@ def parse_capabilities(payload):
                     vals = [str(v) for v in opt["values"] if isinstance(v, str)]
                     if vals:
                         options_out[mid] = {"id": opt["id"], "values": vals}
+        if partial:
+            enabled = False if explicit_disabled else (True if models_out else None)
+        else:
+            disabled = explicit_disabled or (prow.get("canRunChildTask") is False and not prow.get("models"))
+            enabled = not disabled
         providers[pid] = {
-            "enabled": not disabled,
+            "enabled": enabled,
             "models": _dedupe(models_out),
             "options": options_out,
         }
@@ -524,23 +532,86 @@ def collect_local_live(userdata=None, cache_path=None, local_name="local"):
     return out
 
 
-def record_capabilities(payload, machine="local", environment_id="", server_version=None, cache_path=None):
-    """Parse an orchestrator_capabilities payload and persist it into the live T3 cache. Returns True if cached."""
-    parsed = parse_capabilities(payload)
+def record_capabilities(payload, machine="local", environment_id="", server_version=None, cache_path=None, partial=False):
+    """Parse an orchestrator_capabilities payload and persist it into the live T3 cache. Returns True if cached.
+    When partial=True (filtered via search=...), union returned models/options into existing providers instead of
+    replacing the machine's provider dict."""
+    parsed = parse_capabilities(payload, partial=partial)
     if not parsed:
         return False
-    cache = load_live_cache(cache_path)
-    existing = cache["machines"].get(machine) if isinstance(cache["machines"].get(machine), dict) else {}
-    cache["machines"][machine] = {
-        **existing,
-        "environment_id": environment_id or existing.get("environment_id", ""),
-        "server_version": server_version or existing.get("server_version"),
-        "updated_at": round(time.time(), 1),
-        "source": "t3-mcp",
-        "providers": parsed["providers"],
-    }
-    save_live_cache(cache, cache_path)
+    with _CACHE_LOCK:
+        cache = load_live_cache(cache_path)
+        existing = cache["machines"].get(machine) if isinstance(cache["machines"].get(machine), dict) else {}
+        if partial:
+            providers = {
+                pid: {
+                    "enabled": prow.get("enabled"),
+                    "models": list(prow.get("models") or ()),
+                    "options": dict(prow.get("options") or {}),
+                }
+                for pid, prow in (existing.get("providers") or {}).items()
+                if isinstance(prow, dict)
+            }
+            for pid, prow in parsed["providers"].items():
+                cur = providers.get(pid)
+                if cur is not None:
+                    en = prow.get("enabled")
+                    providers[pid] = {
+                        "enabled": cur.get("enabled") if en is None else en,
+                        "models": _dedupe([*(cur.get("models") or ()), *(prow.get("models") or ())]),
+                        "options": {**(cur.get("options") or {}), **(prow.get("options") or {})},
+                    }
+                elif prow.get("models") or prow.get("enabled") is not None:
+                    providers[pid] = {
+                        "enabled": True if prow.get("enabled") is None else prow["enabled"],
+                        "models": list(prow.get("models") or ()),
+                        "options": dict(prow.get("options") or {}),
+                    }
+            if not providers:
+                return False
+            prev_src = str(existing.get("source") or "")
+            source = "t3-mcp+disk" if prev_src == "t3-disk" else (prev_src if "t3-mcp" in prev_src else "t3-mcp")
+        else:
+            providers = parsed["providers"]
+            source = "t3-mcp"
+        cache["machines"][machine] = {
+            **existing,
+            "environment_id": environment_id or existing.get("environment_id", ""),
+            "server_version": server_version or existing.get("server_version"),
+            "updated_at": round(time.time(), 1),
+            "source": source,
+            "providers": providers,
+        }
+        save_live_cache(cache, cache_path)
     return True
+
+
+def merge_probed_machines(probed, cache_path=None):
+    """Merge freshly probed {machine: (disk_snapshot, environment_id)} into the latest live cache under lock.
+    Returns the sorted list of cached machines if the cache changed, else []."""
+    with _CACHE_LOCK:
+        cache = load_live_cache(cache_path)
+        before = {m: {k: v for k, v in e.items() if k != "updated_at"}
+                  for m, e in (cache.get("machines") or {}).items() if isinstance(e, dict)}
+        updated = dict(cache.get("machines") or {})
+        for name, (disk_snap, env_id) in (probed or {}).items():
+            if disk_snap is None:
+                continue
+            prev = updated.get(name) if isinstance(updated.get(name), dict) else None
+            prev_mcp = prev if prev and "t3-mcp" in str(prev.get("source") or "") else None
+            merged = merge_t3_snapshots(disk_snap, prev_mcp)
+            if merged:
+                updated[name] = {
+                    **merged,
+                    "environment_id": env_id or (prev.get("environment_id", "") if prev else ""),
+                    "updated_at": round(time.time(), 1),
+                }
+        after = {m: {k: v for k, v in e.items() if k != "updated_at"}
+                 for m, e in updated.items() if isinstance(e, dict)}
+        if after == before:
+            return []
+        save_live_cache({"machines": updated}, cache_path)
+        return sorted(updated)
 
 
 def available(data, which=shutil.which, acp=None):
@@ -994,6 +1065,26 @@ def check():
         (t3_dir / "server-runtime.json").write_text(json.dumps({"serverVersion": "0.1.19"}))
         st2 = stat_stamp(own=own, userdata=t3_dir, cache=cache_file)
         assert st1 != st2
+        # Filtered orchestrator_capabilities(search=...) merges without wiping other providers/models or disabling empties.
+        filtered_payload = [{"type": "text", "text": json.dumps({
+            "providers": [
+                {"providerInstanceId": "codex", "canRunChildTask": False, "constraints": [], "models": []},
+                {"providerInstanceId": "antigravity", "canRunChildTask": True, "constraints": [],
+                 "models": [{"id": "gemini-4.5-neon", "options": [{"id": "thought_level", "values": ["low", "high"]}]}]},
+            ]
+        })}]
+        assert record_capabilities(filtered_payload, machine="host-a", environment_id="env-a",
+                                   server_version="0.1.18", cache_path=cache_file, partial=True)
+        cached_a = load_live_cache(cache_file)["machines"]["host-a"]["providers"]
+        assert cached_a["codex"]["enabled"] is True and "gpt-6.4-astra" in cached_a["codex"]["models"], cached_a["codex"]
+        assert "claude-opus-5-6" in cached_a["claudeAgent"]["models"], cached_a["claudeAgent"]
+        assert "gemini-4-neon" in cached_a["antigravity"]["models"] and "gemini-4.5-neon" in cached_a["antigravity"]["models"]
+        # merge_probed_machines reloads the latest cache and preserves concurrent MCP captures.
+        changed_machines = merge_probed_machines({"host-a": (disk, "env-a")}, cache_path=cache_file)
+        assert changed_machines == ["host-a"], changed_machines
+        after_merge = load_live_cache(cache_file)["machines"]["host-a"]["providers"]
+        assert "gemini-4.5-neon" in after_merge["antigravity"]["models"] and "gemini-4-carbon" in after_merge["antigravity"]["models"]
+        assert merge_probed_machines({"host-a": (disk, "env-a")}, cache_path=cache_file) == []
     print("Models: all checks passed.")
 
 

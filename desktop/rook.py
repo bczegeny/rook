@@ -5548,46 +5548,32 @@ class Companion:
     async def refresh_live_models(self):
         """Probe local and linked T3 machines' non-secret model metadata and update the live cache if changed."""
         try:
-            cache = await asyncio.to_thread(models.load_live_cache)
-            before_machines = {m: {k: v for k, v in e.items() if k != "updated_at"}
-                               for m, e in (cache.get("machines") or {}).items() if isinstance(e, dict)}
-            updated_machines = dict(cache.get("machines") or {})
+            probed = {}
             local_name = watch.local_machine()
             local_disk = await asyncio.to_thread(models.read_t3_userdata)
             if local_disk is not None:
-                prev = updated_machines.get(local_name) if isinstance(updated_machines.get(local_name), dict) else None
-                prev_mcp = prev if prev and "t3-mcp" in str(prev.get("source") or "") else None
-                merged = models.merge_t3_snapshots(local_disk, prev_mcp)
-                if merged:
-                    updated_machines[local_name] = {**merged, "environment_id": (watch.machines().get(local_name) or {}).get("environmentId", ""),
-                                                    "updated_at": round(time.time(), 1)}
+                probed[local_name] = (local_disk, (watch.machines().get(local_name) or {}).get("environmentId", ""))
             for name, entry in watch.machines().items():
                 if not entry.get("run"):
                     continue
                 remote = await watch.read_remote_t3_models(name, timeout=10)
-                if remote is None:
-                    continue
-                prev = updated_machines.get(name) if isinstance(updated_machines.get(name), dict) else None
-                prev_mcp = prev if prev and "t3-mcp" in str(prev.get("source") or "") else None
-                merged = models.merge_t3_snapshots(remote, prev_mcp)
-                if merged:
-                    updated_machines[name] = {**merged, "environment_id": entry.get("environmentId", ""),
-                                              "updated_at": round(time.time(), 1)}
-            after_machines = {m: {k: v for k, v in e.items() if k != "updated_at"}
-                              for m, e in updated_machines.items() if isinstance(e, dict)}
-            if after_machines != before_machines:
-                await asyncio.to_thread(models.save_live_cache, {"machines": updated_machines})
-                self.log("live_models_refreshed", machines=sorted(updated_machines))
+                if remote is not None:
+                    probed[name] = (remote, entry.get("environmentId", ""))
+            if probed:
+                changed = await asyncio.to_thread(models.merge_probed_machines, probed)
+                if changed:
+                    self.log("live_models_refreshed", machines=changed)
         except Exception as exc:
             self.log("live_models_refresh_failed", error=type(exc).__name__)
         finally:
             self._models_refreshing = False
 
-    def _record_t3_capabilities(self, content, machine_name, env_id):
+    def _record_t3_capabilities(self, content, machine_name, env_id, partial=False):
         try:
             ver = (models.read_t3_userdata() or {}).get("server_version") if machine_name == watch.local_machine() else None
-            if models.record_capabilities(content, machine=machine_name, environment_id=env_id, server_version=ver):
-                self.log("live_models_captured", machine=machine_name)
+            if models.record_capabilities(
+                    content, machine=machine_name, environment_id=env_id, server_version=ver, partial=partial):
+                self.log("live_models_captured", machine=machine_name, partial=partial)
         except Exception as exc:
             self.log("live_models_capture_failed", error=type(exc).__name__)
 
@@ -6022,11 +6008,12 @@ class Companion:
                     if (block.get("type") == "tool_result"
                             and (cap_in := self.__dict__.get("cap_calls", {}).pop(block.get("tool_use_id"), None)) is not None
                             and not block.get("is_error")):
-                        env_id = cap_in.get("environmentId") if isinstance(cap_in, dict) else ""
-                        machine_name = watch.machine_for(env_id) or watch.local_machine()
-                        if (loop := getattr(self, "loop", None)) is not None and not loop.is_closed():
+                        env_id = str(cap_in.get("environmentId") or "").strip() if isinstance(cap_in, dict) else ""
+                        machine_name = watch.machine_for(env_id)
+                        partial = bool(isinstance(cap_in, dict) and str(cap_in.get("search") or "").strip())
+                        if machine_name and (loop := getattr(self, "loop", None)) is not None and not loop.is_closed():
                             loop.create_task(asyncio.to_thread(
-                                self._record_t3_capabilities, block.get("content"), machine_name, env_id or ""))
+                                self._record_t3_capabilities, block.get("content"), machine_name, env_id, partial))
                     if block.get("type") == "tool_result" and (record := self.delegating.pop(block.get("tool_use_id"),
                                                                                               None)):
                         call, named = record[:2], record[2] if len(record) > 2 else None
