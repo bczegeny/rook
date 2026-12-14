@@ -10,7 +10,6 @@ Check its logic with scripts/release-checks reflect
 
 from collections import Counter
 from datetime import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -555,7 +554,8 @@ def _run_agent(where, prompt_text, timeout):
         if not cmd:
             return False, skip_reason, None
     try:
-        done = subprocess.run(cmd, input=prompt_text, cwd=str(where), capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(cmd, input=prompt_text, cwd=str(where), capture_output=True, text=True, timeout=timeout,
+                              **desk.subprocess_kwargs())
     except (OSError, subprocess.TimeoutExpired) as error:
         said = [f"{name}:\n{text.decode(errors='replace') if isinstance(text, bytes) else text}"
                 for name in ("stdout", "stderr") if (text := getattr(error, name, None))]
@@ -572,12 +572,12 @@ def run(now=None, timeout=memory.DREAM_TIMEOUT):
     refused because another one runs touches nothing."""
     now = time.time() if now is None else now
     state = memory._ensure_private_dir(desk.state_dir() / "rook")
-    lock_fd = os.open(state / "reflect.lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    lock_fd = desk.open_file(state / "reflect.lock", os.O_WRONLY | os.O_CREAT, 0o600)
     where = None
     try:
-        os.fchmod(lock_fd, 0o600)
+        desk.fchmod(lock_fd, 0o600)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            desk.lock_file(lock_fd, wait=False)
         except BlockingIOError:
             return False, "Another reflection is already running.", ""
         where = memory._ensure_private_dir(folder())
@@ -939,8 +939,12 @@ def check():
     import signal
     assert not _wow_active()
     for flags, expected in (([], False), (["--wow"], True)):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *flags])
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.stdout.write('ok\\n'); sys.stdout.flush(); time.sleep(60)", *flags],
+            stdout=subprocess.PIPE,
+        )
         try:
+            assert child.stdout.readline() == b"ok\n"
             restart_needs.record_path().write_text(json.dumps({"commit": None, "at": now, "pid": child.pid}))
             assert _wow_active() is expected, flags
         finally:
@@ -949,8 +953,8 @@ def check():
     restart_needs.record_path().unlink()
 
     # A pass while another holds the lock runs no agent and touches nothing of the running pass.
-    lock = os.open(desk.state_dir() / "rook/reflect.lock", os.O_WRONLY)
-    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock = desk.open_file(desk.state_dir() / "rook/reflect.lock", os.O_WRONLY)
+    desk.lock_file(lock)
     (where / "day.md").write_text("the running pass's export")
     try:
         os.environ["REFLECT_MODE"] = "write"

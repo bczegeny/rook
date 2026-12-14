@@ -190,12 +190,25 @@ def card_question(request):
     return json.dumps(request.get("input"), indent=2)
 
 
+_WORK_UNREADABLE_LOGGED = None
+
+
 def read_work():
     """The open work list for a client, led by project. A person reads no work number in it."""
-    entries = [e for e in work.load()["entries"] if work.is_open(e)]
+    global _WORK_UNREADABLE_LOGGED
+    try:
+        entries = [e for e in work.load()["entries"] if work.is_open(e)]
+        _WORK_UNREADABLE_LOGGED = None
+    except work.Unreadable as error:
+        msg = str(error)
+        if _WORK_UNREADABLE_LOGGED != msg:
+            _WORK_UNREADABLE_LOGGED = msg
+            print(f"rook: {msg}", file=sys.stderr)
+        return []
     entries.sort(key=lambda e: (e.get("project") or "", -(e.get("changed") or 0)))
-    return [{"id": e["id"], "project": e.get("project"), "wish": e.get("wish"), "state": e.get("state"),
-             "news": e.get("news"), "try": e.get("try")} for e in entries]
+    return [{"id": e["id"], "project": e.get("project"),
+             "wish": work.display_title(e) or (None if work.is_boilerplate(e.get("wish")) else e.get("wish")),
+             "state": e.get("state"), "news": e.get("news"), "try": e.get("try")} for e in entries]
 
 
 def read_mailbox():
@@ -349,7 +362,7 @@ class PhoneSession:
         self.voice_turns = {}  # turn: device_id for phone turns whose answers should be rendered as speech.
         self.speech_workers = {}  # turn: (device_id, asyncio.Queue, asyncio.Task) for ordered rendering.
         self.named_at = None  # When the tailnet name was last read, on the monotonic clock.
-        self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC else None
+        self.local_presence_token = secrets.token_urlsafe(24) if desk.IS_MAC or desk.IS_WINDOWS else None
         self.images = {}  # (device_id, command id): the images sent for that request, until it claims them.
         self.pinned = set()  # (device_id, command id) of admitted requests: their images wait for the turn, unpruned.
         self.recount = {}  # (device_id, command id): when expect_images cleared its images, so each upload counts.
@@ -787,6 +800,13 @@ class PhoneSession:
         return {"protocol": PROTOCOL, **durable, **live, "work": listed, "mailbox": mail,
                 "focus": focus and {"topic": focus.get("topic"), "until": focus.get("until")}}
 
+    def panel_flights(self):
+        return self.c.flights_sent or []
+
+    @property
+    def panel_media(self):
+        return self.c.panel_media
+
     async def work(self):
         return await asyncio.to_thread(read_work)
 
@@ -1194,7 +1214,7 @@ class PhoneSession:
         try:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
             self.registered = {row.device_id: row for row in await asyncio.to_thread(store.surfaces)}
-            extra = {"local_token": self.local_presence_token} if desk.IS_MAC else {}
+            extra = {"local_token": self.local_presence_token} if self.local_presence_token else {}
             lan = lan_listen()
             tls_extra = {}
             tls_flag = os.environ.get(TLS_ENV, "").strip().lower()

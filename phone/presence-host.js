@@ -12,8 +12,11 @@
     dark: false,
     card: null,
     activity: null,
+    linuxActivity: "",  // Rook's exact activity, from the overlay line Linux gets.
+    fanned: false,  // A send fan showed during this activity: after it, the label thinks on (fanned_at on Linux).
     quiet: false,
     font: "",
+    lightDust: "",
     step: 0,
     lastId: 0,
     connected: false,
@@ -27,10 +30,38 @@
   let answer = "";
   let answerAt = 0;
   let panelOpen = false;
+  const dock = document.getElementById("panel-dock");
+  const history = document.getElementById("panel-history");
+  const feed = document.getElementById("panel-feed");
+  const compose = document.getElementById("answer-compose");
+  let docked = false;
+  let dockRevision = -1;
+  let demo = "live";
+  let feedTimer, feedRequest, demoTimer;
   let shownText = null;
   let details = "";  // This turn's written answer: while it is set, a click on the captions opens the panel.
   let detailsReplayed = false;
   let overlayState = "";
+  let debugReplay = false;
+  let guide = null;
+  let guideTimer;
+  const banner = document.getElementById("guide");
+  const guideCode = document.getElementById("guide-code");
+  const guideText = document.getElementById("guide-text");
+  const guideDismiss = document.getElementById("guide-dismiss");
+  const permission = document.getElementById("permission");
+  const stop = document.getElementById("stop");
+  const form = document.getElementById("presence-form");
+  const viewer = document.getElementById("viewer");
+  const content = document.getElementById("viewer-content");
+  const play = document.getElementById("viewer-play");
+  const seek = document.getElementById("viewer-seek");
+  const labels = document.getElementById("diagram-labels");
+  let media = null;
+  let companion = false;
+  let diagram = null;
+  let staged = null;
+  let renders = Promise.resolve();
   let hoverLoop = false;
   let hoverCaption = false;
   let closing = 0;
@@ -39,8 +70,9 @@
   // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
   const ANCHOR_TOP = 110;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
-  let flights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+  const liveFlights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
     ? RookFlights.create() : null;
+  let flights = liveFlights;
   let flightHits = "";
   let planetBoxes = [];
   let flightRoom = { minWidth: 0, below: 0 };
@@ -50,7 +82,7 @@
 
   function postNative(payload) {
     try {
-      const handler = window.webkit?.messageHandlers?.rookPanel;
+      const handler = window.webkit?.messageHandlers?.rookPanel ?? window.chrome?.webview;
       if (handler) {
         handler.postMessage(payload);
         return true;
@@ -73,7 +105,8 @@
   }
 
   function reportHits() {
-    if (!document.getElementById("answer-panel").hidden) fitCompose();  // Before the panel's box is measured.
+    const shown = !docked && !document.getElementById("answer-panel").hidden;
+    if (shown) fitCompose();  // Before the panel's box is measured.
     const box = (el, grow = [0, 0, 0, 0]) => {
       const r = el.getBoundingClientRect();
       return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
@@ -82,34 +115,111 @@
     // A click on the resting loop opens the panel, with no answer yet too, so the owner can type to Rook. A hover opens
     // the threads in flight.
     hits.push(box(document.getElementById("swarm-hit")));
-    for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
+    if (!stop.hidden) hits.push(box(stop));
+    if (docked) hits.push(box(dock));
+    else if (companion) {
+      for (const hit of document.querySelectorAll(".planet-hit:not([hidden])")) hits.push(box(hit));
+    } else {
+      for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
+    }
     // The panel keeps the pointer while it fades out; it gives up the keyboard (keys) at once on close.
-    const shown = !document.getElementById("answer-panel").hidden;
     if (shown) hits.push(box(document.getElementById("answer-panel")));
-    else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
-    const minWidth = flightRoom.minWidth;
-    const minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
-    const key = JSON.stringify([shown, panelOpen, hits, minWidth, minHeight]);
+    else if (!docked && captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
+    let minWidth = flightRoom.minWidth;
+    let minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
+    let keys = panelOpen || (docked && document.activeElement === compose);
+    if (!permission.hidden && !shown) {
+      hits.push(box(permission));
+      keys ||= Boolean(permission.querySelector("input"));
+      minWidth = Math.max(minWidth, 472);
+      const body = document.getElementById("permission-body");
+      const full = permission.offsetHeight + body.scrollHeight - body.clientHeight;
+      minHeight = Math.max(minHeight, permission.offsetTop + Math.min(440, full) + 16);
+    }
+    if (!banner.hidden) {
+      banner.classList.toggle("home", atRest() && !flightRoom.below && !captions.length);
+      banner.classList.toggle("dropped", Boolean(flightRoom.below));
+      if (guideDismiss && !guideDismiss.hidden) hits.push(box(guideDismiss, [6, 6, 6, 6]));
+      minHeight = Math.max(minHeight, banner.offsetTop + banner.offsetHeight + 16);
+    }
+    if (diagram) {
+      minWidth = Math.max(minWidth, 740);
+      minHeight = Math.max(minHeight, 260);
+    }
+    let stage = null;
+    if (docked || companion) {
+      const transform = new DOMMatrix(getComputedStyle(form).transform);
+      stage = [transform.e, transform.f, transform.a];
+      minWidth = minHeight = docked ? 0 : 10000;
+    }
+    if (media) {
+      hits.splice(0, hits.length, box(viewer));
+      minWidth = Math.max(minWidth, 1280);
+      minHeight = Math.max(minHeight, 860);
+      keys = true;
+    }
+    const key = JSON.stringify([shown, docked, keys, hits, minWidth, minHeight, stage, !!media]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: shown, keys: panelOpen, hits, minWidth, minHeight });
+    postNative({ action: "panel_state", open: shown, docked, keys, hits, minWidth, minHeight, stage, viewer: !!media });
   }
 
-  // Each frame of the dust: the flights' step and grains, their names, and the boxes the pointer may rest on.
-  function flightsFrame() {
-    const now = performance.now() / 1000;
-    const sending = /^send_/.test(presence.form() || "");
+  function flightContext(now) {
+    const form = presence.form() || "";
+    const sending = /^(?:send_|breath$)/.test(form);
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
-    const frame = flights.step(now, {
-      resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking", drawable: !state.dark && !panelOpen,
+    const mood = moodAndKind(now)[0];
+    return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
+             orrery: demo === "orrery",
+             drawable: (demo !== "live" || !state.dark) && !panelOpen && !diagram && !media, form, measure: measureName };
+  }
+
+  let nameContext;
+  function measureName(name) {
+    nameContext ??= document.createElement("canvas").getContext("2d");
+    const face = getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
+    nameContext.font = `600 15px ${face}`;  // As #flights > .name draws it, with its 0.15px tracking.
+    return Math.ceil(nameContext.measureText(name).width + 0.15 * [...name].length);
+  }
+
+  function syncMetalFlights() {
+    if (!flights || !presence?.stats?.metalV2) return;
+    const now = performance.now() / 1000;
+    flights.syncMetal(now, flightContext(now));
+    syncForm();
+    syncFlightHits(0);
+  }
+
+  function metalLayout(layout) {
+    const names = diagram ? [...(layout.labels || [])] : [];
+    if (diagram?.plan.title && names.length) {
+      names.push({ text: diagram.plan.title, x: 0, y: 96 + layout.offset_y, title: true });
+    }
+    while (labels.children.length > names.length) labels.lastChild.remove();
+    names.forEach(({ text, x, y, lit, title }, i) => {
+      const el = labels.children[i] || labels.appendChild(node("span"));
+      if (el.textContent !== text) el.textContent = text;
+      el.className = title ? "diagram-title" : lit ? "lit" : "";
+      el.style.transform = `translate(${x}px, ${y}px)`;
     });
+    flights.metalLayout(layout, performance.now() / 1000);
+    if (holdFrame) syncForm();
+    // Rust already included the drop in every planet and label coordinate.
+    drawFlightLabels(0, layout.offset_y);
+    syncFlightHits(0);
+  }
+
+  function flightsFrame() {
+    const now = performance.now() / 1000;
+    const frame = flights.step(now, flightContext(now));
+    if (!holdFrame && state.rook === "thinking" && flights.hold(now)) syncForm();
     drawFlightLabels(frame.offsetY);
     syncFlightHits(frame.offsetY);
     return frame;
   }
 
-  function drawFlightLabels(drop) {
+  function drawFlightLabels(drop, toolDrop = drop) {
     const layer = document.getElementById("flights");
     const list = flights.labels;
     while (layer.children.length < list.length) layer.append(node("div"));
@@ -121,11 +231,16 @@
         continue;
       }
       if (el.className !== l.kind) el.className = l.kind;
+      const hue = String(l.hue || 0);  // A planet name's agent colour (see presence.css), 0 for the label's own.
+      if (el.dataset.hue !== hue) el.dataset.hue = hue;
       if (el.textContent !== l.text) el.textContent = l.text;
+      el.style.maxInlineSize = l.width ? `${l.width}px` : "";
       el.style.opacity = l.a.toFixed(3);
-      el.style.transform = `translate(${l.x.toFixed(1)}px, ${(ANCHOR_TOP + drop + l.y).toFixed(1)}px) translateX(-50%)`;
+      // Keep the full line inside the panel even when the planet reaches the edge.
+      const x = `clamp(8px - 50vw, ${l.x.toFixed(1)}px - 50%, 50vw - 8px - 100%)`;
+      el.style.transform = `translate(${x}, ${(ANCHOR_TOP + drop + l.y).toFixed(1)}px)`;
     }
-    const rounded = Math.round(drop);  // The tool label stays under the form as it drops.
+    const rounded = Math.round(toolDrop);  // The tool label stays under the form as it drops.
     if (rounded !== labelDrop) {
       labelDrop = rounded;
       document.getElementById("label").style.translate = `0 ${rounded}px`;
@@ -136,14 +251,12 @@
   function syncFlightHits(drop) {
     const q = (v) => Math.round(v / 4) * 4;
     const cx = innerWidth / 2;
-    const boxes = flights.boxes().map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8),
-                                                              q(h + 8)]);
+    const targets = flights.boxes();
+    const boxes = targets.map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8), q(h + 8)]);
     const room = flights.room();
     const key = JSON.stringify([boxes, room.minWidth, Math.ceil(room.below), flights.hoverable()]);
-    if (key === flightHits) return;
-    flightHits = key;
-    planetBoxes = boxes;
-    flightRoom = room;
+    const native = presence.stats.metalV2;
+    if (!native && key === flightHits) return;
     const layer = document.getElementById("planet-hits");
     while (layer.children.length < boxes.length) {
       const hit = layer.appendChild(node("div", "planet-hit"));
@@ -157,16 +270,22 @@
       });
     }
     [...layer.children].forEach((hit, k) => {
-      const b = boxes[k];
+      const b = native ? targets[k] : boxes[k];
       hit.hidden = !b;
       if (!b) return;
       hit.dataset.id = b[0];
-      Object.assign(hit.style, { left: `${b[1]}px`, top: `${b[2]}px`, width: `${b[3]}px`, height: `${b[4]}px` });
+      Object.assign(hit.style, { left: `${b[1] + (native ? cx : 0)}px`, top: `${b[2] + (native ? ANCHOR_TOP : 0)}px`,
+                                 width: `${b[3]}px`, height: `${b[4]}px` });
     });
     if (hoverPlanet && !boxes.some((b) => b[0] === hoverPlanet)) {
       hoverPlanet = null;
       flights.pointer(hoverLoop, null, performance.now() / 1000);
     }
+    if (key === flightHits) return;
+    flightHits = key;
+    planetBoxes = boxes;
+    flightRoom = room;
+    if (companion || docked) sizeStage();
     reportHits();
   }
 
@@ -387,7 +506,7 @@
     const at = answerAt - (same ? 0 : answers.length - kept.length);
     answers = [...kept, text];
     same = same && at === kept.length;
-    if (panelOpen && !same && at >= 0 && at < kept.length) {
+    if ((panelOpen || docked && history.open) && !same && at >= 0 && at < kept.length) {
       answerAt = at;
       showHistory();
       return;
@@ -395,7 +514,7 @@
     answer = text;
     answerAt = answers.length - 1;
     showHistory();
-    if (panelOpen) showAnswer(same);
+    if (panelOpen || docked) showAnswer(same);
     reportHits();
   }
 
@@ -406,6 +525,7 @@
     answer = seeded.at(-1);
     answerAt = seeded.length - 1;
     showHistory();
+    if (docked) showAnswer();
     reportHits();
   }
 
@@ -420,19 +540,23 @@
     }
     clearTimeout(closing);
     panelOpen = true;
+    syncMetalFlights();
     const panel = document.getElementById("answer-panel");
     panel.hidden = false;
     if (shownText !== answer) showAnswer();
     else document.getElementById("answer-body").scrollTop = 0;
-    requestAnimationFrame(() => panel.classList.add("shown"));
+    requestAnimationFrame(() => { if (panelOpen) panel.classList.add("shown"); });
     document.getElementById("answer-compose").focus({ preventScroll: true });
     setCaptionHover(false);
+    drawLabel();
     reportHits();
   }
 
   function closeAnswer() {
     if (!panelOpen) return;
+    postNative({ action: "answer_closed", answer, newest: answerAt >= answers.length - 1 });
     panelOpen = false;
+    syncMetalFlights();
     document.getElementById("answer-compose").blur();
     reportHits();  // RookHelper stops taking keys now; the pointer and the frame wait for the fade.
     const panel = document.getElementById("answer-panel");
@@ -529,7 +653,10 @@
   }
 
   function toggleAnswer() {
-    if (panelOpen) closeAnswer();
+    if (docked) {
+      history.open = !history.open;
+      if (history.open) history.scrollIntoView({ block: "nearest" });
+    } else if (panelOpen) closeAnswer();
     else openAnswer();
   }
 
@@ -566,6 +693,15 @@
     document.body.classList.toggle("caption-hover", hoverCaption);
   }
 
+  function clearHover() {
+    if (!hoverLoop && !hoverCaption && hoverPlanet === null) return;
+    hoverLoop = false;
+    hoverPlanet = null;
+    setCaptionHover(false);
+    flights?.pointer(false, null, performance.now() / 1000);
+    render();
+  }
+
   function copyText(text, button, label) {
     if (!text) return;
     if (!postNative({ action: "copy_text", text })) navigator.clipboard?.writeText(text).catch(() => {});
@@ -578,10 +714,22 @@
     }, 1200);
   }
 
-  function moodAndKind() {
-    if (state.card) return ["waiting", null, null];
+  const DEMOS = { rest: "resting", listen: "listening", think: "thinking", speak: "speaking", orrery: "resting" };
+  function moodAndKind(now = performance.now() / 1000) {
+    if (demo !== "live") return [DEMOS[demo], null, null];
+    if (state.card || state.rook === "permission") return ["waiting", null, null];
+    if (state.rook === "thinking") {
+      const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
+      if (state.quiet && !held) return ["quiet", null, null];  // Rests on the loop with its glare, as on Linux.
+      // Rook's exact activity picks the desktop's own form, as on Linux. A send shows its form only with its fan.
+      const linux = presence?.linux?.(state.linuxActivity);
+      const exact = linux?.form && state.linuxActivity;
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      const kind = send ? null : state.activity?.kind;
+      return ["thinking", held || exact || kind || null, state.activity?.n, held];
+    }
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
-    if (["listening", "transcribing", "speaking", "thinking", "error"].includes(state.rook)) return [state.rook, null, null];
+    if (["listening", "transcribing", "speaking", "error"].includes(state.rook)) return [state.rook, null, null];
     return [state.dark ? "dark" : "resting", null, null];
   }
 
@@ -592,16 +740,29 @@
   let labelShown = "\n";
   let labelTimer = 0;
 
+  function atRest() {
+    return !state.card && (["ready", "resting", "hidden", "result", "error"].includes(state.rook) || state.quiet);
+  }
+
   function drawLabel() {
     let [text, detail] = ["", ""];
-    const atRest = ["ready", "hidden", "result", "error"].includes(state.rook) || state.quiet;
-    if (hoverLoop && atRest && answer) {
+    if (demo !== "live") {
+      text = STATE_LABELS[DEMOS[demo]] || "";
+    } else if (hoverLoop && atRest() && answer && !panelOpen) {
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
-    } else if (state.rook === "thinking" && state.activity) {  // Only while thinking, as on Linux.
-      text = (state.activity.label || STATE_LABELS.thinking).replace(/\.$/, "");
-      detail = state.activity.detail || "";
+    } else if (state.rook === "thinking" && moodAndKind()[3]) {
+      // A send's fan shows its own names, as on Linux.
+    } else if (state.rook === "thinking" && (state.activity || state.linuxActivity)) {  // Only while thinking, as on Linux.
+      // Linux names the running tool. After a send's fan, it thinks on.
+      const linux = presence?.linux?.(state.linuxActivity);
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      // Before its fan shows, a send names itself ("SENDING TO AGENT"), as on Linux.
+      text = linux?.form || (linux?.label && !state.fanned) ? linux.label
+        : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
+      text = text.replace(/\.$/, "");
+      detail = send ? "" : state.activity?.detail || "";
     } else {
       text = STATE_LABELS[state.rook] || "";
     }
@@ -769,6 +930,7 @@
     frameAt = captions.length ? frameAt : null;
     if (captions.length) requestAnimationFrame(drawCaptions);
     else {
+      document.getElementById("panel-caption").textContent = "";
       setCaptionHover(false);
       reportHits();
     }
@@ -778,6 +940,7 @@
     const now = performance.now() / 1000;
     const start = !captions.length;
     if (typeof data.caption === "string" && data.caption.trim()) {
+      document.getElementById("panel-caption").textContent = data.caption;
       const showing = captions.filter((c) => now < c.fadeAt + c.fadeFor);
       for (const c of showing) fadeCaption(c, now, BLINK / NEARLY_GONE);
       captions.push(newCaption(data.caption, data.seconds));
@@ -800,38 +963,354 @@
     else if (["result", "error", "hidden"].includes(rook)) for (const c of captions) c.ended = true;
   }
 
+  function showGuide(value) {
+    clearTimeout(guideTimer);
+    const line = (s, limit) => typeof s === "string"
+      ? [...s.trim().replace(/\s+/g, " ")].slice(0, limit).join("").trim() : "";
+    const timed = Number.isFinite(value?.seconds);
+    const text = line(value?.text, 75), code = line(value?.code, 12);
+    guide = (text || code) && (!timed || value.seconds > 0) ? { until: value.until } : null;
+    guideCode.textContent = guide ? code : "";
+    guideText.textContent = guide ? text : "";
+    if (guideDismiss) guideDismiss.hidden = !guide || guide.until === "listening";
+    if (guide && timed) {
+      const end = performance.now() + value.seconds * 1000;
+      const expire = () => {
+        const left = end - performance.now();
+        if (left > 0) guideTimer = setTimeout(expire, Math.min(left, 2147483647));
+        else showGuide(null);
+      };
+      expire();
+    }
+    banner.hidden = !guide || state.dark || state.rook === "hidden";
+    reportHits();
+  }
+
+  function dismissGuide() {
+    showGuide(null);
+  }
+
+  function cardCount(count) {
+    const badge = document.getElementById("permission-count");
+    badge.hidden = !Number.isInteger(count) || count <= 1;
+    badge.textContent = badge.hidden ? "" : `Card 1 of ${count}`;
+  }
+
+  function showPermission(o) {
+    const card = o.card;
+    permission.hidden = typeof card !== "string" || !card;
+    if (permission.hidden) return;
+    permission.dataset.card = card;
+    document.getElementById("permission-title").textContent = `${o.who || "Rook"} · ${o.tool || "Tool"}`;
+    cardCount(o.count);
+    const body = document.getElementById("permission-body");
+    body.replaceChildren();
+    body.scrollTop = 0;
+    const details = typeof o.details === "string" ? o.details : "";
+    let questions = o.questions;
+    if (!questions && (!o.tool || o.tool === "AskUserQuestion")) {
+      try { questions = JSON.parse(details)?.questions; } catch {}
+    }
+    const fields = [];
+    for (const q of Array.isArray(questions) ? questions : []) {
+      if (typeof q?.question !== "string" || !q.question.trim()) continue;
+      const group = body.appendChild(node("div", "question"));
+      const input = node("input");
+      input.placeholder = "Your answer";
+      input.setAttribute("aria-label", q.question);
+      group.append(node("strong", "", q.question));
+      for (const option of Array.isArray(q.options) ? q.options : []) {
+        if (typeof option?.label !== "string" || !option.label.trim()) continue;
+        const pick = group.appendChild(node("button", "", option.label));
+        pick.value = option.label;
+        if (q.multiSelect) pick.setAttribute("aria-pressed", "false");
+        if (option.description) pick.append(node("small", "", option.description));
+        pick.addEventListener("click", () => {
+          if (q.multiSelect) {
+            pick.setAttribute("aria-pressed", pick.getAttribute("aria-pressed") !== "true");
+            input.value = [...group.querySelectorAll('[aria-pressed="true"]')].map((b) => b.value).join(", ");
+          } else input.value = option.label;
+          input.dispatchEvent(new Event("input"));
+        });
+      }
+      group.append(input);
+      fields.push([q.question, input]);
+    }
+    if (!fields.length) body.textContent = details;
+    // Each button belongs to this card. A press that spans a replacement cannot answer the next request.
+    const deny = node("button", "", "Deny"), allow = node("button", "allow", fields.length ? "Send answers" : "Allow");
+    permission.lastElementChild.replaceChildren(deny, allow);
+    const validate = () => { allow.disabled = deny.disabled || fields.some(([, input]) => !input.value.trim()); };
+    for (const [, input] of fields) input.addEventListener("input", validate);
+    validate();
+    for (const button of [deny, allow]) button.addEventListener("click", () => {
+      if (permission.hidden || !permission.contains(button)) return;
+      const answers = button === allow ? Object.fromEntries(fields.map(([q, input]) => [q, input.value.trim()])) : {};
+      if (postNative({ action: "permission", allow: button === allow, card, answers })) {
+        for (const el of permission.querySelectorAll("button, input")) el.disabled = true;
+      }
+    });
+  }
+
+  function closeMedia(why, error) {
+    if (!media) return;
+    const { ref, element, shown } = media;
+    media = null;
+    element.pause?.();
+    element.removeAttribute("src");
+    element.load?.();
+    content.replaceChildren();
+    viewer.hidden = true;
+    viewer.classList.remove("playing");
+    if (error || !shown) postNative({ action: "show_error", ...ref, error: error || "Closed before the file loaded." });
+    else postNative({ action: "closed", ...ref, why });
+    reportHits();
+    syncMetalFlights();
+  }
+
+  function toggleVideo() {
+    const video = media?.element;
+    if (video instanceof HTMLVideoElement) {
+      if (video.paused) video.play().catch(() => {});
+      else video.pause();
+    }
+  }
+
+  function showMedia(show) {
+    if (show === "close") return closeMedia("rook");
+    if (!show || typeof show !== "object") return;
+    const url = typeof show.url === "string" ? show.url : "";
+    const local = url.startsWith(location.origin + "/") ? url.slice(location.origin.length) : url;
+    const id = show.media_id ?? /^\/presence-media\/([A-Za-z0-9_-]{24})$/.exec(local)?.[1];
+    const ref = show.media_id || !show.path ? { media_id: id } : { path: show.path };
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{24}$/.test(id)) {
+      postNative({ action: "show_error", ...ref, error: "The file has no local media address." });
+      return;
+    }
+    closeMedia("replaced");
+    const kind = show.kind === "video" ? "video" : ["animation", "gif"].includes(show.kind) ? "animation" : "image";
+    const video = kind === "video";
+    const element = node(video ? "video" : "img");
+    media = { ref, element, shown: false };
+    viewer.hidden = false;
+    viewer.querySelector("footer").hidden = !video;
+    const title = show.title || show.path?.split(/[\\/]/).pop() || (video ? "Video" : "Image");
+    document.getElementById("viewer-title").textContent = title;
+    content.replaceChildren(element);
+    if (video) {
+      element.playsInline = true;
+      const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
+      const update = () => {
+        if (media?.element !== element) return;
+        const duration = Number.isFinite(element.duration) ? element.duration : 0;
+        seek.max = duration;
+        seek.value = element.currentTime;
+        document.getElementById("viewer-time").textContent = `${clock(element.currentTime)} / ${clock(duration)}`;
+        viewer.classList.toggle("playing", !element.paused);
+        play.textContent = element.paused ? "Play" : "Pause";
+      };
+      for (const event of ["timeupdate", "durationchange", "play", "pause"]) element.addEventListener(event, update);
+      element.onclick = toggleVideo;
+      update();
+    } else {
+      element.alt = title;
+      element.onclick = () => closeMedia("click");
+    }
+    element.addEventListener(video ? "loadedmetadata" : "load", () => {
+      if (media?.element !== element) return;
+      const width = video ? element.videoWidth : element.naturalWidth;
+      const height = video ? element.videoHeight : element.naturalHeight;
+      if (!width || !height) return closeMedia("error", "Rook could not read the picture size.");
+      media.shown = true;
+      postNative({ action: "shown", ...ref, kind, width, height });
+      if (video) element.play().catch(() => {});
+      queueRender({ clear: true });
+    }, { once: true });
+    element.onerror = () => {
+      if (media?.element === element) closeMedia("error", "Rook could not load this file.");
+    };
+    element.src = "/presence-media/" + id;
+    reportHits();
+  }
+
+  function sizeStage() {
+    if (docked) {
+      const wide = diagram || flightRoom.below || planetBoxes.length || demo === "orrery";
+      form.style.setProperty("--dock-scale", String(wide ? Math.min(1, innerWidth / 680) : 1));
+      return;
+    }
+    const width = diagram || flightRoom.below ? 740 : 300;
+    form.style.setProperty("--stage-scale", String(Math.min(1.65, innerWidth * 0.47 / width, innerHeight / 480)));
+  }
+
+  function stageMotion() {
+    reportHits();
+    if (form.getAnimations().some(a => a.playState === "running")) requestAnimationFrame(stageMotion);
+  }
+
+  async function renderCommand(spec) {
+    const engine = window.webkit?.messageHandlers?.rookMetalEngine;
+    const send = async command => {
+      if (!engine || await engine.postMessage(command) !== true) throw Error("The particle engine could not draw this diagram.");
+    };
+    if (spec.clear) {
+      staged = null;
+      if (!diagram) return "Cleared.";
+      await send({ cmd: "clear" });
+      diagram = null;
+      labels.replaceChildren();
+      document.body.classList.remove("diagram");
+      sizeStage();
+      render();
+      return "Cleared.";
+    }
+    if (!engine || !presence?.stats?.metalV2) throw Error("The native particle engine is unavailable.");
+    let next;
+    if ("reveal" in spec || spec.drop) {
+      if (!staged || (spec.reveal ?? spec.drop) !== staged.id) return;
+      next = staged;
+      staged = null;
+      if (spec.drop) return "Dropped.";
+    } else if (spec.diagram) {
+      staged = null;
+      const res = await fetch("/presence-diagram", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(spec.diagram),
+      });
+      const plan = await res.json();
+      if (!res.ok) throw Error(plan.error || "The graph is invalid.");
+      next = { id: spec.id, plan, steps: [] };
+      if (spec.stage) {
+        staged = next;
+        return "The diagram is ready.";
+      }
+    } else if ("step" in spec) {
+      const target = staged || diagram;
+      const steps = Array.isArray(spec.step) ? spec.step : [spec.step];
+      if (!target || !steps.length || steps.some(i => !Number.isInteger(i) || i < 0 || i > target.plan.labels.length)) {
+        throw Error("Choose a step in the current diagram.");
+      }
+      for (const index of steps) {
+        if (staged) staged.steps.push(index);
+        else await send({ cmd: "step", index });
+      }
+      return "Updated the diagram.";
+    } else throw Error("Supply a diagram, a step or clear.");
+    await send({ cmd: "diagram", plan: next.plan });
+    diagram = next;
+    document.body.classList.add("diagram");
+    sizeStage();
+    render();
+    for (const index of next.steps) await send({ cmd: "step", index });
+    return "Showing the diagram.";
+  }
+
+  function queueRender(spec) {
+    renders = renders.then(async () => {
+      try {
+        const said = await renderCommand(spec);
+        if (spec.id != null) postNative({ action: "rendered", id: String(spec.id), ok: true, said });
+      } catch (error) {
+        if (spec.id != null) postNative({ action: "rendered", id: String(spec.id), ok: false, error: error.message });
+      }
+    });
+  }
+
+  function updateState(data) {
+    if (typeof data.dark === "boolean") state.dark = data.dark;
+    if (typeof data.state !== "string" || data.state === state.rook) return;
+    captionState(data.state);
+    if (guide?.heard) showGuide(null);
+    else if (guide?.until === "listening" && data.state === "listening") {
+      guide.heard = true;
+      guideCode.textContent = "";
+      guideText.textContent = "Let go, or tap again, when you're done";
+    }
+    state.rook = data.state;
+    if (state.rook !== "thinking") state.quiet = false;
+    if (state.rook !== "permission") permission.hidden = true;
+    if (state.rook !== "thinking") {
+      state.activity = null;
+      state.linuxActivity = "";  // Linux drops the activity with the thinking state.
+    }
+  }
+
+  // Metal can skip unchanged layouts. Check the fan until it releases the latest live activity.
+  let holdFrame = 0;
+  function syncForm() {
+    if (!presence || diagram) return;
+    const [mood, kind, n, held] = moodAndKind();
+    if (held) state.fanned = true;
+    presence.set(mood, kind, n, state.lightDust);
+    if (held && !holdFrame) {
+      holdFrame = requestAnimationFrame(() => {
+        holdFrame = 0;
+        syncForm();
+        if (!holdFrame) {
+          syncMetalFlights();
+          drawLabel();  // The fan let go: the label comes back.
+        }
+      });
+    }
+  }
+
   function render() {
     drawLabel();
+    banner.hidden = !guide || state.dark || state.rook === "hidden";
+    stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
+    if (docked) {
+      const mood = moodAndKind()[0];
+      const status = mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
+      document.getElementById("panel-status").textContent = demo === "live" ? status : `Demo · ${demo}`;
+    }
+    reportHits();
     if (!presence) return;
-    const [mood, kind, n] = moodAndKind();
-    presence.set(mood, kind, n);
+    if (flights && presence.stats?.metalV2) syncMetalFlights();
+    else syncForm();
+  }
+
+  function level(value) {
+    if (presence?.stats?.metalV2 && moodAndKind()[0] === "speaking") presence.setSpeech(value);
+    else presence?.setLevel(value);
   }
 
   function apply(kind, data) {
     if (!data || typeof data !== "object") return;
+    const command = data.overlay ?? data;
+    if (typeof command === "object" && command) {
+      if ("companion_screen" in command) {
+        companion = Boolean(command.companion_screen && command.companion_screen !== "off");
+        sizeStage();
+        document.body.classList.toggle("companion", companion);
+      }
+      if ("show" in command) showMedia(command.show);
+      if (command.render) queueRender(command.render);
+      if (command.state === "listening" || command.state === "hidden" || command.dark) {
+        queueRender({ clear: true });
+        if (command.dark || command.state === "hidden") closeMedia("rook");
+      }
+    }
     if (kind === "caption") {
       applyCaption(data);
       return;
     }
     if (kind === "state") {
-      if (data.state !== undefined && data.state !== state.rook) captionState(data.state);
-      if (data.state !== undefined) state.rook = data.state;
-      if (data.dark !== undefined) state.dark = Boolean(data.dark);
-      if (data.state === "ready") state.activity = null;
-      if (typeof data.level === "number" && presence) presence.setLevel(data.level);
+      updateState(data);
     } else if (kind === "activity") {
       state.activity = { kind: data.kind || null, label: data.label, detail: data.detail, n: ++state.step };
     } else if (kind === "card") {
       state.card = data.state === "resolved" ? null : data;
+      if (data.id === permission.dataset.card) {
+        if (data.state === "resolved") permission.hidden = true;
+        else cardCount(data.count);
+      }
     } else if (kind === "request") {
       if (data.answer || ["done", "failed", "empty", "cancelled"].includes(data.state)) state.activity = null;
     } else if (kind === "level" && typeof data.level === "number" && presence) {
-      presence.setLevel(data.level);
+      if (demo === "live") level(data.level);
       return;
     } else if (kind === "mood" && data.mood) {
-      state.rook = data.mood === "resting" ? "ready" : data.mood;
+      updateState({ state: data.mood === "resting" ? "ready" : data.mood });
       state.activity = data.kind ? { kind: data.kind, n: ++state.step } : null;
-      if (typeof data.level === "number" && presence) presence.setLevel(data.level);
     } else if (kind === "overlay" && data.overlay && typeof data.overlay === "object") {
       // What the Linux overlay gets, from Rook through RookHelper. The page reads the font, whether a turn is
       // quiet, the written answer, and the answer history Rook seeds when the page loads.
@@ -839,7 +1318,30 @@
       if (typeof o.font === "string") {
         document.getElementById("label").dataset.font = state.font = o.font;
         document.getElementById("read-more").dataset.font = o.font;
+        document.getElementById("flights").dataset.font = o.font;
+        banner.dataset.font = permission.dataset.font = o.font;
       }
+      if (typeof o.light_dust === "string") {
+        document.getElementById("dust").dataset.lightDust = state.lightDust = o.light_dust;
+      }
+      if (typeof o.debug_replay === "boolean") debugReplay = o.debug_replay;
+      if (o.replay_armed === true) {
+        const hit = document.getElementById("swarm-hit");
+        hit.classList.remove("replay");
+        void hit.offsetWidth;
+        hit.classList.add("replay");
+      }
+      if (o.toggle_answer === true) toggleAnswer();
+      if ("guide" in o) showGuide(o.guide);
+      updateState(o);
+      // After the state, as on Linux; "" clears it. Only thinking shows it.
+      if (typeof o.activity === "string" && o.activity !== state.linuxActivity) {
+        state.linuxActivity = o.activity;
+        state.fanned = false;
+      }
+      if (o.activity === "") state.activity = null;  // Plain thinking, as on Linux: no tool runs now.
+      if (o.state === "permission") showPermission(o);
+      else if ("count" in o && !permission.hidden) cardCount(o.count);
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
       if (typeof o.state === "string") overlayDetails(o);
       if (Array.isArray(o.answers)) seedAnswers(o.answers);
@@ -848,15 +1350,22 @@
         compose.value = o.draft + (compose.value ? "\n" + compose.value : "");
         reportHits();
       }
-      if (flights) {  // The flights' news, in the Linux overlay's order: a send comes before this message's flights.
+      if (liveFlights) {  // Update the live roster even while the preview owns the stage.
         const now = performance.now() / 1000;
+        const flights = liveFlights;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);
-        if (Array.isArray(o.send)) flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        flights.setColors(o.planet_colors);
+        // Linux starts a send's fan only while Rook thinks aloud. Outcomes still reach a fan that shows.
+        const fan = state.rook === "thinking" && !state.quiet && !state.dark;
+        if (Array.isArray(o.send) && (fan || !o.send.some((e) => e?.name || e?.thread))) {
+          flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        }
         if (Array.isArray(o.flights)) flights.apply(o.flights, now);
         if (o.flight_pulse && typeof o.flight_pulse === "object") flights.pulse(o.flight_pulse.id, o.flight_pulse.way, now);
       }
     }
     render();
+    if (demo === "live" && (kind === "state" || kind === "mood") && typeof data.level === "number") level(data.level);
   }
 
   async function syncAndStream() {
@@ -891,19 +1400,233 @@
     }
   }
 
+  function panelRow(section, item) {
+    const row = node("div", "panel-row");
+    const pr = section === "prs";
+    const url = safeUrl(item.url || item.link || "");
+    const title = item.title || item.name;
+    const label = node(url || item.media_id ? "button" : "span", "panel-title", title);
+    if (url) label.onclick = () => postNative({ action: "open_url", url });
+    else if (item.media_id) label.onclick = () => showMedia(item);
+    if (item.detail) {
+      const detail = node("details");
+      detail.append(node("summary", "", title), node("div", "panel-detail", item.detail));
+      row.append(detail);
+      if (url) {
+        label.textContent = "Open link";
+        row.append(label);
+      }
+    } else row.append(label);
+    let source = item.source;
+    if (item.until) source += " · " + new Date(item.until * 1000).toLocaleString();
+    if (section === "flights") {
+      const doing = item.state === "asking" ? "Waiting for you" : item.doing !== title && item.doing || item.model;
+      source = [item.machine, doing || item.agent || "Working"].filter(Boolean).join(" · ");
+    }
+    if (pr) {
+      row.dataset.state = item.state;
+      source = `${item.short_repo} #${item.number} · ${item.state}`;
+      const badge = node("span", "panel-check", item.stale ? "Unverified" : item.checks);
+      badge.dataset.checks = item.stale ? "unknown" : item.checks;
+      badge.title = item.checks_note || "";
+      row.append(badge);
+    }
+    if (source) row.append(node("small", "", source));
+    return row;
+  }
+
+  function showFeed(data) {
+    const top = feed.scrollTop;
+    const pending = document.getElementById("panel-pending");
+    pending.hidden = !data.pending;
+    pending.textContent = `${data.pending} waiting`;
+    for (const section of ["mailbox", "later", "flights", "assets", "prs", "recent"]) {
+      const list = document.getElementById("panel-" + section);
+      const items = data[section];
+      const summary = list.previousElementSibling;
+      summary.dataset.count = items.length;
+      // Keep unchanged rows mounted, including expanded questions and the user's text selection.
+      const old = new Map([...list.children].map(row => [row.key, row]));
+      let at = list.firstElementChild;
+      for (const item of items) {
+        if (section === "flights") {
+          const [machine, thread, extra] = item.id.split("/");
+          const env = data.environments[machine];
+          if (env && machine === item.machine && item.id.length < 200 && thread && extra === undefined &&
+              thread !== "." && thread !== "..") {
+            item.link = `https://app.t3.codes/threads/${env}/${encodeURIComponent(thread)}`;
+          }
+        }
+        const key = item.key || item.id || item.media_id || item.link || item.title;
+        const previous = old.get(key);
+        const value = JSON.stringify(item);
+        let row = previous;
+        if (!row || row.value !== value) {
+          row = panelRow(section, item);
+          row.key = key;
+          row.value = value;
+          if (item.detail && previous?.querySelector("details[open]")) row.querySelector("details").open = true;
+          if (previous === at) {
+            previous.replaceWith(row);
+            at = row;
+          }
+        }
+        if (row !== at) list.insertBefore(row, at);
+        at = row.nextElementSibling;
+        old.delete(key);
+      }
+      while (at) {
+        const next = at.nextElementSibling;
+        at.remove();
+        at = next;
+      }
+    }
+    feed.scrollTop = top;
+  }
+
+  async function refreshFeed() {
+    if (!docked || feedRequest) return;
+    const request = feedRequest = new AbortController();
+    const error = document.getElementById("panel-error");
+    try {
+      const response = await fetch("/presence-panel", { signal: request.signal, cache: "no-store" });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      showFeed(data);
+      error.textContent = "";
+    } catch {
+      if (!request.signal.aborted) error.textContent = "The feed is unavailable. Rook will retry in three seconds.";
+    } finally {
+      if (feedRequest === request) feedRequest = null;
+    }
+  }
+
+  function setDemo(mode) {
+    if (mode === demo) return;
+    clearInterval(demoTimer);
+    demo = mode;
+    if (liveFlights) {
+      flights.resetMetal();
+      flights = demo === "live" ? liveFlights : RookFlights.create();
+      if (demo === "orrery") {
+        flights.setView("always");
+        flights.apply(["Dark theme", "Phone app", "Release checks", "Docs"].map((name, i) => ({
+          id: "rail-demo/" + i, name, agent: "codex", state: i === 2 ? "asking" : "working",
+        })), performance.now() / 1000);
+      }
+    }
+    if (demo === "listen" || demo === "speak") {
+      demoTimer = setInterval(() => {
+        const t = performance.now() / 1000;
+        level(Math.abs(Math.sin(t * 6.3) * Math.sin(t * 1.7)) * (demo === "listen" ? 0.12 : 0.8));
+      }, 50);
+    }
+  }
+
+  function setPanelDock({ revision, open, width, monitor, demo: mode }) {
+    if (revision < dockRevision) return;
+    dockRevision = revision;
+    dock.style.setProperty("--dock-width", width + "px");
+    dock.dataset.monitor = monitor;
+    if (docked !== open) {
+      const panel = document.getElementById("answer-panel");
+      const editor = compose.parentElement;
+      closeAnswer();
+      clearTimeout(closing);
+      docked = open;
+      document.body.classList.toggle("docked", open);
+      dock.hidden = !open;
+      panel.hidden = !open;
+      compose.style.maxBlockSize = "";
+      if (open) {
+        history.append(panel);
+        dock.querySelector("footer").prepend(editor);
+        if (shownText !== answer) showAnswer();
+        refreshFeed();
+        feedTimer = setInterval(refreshFeed, 3000);
+      } else {
+        clearInterval(feedTimer);
+        feedRequest?.abort();
+        feedRequest = null;
+        panel.append(editor);
+        viewer.before(panel);
+      }
+    }
+    setDemo(open && Object.hasOwn(DEMOS, mode) ? mode : "live");
+    sizeStage();
+    render();
+  }
+
   function bindAnswerPanel() {
     const hit = document.getElementById("swarm-hit");
     const caption = document.getElementById("caption");
     const body = document.getElementById("answer-body");
     const copyAll = document.getElementById("answer-copy");
-    hit.addEventListener("click", toggleAnswer);
+    document.getElementById("panel-close").onclick = () => postNative({ action: "panel_close" });
+    document.getElementById("panel-send").onclick = sendTyped;
+    document.getElementById("panel-pending").onclick = () => {
+      const mailbox = document.getElementById("panel-mailbox").parentElement;
+      mailbox.open = true;
+      mailbox.scrollIntoView({ block: "start" });
+    };
+    document.getElementById("viewer-close").onclick = () => closeMedia("close mark");
+    document.getElementById("viewer-open").onclick = () => {
+      if (media?.shown) postNative({ action: "open_media", ...media.ref });
+    };
+    play.onclick = toggleVideo;
+    seek.oninput = () => { if (media) media.element.currentTime = Number(seek.value); };
+    form.addEventListener("transitionrun", e => { if (e.target === form) stageMotion(); });
+    form.addEventListener("transitionend", e => { if (e.target === form) reportHits(); });
+    let drag = null, dragged = false;
+    hit.addEventListener("pointerdown", (e) => {
+      if (docked || e.button !== 0 || drag) return;
+      hit.setPointerCapture(e.pointerId);
+      drag = e;
+      dragged = false;
+    });
+    hit.addEventListener("pointermove", (e) => {
+      if (docked || drag?.pointerId !== e.pointerId) return;
+      const dx = e.screenX - drag.screenX, dy = e.screenY - drag.screenY;
+      if (!dragged && Math.hypot(dx, dy) < 6) return;
+      dragged = true;
+      drag = e;
+      postNative({ action: "drag", dx, dy });
+    });
+    function endDrag(e) {
+      if (drag?.pointerId !== e.pointerId) return;
+      drag = null;
+      postNative({ action: "drag_end" });
+    }
+    hit.addEventListener("pointerup", endDrag);
+    hit.addEventListener("pointercancel", endDrag);
+    hit.addEventListener("click", (e) => {
+      if (dragged && !docked) {
+        dragged = false;
+        e.preventDefault();
+        return;
+      }
+      if (debugReplay && atRest()) postNative({ action: "loop_click", shift: e.shiftKey });
+      else toggleAnswer();
+    });
+    hit.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (e.shiftKey && atRest()) postNative({ action: "debug_replay", shift: true });
+    });
+    stop.addEventListener("click", () => {
+      if (stop.hidden) return;
+      for (const c of captions) fadeCaption(c, performance.now() / 1000, QUICK_OUT);
+      postNative({ action: "interrupt" });
+    });
     const loopHover = (on) => {
       hoverLoop = on;
-      drawLabel();
       flights?.pointer(on, hoverPlanet, performance.now() / 1000);
+      render();
     };
-    hit.addEventListener("pointerenter", () => loopHover(true));
-    hit.addEventListener("pointerleave", () => loopHover(false));
+    const swarm = document.getElementById("swarm");
+    swarm.addEventListener("pointerenter", () => loopHover(true));
+    swarm.addEventListener("pointerleave", () => loopHover(false));
+    document.documentElement.addEventListener("mouseleave", clearHover);
     // The captions sit under the pointer-less body; RookHelper passes the pointer to the page only over their box.
     caption.style.pointerEvents = "auto";
     caption.addEventListener("click", () => { if (captionOpens()) toggleAnswer(); });
@@ -914,12 +1637,14 @@
     document.getElementById("answer-close").addEventListener("click", closeAnswer);
     // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
     window.addEventListener("resize", () => {
+      if (companion || docked) sizeStage();
       lastHits = "";
       reportHits();
     });
     reportHits();  // At once, so the resting loop takes the pointer before any answer or flight comes.
     copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
-    const compose = document.getElementById("answer-compose");
+    compose.addEventListener("focus", reportHits);
+    compose.addEventListener("blur", reportHits);
     compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.
     // A paste with text pastes the text, as a chat box does; one with images and no text attaches them.
     compose.addEventListener("paste", (e) => {
@@ -950,11 +1675,23 @@
     // Cmd+C and Cmd+A work on the box here; RookHelper sends Cmd+X, Cmd+V and undo to it (an accessory app has no
     // Edit menu). The arrows, word moves and the rest are the text field's own.
     window.addEventListener("keydown", (e) => {
-      if (!panelOpen) return;
+      if (media) {
+        if (e.key === "Escape") closeMedia("escape");
+        else if (e.key === " " && !e.repeat) toggleVideo();
+        else return;
+        e.preventDefault();
+        return;
+      }
+      if (e.key === "Escape" && !panelOpen && !(docked && e.target === compose) && guide && guide.until !== "listening" && !banner.hidden) {
+        dismissGuide();
+        e.preventDefault();
+        return;
+      }
+      if (!panelOpen && !(docked && e.target === compose)) return;
       const key = e.key.toLowerCase();
       if (e.target === compose) {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) sendTyped();
-        else if (e.key === "Escape") closeAnswer();
+        else if (e.key === "Escape") docked ? compose.blur() : closeAnswer();
         else if (e.metaKey && key === "c") copyText(compose.value.slice(compose.selectionStart, compose.selectionEnd));
         else if (e.metaKey && key === "a") compose.select();
         else return;
@@ -977,6 +1714,7 @@
 
   async function boot() {
     document.body.classList.toggle("pack-mode", Boolean(pack));
+    if (guideDismiss) guideDismiss.addEventListener("click", dismissGuide);
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {
@@ -986,8 +1724,10 @@
     }
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
+      // The native surface follows the reported stage transform. Measure its canvas before that transform.
+      if (presence.stats?.metalV2) document.body.prepend(canvas);
       if (presence === RookPresence && flights) {
-        presence.setLayer(flightsFrame);
+        presence.setLayer(flightsFrame, metalLayout);
       }
       state.ready = true;
       render();
@@ -997,7 +1737,10 @@
 
   window.rookPresenceHost = {
     apply,
+    clearHover,
     toggleAnswer,
+    closeAnswer,
+    setPanelDock,
     stepHistory,
     sendTyped,
     info() {
@@ -1006,10 +1749,14 @@
         connected: state.connected,
         pack: pack || "devs",
         gl: Boolean(presence?.stats?.gl),
+        metal: Boolean(presence?.stats?.metal),
+        metalV2: Boolean(presence?.stats?.metalV2),
         form: presence?.form ? presence.form() : null,
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,
         panelOpen,
+        docked,
+        demo,
         frames: presence?.stats?.frames ?? 0,
         running: Boolean(presence?.stats?.running),
         flights: flights ? flights.info() : null,

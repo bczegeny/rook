@@ -1130,10 +1130,8 @@ def _vm_rss_mb() -> float:
 
 
 def _find_phonon_python() -> Path | None:
-    for candidate in (
-        Path.home() / ".local/share/rook/voice-phonon/bin/python",
-        Path.home() / ".local/share/wowfriend/voice-phonon/bin/python",
-    ):
+    for rel in ("rook/voice-phonon", "wowfriend/voice-phonon"):
+        candidate = desk.venv_python(desk.data_dir() / rel)
         if candidate.is_file():
             return candidate
     return None
@@ -1181,6 +1179,7 @@ print(json.dumps(results))
         capture_output=True,
         text=True,
         timeout=120,
+        **desk.subprocess_kwargs(),
     )
     if done.returncode != 0:
         print(f"Phonon TTS synthesis failed (exit {done.returncode}): {done.stderr.strip()}", file=sys.stderr)

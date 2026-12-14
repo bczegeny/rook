@@ -2599,7 +2599,16 @@ def check_agent():
                         assert (str(ROOK_AGENTS_MD) in err.getvalue()) is left_out and "Metric" not in err.getvalue()
                 # A workspace skill that is not UTF-8 still starts the session, its body read as the agent would.
                 workspace_md.write_bytes(b"---\nname: workspace\n---\n\nMachine \xff oak.\n")
-                c, _, _ = await start_session("claude")
+                from unittest.mock import patch
+                which = shutil.which
+                with patch.object(shutil, "which", lambda name: "/bin/t3" if name == "t3" else which(name)):
+                    c, _, _ = await start_session("claude")
+                await c.agent_reader
+                c.agent.stdout = asyncio.StreamReader()
+                c.agent.stdout.feed_data(b'{"type":"system","subtype":"init","mcp_servers":[]}\n')
+                c.agent.stdout.feed_eof()
+                await c.read_stream()
+                assert c.t3_status == "not-running"
                 setup = "\n".join(strings(c.check_setup))
                 assert "Machine � oak." in setup and setup.endswith("Then reply ready."), setup[-200:]
                 assert ("The rook:delegate and rook-user:workspace skills are loaded below. Do not load either again unless a "
@@ -3577,12 +3586,12 @@ def check_agent():
                     await c.read_stream()
                     f1, f2, f3 = (f"call:{c.session}:{target}:{uid}" for target, uid in (
                         (relay.BUILD_THREAD, "f1"), ("t2", "f2"), ("rook", "f3")))
-                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m,
+                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m, "launch": False,
                             "flight": f"{local_m}/{relay.BUILD_THREAD}"},
-                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m,
+                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m, "launch": False,
                             "flight": f"{local_m}/t2"},
                            {"id": f3, "name": "New look study", "outcome": "pending", "machine": local_m,
-                            "project": "rook"}]
+                            "launch": True, "project": "rook"}]
                     assert shown[0] == {"send": fan}, shown[0]
                     assert shown[1:4] == [{"send": [{"id": f1, "outcome": "landed"}]},
                                           {"send": [{"id": f2, "outcome": "failed"}]},
@@ -3598,7 +3607,8 @@ def check_agent():
                     c.harness.read = stream_of({"type": "assistant", "message": {"content": [send_call("g1", "t2")]}})
                     await c.read_stream()
                     assert shown[5] == {"send": [{"id": f"call:{c.session}:t2:g1", "name": "Fix the halo", "outcome": "pending",
-                                                   "machine": local_m, "flight": f"{local_m}/t2"}]} and len(shown) == 6
+                                                   "machine": local_m, "launch": False, "flight": f"{local_m}/t2"}]}
+                    assert len(shown) == 6
                     # An answer to a thread's question is a send: its fan names the thread. Listing or reading the
                     # questions sends nothing, and the overlay shows them as reading.
                     c.latest_turn, c.pending_turns = "turn-2b", {"turn-2b"}
@@ -3615,7 +3625,7 @@ def check_agent():
                     await c.read_stream()
                     assert acts[-1] == "t3_pending_request" and shown[6] == {"send": [
                         {"id": "answer:t2:r1", "name": "Fix the halo", "outcome": "pending", "machine": local_m,
-                         "flight": f"{local_m}/t2"}]}, (
+                         "launch": False, "flight": f"{local_m}/t2"}]}, (
                         acts, shown[6:])
                     assert len(shown) == 7
                     # No overlay, such as --no-overlay or the Mac: nothing is sent, and nothing fails.
@@ -3779,10 +3789,10 @@ def check_agent():
                     "state": "working", "finished": None}
                 assert one["since"] == int(datetime(2026, 12, 5, 10, tzinfo=timezone.utc).timestamp())
                 assert one["doing"].startswith("Wire the flights feed w") and len(one["doing"]) == t3_state.TEXT_CAP
-                assert one["children"] == [
-                    {"id": "s1", "name": "Design A", "model": "claude-haiku-5-5", "state": "working",
-                     "since": one["since"] + 60, "doing": "Reading notes"},
-                    {"id": "s2", "name": "Design B", "model": None, "state": "working", "since": None,
+                assert one["children"] == [  # Each moon carries its own agent and model, for its colour.
+                    {"id": "s1", "name": "Design A", "agent": "claudeAgent", "model": "claude-haiku-5-5",
+                     "state": "working", "since": one["since"] + 60, "doing": "Reading notes"},
+                    {"id": "s2", "name": "Design B", "agent": "codex", "model": None, "state": "working", "since": None,
                      "doing": "Design B"}]
                 assert first[f"{local_m}/t3"]["state"] == "asking" and first[f"{local_m}/t3"]["doing"] == "Asks"
                 pi = first["herdr:pi-1"]
@@ -4471,6 +4481,10 @@ def check_agent():
                 assert "scoped to each target" in upgraded and old_bullet not in upgraded, upgraded
             custom = "- **Send their full words to agents.** Summarize first unless I say verbatim."
             assert upgrade_starter_personality(custom) == custom
+            starter = (ROOT / "prompts/personality.md").read_text().strip()
+            previous = starter.split("- **Agent updates in plain words.**")[0].rstrip()
+            assert upgrade_starter_personality(previous) == upgrade_starter_personality(starter) == starter
+            assert upgrade_starter_personality(previous + "\nBe brief.") == previous + "\nBe brief."
             rc.interrupt()
             assert rc.turn_sent_quotes == {} and rc.pending_quote_calls == {}
         finally:
@@ -4624,6 +4638,37 @@ def check_agent():
         assert c.retry_entries(transient, ["t1"]) == []  # Given again once already.
         c.redone, c.harness = frozenset(), SimpleNamespace(marks_tools_first=False)
         assert c.retry_entries(transient, ["t1"]) == []  # Antigravity cannot prove that no tool ran.
+
+        # t3_server() prefers origin (bare or with scheme) and normalizes wildcard bind hosts (0.0.0.0, ::, [::])
+        # to loopback, while preserving remote/thin-client origins and non-wildcard hosts.
+        global T3_RUNTIME
+        old_t3_runtime = T3_RUNTIME
+        try:
+            rt = Path(cfg_dir) / "server-runtime.json"
+            T3_RUNTIME = rt
+            assert t3_server() is None
+            for payload, want in (
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "127.0.0.1:3773", "serviceManaged": true}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "http://127.0.0.1:3773", "serviceManaged": true}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "::", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "[::]", "port": 3773}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "http://0.0.0.0:3773"}', "http://127.0.0.1:3773/mcp"),
+                ('{"host": "127.0.0.1", "port": 4321}', "http://127.0.0.1:4321/mcp"),
+                ('{"host": "100.64.1.2", "port": 3773}', "http://100.64.1.2:3773/mcp"),
+                ('{"host": "0.0.0.0", "port": 3773, "origin": "https://t3.mybox.ts.net/"}', "https://t3.mybox.ts.net/mcp"),
+                ('{"origin": "https://remote-t3.ts.net:8443"}', "https://remote-t3.ts.net:8443/mcp"),
+                ('{"host": "fd7a:115c:a1e0::1", "port": 3773}', "http://[fd7a:115c:a1e0::1]:3773/mcp"),
+            ):
+                rt.write_text(payload)
+                assert t3_server() == {"type": "http", "url": want}, (payload, t3_server())
+            for bad in ("[]", '{"host": "", "port": 3773}', '{"host": "127.0.0.1", "port": 0}',
+                        '{"host": "127.0.0.1", "port": true}', '{"host": null, "port": 3773}',
+                        '{"origin": "file:///etc/passwd"}', '{"host": "127.0.0.1/evil", "port": 3773}'):
+                rt.write_text(bad)
+                assert t3_server() is None, (bad, t3_server())
+        finally:
+            T3_RUNTIME = old_t3_runtime
     finally:
         harness.HARNESSES["codex"], harness.HARNESSES["pi"] = real_codex, real_pi
         relay.settings.CONFIG = relay.CONFIG = old_cfg
@@ -5716,6 +5761,60 @@ def check_speech():
     agent and speech worker. Run it with Rook's Python:
     ~/.local/share/rook/venv/bin/python desktop/rook.py --check-speech"""
     from types import SimpleNamespace
+    import queue
+    from unittest.mock import patch
+
+    # Drive the worker's real command loop with no model or audio device.
+    commands, reports, synthesized = queue.Queue(), queue.Queue(), []
+
+    def generate(text, stop, voices):
+        synthesized.append(text)
+
+    def play(rate, volume, generate, text, stop, voiced, start, length, played, levels, muted):
+        generate(text, stop)
+        start()
+        assert muted.wait(2) and not stop.is_set()
+        played[:] = [240, 0, 240]
+
+    def send_command(kind, **fields):
+        commands.put(json.dumps({"type": kind, **fields}))
+
+    def report():
+        return json.loads(reports.get(timeout=2))
+
+    with patch.object(speech, "load", lambda args: (24000, generate)), patch.object(_desk, "play_pcm", play), \
+            patch.object(sys, "argv", ["speech.py"]), patch.object(sys, "stdin", iter(commands.get, None)), \
+            patch.object(speech, "print", lambda row, **kw: reports.put(row), create=True):
+        runner = threading.Thread(target=speech.main, daemon=True)
+        runner.start()
+        try:
+            send_command("mute", on=True)
+            send_command("speak", id="probe", text="Ready.", volume=0)
+            assert report()["id"] == "probe"
+            began = time.monotonic()
+            send_command("speak", id="quiet", text="Quiet.", read=0.04)
+            assert report() == {"id": "quiet", "event": "start"}
+            assert report() == {"id": "quiet", "event": "length", "seconds": 0.04}
+            end = report()
+            assert end["id"] == "quiet" and end["error"] is None and end["seconds"] == 0 and not synthesized
+            assert time.monotonic() - began >= 0.04
+            send_command("mute", on=False)
+            began = time.monotonic()
+            send_command("speak", id="playing", text="Already playing.", read=0.08)
+            send_command("speak", id="queued", text="Next.", read=30)
+            assert report() == {"id": "playing", "event": "start"}
+            send_command("mute", on=True)
+            assert report() == {"id": "playing", "event": "length", "seconds": 0.08}
+            end = report()
+            assert end["id"] == "playing" and end["error"] is None and end["seconds"] == 0
+            assert time.monotonic() - began >= 0.08
+            assert report() == {"id": "queued", "event": "start"} and report()["seconds"] == 30
+            send_command("stop")
+            assert report()["id"] == "queued" and synthesized == ["Already playing."]
+        finally:
+            commands.put(None)
+            runner.join(2)
+        assert not runner.is_alive() and reports.empty()
 
     answers = [
         ("one_plain", "The build is green.", False),
@@ -5783,6 +5882,7 @@ def check_speech():
         c.__dict__.update(
             agent=SimpleNamespace(returncode=None, stdout=None), warming=False, warm_waits=0, pending_turns=set(),
             latest_turn=None, turn_spoken=[], scene_steps=scene_steps, held_note=None, spoke_at=None, playing=set(),
+            turn_lock=asyncio.Lock(), talking=lambda: False, recording=False,
             silenced_at=None, silenced_turn=None, missed_events=0, fired=[], dark=None, matt_turn=False,
             dark_turn=None, dark_call=None, session="s", waiters={}, permission=None, last_reply={}, voice_id=None,
             voice_texts={}, voice_steps={}, step_loop=None, step_task=None, step_lit=False, speech_rate=0.0,
@@ -7242,6 +7342,42 @@ def check_speech():
                     else:
                         os.environ["ROOK_NO_MODEL_DOWNLOAD"] = orig_no_dl
 
+        # Disabling call hold wakes the waiting delivery and invalidates both kinds of microphone read.
+        c, sent, *_ = make_companion()
+        caller = {"name": "Zoom", "stream": 42}
+        gate = asyncio.Event()
+
+        async def slow_mic(timeout):
+            await gate.wait()
+            return [caller]
+
+        c.microphone_streams = slow_mic
+        c.call_release, c.hold_seen, c.call_seen_at = {"old"}, {"call": [caller]}, time.time()
+        c.deliver_hold_reason = "microphone"
+        c.media_ducker = SimpleNamespace(call_hold=True)
+        reading = asyncio.create_task(c.microphone_busy())
+        releasing = asyncio.create_task(c.call_request("muted"))
+        waiting = asyncio.create_task(c.wait_call_tick())
+        await asyncio.sleep(0)
+        c.args = SimpleNamespace(voice=None, voice_pace=-0.2, voice_volume=0.5, voice_temperature=0.6)
+        c.voice_lock, c.send_font, c.arm_talk_keys, c.talk_key_names = asyncio.Lock(), lambda: None, lambda saved: None, []
+        c.voice_settings = {key: value for key, (value, _) in c.voice_values().items()}
+        c.voice_settings["medium_voice_url"] = relay.MEDIUM_VOICE_URL or relay.medium_voice_url()
+        c.restore_media_duck = lambda: setattr(c, "duck_wanted", False)
+        c.duck_wanted = True
+        with patch.object(relay, "read_settings", return_value=({"call_hold": "off", "voice_muted": "on"}, {})):
+            applied = await c.request("apply", "A sample.")
+        assert applied["ok"] and not applied["said"] and not c.duck_wanted
+        assert sent == [(0, {"type": "mute", "on": True})]
+        assert (await c.request("audition", '[{"text":"A sample."}]'))["refused"] == "muted"
+        await asyncio.wait_for(waiting, 0.2)
+        assert not c.media_ducker.call_hold and not c.call_seen_at and not c.hold_seen and not c.deliver_hold_reason
+        assert await c.microphone_busy() == [] and c.call_release is None
+        assert (await c.request("apply", ""))["ok"] and sent[-1][1] == {"type": "mute", "on": False}
+        gate.set()
+        assert await reading == [] and not (await releasing)["released"] and c.media_ducker.call_hold
+        assert await c.microphone_busy() == [caller]
+
         # 17. WoW Friend respelling: captions keep the written text while both voice engines receive "wow friend".
         import speech
         for written, spoken_want in (
@@ -7265,7 +7401,7 @@ def check_speech():
         # A sense spelling reaches only the voice. The overlay, the turn log, the record and the phone read the word.
         shown_to, recorded = [], []
         c = Companion.__new__(Companion)
-        c.__dict__.update(replay_rec=None, overlay_last={}, phone=None, session="s", journal_down=False,
+        c.__dict__.update(replay_rec=None, overlay_last={}, panel_media={}, phone=None, session="s", journal_down=False,
                           overlay=SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=shown_to.append)),
                           journal=SimpleNamespace(answer=lambda turns, text: recorded.append(text)))
         Companion.show(c, "result", details="It is Lyeve now.", level=0.5)
@@ -7301,6 +7437,7 @@ def check_speech():
         finally:
             speech.prompted = before
         assert json.loads(shown_to[-1])["caption"] == "Tear up." and json.loads(heard_by_voice[-1])["text"] == "Tear up."
+        assert json.loads(heard_by_voice[-1])["read"] == 0.4
         # On a Mac, RookHelper's pipe gets each caption and level as one line for its presence page. Linux: no line.
         # A broken pipe never raises into show(). A missing, closing or full pipe gets no line and no error.
         piped, buffered = [], [0]
@@ -7369,9 +7506,10 @@ def check_speech():
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"
                 Companion.send_font(c)
+                colors = {"planet_colors": False}
                 assert [json.loads(line) for line in piped] == [
-                    {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover"}},
-                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
+                    {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover", **colors}},
+                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
 
                 async def helper_says(*chunks):
                     out = [*chunks, b""]
@@ -7379,9 +7517,67 @@ def check_speech():
                     await Companion.read_mac_helper(c, helper)
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
+                c.mac_helper.stdin.drain = lambda: asyncio.sleep(0)
+                c.loop, c.panel_lock = asyncio.get_running_loop(), asyncio.Lock()
+                cleared = []
+                revoked = []
+                c.panel_media["m1"] = "/tmp/example.png"
+                c.panel_media["m2"] = "/tmp/docked.png"
+                c.phone = SimpleNamespace(server=SimpleNamespace(
+                    clear_media=lambda: cleared.append(True),
+                    is_panel_media=lambda mid: mid == "m2",
+                    revoke_media=revoked.append,
+                ))
+                Companion.release_panel_media(c, "m2")
+                assert "m2" in c.panel_media and revoked == [], (c.panel_media, revoked)
+                Companion.release_panel_media(c, "m1")
+                assert "m1" not in c.panel_media and revoked == ["m1"], (c.panel_media, revoked)
+                c.panel_media["m1"] = "/tmp/example.png"
                 await helper_says(b'{"type": "keys_ready", "keys": ["RightAlt"]}\n', b'{"type": "ready"}\n')
+                assert not c.panel_media and cleared == [True], (c.panel_media, cleared)
+                c.phone = None
                 assert [json.loads(line) for line in piped] == [
-                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover"}}]
+                    {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}},
+                    {"event": "panel", "revision": 0, "open": False, "width": 360, "demo": "live"}]
+
+                docked, controls = [], []
+                c.phone = SimpleNamespace(server=SimpleNamespace(set_panel_docked=docked.append))
+                out = c.mac_helper.stdout = asyncio.StreamReader()
+
+                def respond(line):
+                    command = json.loads(line)
+                    controls.append(command)
+                    out.feed_data((json.dumps({**command, "event": "panel_applied", "monitor": "Desk",
+                                               "width": min(400, command["width"])}) + "\n").encode())
+
+                async def panel(action, **options):
+                    return await c.request("panel", json.dumps({"action": action, **options}))
+
+                c.mac_helper.stdin.write = respond
+                reader = asyncio.create_task(c.read_mac_helper(c.mac_helper))
+                try:
+                    opened, closed = await asyncio.gather(panel("open", width=550), panel("toggle"))
+                    assert controls[0]["width"] == 480 and opened == {
+                        "ok": True, "open": True, "width": 400, "monitor": "Desk", "demo": "live"}
+                    assert not closed["open"] and not (await panel("demo", mode="bad"))["ok"]
+                    demo = await panel("demo", mode="orrery", width=1)
+                    assert demo["open"] and demo["demo"] == "orrery" and demo["width"] == 280
+                    respond(json.dumps(controls[1]))  # A late close must not undo this preview.
+                    await asyncio.sleep(0)
+                    assert await panel("status") == demo
+                    assert not (await panel("close"))["open"]
+                    assert (await panel("toggle"))["open"]
+                    out.feed_data(b'{"event":"panel_close"}\n')
+                    async with asyncio.timeout(1):
+                        while c.panel_open:
+                            await asyncio.sleep(0)
+                    assert docked == [True, False, True, False, True, False]
+                    assert (await panel("open"))["open"]
+                finally:
+                    out.feed_eof()
+                    await reader
+                    c.phone = None
+                assert docked[-2:] == [True, False]
                 # The panel's typing box: RookHelper's typed line is the owner's typed request, as on Linux.
                 asked = []
                 pictures = []
@@ -14592,6 +14788,17 @@ def check_phone():
         assert set(snap) >= {"cursor", "state", "requests", "card", "notices", "work", "mailbox", "dark", "focus",
                              "restart"}, snap
         assert (await http(c, "GET", "/snapshot"))[0] == 401  # An unpaired request is refused.
+        # A damaged work.json (e.g. null machine) degrades cleanly to [] instead of breaking GET /snapshot with 503.
+        bad_work = work.worklist()
+        bad_work.parent.mkdir(parents=True, exist_ok=True)
+        bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "machine": null, "changed": 1}]}')
+        try:
+            st_bad, snap_bad, _ = await http(c, "GET", "/snapshot", cookie=cookie)
+            assert st_bad == 200 and snap_bad["work"] == [], (st_bad, snap_bad)
+            st_w, work_bad, _ = await http(c, "GET", "/work", cookie=cookie)
+            assert st_w == 200 and work_bad == [], (st_w, work_bad)
+        finally:
+            bad_work.unlink(missing_ok=True)
 
         # A typed request from the phone: queued in the record, then answered there. Its answer is not spoken at the
         # desk, and it is no presence at the desk.
@@ -15670,10 +15877,18 @@ def check_phone():
             assert status == 200, sent
             await until(lambda: agent.turns[-1][0] == sent["turn"], why="The tablet's request never went out.")
             first = agent.turns[-1][1].split("\n")[0]
-            assert first == relay.settings.render(
-                f"Images: 1 is the focused window on the Tablet (Notes: Shopping list). 2 is a photo {OWNER} sent from "
-                f"the Tablet. {OWNER_START} typed this on {pn('his')} Tablet."), first
-            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            m = re.match(
+                r"^" + re.escape(relay.settings.render(
+                    f"Images: 1 is a photo {OWNER} sent from the Tablet. "
+                    "Focused window on the Tablet (Notes: Shopping list); screenshot at "))
+                + r"(\S+)\. " + re.escape(relay.settings.render(f"{OWNER_START} typed this on {pn('his')} Tablet.")) + r"$",
+                first,
+            )
+            assert m, first
+            shot_path = Path(m.group(1))
+            assert shot_path.read_bytes() == b"\xff\xd8\xff\xe0the device's window"
+            assert (shot_path.stat().st_mode & 0o777) == 0o600
+            assert handed[-1] == [photo], handed[-1]
             assert not c.phone.images and not c.phone.pinned, "a claimed image stays in memory"
 
             # While the device's turn runs, relay.py surface reaches that device's surface, and checks the text first.
@@ -15792,14 +16007,16 @@ def check_phone():
             await until(lambda: not c.pending_turns)
             assert handed[-1][-2:] == [photo, other], handed[-1]
 
-            # Holding updates keeps the screenshots: the device's window and its photo go with the request.
+            # Holding updates keeps the screenshots: the device's window is captured on demand and its photo attaches.
             c.dark = {"since": time.time(), "until": None, "hold": True}
             await send_photo("c-hold")
             status, sent, _ = await lan_http("POST", "/command", {"id": "c-hold", "kind": "ask", "images": 1,
                                                                     "text": "And while I hold?"}, tablet)
             await until(lambda: agent.turns[-1][0] == sent["turn"])
             await until(lambda: not c.pending_turns)
-            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            hold_first = agent.turns[-1][1].split("\n")[0]
+            assert "Focused window on the Tablet (Notes: Shopping list); screenshot at " in hold_first, hold_first
+            assert handed[-1] == [photo], handed[-1]
             assert not c.dark_held, c.dark_held
             # Dark: the photo the owner attached goes with the question at once, as the owner's own words are answered
             # while dark. Nothing on the device is read or captured, and nothing waits for the end of dark.
@@ -16810,16 +17027,31 @@ def check_media():
     pactl_state = scratch / "pactl-state.json"
     pactl_fault = scratch / "pactl-fault.json"
     pactl_log = scratch / "pactl-calls.jsonl"
+    pactl_events = scratch / "pactl-events.log"
+    pactl_events.write_text("")
     fake_pactl = bin_dir / "pactl"
     fake_pactl.write_text(
         f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
+        "import json, pathlib, sys, time\n"
         f"STATE = pathlib.Path({str(pactl_state)!r})\n"
         f"FAULT = pathlib.Path({str(pactl_fault)!r})\n"
         f"LOG = pathlib.Path({str(pactl_log)!r})\n"
+        f"EVENTS = pathlib.Path({str(pactl_events)!r})\n"
         "args = sys.argv[1:]\n"
         "with LOG.open('a') as f:\n"
         "    f.write(json.dumps(args) + '\\n')\n"
+        "if args[:1] == ['subscribe']:\n"
+        "    pos = EVENTS.stat().st_size if EVENTS.exists() else 0\n"
+        "    while True:\n"
+        "        if EVENTS.exists():\n"
+        "            with EVENTS.open('r') as ef:\n"
+        "                ef.seek(pos)\n"
+        "                chunk = ef.read()\n"
+        "                pos = ef.tell()\n"
+        "            if chunk:\n"
+        "                sys.stdout.write(chunk)\n"
+        "                sys.stdout.flush()\n"
+        "        time.sleep(0.02)\n"
         "fault = json.loads(FAULT.read_text()) if FAULT.exists() else {}\n"
         "data = json.loads(STATE.read_text()) if STATE.exists() else []\n"
         "if args[:3] == ['-f', 'json', 'list'] and args[3:4] == ['source-outputs']:\n"
@@ -17135,6 +17367,7 @@ def check_media():
             )
             c.media_ducker = media.Ducker(STATE / "duck.json", steps=2, step_seconds=0.01)
             c.duck_retry_seconds = 0.05
+            c.media_watch_settle_seconds = 0.02
             c.capture_finished.set()
             call_active = [False]
 
@@ -17403,7 +17636,8 @@ def check_media():
                 c.voice_texts.clear()
                 c.voice_id = None
 
-                # 4k. Stream gone while ducked -> drop note cleanly without error.
+                # 4k. Stream gone while ducked -> remembers app in pending_apps (WirePlumber persists the ducked volume),
+                # then restores the app's next stream when it reopens and deletes duck.json cleanly.
                 set_streams([make_stream(501, "Spotify", "spotify", vol=orig_vol, pid=sp_proc.pid)])
                 c.say("Player closes mid speech.")
                 if c.duck_task:
@@ -17411,7 +17645,14 @@ def check_media():
                 assert (STATE / "duck.json").exists()
                 set_streams([])
                 res = c.media_ducker.restore(immediate=True)
-                assert res["dropped"] == ["Spotify"] and not res["restored"], res
+                assert res["dropped"] == ["Spotify"] and res["waiting_apps"] == ["Spotify"] and not res["restored"], res
+                assert res["pending"] == 0 and (STATE / "duck.json").exists()
+                saved_note = json.loads((STATE / "duck.json").read_text())
+                assert saved_note["streams"] == [] and len(saved_note["pending_apps"]) == 1, saved_note
+                # App reopens with a new stream index inheriting WirePlumber's persisted ducked volume -> restored!
+                set_streams([make_stream(502, "Spotify", "spotify", vol=expected_duck, pid=sp_proc.pid)])
+                res2 = c.media_ducker.restore_pending_apps()
+                assert res2["restored"] == ["Spotify"] and get_stream_vols(502) == [orig_vol, orig_vol], res2
                 assert not (STATE / "duck.json").exists()
                 c.duck_wanted = False
                 c.voice_texts.clear()
@@ -17504,6 +17745,144 @@ def check_media():
                 if c.duck_task:
                     await c.duck_task
                 assert get_stream_vols(601) == [orig_vol, orig_vol]
+
+                # 4m-recycled: Chromium recycles its sink-input mid-speech (601 -> 604 inheriting 50% from WirePlumber).
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser recycles stream mid speech.")
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(601) == [expected_duck, expected_duck]
+                set_streams([make_stream(604, "Chromium", "chromium", vol=expected_duck - 78, pid=2337576)])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(604) == [orig_vol, orig_vol], f"Recycled Chromium stream stuck: {get_stream_vols(604)}"
+                assert not (STATE / "duck.json").exists()
+
+                # 4m-sibling: Chromium spawns a second stream mid-speech (605 at 50%) while 601 stays open -> both restore.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser spawns sibling mid speech.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([
+                    make_stream(601, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                    make_stream(605, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                ])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(601) == [orig_vol, orig_vol] and get_stream_vols(605) == [orig_vol, orig_vol]
+                assert not (STATE / "duck.json").exists()
+
+                # 4m-watch: Chromium closes mid-speech, reopens AFTER restore() -> pactl subscribe watcher restores it!
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser closes before restore.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert c.media_ducker.has_pending_apps() and (STATE / "duck.json").exists()
+                await wait_until(lambda: c.media_watch_proc is not None, label="pactl subscribe watcher started")
+                # Chromium later opens stream 606 initialized at WirePlumber's persisted 50% (with cubic rounding).
+                set_streams([make_stream(606, "Chromium", "chromium", vol=expected_duck - 78, pid=2337576)])
+                with pactl_events.open("a") as ef:
+                    ef.write("Event 'new' on sink-input #606\nEvent 'change' on sink-input #606\n")
+                await wait_until(
+                    lambda: get_stream_vols(606) == [orig_vol, orig_vol] and not (STATE / "duck.json").exists(),
+                    label="pactl watcher restored reopened Chromium stream",
+                )
+                await wait_until(
+                    lambda: c.media_watch_task is None or c.media_watch_task.done(),
+                    label="pactl watcher exited after restoring",
+                )
+                print(f"PROOF 4m-watch Chromium reopened after restore: 606={get_stream_vols(606)}")
+
+                # 4m-user: Chromium closes mid-speech, user manually raises volume to 48000 -> watcher respects user change.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Browser closes then user edits mixer.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                await wait_until(lambda: c.media_watch_proc is not None, label="watcher started for user test")
+                set_streams([make_stream(607, "Chromium", "chromium", vol=48000, pid=2337576)])
+                with pactl_events.open("a") as ef:
+                    ef.write("Event 'new' on sink-input #607\n")
+                await wait_until(lambda: not (STATE / "duck.json").exists(), label="user volume cleared pending_apps")
+                assert get_stream_vols(607) == [48000, 48000], "User manual volume was overwritten!"
+                await wait_until(
+                    lambda: c.media_watch_task is None or c.media_watch_task.done(),
+                    label="watcher exited after user change",
+                )
+
+                # 4m-reduck: Pending app (including multi-target) reopens with TWO concurrent streams at a lower
+                # persisted target and Rook ducks again before watcher fires -> NO 50%->25% drop on either stream,
+                # and restore() returns both Chromium streams straight back to 100%!
+                lower_vol = 40000
+                lower_duck = round(lower_vol * media.DUCK_RATIO)
+                set_streams([
+                    make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576),
+                    make_stream(602, "Chromium", "chromium", vol=lower_vol, pid=2337576),
+                ])
+                c.say("First duck before close.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                res_drop = c.media_ducker.restore(immediate=True)
+                assert res_drop["waiting_apps"] == ["Chromium"]
+                c.duck_wanted = False
+                c.voice_texts.clear()
+                c.voice_id = None
+                set_streams([
+                    make_stream(608, "Chromium", "chromium", vol=lower_duck, pid=2337576),
+                    make_stream(610, "Chromium", "chromium", vol=expected_duck, pid=2337576),
+                ])
+                c.say("Second duck while two reopened streams sit at ducked targets.")
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(608) == [lower_duck, lower_duck], (
+                    f"Compounded ducking dropped stream 608 below lower target: {get_stream_vols(608)}"
+                )
+                assert get_stream_vols(610) == [expected_duck, expected_duck], (
+                    f"Compounded ducking dropped 2nd reopened Chromium stream below 50%: {get_stream_vols(610)}"
+                )
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                assert get_stream_vols(608) == [orig_vol, orig_vol] and get_stream_vols(610) == [orig_vol, orig_vol], (
+                    f"Re-ducked Chromium streams did not restore to 100%: 608={get_stream_vols(608)} 610={get_stream_vols(610)}"
+                )
+                assert not (STATE / "duck.json").exists()
+                print(f"PROOF 4m-reduck multi-stream & multi-target promotion: 608={get_stream_vols(608)} 610={get_stream_vols(610)}")
+
+                # 4m-crash-shutdown: Fresh Ducker.recover() restores a reopened stream from pending_apps, and
+                # shutdown_media_duck() cleanly terminates an active watcher subprocess.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
+                c.say("Crash with pending app.")
+                if c.duck_task:
+                    await c.duck_task
+                set_streams([])
+                c.stop_voice()
+                if c.duck_task:
+                    await c.duck_task
+                await wait_until(lambda: c.media_watch_proc is not None, label="watcher started for shutdown test")
+                watch_proc = c.media_watch_proc
+                await c.shutdown_media_duck()
+                assert watch_proc.returncode is not None and c.media_watch_proc is None, "watcher process leaked!"
+                assert (STATE / "duck.json").exists(), "pending_apps note dropped on shutdown while app still closed!"
+                set_streams([make_stream(609, "Chromium", "chromium", vol=expected_duck, pid=2337576)])
+                rec_app = media.Ducker(STATE / "duck.json", steps=2, step_seconds=0.0).recover()
+                assert rec_app and rec_app["restored"] == ["Chromium"] and get_stream_vols(609) == [orig_vol, orig_vol]
+                assert not (STATE / "duck.json").exists()
+                c.media_ducker._records = []
+                c.media_ducker._pending_apps = []
+
+                # Restore Chromium stream for subsequent call-active check.
+                set_streams([make_stream(601, "Chromium", "chromium", vol=orig_vol, pid=2337576)])
                 # Direct reply during a browser call (microphone active) must NOT duck at all.
                 call_active[0] = True
                 set_fault(source_outputs=[{"corked": False, "properties": {
@@ -19193,8 +19572,12 @@ def check_desktop():
                 return await t, sent_buf[0]
 
             _, (txt_wow, shots_wow) = await _run_ask(c_wow, sent_wow, "Where am I?", image=True)
-            assert txt_wow.startswith("Mode: World of Warcraft. Images: 1 is the whole game window."), txt_wow
-            assert len(shots_wow) == 1 and len(wow_calls) == 1
+            wow_first = txt_wow.split("\n")[0]
+            wow_match = re.match(r"^Mode: World of Warcraft\. Images: none\. Focused window \(World of Warcraft\); "
+                                 r"screenshot at (\S+)\.$", wow_first)
+            assert wow_match and "\nGame data\n" in txt_wow, txt_wow
+            assert Path(wow_match.group(1)).read_bytes() == b"\xff\xd8\xff\xd9"
+            assert shots_wow == [] and len(wow_calls) == 1
             # While dark with game window focused: carries Mode: World of Warcraft + DARK_IMAGES, no shots.
             c_wow.dark = {"since": time.time() - 60, "until": None}
             _, (txt_dark, shots_dark) = await _run_ask(c_wow, sent_wow, "Time?", image=True)
@@ -19406,10 +19789,14 @@ def check_desktop():
                 {"id": 0, "name": "DP-1", "scale": 1.5, "solitaryBlockedBy": []},
                 {"id": 1, "name": "eDP-1", "scale": 1.6, "solitaryBlockedBy": []},
             ]
-            # Narrow window: 1000 * 1.5 = 1500 <= 2000 -> -s 1.
+            # Narrow window: 1000 * 1.5 = 1500 <= 2000 -> -s 1. Saved on demand in SHOTS_DIR, not auto-attached.
             grim_log.unlink(missing_ok=True)
             lbl_n, sh_n = await c_cap.screenshot(normal_win)
-            assert lbl_n == "Images: 1 is the focused window (foot: shell)." and sh_n == [b"\xff\xd8\xff\xd9"], (lbl_n, sh_n)
+            m_n = re.match(r"^Images: none\. Focused window \(foot: shell\); screenshot at (\S+)\.$", lbl_n)
+            assert m_n and sh_n == [], (lbl_n, sh_n)
+            p_n = Path(m_n.group(1))
+            assert p_n.parent == Path(SHOTS_DIR) and p_n.read_bytes() == b"\xff\xd8\xff\xd9"
+            assert (p_n.stat().st_mode & 0o777) == 0o600
             assert _read_lines(grim_log)[-1] == ["-t", "jpeg", "-T", "win-narrow", "-s", "1", "-"], _read_lines(grim_log)
 
             # Wide / fractional-scale window: 2560 * 1.6 = 4096 > 2000 -> -s 0.48828125.
@@ -19417,8 +19804,42 @@ def check_desktop():
                         "monitor": 1, "size": [2560, 1440], "stableId": "win-wide"}
             lbl_w, sh_w = await c_cap.screenshot(wide_win)
             expected_scale = str(min(1, 2000 / (2560 * 1.6)))
-            assert lbl_w == "Images: 1 is the focused window (chromium: Docs)." and sh_w == [b"\xff\xd8\xff\xd9"]
+            m_w = re.match(r"^Images: none\. Focused window \(chromium: Docs\); screenshot at (\S+)\.$", lbl_w)
+            assert m_w and sh_w == [], (lbl_w, sh_w)
+            # Identical frame bytes reuse the same ephemeral file so Rook can still inspect it on later turns.
+            assert Path(m_w.group(1)) == p_n
             assert _read_lines(grim_log)[-1] == ["-t", "jpeg", "-T", "win-wide", "-s", expected_scale, "-"], _read_lines(grim_log)
+
+            # Bounded rotation: saving more than SHOTS_KEEP distinct frames prunes the oldest files.
+            saved_paths = [c_cap.save_shot(b"\xff\xd8\xff\xe0" + bytes([i])) for i in range(SHOTS_KEEP + 4)]
+            assert all(saved_paths) and len(set(saved_paths)) == SHOTS_KEEP + 4
+            assert not any(p.exists() for p in saved_paths[:4]), "oldest ephemeral shots must be pruned"
+            assert all(p.is_file() for p in saved_paths[4:])
+            # Concurrent save_shot calls (identical + distinct frames) never raise ValueError or corrupt shot_files.
+            c_conc, _ = _make_companion()
+            payloads = [b"\xff\xd8\xff\xe0same"] * 12 + [b"\xff\xd8\xff\xe0" + bytes([i]) for i in range(16)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                conc_results = list(pool.map(c_conc.save_shot, payloads))
+            assert all(conc_results), conc_results
+            assert len(c_conc.shot_files) <= SHOTS_KEEP, c_conc.shot_files
+            assert len(c_conc.shot_files) == len(set(c_conc.shot_files)), c_conc.shot_files
+            assert all(p.is_file() for p in c_conc.shot_files), c_conc.shot_files
+            # Multi-shot game_screenshots replaces the whole Images: clause without leaving a dangling '2 is ...'.
+            async def _two_game_shots(_win):
+                return ("Mode: World of Warcraft. Images: 1 is whole window. 2 is minimap.\nExtra context.",
+                        [b"\xff\xd8\xff\xe1a", b"\xff\xd8\xff\xe1b"])
+            old_game_cap = c_cap.game
+            c_cap.game = SimpleNamespace(screenshots=_two_game_shots)
+            try:
+                g_lbl, g_shots = await c_cap.game_screenshots(normal_win)
+            finally:
+                c_cap.game = old_game_cap
+            assert g_shots == [] and "2 is" not in g_lbl and g_lbl.endswith("\nExtra context."), g_lbl
+            assert "Images: none. Focused window (World of Warcraft); screenshots at " in g_lbl, g_lbl
+            # Claude harness grants --add-dir for SHOTS_DIR so Read needs no permission prompt.
+            claude_argv = harness.Claude().command("PROMPT", {}, "s", ROOT / "plugin", ())
+            add_idx = claude_argv.index("--add-dir")
+            assert Path(claude_argv[add_idx + 1]) == Path(SHOTS_DIR)
 
             # grim fails (non-zero exit).
             grim_cfg.write_text(json.dumps({"rc": 1}))
@@ -19479,17 +19900,20 @@ def check_desktop():
             assert DARK_SCREENSHOTS is False
             assert await c_cap.no_shots(False) == (DARK_IMAGES, [])
 
-            # No screenshot file outlives a turn across all scratch directories.
+            # Ephemeral screenshots live ONLY in SHOTS_DIR (runtime dir), never in state/data/config/cache/home.
             hypr.replies["activewindow"] = normal_win
             def _scratch_files():
                 return {p.relative_to(base).as_posix() for p in base.rglob("*")
-                        if p.is_file() and p.name not in ("grim.jsonl", "hyprctl-cli.jsonl", "lock.jsonl")}
+                        if p.is_file() and p.name not in ("grim.jsonl", "hyprctl-cli.jsonl", "lock.jsonl")
+                        and Path(SHOTS_DIR) not in p.parents}
             files_before = _scratch_files()
             _, (txt_shot, shots_sent) = await _run_ask(c_cap, sent_cap, "What is on screen?", image=True)
-            assert "Images: 1 is the focused window (foot: shell)." in txt_shot and len(shots_sent) == 1
+            shot_match = re.search(r"Images: none\. Focused window \(foot: shell\); screenshot at (\S+)\.", txt_shot)
+            assert shot_match and shots_sent == [], (txt_shot, shots_sent)
+            assert Path(shot_match.group(1)).parent == Path(SHOTS_DIR)
             files_after = _scratch_files()
             new_files = files_after - files_before
-            assert not new_files, f"screenshot or turn leaked files on disk: {new_files}"
+            assert not new_files, f"screenshot or turn leaked files outside SHOTS_DIR: {new_files}"
 
             # =====================================================================
             # 3. Screen lock detection (Hyprland monitors, Omarchy fallback, unknown)
@@ -19627,10 +20051,11 @@ def check_desktop():
                         assert await c_cap.screenshot({}) == none, "no helper: no image"
                         os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
                         helper_cfg.write_text("{}")
-                        assert await c_cap.screenshot({}) == (
-                            "Images: 1 is the focused window (Safari: Docs).", [b"\xff\xd8mac\xff\xd9"])
+                        mac_lbl, mac_sh = await c_cap.screenshot({})
+                        mac_m = re.match(r"^Images: none\. Focused window \(Safari: Docs\); screenshot at (\S+)\.$", mac_lbl)
+                        assert mac_m and mac_sh == [], (mac_lbl, mac_sh)
+                        assert Path(mac_m.group(1)).read_bytes() == b"\xff\xd8mac\xff\xd9"
                         assert json.loads(helper_args.read_text()) == ["--capture-focused", "--max-width", "2000"]
-                        assert c_cap.window_shot == (b"\xff\xd8mac\xff\xd9", "Safari: Docs"), c_cap.window_shot
                         helper_cfg.write_text(json.dumps({"error": "Screen Recording is not allowed for Rook.app."}))
                         assert await c_cap.screenshot({}) == none
                         good = json.dumps({"app": "Safari", "title": "Docs", "jpeg": "/9htYWP/2Q=="})
@@ -19777,7 +20202,7 @@ def check_desktop():
             _, (txt_cost, shots_cost) = await _run_ask(c_cost, sent_cost, "Check cost.", image=True)
             ask_hypr_conns = hypr.connections - h_before
             ask_wl_conns = wl.connections - w_before
-            assert "Images: 1 is the focused window (foot: shell)." in txt_cost and len(shots_cost) == 1
+            assert "Images: none. Focused window (foot: shell); screenshot at " in txt_cost and shots_cost == []
             assert ask_hypr_conns == 2 and hypr.requests == ["j/activewindow", "j/monitors"], (
                 f"per-turn ask: expected 2 Hyprland conns, got {ask_hypr_conns} ({hypr.requests})"
             )
@@ -20104,7 +20529,7 @@ def check_desktop():
                     assert "rook: Rook found no Hyprland" in err_buf.getvalue(), err_buf.getvalue()
                     assert any(e == "desktop_recovered" for e, _ in ev4), ev4
                     _, (txt4_ok, sh4_ok) = await _run_ask(c4, sent4, "After 90s recovery.", image=True)
-                    assert "Images: 1 is the focused window (foot: shell)." in txt4_ok and len(sh4_ok) == 1
+                    assert "Images: none. Focused window (foot: shell); screenshot at " in txt4_ok and sh4_ok == []
                 await _run_so(c4, s4, _case4, poll_s=0.003, recheck_s=0.006)
             finally:
                 _desk.desktop_capabilities = real_dc
@@ -20186,7 +20611,7 @@ def check_desktop():
                     assert len(st8) == 1 and "grim" in st8[0][1] and "Hyprland" not in st8[0][1], st8
                     assert any(e == "desktop_recovered" for e, _ in ev8), ev8
                     _, (txt8_ok, sh8_ok) = await _run_ask(c8, sent8, "With grim.", image=True)
-                    assert "Images: 1 is the focused window (foot: shell)." in txt8_ok and len(sh8_ok) == 1
+                    assert "Images: none. Focused window (foot: shell); screenshot at " in txt8_ok and sh8_ok == []
                 await _run_so(c8, s8, _case8, poll_s=0.003, recheck_s=0.006)
             finally:
                 _desk.desktop_capabilities = real_dc

@@ -43,6 +43,11 @@ SERVICE_CHOICE=""
 PREFIX="$DEFAULT_PREFIX"
 DRY_RUN=0
 FROM_CACHE=""
+PARTICLES=auto
+[ "${ROOK_BUILD_PARTICLES:-}" != 1 ] || PARTICLES=build
+PARTICLES_RELEASE="${ROOK_PARTICLES_RELEASE:-native-main}"
+PARTICLES_VERSION="main"
+PARTICLES_STATIC=""
 ASSUME_YES=0
 USE_EXISTING_ENV=0
 REPLACE_UNITS=0
@@ -141,6 +146,8 @@ Options:
   --from PATH|URL            Alias for --source.
   --recogniser-source PATH   AirType wheel, folder, or git URL (default: AirType's public repo at a pinned commit).
   --from-cache DIR           Use local cached packages and models from DIR.
+  --no-particles             Skip native particle installation. Keep existing files.
+  --build-particles          Try a local Cargo build if no verified prebuilt library is available.
   --use-existing-env         Use an existing unrecorded Python environment as it is (install nothing into it).
   --replace-units            Replace existing modified or unrecorded Rook systemd unit files.
   --dry-run                  Print every step and change nothing.
@@ -339,6 +346,10 @@ while [ "$#" -gt 0 ]; do
       PREFIX="${1#*=}"; shift ;;
     --dry-run)
       DRY_RUN=1; shift ;;
+    --no-particles)
+      PARTICLES=skip; shift ;;
+    --build-particles)
+      PARTICLES=build; shift ;;
     --use-existing-env)
       USE_EXISTING_ENV=1; shift ;;
     --replace-units)
@@ -386,6 +397,15 @@ case "$VOICE" in
   small|medium) ;;
   *)
     die "Unknown voice tier '$VOICE'." "Re-run with --voice small or --voice medium." ;;
+esac
+
+case "$PARTICLES_RELEASE" in
+  native-main) PARTICLES_VERSION="main" ;;
+  particles-v[0-9]*)
+    [[ "$PARTICLES_RELEASE" =~ ^particles-v[0-9][A-Za-z0-9.+-]*$ ]] \
+      || die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag."
+    PARTICLES_VERSION="${PARTICLES_RELEASE#particles-v}" ;;
+  *) die "Invalid ROOK_PARTICLES_RELEASE: $PARTICLES_RELEASE" "Use native-main or a particles-v* tag." ;;
 esac
 
 # The two speech recogniser models a public install offers, by AirType model name. A rerun without the flag keeps the
@@ -582,6 +602,7 @@ payload = {
     "unit_marker": marker,
     "created_config_dir": bool(existing.get("created_config_dir", False)),
     "created_state_dir": bool(existing.get("created_state_dir", False)),
+    "created_native_dir": bool(existing.get("created_native_dir", False)),
     "entries": existing.get("entries") if isinstance(existing.get("entries"), list) else [],
     "kept": existing.get("kept") if isinstance(existing.get("kept"), list) else [],
 }
@@ -1511,6 +1532,186 @@ if [ "$DRY_RUN" -eq 0 ] && [ -f "$PREFIX/install/rook-recover.py" ]; then
   fi
 fi
 
+stage_prebuilt_particles() {
+  local target="$1" lib="$2" sha="$3" archive url sums base_url expected_version
+  local name="rook-particles-$PARTICLES_VERSION-$target.tar.gz"
+  expected_version="$PARTICLES_VERSION"
+  archive="${ROOK_PARTICLES_TARBALL:-}"
+  if [ -z "$archive" ] && [ -n "$FROM_CACHE" ]; then
+    archive="$FROM_CACHE/particles/$name"
+    [ -f "$archive" ] || archive="${archive%.gz}.zst"
+    if [ ! -f "$archive" ] && [ "$PARTICLES_VERSION" = "main" ]; then
+      archive="$FROM_CACHE/particles/rook-particles-0.1.0-$target.tar.gz"
+      [ -f "$archive" ] || archive="${archive%.gz}.zst"
+    fi
+  fi
+  if [ -n "$archive" ]; then
+    [ -f "$archive" ] || return 1
+    local base_name
+    base_name="$(basename "$archive")"
+    if [[ "$base_name" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+      expected_version="${BASH_REMATCH[1]}"
+    fi
+    sums="$(dirname "$archive")/SHA256SUMS.txt"
+    if [ -z "$sha" ] && [ -f "$sums" ]; then
+      sha="$(python3 - "$sums" "$base_name" <<'PY'
+import re, sys
+from pathlib import Path
+sums, name = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"), sys.argv[2]
+matches = []
+for line in sums.splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[1].lstrip("*") == name and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and set(parts[0]) != {"0"}:
+        matches.append(parts[0])
+if len(matches) != 1:
+    sys.exit(1)
+print(matches[0])
+PY
+      )" || return 1
+    fi
+  else
+    local lookup_name="$name"
+    if [ -n "${ROOK_PARTICLES_RELEASE_URL:-}" ]; then
+      base_url="${ROOK_PARTICLES_RELEASE_URL%/}"
+    elif [ -n "${ROOK_PARTICLES_URL:-}" ]; then
+      base_url="${ROOK_PARTICLES_URL%/*}"
+      local url_base
+      url_base="$(basename "${ROOK_PARTICLES_URL%%\?*}")"
+      if [ -n "$url_base" ]; then
+        lookup_name="$url_base"
+        if [[ "$url_base" =~ ^rook-particles-([A-Za-z0-9.+-]+)-${target}\.tar\.(gz|zst)$ ]]; then
+          expected_version="${BASH_REMATCH[1]}"
+        fi
+      fi
+    else
+      base_url="https://github.com/topmass/rook/releases/download/$PARTICLES_RELEASE"
+    fi
+    if [ -z "$sha" ]; then
+      sums="$DL_TMP/SHA256SUMS.txt"
+      curl -q -fsSL --proto '=https' --max-time 15 \
+        -o "$sums" -- "$base_url/SHA256SUMS.txt" || return 1
+      sha="$(python3 - "$sums" "$lookup_name" <<'PY'
+import re, sys
+from pathlib import Path
+sums, name = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace"), sys.argv[2]
+matches = []
+for line in sums.splitlines():
+    parts = line.split()
+    if len(parts) == 2 and parts[1].lstrip("*") == name and re.fullmatch(r"[0-9a-f]{64}", parts[0]) and set(parts[0]) != {"0"}:
+        matches.append(parts[0])
+if len(matches) != 1:
+    sys.exit(1)
+print(matches[0])
+PY
+      )" || return 1
+    fi
+    [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
+    archive="$DL_TMP/$name"
+    url="${ROOK_PARTICLES_URL:-$base_url/$name}"
+    curl -q -fsSL --proto '=https' --max-time 60 \
+      -o "$archive" -- "$url" || return 1
+  fi
+  [[ "$sha" =~ ^[0-9a-f]{64}$ && ! "$sha" =~ ^0+$ ]] || return 1
+  python3 - "$archive" "$sha" "$expected_version" "$target" "$lib" "$DL_TMP" <<'PY'
+import hashlib, io, json, subprocess, sys, tarfile
+from pathlib import Path
+
+archive, expected, version, target, name, stage = sys.argv[1:]
+try:
+    data = Path(archive).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        sys.exit("  The particle archive has no matching SHA-256 checksum.")
+    if data.startswith(b"\x28\xb5\x2f\xfd"):
+        data = subprocess.check_output(["zstd", "-dc"], input=data)
+    # Read regular members into memory. Never extract paths or links from a tarball.
+    with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+        if sorted(tar.getnames()) != sorted([name, "particles-manifest.json", "SHA256SUMS.txt"]) or any(
+                not member.isfile() for member in tar):
+            sys.exit("  The particle archive has unexpected entries.")
+        meta = json.load(tar.extractfile("particles-manifest.json"))
+        library = tar.extractfile(name).read()
+        digest = hashlib.sha256(library).hexdigest()
+        required = dict(version=version, abi_version=2, target=target, filename=name,
+                        raw_bytes=len(library), sha256=digest)
+        if not library or not isinstance(meta, dict) or not required.items() <= meta.items() or (
+                tar.extractfile("SHA256SUMS.txt").read() != f"{digest}  {name}\n".encode()):
+            sys.exit("  The particle library does not match its manifest or checksum.")
+    (Path(stage) / name).write_bytes(library)
+except (OSError, EOFError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+    sys.exit(f"  Cannot read the particle archive ({error}).")
+PY
+}
+
+install_particles() {
+  local native="$DATA_DIR/native" target lib destination
+  if [ "$PARTICLES" = skip ]; then
+    say "  Skipped native particles (--no-particles)."
+    return
+  fi
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+    Linux-aarch64) target=aarch64-unknown-linux-gnu ;;
+    Darwin-arm64) target=aarch64-apple-darwin ;;
+    Darwin-x86_64) target=x86_64-apple-darwin ;;
+    *) say "  WARNING: No prebuilt native Rust particle library for $(uname -s)-$(uname -m). Rook will use the fallback renderer."; return ;;
+  esac
+  lib=librook_particles.so
+  destination="$native/librook_particles_v2.so"
+  if [ "$IS_MAC" -eq 1 ]; then
+    lib=librook_particles.a
+    destination="$native/$lib"
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "  Would fetch and verify prebuilt $target native Rust particles ($PARTICLES_RELEASE) for $destination."
+    [ "$PARTICLES" != build ] || say "  Would try Cargo if needed (--build-particles)."
+    return
+  fi
+  if [ -L "$native" ] || [ -L "$destination" ] || { [ -e "$destination" ] && ! unit_is_owned "$destination"; }; then
+    say "  Kept the existing native particle path untouched at $destination."
+    if [ "$IS_MAC" -eq 1 ] && [ ! -L "$native" ] && [ -f "$destination" ] && [ ! -L "$destination" ]; then PARTICLES_STATIC="$destination"; fi
+    return
+  fi
+  local staged_source="prebuilt ($PARTICLES_RELEASE)"
+  if ! stage_prebuilt_particles "$target" "$lib" "${ROOK_PARTICLES_SHA256:-}"; then
+    # Developer fallback only: if Cargo is already installed locally, build from source. Never install rustup.
+    local has_cargo=0
+    if command -v cargo >/dev/null 2>&1 || [ -x "$HOME/.cargo/bin/cargo" ]; then
+      has_cargo=1
+    fi
+    if { [ "$PARTICLES" = build ] || [ "$has_cargo" -eq 1 ]; } && (
+      if [ -n "$FROM_CACHE" ]; then export CARGO_NET_OFFLINE=true; fi
+      CARGO_TARGET_DIR="$DL_TMP/target" CARGO_BUILD_BUILD_DIR="$DL_TMP/target" \
+        sh "$PREFIX/scripts/package-particles.sh" --lib-only --out "$DL_TMP"
+    ); then
+      staged_source="local Cargo build"
+    else
+      if [ -f "$destination" ]; then
+        say "  Kept the installed native Rust particle library at $destination."
+        if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
+      else
+        if [ "$has_cargo" -eq 1 ]; then
+          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE, and the local Cargo build failed."
+        else
+          say "  WARNING: Could not fetch verified prebuilt native Rust particles from $PARTICLES_RELEASE (and Cargo is not installed for a local fallback)."
+        fi
+        say "  WARNING: Rook will fall back to OpenGL/WebKit until native particles are installed. Re-run the installer once online or run relay.py verify --only particles."
+      fi
+      return
+    fi
+  fi
+  if [ ! -d "$native" ]; then
+    mkdir -m 700 "$native" || { say "  WARNING: Cannot create $native. Skipped native particles."; return; }
+    manifest_mark_created_root created_native_dir
+  fi
+  python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
+    "$DL_TMP/$lib" >"$DL_TMP/particle-meta.json"
+  manifest_record_entry "$destination" file particles "$DL_TMP/particle-meta.json"
+  copy_file_atomic "$DL_TMP/$lib" "$destination"
+  if [ "$IS_MAC" -eq 1 ]; then PARTICLES_STATIC="$destination"; fi
+  say "  OK: Native Rust particle library at $destination ($staged_source)."
+}
+install_particles
+
 REQ_SUFFIX=""
 EVDEV_IMPORT="evdev, "
 if [ "$IS_MAC" -eq 1 ]; then
@@ -1824,6 +2025,26 @@ for fname, want_size, want_sha in checks:
 PY
 }
 
+copy_asr_from_cache() {
+  local src="$1"
+  mkdir -p "$(dirname "$ASR_MODEL_DIR")"
+  STAGE_TMP="$(make_stage_dir "$(dirname "$ASR_MODEL_DIR")" ".rook-stage-asr")"
+  if [ "$IS_MAC" -eq 1 ]; then
+    cp -a "$src" "$STAGE_TMP/model"
+  else
+    cp -a --reflink=auto "$src" "$STAGE_TMP/model"
+  fi
+  verify_asr_checksums "$ASR_NAME" "$STAGE_TMP/model" \
+    || die "Recogniser model checksum verification failed in cache." "Check $src."
+  if [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; then
+    die "A recogniser model folder already exists at $ASR_MODEL_DIR." \
+        "Check the existing folder and run install/install.sh again."
+  fi
+  mv "$STAGE_TMP/model" "$ASR_MODEL_DIR"
+  rm -rf -- "$STAGE_TMP"
+  STAGE_TMP=""
+}
+
 copy_hf_from_cache() {
   local src_hub="$1"
   local dst_hub="$2"
@@ -1959,14 +2180,24 @@ PY
   ASR_SOURCE="${ASR_META[3]}"
   ASR_MODEL_DIR="${ASR_META[4]}"
   ASR_EXISTS="${ASR_META[5]}"
+  MAC_ASR_DIR="$HOME/Library/Caches/airtype/models/$ASR_DIR_NAME"
 
   if [ "$ASR_EXISTS" = "1" ] && verify_asr_checksums "$ASR_NAME" "$ASR_MODEL_DIR" >/dev/null 2>&1; then
     say "  OK: Recogniser model ($ASR_NAME) is already cached and checksum-verified at $ASR_MODEL_DIR."
+  elif [ "$IS_MAC" -eq 1 ] && [ ! -e "$ASR_MODEL_DIR" ] && [ ! -L "$ASR_MODEL_DIR" ] &&
+       [ -d "$MAC_ASR_DIR" ] && [ ! -L "$MAC_ASR_DIR" ] && [ -z "$(find "$MAC_ASR_DIR" -type l -print)" ] &&
+       verify_asr_checksums "$ASR_NAME" "$MAC_ASR_DIR" >/dev/null 2>&1; then
+    say "  Recovering the verified recogniser model from $MAC_ASR_DIR into $ASR_MODEL_DIR."
+    copy_asr_from_cache "$MAC_ASR_DIR"
   else
     say "  Recogniser model: $ASR_NAME"
     say "  Official source:  $ASR_SOURCE"
     say "  Download size:    $ASR_SIZE"
     if decide_yes_no "--recogniser" "$RECOGNISER_CHOICE" "  Download the speech recogniser model ($ASR_SIZE)?"; then
+      if [ "$IS_MAC" -eq 1 ] && { [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; }; then
+        die "The existing recogniser model at $ASR_MODEL_DIR failed verification." \
+            "Move it aside and run install/install.sh again."
+      fi
       mkdir -p "$AIRTYPE_CONFIG_DIR" "$AIRTYPE_MODELS_DIR"
       if [ ! -f "$AIRTYPE_CONFIG_FILE" ]; then
         "$ROOK_VENV/bin/python" - "$AIRTYPE_CONFIG_FILE" "$ASR_NAME" <<'PY'
@@ -1981,22 +2212,7 @@ PY
       fi
       if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" ]; then
         say "  Copying recogniser model from local cache ($FROM_CACHE/airtype/models/$ASR_DIR_NAME)..."
-        if [ -e "$ASR_MODEL_DIR" ] || [ -L "$ASR_MODEL_DIR" ]; then
-          die "Existing recogniser model folder at $ASR_MODEL_DIR failed verification." \
-              "Move or remove $ASR_MODEL_DIR and re-run install/install.sh."
-        fi
-        mkdir -p "$(dirname "$ASR_MODEL_DIR")"
-        STAGE_TMP="$(make_stage_dir "$(dirname "$ASR_MODEL_DIR")" ".rook-stage-asr")"
-        if [ "$IS_MAC" -eq 1 ]; then
-          cp -a "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" "$STAGE_TMP/model"
-        else
-          cp -a --reflink=auto "$FROM_CACHE/airtype/models/$ASR_DIR_NAME" "$STAGE_TMP/model"
-        fi
-        verify_asr_checksums "$ASR_NAME" "$STAGE_TMP/model" \
-          || die "Recogniser model checksum verification failed in cache." "Check $FROM_CACHE/airtype/models/$ASR_DIR_NAME."
-        mv "$STAGE_TMP/model" "$ASR_MODEL_DIR"
-        rm -rf -- "$STAGE_TMP"
-        STAGE_TMP=""
+        copy_asr_from_cache "$FROM_CACHE/airtype/models/$ASR_DIR_NAME"
       else
         say "  Downloading recogniser model (using disk temp dir $DL_TMP, never /tmp)..."
         TMPDIR="$DL_TMP" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME" \
@@ -2013,6 +2229,10 @@ PY
       say "  Skipped recogniser model download."
       INCOMPLETE_REASONS+=("speech recogniser model (--recogniser yes)")
     fi
+  fi
+  if [ "$IS_MAC" -eq 1 ] && [ -d "$ASR_MODEL_DIR" ] && [ -d "$MAC_ASR_DIR" ] &&
+     [ ! -L "$MAC_ASR_DIR" ] && ! [ "$MAC_ASR_DIR" -ef "$ASR_MODEL_DIR" ]; then
+    say "  Rook left the unused copy at $MAC_ASR_DIR ($(du -sh "$MAC_ASR_DIR" | awk '{print $1}'))."
   fi
 fi
 
@@ -2089,7 +2309,8 @@ defaults = {
     "agent": agent,
     "voice_engine": voice,
     "voice": "Miles",
-    "voice_pace": -0.25,
+    "voice_medium": "sound-engineer",
+    "voice_pace": -0.2,
     "voice_volume": 0.5,
     "voice_temperature": 0.6,
     "recogniser_model": recogniser,
@@ -2209,7 +2430,10 @@ if [ "$VOICE" = "medium" ]; then
       fi
     }
     if [ "$MEDIUM_SKIP" -eq 0 ]; then
-      ROOK_PYTHON="$ROOK_VENV/bin/python" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
+      MEDIUM_ENV=("ROOK_PYTHON=$ROOK_VENV/bin/python" "ROOK_PYTHON_PIN=$PYTHON_PIN")
+      if [ "${#UV_ENV_VARS[@]}" -gt 0 ]; then MEDIUM_ENV=("${UV_ENV_VARS[@]}" "${MEDIUM_ENV[@]}"); fi
+      if [ -n "$FROM_CACHE" ] && [ -d "$FROM_CACHE/uv" ]; then MEDIUM_ENV+=("UV_OFFLINE=1"); fi
+      env "${MEDIUM_ENV[@]}" sh "$PREFIX/install/medium-voice.sh" $MEDIUM_FLAG 2>"$MEDIUM_LOG" \
         || MEDIUM_OK=0
       if [ "$MEDIUM_PLIST_OURS" -eq 1 ] && [ -f "$MEDIUM_PLIST" ] && [ ! -L "$MEDIUM_PLIST" ]; then
         python3 -c 'import hashlib,json,sys; print(json.dumps({"sha256": hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest()}))' \
@@ -2245,6 +2469,11 @@ if [ "$VOICE" = "medium" ]; then
     fi
     [ "$MEDIUM_OK" -eq 0 ] || [ "$MEDIUM_SKIP" -eq 1 ] || say "  OK: Medium voice installed in $MEDIUM_DIR."
   fi
+fi
+
+if [ "$IS_MAC" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "${#INCOMPLETE_REASONS[@]}" -eq 0 ]; then
+  step "Checking Python and speech models without XDG overrides"
+  env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME "$ROOK_VENV/bin/python" "$PREFIX/desktop/relay.py" verify --only python,models
 fi
 
 if [ "$AGENT" = "claude" ]; then
@@ -2515,7 +2744,7 @@ if [ "$IS_MAC" -eq 1 ]; then
       # Rebuilt on every run from the installed checkout. The signing certificate stays the same, so grants survive.
       mkdir -p "$(dirname "$MAC_APP")"
       STAGE_TMP="$(make_stage_dir "$(dirname "$MAC_APP")" ".rook-stage-app")"
-      sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
+      ROOK_PARTICLES_STATIC="$PARTICLES_STATIC" sh "$PREFIX/macos/RookHelper/build.sh" "$STAGE_TMP/Rook.app" \
         || die "Could not build and sign Rook.app." "Check the clang and codesign output above."
       printf '{}\n' >"$STAGE_TMP/meta.json"
       manifest_record_entry "$MAC_APP" "dir" "mac_app" "$STAGE_TMP/meta.json"

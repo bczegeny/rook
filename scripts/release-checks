@@ -215,6 +215,7 @@ run formal "$SYS_PY" scripts/check_formal.py
 run restart-needs "$SYS_PY" desktop/restart_needs.py --check
 run relay-memory "$SYS_PY" desktop/relay.py --check-memory
 run overlay-placement "$SYS_PY" desktop/overlay.py --check-placement
+named overlay-docking "$SYS_PY" desktop/overlay.py --check-rail-docking
 run relay-plugins "$SYS_PY" desktop/relay.py --check-plugins
 run relay "$SYS_PY" desktop/relay.py --check
 run watch "$SYS_PY" desktop/watch.py
@@ -243,6 +244,7 @@ run turn-end "$PY" desktop/turn_end.py --check
 run start-limit "$SYS_PY" desktop/start_limit.py --check
 run recall "$SYS_PY" desktop/recall.py --check
 run overlay-viewer "$SYS_PY" desktop/overlay.py --check-viewer
+run phone-forms "$SYS_PY" phone/forms.py --check
 run_pure journal "$SYS_PY" desktop/journal.py
 run codex-harness "$SYS_PY" desktop/codex_harness.py --check
 run work "$SYS_PY" desktop/work.py
@@ -264,6 +266,7 @@ named medium-voice "$PY" desktop/medium_voice.py --check
 named install-options bash install/test_install_options.sh
 named flights "$SYS_PY" desktop/flights_capture.py check
 named overlay-render "$SYS_PY" desktop/overlay.py --check-render
+named rust-engine "$SYS_PY" desktop/overlay.py --check-rust-engine
 named read-icons "$SYS_PY" desktop/icons_read.py
 named read-icons7 "$SYS_PY" desktop/icons_read7.py
 named git-icons4 "$SYS_PY" desktop/icons_git4.py
@@ -283,6 +286,7 @@ for name in $names; do
         echo "ok    $name (cached, $age ago)"
     elif [ "$code" -eq 0 ]; then
         echo "ok    $name ($secs s)"
+        [ "$name" = rust-engine ] && cat "$X/out-$name.txt"
         echo "$secs $name" >> "$X/times"
         if [ -f "$X/key-$name" ]; then  # Kept whole or not at all: a private file, then a rename into place.
             key=$(cat "$X/key-$name")

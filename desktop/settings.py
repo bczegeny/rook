@@ -22,6 +22,7 @@ import desk
 # change to Rook, and goes to the build thread. Pace works from about -0.5 to 0.5: negative is faster.
 # Temperature is how freely the voice varies: lower is steadier, higher more varied. Above 1 words start to slip.
 CONFIG = desk.LazyPath(lambda: desk.config_dir() / "rook/settings.json")
+DEFAULT_VOICE_PACE = -0.2
 RANGES = {
     "voice_pace": (-0.5, 0.5),
     "voice_volume": (0.0, 1.5),
@@ -65,7 +66,11 @@ TALK_KEY_NAMES = ("RightAlt", "RightCtrl", "RightShift", "RightMeta", "CapsLock"
                   *(f"F{n}" for n in range(13, 25)))
 CHORD_KEYS = ("RightAlt",)
 MAC_TALK_KEY = "RightAlt"  # The Mac default, Right Option, and the key a Mac falls back to: never none.
-HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else "RightCtrl,F15,F14"  # rook.py's --hold-key default.
+WINDOWS_TALK_KEY = "RightCtrl"
+WINDOWS_TALK_KEY_NAMES = ("RightCtrl", "RightAlt", "RightShift", "RightMeta", *(f"F{n}" for n in range(13, 25)))
+if desk.IS_WINDOWS:
+    TALK_KEY_NAMES = WINDOWS_TALK_KEY_NAMES
+HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else WINDOWS_TALK_KEY if desk.IS_WINDOWS else "RightCtrl,F15,F14"
 # The talk keys RookHelper hears on a Mac. Right Shift works, but onboarding does not offer it.
 MAC_TALK_KEY_NAMES = ("RightAlt", "RightMeta", "RightCtrl", "RightShift", *(f"F{n}" for n in range(13, 21)))
 # Where Rook hands coding work: T3 Code (the default), Herdr, Pi, or none yet.
@@ -93,6 +98,14 @@ LISTEN_AFTER = "off"
 # Smart Turn v3.2 end-of-turn detection during listen_after(): off by default so zero extra RAM/CPU until enabled.
 SMART_TURNS = ("off", "on")
 SMART_TURN = "off"
+CALL_HOLD_MODES = ("on", "off")
+CALL_HOLD = "on"
+VOICE_MUTED_MODES = ("on", "off")
+VOICE_MUTED = "off"
+# Whether a local browser on this computer may pair with the phone app at http://127.0.0.1:<port>/. Off by default so
+# only Tailscale or LAN pairs unless the owner opts in.
+PAIR_ON_LOOPBACK_MODES = ("off", "on")
+PAIR_ON_LOOPBACK = "off"
 # Whether a watched thread that still waits on its subagents may report its new "For Rook:" milestones before it
 # finishes. Off by default, so Rook stays quiet until a thread finishes. The watcher reads it at each look.
 THREAD_MILESTONES_MODES = ("off", "on")
@@ -120,6 +133,9 @@ DEBUG_REPLAY = "off"
 # first is the default. Off also stops the daemon's reads of them.
 FLIGHTS_VIEW_MODES = ("hover", "always", "off")
 FLIGHTS_VIEW = "hover"
+# All planets start gold. Agent colours apply to the planets, moons, pulses and names together.
+PLANET_COLORS_MODES = ("on", "off")
+PLANET_COLORS = "off"
 # Opt-in live thought and between-tool narration: off by default.
 # beats: prompt allows brief plain-English beats between later tool calls.
 # thoughts: narrates cleaned English agent_thought_chunk updates in real time.
@@ -145,10 +161,10 @@ DEFAULT_CLOUD_VOICE = "ash"
 CLOUD_VOICE_URL = os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/") or DEFAULT_CLOUD_VOICE_URL
 # The two speech-to-text models a public install offers, by AirType model name. Unset keeps AirType's own choice.
 RECOGNISER_MODELS = {"en": "parakeet-unified-en-0.6b-int8", "multi": "parakeet-tdt-0.6b-v3-int8"}
-MEDIUM_VOICES = ("late-night-architect", "quiet-pilot",
+MEDIUM_VOICES = ("sound-engineer", "late-night-architect", "quiet-pilot",
                  "fireside-alto", "ember",
                  "coastal-calm", "lone-star",
-                 "soft-synth", "coffee-desk", "sound-engineer")  # The first is the default. The server's /health lists its own.
+                 "soft-synth", "coffee-desk")  # The first is the default. The server's /health lists its own.
 # Each medium voice's name and a few words on how it sounds. Each turn names the voice in use with these words.
 MEDIUM_VOICE_LOOKS = {"late-night-architect": "Late Night Architect - a midnight desk friend a step ahead",
                       "quiet-pilot": "Quiet Pilot - a calm mission lead",
@@ -165,8 +181,8 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
-            "thread_milestones", "debug_replay", "flights_view", "update_check", "nightly_reflection", "memory", "speak_thoughts",
-            "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
+            "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
+            "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
@@ -243,11 +259,19 @@ def valid(data):
             found[key] = value.strip().lower()
         elif key == "smart_turn" and isinstance(value, str) and value.strip().lower() in SMART_TURNS:
             found[key] = value.strip().lower()
+        elif key == "call_hold" and isinstance(value, str) and value.strip().lower() in CALL_HOLD_MODES:
+            found[key] = value.strip().lower()
+        elif key == "voice_muted" and isinstance(value, str) and value.strip().lower() in VOICE_MUTED_MODES:
+            found[key] = value.strip().lower()
+        elif key == "pair_on_loopback" and isinstance(value, str) and value.strip().lower() in PAIR_ON_LOOPBACK_MODES:
+            found[key] = value.strip().lower()
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
             found[key] = value.strip().lower()
         elif key == "debug_replay" and isinstance(value, str) and value.strip().lower() in DEBUG_REPLAY_MODES:
             found[key] = value.strip().lower()
         elif key == "flights_view" and isinstance(value, str) and value.strip().lower() in FLIGHTS_VIEW_MODES:
+            found[key] = value.strip().lower()
+        elif key == "planet_colors" and isinstance(value, str) and value.strip().lower() in PLANET_COLORS_MODES:
             found[key] = value.strip().lower()
         elif key == "update_check" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
             found[key] = value.strip().lower()
@@ -399,6 +423,8 @@ def atomic_write_text(path, text, mode=0o600):
     """Atomically write text to path via a unique sibling temp file, preserving mode.
     When path is a symlink, writes through to its target so the symlink stays intact.
     Refuses to replace an existing target that is not writable (for example mode 0444)."""
+    if desk.IS_WINDOWS:
+        desk.reject_reparse(path)
     target = path.resolve() if path.is_symlink() else path
     if target.exists():
         st = target.stat()
@@ -414,7 +440,7 @@ def atomic_write_text(path, text, mode=0o600):
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w") as out:
-            os.fchmod(out.fileno(), mode)
+            desk.fchmod(out.fileno(), mode)
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
@@ -486,8 +512,8 @@ def voice_python(data_dir=None):
     """Return the small-voice (Phonon) Python executable: Rook's data folder first, WoWFriend's second, or None."""
     base = DATA if data_dir is None else Path(data_dir)
     # Keep the legacy wowfriend fallback: the owner's machine still holds its Phonon runtime there.
-    for rel in ("rook/voice-phonon/bin/python", "wowfriend/voice-phonon/bin/python"):
-        candidate = base / rel
+    for rel in ("rook/voice-phonon", "wowfriend/voice-phonon"):
+        candidate = desk.venv_python(base / rel)
         if candidate.exists():
             return candidate
     return None
@@ -501,7 +527,7 @@ def voices():
         return None, f"Could not read the voice catalogue: no local Phonon voice runtime under {DATA / 'rook/voice-phonon'}."
     try:
         listed = subprocess.run([str(python), "-c", "import json, ptts; print(json.dumps(ptts.catalog_voices()))"],
-                                capture_output=True, text=True, timeout=120)
+                                capture_output=True, text=True, timeout=120, **desk.subprocess_kwargs())
         catalogue = json.loads(listed.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         return None, f"Could not read the voice catalogue: {error}"
@@ -692,6 +718,18 @@ def smart_turn_in_force(saved):
     return SMART_TURN, "default"
 
 
+def call_hold_in_force(saved) -> tuple[str, str]:
+    if saved.get("call_hold") in CALL_HOLD_MODES:
+        return saved["call_hold"], "settings file"
+    return CALL_HOLD, "default"
+
+
+def voice_muted_in_force(saved) -> tuple[str, str]:
+    if saved.get("voice_muted") in VOICE_MUTED_MODES:
+        return saved["voice_muted"], "settings file"
+    return VOICE_MUTED, "default"
+
+
 def debug_replay_in_force(saved):
     """Return (debug_replay mode, source): the saved mode while valid, else the default (off)."""
     if saved.get("debug_replay") in DEBUG_REPLAY_MODES:
@@ -704,6 +742,13 @@ def flights_view_in_force(saved):
     if saved.get("flights_view") in FLIGHTS_VIEW_MODES:
         return saved["flights_view"], "settings file"
     return FLIGHTS_VIEW, "default"
+
+
+def planet_colors_in_force(saved):
+    """Return the saved planet colours mode and its source. The default is off."""
+    if saved.get("planet_colors") in PLANET_COLORS_MODES:
+        return saved["planet_colors"], "settings file"
+    return PLANET_COLORS, "default"
 
 
 def thread_milestones_in_force(saved):
@@ -732,6 +777,13 @@ def side_chat_in_force(saved):
     if saved.get("side_chat") in SIDE_CHAT_MODES:
         return saved["side_chat"], "settings file"
     return SIDE_CHAT, "default"
+
+
+def pair_on_loopback_in_force(saved):
+    """Return (pair_on_loopback mode, source): the saved mode while valid, else the default (off)."""
+    if saved.get("pair_on_loopback") in PAIR_ON_LOOPBACK_MODES:
+        return saved["pair_on_loopback"], "settings file"
+    return PAIR_ON_LOOPBACK, "default"
 
 
 def side_keys_in_force(saved):
@@ -876,9 +928,16 @@ def talk_keys_in_force(saved, flag):
     return [name.strip() for name in (flag or "").split(",") if name.strip()], "--hold-key"
 
 
+def helper_talk_keys(names):
+    allowed = WINDOWS_TALK_KEY_NAMES if desk.IS_WINDOWS else MAC_TALK_KEY_NAMES
+    return [name for name in names if name in allowed] or [WINDOWS_TALK_KEY if desk.IS_WINDOWS else MAC_TALK_KEY]
+
+
 def key_words(name):
     """A talk key name as a person says it, such as Right Control, or on a Mac Right Option and Right Command."""
     words = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", name).replace("Ctrl", "Control")
+    if desk.IS_WINDOWS:
+        return words.replace("Meta", "Windows")
     return words.replace("Alt", "Option").replace("Meta", "Command") if desk.IS_MAC else words
 
 

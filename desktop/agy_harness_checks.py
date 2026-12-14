@@ -26,7 +26,7 @@ def declared_sizes(command, env):
                     "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "rook", "version": "1"}}},
                 {"jsonrpc": "2.0", "method": "notifications/initialized"},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]
-    server = subprocess.Popen(command, cwd=tempfile.gettempdir(), env={**os.environ, **env}, text=True,
+    server = subprocess.Popen(command, **desk.subprocess_kwargs(), cwd=tempfile.gettempdir(), env={**os.environ, **env}, text=True,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:  # stdin stays open until the answer: a server may stop at the end of its input before it answers.
         server.stdin.write("".join(json.dumps(message) + "\n" for message in messages))
@@ -587,6 +587,8 @@ def check():
               for found in re.finditer(r"relay\.py ([^)*]*)\*?\)", line)}
     active_relay = _active_relay_skills()
     assert skills == set(active_relay), (skills ^ set(active_relay))
+    for command in ("t3-pair", "t3-pair --check", "mac-access", "mac-access setup", "panel", "panel demo listen"):
+        assert bash(f"{relay} {command}") == "allow", command
     # Rook pairs the owner's phone and lists their devices when they ask; unpairing one stays a card.
     assert [bash(f"{relay} {c}") for c in ("device pair", "device list", "device revoke Pixel")] == [
         "allow", "allow", "ask"]
@@ -1049,6 +1051,12 @@ def check():
     assert list(errored.stalled())[-1]["result"] == "Antigravity failed: Quota exceeded (RESOURCE_EXHAUSTED)."
     # Full permission: what the strict policy carded passes, every denial stays, and a question still asks the owner.
     PERMISSIONS = "full"
+    from unittest.mock import patch
+    with patch.object(desk, "IS_WINDOWS", True), patch.object(shutil, "which", return_value=r"C:\Tools\ls.exe"):
+        assert program_of("c:/TOOLS/LS.EXE") == "ls"
+        assert program_of(r"\\server\share\ls.exe") is None and program_of(r".\ls.exe") is None
+        assert bash("ls $(Get-Process)") != "allow" and bash("ls & echo hi") == "ask"
+        assert bash("cmd.exe /c dir") == "ask" and bash("taskkill /pid 12") == "deny"
     assert [bash(c) for c in ("touch x", "rm -rf /tmp/x", "git push", "t3 thread send abc - --json; rm x",
                               f"{relay} note gone", "agy --help", "grep -r foo ~/.config")] == ["allow"] * 7
     assert {decide(name, {}, ()) for name in ("Edit", "Write", "mcp__t3__t3_thread_organize", "ask_permission")
@@ -1490,6 +1498,41 @@ def check():
     finally:
         recorded_output, failure, antigravity_home.prompt = real_recorded, real_failure, real_prompt
         machine.Machine.strict = saved_strict
+    PERMISSIONS = "ask"
+    shots_dir = desk.ensure_dir(desk.runtime_dir() / "rook-shots")
+    shot_file = shots_dir / "turn-000001-abcd.jpg"
+    shot_file.write_bytes(b"\xff\xd8\xff\xd9")
+    outside_file = desk.runtime_dir() / "rook-outside.jpg"
+    outside_file.write_bytes(b"\xff\xd8\xff\xd9")
+    link_file = shots_dir / "link.jpg"
+    link_file.symlink_to(outside_file)
+    alias_dir = desk.runtime_dir() / "rook-shots-alias"
+    alias_dir.symlink_to(shots_dir)
+    nested_dir = shots_dir / "nested"
+    nested_dir.mkdir(exist_ok=True)
+    nested_file = nested_dir / "sub.jpg"
+    nested_file.write_bytes(b"\xff\xd8\xff\xd9")
+    old_cwd = os.getcwd()
+    try:
+        assert decide("Read", {"Path": str(shot_file)}, ()) == "allow"
+        assert decide("Read", {"file_path": str(shot_file)}, ()) == "allow"
+        assert decide("Read", {"Path": str(outside_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(link_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(shots_dir / ".." / outside_file.name)}, ()) == "ask"
+        assert decide("Read", {"Path": str(shot_file), "AbsolutePath": str(outside_file)}, ()) == "ask"
+        assert decide("Read", {"Path": str(alias_dir / shot_file.name)}, ()) == "ask"
+        assert decide("Read", {"Path": str(nested_file)}, ()) == "ask"
+        os.chdir(desk.runtime_dir())
+        assert decide("Read", {"Path": f"rook-shots/{shot_file.name}"}, ()) == "ask"
+        assert decide("Write", {"Path": str(shot_file)}, ()) == "ask"
+    finally:
+        os.chdir(old_cwd)
+        nested_file.unlink(missing_ok=True)
+        shutil.rmtree(nested_dir, ignore_errors=True)
+        alias_dir.unlink(missing_ok=True)
+        link_file.unlink(missing_ok=True)
+        outside_file.unlink(missing_ok=True)
+        shot_file.unlink(missing_ok=True)
     PERMISSIONS = mode
     shutil.rmtree(home, ignore_errors=True)
     print("Antigravity converter and policy: all checks passed.")

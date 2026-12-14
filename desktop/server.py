@@ -34,17 +34,23 @@ from dataclasses import dataclass
 import hashlib
 import inspect
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import socket
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, Protocol
 from urllib.parse import parse_qs
+
+import desk
+import panel_feed
+import panel_prs
 
 # Transport limits.
 MAX_REQUEST_LINE = 1024
@@ -69,6 +75,11 @@ MAX_DEVICE_AUDIO_UPLOADS = 1
 # and every image being read at once together. Both guard memory, as the audio limits above do.
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_IN_FLIGHT = 16 * 1024 * 1024
+MEDIA_LIMIT = 200 * 1024 * 1024  # Same limit as Rook's remote media copies.
+MEDIA_TTL = 3600.0
+MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
+               ".webp": "image/webp", ".avif": "image/avif", ".mp4": "video/mp4", ".m4v": "video/mp4",
+               ".mov": "video/quicktime", ".webm": "video/webm"}
 # A surface is called at the address its device's own connection last came from, only while that is fresh: an open
 # event stream from there, or a request within this time. An address seen once, long ago, may belong to another
 # machine now.
@@ -98,7 +109,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/pwa.js": ("pwa.js", "text/javascript; charset=utf-8"),
     "/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
 }
-# The Mac presence panel's page. Served, like /themes/, only when a local presence token is set (macOS only),
+# The desktop presence page. Served, like /themes/, only when a local presence token is set,
 # so Linux routes stay as they were: unpaired 401, paired 404.
 PRESENCE_FILES: dict[str, tuple[str, str]] = {
     "/presence": ("presence.html", "text/html; charset=utf-8"),
@@ -693,6 +704,36 @@ async def _call_session(func: Callable[..., Any], *args: Any) -> Any:
     return result
 
 
+def _media_stat(path: Path) -> os.stat_result:
+    desk.reject_reparse(path)
+    if not desk.IS_WINDOWS and any(parent.is_symlink() for parent in path.parents):
+        raise ValueError("A media folder is a symbolic link.")
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MEDIA_LIMIT or path.suffix.lower() not in MEDIA_TYPES:
+        raise ValueError("Choose an image or video up to 200 MB.")
+    return info
+
+
+def _diagram_plan(doc: dict) -> dict:
+    """Use the desktop's graph parser, glyphs and coordinates without importing a GUI toolkit."""
+    import constellation
+
+    graph, title = doc.get("graph"), doc.get("title") or ""
+    if not isinstance(graph, str) or not isinstance(title, str):
+        raise _HttpError(400, "A diagram needs a graph.")
+    title, nodes, drawing, _ = constellation.make(f"{title} | {graph}" if title else graph,
+                                                  shapes=doc.get("shapes"), room=(720, 204))
+    if not drawing:
+        raise _HttpError(400, "A diagram needs at least two nodes.")
+    plan = drawing.plan
+    scale = min(1.0, 720 / plan["size"][0], 204 / plan["size"][1])
+    labels = [{"text": node["label"], "x": (x + w / 2) * scale, "y": (y + h / 2) * scale, "lead": node["lead"]}
+              for node, (x, y, w, h) in zip(nodes, plan["names"])]
+    lines = [[[[round(x * scale, 2), round(y * scale, 2), round(share, 3)] for (x, y), share in zip(points, shares)]
+              for points, shares, _ in strokes] for strokes in drawing.elements]
+    return {"labels": labels, "links": plan["links"], "title": title, "lines": lines}
+
+
 class Server:
     """Asyncio HTTP/1.1 server for Rook's phone app, bound to 127.0.0.1, and to a LAN address only when given one."""
 
@@ -739,10 +780,16 @@ class Server:
         self.store = store
         self.on_unknown_host = on_unknown_host  # Told of a refused Host, such as a tailnet name that came up late.
         self.on_paired = on_paired  # Told when a device pairs, so the overlay can drop the pairing code.
-        # A desktop browser on 127.0.0.1 is never paired by accident: only a check pairs on a loopback name.
+        # A desktop browser on 127.0.0.1 cannot pair unless pair_on_loopback is enabled (or in a check).
         self.pair_on_loopback = pair_on_loopback
-        # Optional per-process loopback token for read-only desktop presence helpers (/snapshot and /events only).
+        # The native helper authenticates the initial page. Its HttpOnly cookie covers subsequent media requests.
         self.local_token = local_token
+        self._panel_prs = panel_prs.PullRequestPoller(store.path.parent)
+        self._panel_docked = False
+        self._panel_refresh: asyncio.Task | None = None
+        self._panel_media: dict[str, tuple[str, str]] = {}
+        self._panel_files = getattr(session, "panel_media", {})
+        self._media: dict[str, tuple[Path, os.stat_result, float]] = {}
         self.themes_dir = Path(themes_dir)
         # A device with no tailnet, such as a tablet at home, reaches Rook over the LAN in plain HTTP: the server
         # then listens on this IPv4 address too, or on every address with 0.0.0.0, on lan_port or else the loopback
@@ -864,6 +911,7 @@ class Server:
 
     async def close(self) -> None:
         """Stop accepting connections and close every active stream and socket."""
+        self.clear_media()
         self.close_streams()
         for listening in (self._server, self._lan_server, self._tls_server):
             if listening is not None:
@@ -1204,7 +1252,7 @@ class Server:
         if not raw.lower().startswith("bytes="):
             raise _HttpError(416, "That byte range is not valid.", headers=hdr)
         spec = raw[6:].strip()
-        if "," in spec or "-" not in spec or total <= 0:
+        if len(spec) > 64 or "," in spec or "-" not in spec or total <= 0:
             raise _HttpError(416, "That byte range is not valid.", headers=hdr)
         start_s, end_s = spec.split("-", 1)
         start_s, end_s = start_s.strip(), end_s.strip()
@@ -1231,6 +1279,150 @@ class Server:
             raise _HttpError(416, "That byte range is not valid.", headers=hdr)
         return start, min(end, total - 1)
 
+    def set_panel_docked(self, open: bool) -> None:
+        if self._panel_docked == open:
+            return
+        self._panel_docked = open
+        if open:
+            self._panel_prs.start()
+        else:
+            self._panel_prs.stop()
+
+    async def _panel_snapshot(self) -> dict:
+        def read():
+            feed = panel_feed.read(self.store.path.parent)
+            return feed, panel_feed.environments(desk.config_dir() / "rook/machines.json")
+
+        feed, environments = await asyncio.to_thread(read)
+        snap = self._panel_prs.snapshot()
+        prs = [dict(pr, url=panel_feed._link(pr["url"])) for pr in snap["prs"]
+               if pr["state"] in ("open", "draft") or pr.get("just_merged")]
+        flights = getattr(self.session, "panel_flights", list)()
+        known = {f["id"] for f in flights}
+        recent = feed["recent"] + [row for fid, row in feed["watched"].items() if fid not in known]
+        flights = sorted((f for f in flights if f["state"] != "landed"), key=lambda f: f["state"] != "asking")
+
+        # Stable IDs let a video keep reading ranges across feed refreshes.
+        assets = []
+        expired = set(self._panel_media)
+        for asset in feed["assets"]:
+            path = asset.pop("path")
+            if path:
+                entry = self._panel_media.get(path)
+                if entry:
+                    try:
+                        self._authorized_media(entry[0])
+                    except (ValueError, OSError):
+                        self.revoke_media(entry[0])
+                        entry = None
+                if not entry:
+                    try:
+                        entry = self._panel_media[path] = self.register_media(path)
+                        self._panel_files[entry[0]] = path  # The helper checks this map before Open in app.
+                    except (ValueError, OSError):
+                        continue
+                expired.discard(path)
+                asset["media_id"], asset["kind"] = entry
+                asset["title"] = asset["title"].replace(path, Path(path).name)
+            assets.append(asset)
+        for path in expired:
+            self.revoke_media(self._panel_media.pop(path)[0])
+        for item in feed["needs"] + feed["later"]:
+            item["detail"] = re.sub(r"(?m)^File: .*", "", item["detail"]).strip()
+        return dict(mailbox=feed["needs"], later=feed["later"], flights=flights, assets=assets, prs=prs,
+                    recent=recent, environments=environments, updated=snap["updated"], pending=len(feed["needs"]))
+
+    def register_media(self, path: str | Path) -> tuple[str, str]:
+        """Authorize one file for this viewer session. The desktop revokes it on close or replacement."""
+        source = Path(path).absolute()
+        info = _media_stat(source)
+        now = time.monotonic()
+        self._media = {key: item for key, item in self._media.items() if item[2] > now}
+        if len(self._media) >= 16:
+            # The Panel prunes its own list. Keep the viewer's 16 most recent files separately.
+            panel_ids = {entry[0] for entry in self._panel_media.values()}
+            viewer_ids = [key for key in self._media if key not in panel_ids]
+            if len(viewer_ids) >= 16:
+                del self._media[viewer_ids[0]]
+        key = secrets.token_urlsafe(18)
+        self._media[key] = source, info, now + MEDIA_TTL
+        suffix = source.suffix.lower()
+        return key, "animation" if suffix == ".gif" else MEDIA_TYPES[suffix].split("/")[0]
+
+    def is_panel_media(self, key: str) -> bool:
+        return any(entry[0] == key for entry in self._panel_media.values())
+
+    def revoke_media(self, key: str) -> None:
+        self._panel_files.pop(key, None)
+        self._media.pop(key, None)
+
+    def clear_media(self) -> None:
+        # The native helper disconnected or the server is closing.
+        self.set_panel_docked(False)
+        if self._panel_refresh:
+            self._panel_refresh.cancel()
+            self._panel_refresh = None
+        self._panel_media.clear()
+        self._panel_files.clear()
+        self._media.clear()
+
+    def _authorized_media(self, key: str) -> tuple[Path, os.stat_result, float]:
+        item = self._media.get(key)
+        if not item or item[2] <= time.monotonic():
+            raise ValueError("That file is no longer available.")
+        path, registered, _ = item
+        info = _media_stat(path)
+        if (not os.path.samestat(info, registered) or info.st_size != registered.st_size
+                or info.st_mtime_ns != registered.st_mtime_ns):
+            raise ValueError("That file has changed.")
+        return item
+
+    def open_media(self, key: str) -> None:
+        """Only a native bridge action may open the registered file in the system viewer."""
+        import subprocess
+        import sys
+
+        path, _, _ = self._authorized_media(key)
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    async def _handle_media(self, request: _Request, writer: asyncio.StreamWriter) -> None:
+        key = request.path.removeprefix("/presence-media/")
+        try:
+            if request.query:
+                raise ValueError
+            item = self._authorized_media(key)
+            path, registered, _ = item
+            source = path.open("rb")
+        except (ValueError, OSError) as exc:
+            raise _HttpError(404, "That file is no longer available.") from exc
+        with source:
+            info = os.fstat(source.fileno())
+            total = info.st_size
+            if (not os.path.samestat(info, registered) or not stat.S_ISREG(info.st_mode)
+                    or total != registered.st_size or info.st_mtime_ns != registered.st_mtime_ns):
+                raise _HttpError(404, "That file has changed.")
+            span = self._parse_range(request, total)
+            start, end = span or (0, total - 1)
+            count = end - start + 1
+            status = 206 if span else 200
+            headers = self._base_headers(MEDIA_TYPES[path.suffix.lower()], (
+                ("Accept-Ranges", "bytes"), ("Content-Length", str(count)), ("Cross-Origin-Resource-Policy", "same-origin")))
+            if span:
+                headers.append(("Content-Range", f"bytes {start}-{end}/{total}"))
+            head = f"HTTP/1.1 {status} {STATUS_PHRASES[status]}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers)
+            await self._write_chunk(writer, (head + "\r\n").encode("ascii"))
+            source.seek(start)
+            while count and self._media.get(key) is item and item[2] > time.monotonic():
+                chunk = await asyncio.to_thread(source.read, min(count, 256 * 1024))
+                if not chunk:
+                    break
+                await self._write_chunk(writer, chunk)
+                count -= len(chunk)
+
     async def _dispatch(
         self,
         request: _Request,
@@ -1242,16 +1434,18 @@ class Server:
         ):
             await self._handle_cert(request, writer)
             return
+        loopback = not request.lan and request.host == self._loopback_host
+        presence_headers = request.headers.get("x-rook-presence-token", [])
+        authenticated = bool(loopback and self.local_token and len(presence_headers) == 1
+                             and secrets.compare_digest(presence_headers[0].strip(), self.local_token))
         if request.method == "GET" and (
                 request.path in STATIC_FILES or (self.local_token and request.path in PRESENCE_FILES)):
             extra_headers: tuple[tuple[str, str], ...] = ()
             if request.path == "/sw.js":
                 extra_headers = (("Service-Worker-Allowed", "/"),)
-            elif request.path == "/presence" and self.local_token and request.host == self._loopback_host:
-                hdr_vals = request.headers.get("x-rook-presence-token", [])
-                if len(hdr_vals) == 1 and secrets.compare_digest(hdr_vals[0].strip(), self.local_token):
-                    cookie = f"{COOKIE_NAME}={self.local_token}; Path=/; HttpOnly; SameSite=Strict"
-                    extra_headers = (("Set-Cookie", cookie),)
+            elif request.path == "/presence" and authenticated:
+                cookie = f"{COOKIE_NAME}={self.local_token}; Path=/; HttpOnly; SameSite=Strict"
+                extra_headers = (("Set-Cookie", cookie),)
             await self._handle_static(request.path, writer, extra_headers=extra_headers)
             return
         if self.local_token and request.method == "GET" and request.path.startswith("/themes/"):
@@ -1263,10 +1457,30 @@ class Server:
 
         token = self._extract_cookie(request)
         local_presence = bool(
-            token and self.local_token and request.host == self._loopback_host
+            token and self.local_token and loopback
             and secrets.compare_digest(token, self.local_token)
         )
+        if request.path == "/presence-panel":
+            if not local_presence:
+                raise _HttpError(403, "Only the local presence can read the panel.")
+            if request.method != "GET":
+                raise _HttpError(405, "Use GET to read the panel.", headers=(("Allow", "GET"),))
+            if not self._panel_refresh or self._panel_refresh.done():
+                self._panel_refresh = asyncio.create_task(self._panel_snapshot())
+            await self._send_json(writer, 200, await asyncio.shield(self._panel_refresh))
+            return
+        if request.path.startswith("/presence-media/"):
+            if not (local_presence or authenticated):
+                raise _HttpError(403, "Only the local presence can read media.")
+            if request.method != "GET":
+                raise _HttpError(405, "Use GET to read media.", headers=(("Allow", "GET"),))
+            await self._handle_media(request, writer)
+            return
         if local_presence:
+            if request.path == "/presence-diagram" and request.method == "POST":
+                doc = await self._parse_json_post(request, reader)
+                await self._send_json(writer, 200, await asyncio.to_thread(_diagram_plan, doc))
+                return
             if request.path not in ("/snapshot", "/events"):
                 raise _HttpError(403, "Local presence may only read state and events.")
             device = Device(id="local-presence", name="Local Presence", created_at=0.0, last_seen=0.0)
@@ -1393,7 +1607,8 @@ class Server:
             except Exception:
                 pass
         cookie = f"{COOKIE_NAME}={token}; Path=/; Max-Age={COOKIE_MAX_AGE}; HttpOnly; SameSite=Strict"
-        if self.secure_cookies and (request.tls or not request.lan):  # A browser drops a Secure cookie that plain HTTP sets.
+        # A browser drops a Secure cookie that plain HTTP sets (LAN or local loopback HTTP).
+        if self.secure_cookies and (request.tls or (not request.lan and request.host != self._loopback_host)):
             cookie += "; Secure"
         await self._send_json(
             writer,
@@ -1783,6 +1998,8 @@ class Server:
         stream = _Stream(device.id, self.stream_queue_size, writer, self._loop, self._loop_thread_id)
         stream.task = asyncio.current_task()
         stream.peer = request.peer
+        if device.id == "local-presence" and self._panel_docked and not device_streams:
+            self._panel_prs.start()
         self._streams_by_device.setdefault(device.id, set()).add(stream)
         self._stream_count += 1
         subscribed = False
@@ -1890,6 +2107,8 @@ class Server:
                 bucket.discard(stream)
                 if not bucket:
                     del self._streams_by_device[device.id]
+                    if device.id == "local-presence" and self._panel_docked:
+                        self._panel_prs.stop()
             self._stream_count -= 1
 
     async def _watch_eof(self, reader: asyncio.StreamReader, stream: _Stream) -> None:
@@ -2991,13 +3210,67 @@ async def _run_check() -> str:
                 await asyncio.sleep(0.02)
             assert len(session.subscribers) == 0, f"Leaked subscribers: {len(session.subscribers)}"
 
-            # 11. Explicit secure_cookies=False omits the Secure flag for plain HTTP checks.
+            # 11. Loopback pairing gate (disabled vs enabled), plain-HTTP loopback cookie handling (omits Secure even
+            # when secure_cookies=True so Safari/Chrome/Firefox store it), and explicit secure_cookies=False on HTTPS.
+            server.pair_on_loopback = False
+            blocked_code = store.create_code()
+            blocked_body = json.dumps({"code": blocked_code, "name": "BlockedLocal"}).encode()
+            st, _, _ = await _raw_request(
+                port,
+                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(blocked_body)}\r\n\r\n".encode()
+                + blocked_body,
+            )
+            assert st == 403, st
+            server.pair_on_loopback = True
+            assert server.secure_cookies is True
+            local_body = json.dumps({"code": blocked_code, "name": "LocalBrowser"}).encode()
+            st, hdrs, body = await _raw_request(
+                port,
+                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Content-Type: application/json\r\nContent-Length: {len(local_body)}\r\n\r\n".encode()
+                + local_body,
+            )
+            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            local_cookie = hdrs["set-cookie"][0]
+            assert "HttpOnly" in local_cookie and "SameSite=Strict" in local_cookie and "Secure" not in local_cookie, local_cookie
+            local_token = _parse_cookie_value(local_cookie)
+            # End-to-end paired loopback flow: snapshot, command, SSE events, audio, and speech all work.
+            st, _, snap_body = await _raw_request(
+                port, f"GET /snapshot HTTP/1.1\r\nHost: {host}\r\nCookie: {COOKIE_NAME}={local_token}\r\n\r\n".encode()
+            )
+            assert st == 200 and "cursor" in json.loads(snap_body), (st, snap_body)
+            local_cmd = json.dumps({"id": "local-cmd-1", "kind": "ask", "text": "hello local"}).encode()
+            st, _, cmd_body = await _raw_request(
+                port,
+                f"POST /command HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Cookie: {COOKIE_NAME}={local_token}\r\nContent-Type: application/json\r\n"
+                f"Content-Length: {len(local_cmd)}\r\n\r\n".encode() + local_cmd,
+            )
+            assert st == 200 and json.loads(cmd_body).get("ok") is True, (st, cmd_body)
+            st, r_local, w_local = await _open_sse(port, local_token, f"/events?after={session.seq}")
+            assert st == 200
+            await _read_sse_frame(r_local)
+            w_local.close()
+            await w_local.wait_closed()
+            st, _, speech_body = await _raw_request(
+                port, f"GET /speech/clip-1 HTTP/1.1\r\nHost: {host}\r\nCookie: {COOKIE_NAME}={local_token}\r\n\r\n".encode()
+            )
+            assert st == 200 and speech_body == b"0123456789", (st, speech_body)
+            st, _, _ = await _raw_request(
+                port,
+                f"POST /audio HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"Cookie: {COOKIE_NAME}={local_token}\r\nContent-Type: audio/webm;codecs=opus\r\n"
+                f"X-Rook-Command: local-rec-1\r\nContent-Length: 4\r\n\r\nOggS".encode(),
+            )
+            assert st == 200, st
+            # Explicit secure_cookies=False omits Secure even on HTTPS tailnet hosts.
             server.secure_cookies = False
             plain_code = store.create_code()
             plain_body = json.dumps({"code": plain_code, "name": "PlainHTTP"}).encode()
             st, hdrs, _ = await _raw_request(
                 port,
-                f"POST /pair HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n"
+                f"POST /pair HTTP/1.1\r\nHost: oak.tail.ts.net\r\nOrigin: https://oak.tail.ts.net\r\n"
                 f"Content-Type: application/json\r\nContent-Length: {len(plain_body)}\r\n\r\n".encode()
                 + plain_body,
             )
@@ -3045,6 +3318,99 @@ async def _run_check() -> str:
                 f"Cookie: {COOKIE_NAME}=local-presence-check-token\r\n\r\n".encode(),
             )
             assert st == 401, st
+            st, headers, _ = await _raw_request(
+                port, f"GET /presence HTTP/1.1\r\nHost: {host}\r\nX-Rook-Presence-Token: {server.local_token}\r\n\r\n".encode())
+            cookie = headers["set-cookie"][0]
+            assert st == 200 and "HttpOnly" in cookie and "SameSite=Strict" in cookie
+            auth = f"Cookie: {cookie.split(';')[0]}\r\n"
+            source = Path(scratch).resolve() / "movie.mp4"
+            source.write_bytes(b"0123456789")
+            key, kind = server.register_media(source)
+            assert kind == "video"
+
+            async def media_get(media_id=key, credentials=auth, target=host, extra=""):
+                return await _raw_request(port, (f"GET /presence-media/{media_id} HTTP/1.1\r\nHost: {target}\r\n"
+                                                 f"{credentials}{extra}\r\n").encode())
+
+            async def panel_get(credentials=auth, target=host):
+                return await _raw_request(port, (f"GET /presence-panel HTTP/1.1\r\nHost: {target}\r\n"
+                                                 f"{credentials}\r\n").encode())
+
+            for credentials in ("", f"Cookie: {COOKIE_NAME}={ts_token}\r\n",
+                                f"X-Rook-Presence-Token: {server.local_token}\r\n"):
+                assert (await panel_get(credentials))[0] == 403
+            assert (await panel_get(target="oak.tail.ts.net"))[0] == 403
+            (source.parent / "turns.jsonl").write_text(json.dumps({"event": "media_shown", "path": str(source)}))
+            (source.parent / "work.json").write_text(json.dumps({"entries": [{"title": "Test", "links": ["file:///x"]}]}))
+            st, _, body = await panel_get()
+            panel = json.loads(body)
+            assert st == 200 and set(panel) == {
+                "mailbox", "later", "flights", "assets", "prs", "recent", "environments", "updated", "pending"}
+            assert b'"path"' not in body and str(source).encode() not in body and not panel["recent"][0]["link"]
+            media_id = panel["assets"][0]["media_id"]
+            assert server.is_panel_media(media_id) and not server.is_panel_media(key)
+            assert (await media_get(media_id))[2] == source.read_bytes()
+            assert json.loads((await panel_get())[2])["assets"][0]["media_id"] == media_id
+
+            poller = server._panel_prs
+            poller._local = lambda *_: []
+            poller._fetch = lambda _: ([], "ok")
+            st, _, stream = await _open_sse(port, server.local_token)
+            assert st == 200
+            server.set_panel_docked(True)
+            worker = poller._thread
+            server.set_panel_docked(True)
+            assert worker and worker.is_alive() and poller._thread is worker
+            server.set_panel_docked(False)
+            await asyncio.to_thread(worker.join, 1)
+            assert not worker.is_alive()
+            server.set_panel_docked(True)
+            worker = poller._thread
+            stream.close()
+            await asyncio.to_thread(worker.join, 1)
+            assert not worker.is_alive()
+            server.set_panel_docked(False)
+
+            assert (await media_get(credentials=""))[0] == 403
+            assert (await media_get(credentials=f"Cookie: {COOKIE_NAME}=wrong\r\n"))[0] == 403
+            assert (await media_get(target="oak.tail.ts.net"))[0] == 403
+            for invalid in ("unknown", "../movie.mp4", "%2fetc%2fpasswd", key + "/movie.mp4"):
+                assert (await media_get(invalid))[0] in (400, 404)
+            st, headers, data = await media_get()
+            assert st == 200 and data == source.read_bytes() and headers["content-type"] == ["video/mp4"]
+            st, headers, data = await media_get(extra="Range: bytes=2-5\r\n")
+            assert st == 206 and headers["content-range"] == ["bytes 2-5/10"] and data == b"2345"
+            assert (await media_get(extra="Range: bytes=7-\r\n"))[2] == b"789"
+            for invalid in ("11-", "2-1", "0-2,4-5"):
+                assert (await media_get(extra=f"Range: bytes={invalid}\r\n"))[0] == 416
+            server._media[key] = (source, source.stat(), time.monotonic() - 1)
+            assert (await media_get())[0] == 404
+            key, _ = server.register_media(source)
+            original = source.rename(source.with_name("original.mp4"))
+            source.write_bytes(b"different!")
+            assert (await media_get(key))[0] == 404
+            live_key, _ = server.register_media(original)
+            server.revoke_media(live_key)
+            assert (await media_get(live_key))[0] == 404
+            live_key, _ = server.register_media(original)
+            server.clear_media()
+            assert (await media_get(live_key))[0] == 404
+            source.unlink()
+            try:
+                source.symlink_to(original)
+            except OSError:
+                if os.name != "nt":
+                    raise
+            else:
+                server._media[key] = (source, original.stat(), time.monotonic() + MEDIA_TTL)
+                assert (await media_get(key))[0] == 404
+            for refused in (source, source.parent, db_path):
+                try:
+                    server.register_media(refused)
+                except (OSError, ValueError):
+                    pass
+                else:
+                    raise AssertionError(refused)
             server.local_token = None
 
             # 13. Missing database file returns 503 cleanly.
@@ -3113,6 +3479,11 @@ async def _run_lan_check() -> str:
                 port = own_port or next(sock.getsockname()[1] for sock in server._server.sockets
                                         if sock.getsockname()[0] == "127.0.0.2")
                 lan = f"127.0.0.2:{port}"
+                server.local_token = "local-presence-check-token"
+                status, _, _ = await _raw_request(
+                    port, f"GET /presence-panel HTTP/1.1\r\nHost: {lan}\r\nCookie: {COOKIE_NAME}={server.local_token}\r\n\r\n".encode(),
+                    address="127.0.0.2")
+                assert status == 403
                 status, _, _ = await _raw_request(port, f"GET / HTTP/1.1\r\nHost: {lan}\r\n\r\n".encode(),
                                                   address="127.0.0.2")
                 assert status == 200, status

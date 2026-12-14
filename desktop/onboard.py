@@ -30,18 +30,13 @@ OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves
 SCRIPT = Path(__file__).resolve().with_name("relay.py")
 
 
-# The onboarding voice audition. The voice in use speaks first, then the medium voices chosen to offer
-# (2026-12-05: Late-Night Architect and Fireside Alto). Each sample has range: warmth, a little humour, and a question,
-# about eight seconds each. The samples go through the running speech worker, so they keep the live speed, volume
-# and expressiveness: only the voice differs.
-OFFERED = ("late-night-architect", "fireside-alto")
+# Each audition uses the live speed, volume and expressiveness. Only the voice differs.
+OFFERED = ("sound-engineer", "ember")
 SMALL_OFFERED = ("Miles", "Bryony")
 SAMPLES = ("Good morning! The build passed overnight, and it seemed rather proud of itself. "
            "Shall I read you the two reviews waiting?",
            "Morning, you. Rain until noon, so the walk can wait. Better news: the research came back, and it is "
-           "good. Want the highlights?",
-           "Hey there. Your first call moved to ten thirty, which buys you a whole extra coffee. "
-           "Should I hold your messages until then?")
+           "good. Want the highlights?")
 # Seconds an audition line waits for the medium voice's first sound, instead of the usual 3 s. A busy graphics
 # card was measured at about 8 s to first sound, and a cold model loads in 8 to 11 s.
 AUDITION_WAIT = 15
@@ -84,9 +79,8 @@ NO_ORCHESTRATOR = (
     "right now, an app you download and open. I also run on Herdr, a lighter option in your terminal.\" Ask: "
     "\"Which would you like?\"\n"
     "  T3 Code. Say: \"Download T3 Code from t3 dot codes, install it, and open it.\" Ask: \"Can you tell me when "
-    "it's open?\" Then run onboard --scan again; in a rehearsal, take their word. Once T3 Code is running, say: "
-    "\"Got it. I'll connect to T3 Code when I next start, and tell you if it needs you to sign me in.\" Then ask where "
-    "their projects live, and give --orchestrator t3. While it is not running, ask them to check that it's open.\n"
+    "it's open?\" Then run onboard --scan again. In a rehearsal, take their word. Once T3 Code runs, follow the "
+    "coding tool step to connect before asking about projects. Give --orchestrator t3.\n"
     "  Herdr. Say: \"Your coding agent can install it with one command, relay.py herdr install. Then type herdr "
     "once in a terminal to start it, and I'll hand work to it after my next start.\" Give --orchestrator herdr.\n"
     "  Skip. Say: \"Okay. Background work won't be available until you add T3 Code or Herdr, so ask me any time.\" "
@@ -153,8 +147,7 @@ def voice_words(name):
 
 
 def audition_command(argv):
-    """Play the audition through the running Rook's speech worker: the voice in use, then the offered voices, each
-    in its own voice with the live speed, volume and expressiveness. Saves nothing."""
+    """Play the offered voices in order through the running speech worker. Save nothing."""
     if argv:
         sys.exit("Usage: relay.py audition")
     running = ask_rook("get")
@@ -164,21 +157,11 @@ def audition_command(argv):
     engine = values.get("voice_engine")
     health = medium_voice("/health") if engine == "medium" else None
     names = (health or {}).get("voices") or ()
-    current = values.get("voice_medium") if engine == "medium" else values.get("voice")
-    if engine == "medium" and current not in names:  # A retired voice speaks as the server's default.
-        current = (health or {}).get("default_voice")
-    medium = bool(health and health.get("loaded") and current in names)
-    if medium:
-        picks = [v for v in dict.fromkeys((current, *OFFERED)) if v in names]
-        lines = [{"voice_medium": v, "first_audio": AUDITION_WAIT,
-                  "text": f"{'You are hearing my voice now,' if i == 0 else 'And this is'} {voice_words(v)}. "
-                          f"{SAMPLES[i % len(SAMPLES)]}"} for i, v in enumerate(picks)]
-        spoken = [voice_words(v) for v in picks]
-    else:
-        picks = list(dict.fromkeys((values.get("voice") or SMALL_OFFERED[0], *SMALL_OFFERED)))
-        lines = [{"voice": v, "text": f"{'This is my small voice,' if i == 0 else 'And this is'} {v}. "
-                                      f"{SAMPLES[i % len(SAMPLES)]}"} for i, v in enumerate(picks)]
-        spoken = picks
+    medium = bool(health and health.get("loaded") and all(v in names for v in OFFERED))
+    picks = OFFERED if medium else SMALL_OFFERED
+    spoken = [voice_words(v) for v in picks]
+    lines = [{**({"voice_medium": v, "first_audio": AUDITION_WAIT} if medium else {"voice": v}),
+              "text": f"Voice {i + 1}, {spoken[i]}. {SAMPLES[i]}"} for i, v in enumerate(picks)]
     for line, name in zip(lines, spoken):  # Each voice's name shows under the overlay while its sample plays.
         line["guide"] = {"text": name, "until": "listening"}
     answer = ask_rook("audition", json.dumps(lines), wait=110)  # Rook answers within 100 s, under the 120 s shell limit.
@@ -193,14 +176,14 @@ def audition_command(argv):
            "Rook speaks with its small voice now" if engine != "medium" else
            "the medium voice server did not answer" if health is None else
            "the medium voice is not loaded yet" if not health.get("loaded") else
-           "the medium voice server lacks the voice in use")
+           "the medium voice server lacks one or both samples")
     lead = f"The medium voice cannot play: {why}. So Rook used its small voices. " if why else ""
     said = answer.get("lines") or [{}] * len(picks)
     report = [f"{name} spoke in its own voice." if line.get("spoke") else
               f"{name} was stopped before it ended." if line.get("stopped") else
               f"{name} did not play: {line.get('problem') or 'Rook gave no report for it'}."
               for name, line in zip(spoken, said)]
-    failed = any(not line.get("spoke") and not line.get("stopped") for line in said)
+    failed = len(said) != len(picks) or any(not line.get("spoke") and not line.get("stopped") for line in said)
     print(lead + " ".join(report) + " The samples used the live speed, volume and expressiveness. Nothing was saved."
           + (' The voice choice is not made. Say: "I could not reach my better voice just now. We can choose the'
              ' voice later." Then go on, and give onboard --voice none.' if failed else
@@ -584,7 +567,8 @@ def t3_launch(folder, title, chosen, brief):
     """Begin a t3 thread start in folder on a pick, and hand it its brief at once, so several starts run side by side."""
     proc = subprocess.Popen(["t3", "thread", "start", folder, "-", "--json", "--title", title, "--provider",
                              chosen["provider"], "--model", chosen["id"], "--option", f"{chosen['option']}={chosen['effort']}"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            **desk.subprocess_kwargs())
     with contextlib.suppress(BrokenPipeError):  # A start that stopped early says why in its answer.
         proc.stdin.write(brief)
         proc.stdin.close()
@@ -610,9 +594,9 @@ def t3_starters(sids, folder, deadline, have, general=None):
     """Add folder to T3 Code, then begin a start for each starter whose title its threads lack. Return the lines for
     the ones that exist, and (id, title, process) for each start begun. Raise StepFailed when T3 Code cannot list them."""
     subprocess.run(["t3", "project", "add", folder], capture_output=True, text=True,
-                   timeout=left(deadline))  # Already there is fine.
+                   timeout=left(deadline), **desk.subprocess_kwargs())  # Already there is fine.
     listed = subprocess.run(["t3", "thread", "list", "--project", folder, "--json"], capture_output=True, text=True,
-                            timeout=left(deadline))
+                            timeout=left(deadline), **desk.subprocess_kwargs())
     if listed.returncode != 0:  # Without the list, a start could make a second thread.
         raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
     titles = {t.get("title"): t.get("threadId") for t in json.loads(listed.stdout)}
@@ -662,7 +646,8 @@ def herdr_starters(sids, folder, deadline, have):
                  "--name", name, "-"])
         try:
             ran = subprocess.run([sys.executable, str(SCRIPT), *argv], input=starter_brief(sid, folder, have),
-                                 capture_output=True, text=True, timeout=left(deadline, T3_WAIT))
+                                 capture_output=True, text=True, timeout=left(deadline, T3_WAIT),
+                                 **desk.subprocess_kwargs())
         except subprocess.TimeoutExpired:
             missed.append(f"I could not start the {sid} starter, because Herdr did not answer in time.")
             continue
@@ -675,7 +660,7 @@ def herdr_starters(sids, folder, deadline, have):
 def research_project(deadline):
     """Make the research project with relay.py project new research. One that exists already counts as made."""
     ran = subprocess.run([sys.executable, str(SCRIPT), "project", "new", "research"], capture_output=True, text=True,
-                         timeout=left(deadline, T3_WAIT))
+                         timeout=left(deadline, T3_WAIT), **desk.subprocess_kwargs())
     words = ran.stdout.split()
     if ran.returncode or words[:1] not in (["created"], ["exists"]):
         raise StepFailed((ran.stderr or ran.stdout).strip().rstrip(".") or "relay.py project new gave no answer")
@@ -687,20 +672,31 @@ def starter_runs():
     """The spoken models the starters run on here, and the turn that asks to set them up, or None with no model."""
     have = models.available(CATALOG)
     try:
-        picks = {sid: starter_pick(sid, have) for sid in ("lead", "architect", "designer")}
+        picks = {sid: starter_pick(sid, have) for sid in ("architect", "lead", "designer")}
     except ValueError:
         return None
-    runs = ", ".join(f"the {sid.capitalize()} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
-    costly = {p["spoken"] for p in picks.values() if p["note"]}
+    labels = {"architect": "Architect", "lead": "Tech Builder", "designer": "Designer"}
+    runs = ", ".join(f"the {labels[sid]} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
+    plan_lead = models.resolve(CATALOG, "plan_lead", have)
+    plan_review = models.resolve(CATALOG, "plan_review", have, against=plan_lead["family"]) if plan_lead else None
+    if plan_lead and plan_review and not plan_review["fresh_context"]:
+        planning = f" For planning, {plan_lead['spoken']} writes the plan and {plan_review['spoken']} reviews it."
+    elif plan_lead:
+        planning = f" For planning, {plan_lead['spoken']} writes the plan and reviews it in a fresh pass."
+    else:
+        planning = ""
+    costly = {p["spoken"] for p in (*picks.values(), plan_lead, plan_review) if p and p["note"]}
     notes = "".join(f" {spoken} costs more, so it stays for that one job." for spoken in sorted(costly))
-    return (f"  Then. Say: \"I'd run {runs}.{notes} You can change these any time in the models file in my settings "
-            "folder, or just by asking me.\" Name only the ones they chose. Ask: \"Shall I set them up?\"\n")
+    return (f"  Then. Say: \"I'd run {runs}.{planning}{notes} You can change these any time in the models file in my "
+            "settings folder, or just by asking me.\" Name only the ones they chose (and their cost notes), and include "
+            "the planning line when they pick the Architect. Ask: \"Shall I set them up?\"\n")
 
 
 # The offer of starters for one project, in its own turn.
-STARTER_OFFER = ("  Then. Say: \"I can give it a standing Project Lead thread, which I recommend if you're new to managing "
-                 "coding agents. I can add an Architect for planning and a Designer for visual work too. You can always "
-                 "ask me for them later.\" Ask: \"Which would you like?\"\n")
+STARTER_OFFER = ("  Then. Say: \"I recommend starting with an Architect for planning and a Tech Builder thread for "
+                 "building, so new builds get planned with your strongest model and checked by another model when you "
+                 "have one before anything gets coded. I can add a Designer for visual work too. You can always ask me "
+                 "for them later.\" Ask: \"Want the recommended Architect and Tech Builder setup, or a different mix?\"\n")
 NO_STARTERS = "Starter threads: no Claude Code, Antigravity or Codex is here to run one. Ask nothing, and give no --starters."
 
 
@@ -714,7 +710,7 @@ def starter_line():
             "give no --starters. With T3 Code, follow the Starter threads lines of relay.py onboard --projects. With "
             "Herdr, one question per turn:\n"
             "  First. Ask: \"Which project do you work on most?\" Keep its folder for --main-project.\n"
-            + STARTER_OFFER + runs + "  Values: --starters lead[,architect][,designer] --main-project <folder>.")
+            + STARTER_OFFER + runs + "  Values: --starters architect,lead[,designer] --main-project <folder>.")
 
 
 def project_root(folder):
@@ -741,7 +737,7 @@ def projects_lines(folders):
                 "research project, where my research threads live.\" A name: give --first-project <projects "
                 "folder>/<name>. Nothing in mind: give --research-project, ask nothing more here, and give no --starters.\n"
                 + ("" if runs is None else STARTER_OFFER + runs +
-                   "  Values: --starters lead[,architect][,designer] --main-project <the first project's folder>."))
+                   "  Values: --starters architect,lead[,designer] --main-project <the first project's folder>."))
     roots = [project_root(folder) for folder in folders]
     top = max(dict.fromkeys(roots), key=roots.count)  # The most common, the first seen on a tie.
     most = roots.count(top) * 2 > len(roots)
@@ -757,17 +753,24 @@ def projects_lines(folders):
         return "\n".join(lines + [NO_STARTERS])
     lines += ["Starter threads: standing helper threads inside the projects they already have. Make no new project for "
               "them, and give no --research-project unless they ask for a research project. One question per turn.",
-              "  First. Say: \"I can also set up standing helper threads: a Project Lead, which I recommend if you're "
-              "new to managing coding agents, an Architect for planning, and a Designer for visual work. They can live "
-              "in the projects you pick, or I can make one general set that works across all your projects. You can "
-              "always ask me for them later.\" Ask: \"Which projects would you like them in, or would you rather have "
-              "one general set?\" Keep each project's folder for --main-project.",
+              "  First. Say: \"I can also set up standing helper threads. I recommend an Architect for planning paired "
+              "with a Tech Builder thread for building, so new builds get planned with your strongest model and checked "
+              "by another model when you have one before anything gets coded, plus an optional Designer for visual "
+              "work. They can live in the projects you pick, or I can make one general set that works across all your "
+              "projects. You can always ask me for them later.\" Ask: \"Which projects would you like them in, or would "
+              "you rather have one general set?\" Keep each project's folder for --main-project.",
               "  General set. Ask: \"Which of your projects should hold it?\" Keep that one project's folder for "
               "--main-project, and give --general.",
-              "  Then. Ask: \"Which of them would you like?\"",
+              "  Then. Ask: \"Want the recommended Architect and Tech Builder setup, or a different mix?\"",
               runs.rstrip("\n"),
-              "  Values: --starters lead[,architect][,designer] --main-project <folder>[,<folder>] [--general]."]
+              "  Values: --starters architect,lead[,designer] --main-project <folder>[,<folder>] [--general]."]
     return "\n".join(lines)
+
+
+def require_t3_pair(saved):
+    state, _ = relay.t3_pair_status(saved.get("agent", "claude"))
+    if state != "paired":
+        sys.exit(f"T3 Code: {state}. Run relay.py t3-pair before creating projects or starting threads.")
 
 
 def starter_command(argv):
@@ -814,6 +817,8 @@ def starter_command(argv):
             f"{chosen['id']} --effort {chosen['effort']}, unless one exists") + f", on {models.said(chosen)}, with its "
             "brief and the model routing block.")
         return
+    if tool == "t3":
+        require_t3_pair(saved)
     deadline = time.monotonic() + T3_WAIT
     try:
         if tool == "t3":
@@ -844,15 +849,16 @@ def onboard_scan(as_tool=None):
               f"key you saved doesn't work on a Mac, so I listen for {' and '.join(map(settings.key_words, mac_keys))}"
               f".\" The apply sets {','.join(mac_keys)}.")
         keys = mac_keys
+    if desk.IS_WINDOWS:
+        keys = settings.helper_talk_keys(keys)
+        print("Windows talk keys: " + ", ".join(settings.WINDOWS_TALK_KEY_NAMES) + ".")
     print(f"Talk keys now: {', '.join(keys) or 'none'}.")
     if desk.IS_MAC:
         print("Talk keys to offer on a Mac, by name and value: " + ", ".join(
             f"{settings.key_words(k)} ({k})" for k in MAC_TALK_KEYS) + ".")
     name, shown = None, False
     if keys:  # The overlay shows the key until Rook listens. No overlay: nothing.
-        name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", keys[0]).replace("Ctrl", "Control")
-        if platform.system() == "Darwin":
-            name = name.replace("Alt", "Option").replace("Meta", "Command")
+        name = settings.key_words(keys[0])
         shown = relay.guide({"text": f"Hold {name} to answer", "until": "listening"})
     print("Hello. Say: \"Hi, I'm Rook. Well, that's my name, but you can call me whatever you want. I'm going to "
           "live on your computer and work alongside you, so let's take a few minutes to get to know each other. "
@@ -884,15 +890,16 @@ def onboard_scan(as_tool=None):
     elif (saved.get("agent_model"), saved.get("agent_effort")) == pick[:2]:
         print(f"Model: already {pick[2]} at {pick[1]} effort, the one we recommend. Give no --model or --effort.")
     else:
-        print(f"Model: now {saved.get('agent_model') or 'the agent default'}. Say: \"I think best on {pick[2]} at "
-              f"{pick[1]} effort, so that's what I'd recommend.\" Ask: \"Shall I use it?\" On yes, give --model "
-              f"{pick[0]} --effort {pick[1]}.")
+        print(f"Model: now {saved.get('agent_model') or 'the agent default'}. Say: \"Right now, I think best on "
+              "Claude Opus on medium or Gemini Neon at medium. Would you like me to set "
+              f"{pick[2]} at {pick[1]} effort for your current agent?\" On yes, give --model {pick[0]} --effort {pick[1]}.")
     # Window capture needs the platform's support and Hyprland's window list. Rook's agent may have started before the
     # session's variables reached Rook, so the scan looks for the session itself.
     desk.find_session()
     # On a Mac, Rook.app's helper captures once the Mac user allows Screen Recording, read from inside Rook.
     access = desk.PLATFORM.helper_access() if desk.IS_MAC else None  # None: it cannot read the grant here.
     capture = (access is not None and access.get("screen") is True if desk.IS_MAC else
+               Path(desk.helper_exe()).is_file() if desk.IS_WINDOWS else
                desk.PLATFORM.supports_capture and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")))
     # Each claim is true in the code: no harness keeps a session on disk (Antigravity's copy sits in the runtime
     # folder, which is memory on Linux but disk on a Mac, and is wiped at each launch and session end).
@@ -933,19 +940,18 @@ def onboard_scan(as_tool=None):
         print(f"Rehearsal stand-in for {as_tool}, not this machine:")
         print("\n".join(STAND_INS[as_tool]))
         if as_tool == "t3":  # The stand-in's projects, as relay.py onboard --projects reads them.
+            print("T3 pairing: paired (rehearsal).")
             print(projects_lines([line.split(": ", 1)[1] for line in STAND_INS["t3"] if line.startswith("  ")]))
         if as_tool in ("pi", "none"):
             print(NO_ORCHESTRATOR)
         return
-    t3 = "not installed"
-    if shutil.which("t3"):
-        try:
-            pid = json.loads((Path.home() / ".t3/userdata/server-runtime.json").read_text()).get("pid")
-            os.kill(int(pid), 0)
-            t3 = ("installed and running. In the coding tool step, read its projects with t3_project_list, then run "
-                  "relay.py onboard --projects with each project's folder, and follow what it prints")
-        except (OSError, ValueError, TypeError):
-            t3 = "installed, not running"
+    pairing, _ = relay.t3_pair_status(agent)
+    t3 = {"absent": "not installed", "stopped": "installed, not running"}.get(pairing, "installed and running")
+    print(f"T3 pairing: {pairing}.")
+    if pairing == "paired":
+        t3 += ". Read its projects with t3_project_list, then run relay.py onboard --projects with each project's folder"
+    elif pairing != "absent":
+        t3 += ". Run relay.py t3-pair before reading projects or starting threads"
     print(f"T3 Code: {t3}.")
     line = "not installed"
     if shutil.which("herdr"):
@@ -1038,9 +1044,9 @@ def onboard_command(argv):
         sys.exit(f"{pronouns} are not pronouns Rook knows. Choose {', '.join(settings.OWNER_PRONOUNS)}.")
     # Left out, the talk keys and the permission mode keep what is saved (rook included), else the defaults.
     keys = settings.talk_keys_in_force(saved, settings.HOLD_KEYS)[0] if choices["key"] is None else None  # "Keep it".
-    if desk.IS_MAC and keys is not None:  # On a Mac, "keep it" keeps the saved keys RookHelper hears.
-        keys = [k for k in keys if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
-    offered = MAC_TALK_KEYS if desk.IS_MAC else TALK_KEYS
+    if desk.uses_helper() and keys is not None:
+        keys = settings.helper_talk_keys(keys)
+    offered = MAC_TALK_KEYS if desk.IS_MAC else settings.WINDOWS_TALK_KEY_NAMES if desk.IS_WINDOWS else TALK_KEYS
     wanted = [offered[0]] if choices["key"] is None else [k.strip() for k in choices["key"].split(",") if k.strip()]
     key = [next((k for k in offered if fold(k) == fold(name)), None) for name in wanted]  # Several keys: a comma list.
     if not key or None in key:
@@ -1176,6 +1182,8 @@ def onboard_command(argv):
               + (" The shared memory is already installed here." if shared == "shared" and memory.is_shared() else "")
               + (" Rook keeps its own memory." if shared == "rook" else ""))
         return
+    if orchestrator == "t3" and (first or t3_build or starters or research):
+        require_t3_pair(saved)
     old = CONFIG.read_text() if CONFIG.exists() else None
     saved, previous = read_settings()
     old_mode = stat.S_IMODE(CONFIG.stat().st_mode) if old is not None else 0o600
@@ -1228,7 +1236,7 @@ def onboard_command(argv):
     def builder_threads():
         """Rook's build threads in T3 Code, newest first, by their title. Raise StepFailed when T3 Code cannot say."""
         listed = subprocess.run(["t3", "thread", "list", "--project", str(ROOK_ROOT), "--json"], capture_output=True,
-                                text=True, timeout=left(deadline))
+                                text=True, timeout=left(deadline), **desk.subprocess_kwargs())
         if listed.returncode != 0:  # Without the list, a start could make a second thread.
             raise StepFailed("T3 Code could not list its threads, so I could not check for one started earlier")
         return [t["threadId"] for t in json.loads(listed.stdout) if t.get("title") == BUILDER_TITLE]
@@ -1252,7 +1260,7 @@ def onboard_command(argv):
             if time.time() - BUILDER_STARTING.stat().st_mtime < STARTING_STALE:
                 raise StepFailed("an earlier start may still be under way in T3 Code. Ask me again in a few minutes")
         subprocess.run(["t3", "project", "add", str(ROOK_ROOT), "--title", "Rook"], capture_output=True, text=True,
-                       timeout=left(deadline))  # Already there is fine.
+                       timeout=left(deadline), **desk.subprocess_kwargs())  # Already there is fine.
         brief = BUILD_BRIEF.format(owner=name or OWNER, root=ROOK_ROOT, python=sys.executable,
                                    subagents=f" Use {choices['subagents']} at high effort for your sub-agents, unless told otherwise."
                                    if choices["subagents"] else "")
@@ -1293,7 +1301,8 @@ def onboard_command(argv):
     def make_first_project():
         made = not os.path.isdir(first)
         os.makedirs(first, exist_ok=True)
-        ran = subprocess.run(["t3", "project", "add", first], capture_output=True, text=True, timeout=left(deadline))
+        ran = subprocess.run(["t3", "project", "add", first], capture_output=True, text=True, timeout=left(deadline),
+                             **desk.subprocess_kwargs())
         if ran.returncode and "already exists" not in ran.stdout + ran.stderr:
             raise StepFailed("T3 Code refused it: " + ((ran.stderr or ran.stdout).strip()[:160] or "no reason given"))
         return f"{'Made' if made else 'Added'} your first project, {first}, in T3 Code."
@@ -1350,7 +1359,10 @@ def onboard_command(argv):
 # relay.py verify: the checks a coding agent runs after the install and after each fix, until every piece of a first
 # turn works. Each row checks the real thing where it can. Checks that must run as Rook runs them go through the
 # running Rook (its probe request). It never reads a credential, and never clicks or approves anything.
-VERIFY_ROWS = ("python", "models", "speech", "service", "desktop", "agent", "input", "output", "mic", "keys")
+VERIFY_ROWS = ("python", "models", "speech", "service", "desktop", "particles", "agent", "input", "output", "mic", "keys")
+if desk.IS_WINDOWS:
+    VERIFY_ROWS += ("rook-helper", "webview2", "voice")
+VERIFY_START_WAIT = 45
 VERIFY_SETTLE = 10  # Seconds between the two reads of the service's restart count: it must stay up.
 TALK_SECONDS = 150  # How long --talk waits for the first spoken turn and its answer (onboarding starts there).
 TALK_EARLY = 120  # A spoken turn that began up to this many seconds before the command still counts: the person may
@@ -1361,14 +1373,14 @@ INPUT_DIR = Path("/dev/input")  # Where the keyboards appear on Linux.
 
 def rook_python(ctx):
     """Rook's own interpreter: the running Rook's, else the installer's environment, else this one."""
-    installed = settings.DATA / "rook/venv/bin/python"
+    installed = desk.venv_python(settings.DATA / "rook/venv")
     return Path(ctx.get("python") or (installed if installed.exists() else sys.executable))
 
 
 def voice_python(ctx):
     """The small voice's interpreter, wherever Rook finds it."""
     found = ctx.get("voice") or settings.voice_python()
-    return Path(found) if found else settings.DATA / "rook/voice-phonon/bin/python"
+    return Path(found) if found else desk.venv_python(settings.DATA / "rook/voice-phonon")
 
 
 def mac_app():
@@ -1432,7 +1444,7 @@ def bounded(argv, timeout, env=None):
     """(exit code, output) of argv with no input, or (None, why) when it could not run in time."""
     try:
         done = subprocess.run([str(a) for a in argv], stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=timeout, env=env)
+                              timeout=timeout, env=env, **desk.subprocess_kwargs())
     except subprocess.TimeoutExpired:
         return None, f"did not finish in {timeout} s"
     except OSError as error:
@@ -1444,11 +1456,38 @@ def install_again():
     return "Run the install again, as in step 3 of INSTALL.md."
 
 
+def row_helper(ctx):
+    helper = Path(desk.helper_exe())
+    if not helper.is_file():
+        return False, f"Rook cannot find rook-helper.exe at {helper}.", install_again()
+    return True, f"Rook uses {helper}.", None
+
+
+def row_webview2(ctx):
+    import winreg
+    client = r"\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for base in (r"SOFTWARE\WOW6432Node", "SOFTWARE"):
+            with contextlib.suppress(OSError):
+                with winreg.OpenKey(root, base + client) as key:
+                    version = winreg.QueryValueEx(key, "pv")[0]
+                    if version and version != "0.0.0.0":
+                        return True, f"Windows has WebView2 {version}.", None
+    return False, "Rook cannot find WebView2.", "Run winget install Microsoft.EdgeWebView2Runtime."
+
+
+def row_voice(ctx):
+    python = voice_python(ctx)
+    if not python.is_file() or bounded([python, "-c", "import ptts, sounddevice, numpy"], 15)[0] != 0:
+        return False, f"Rook cannot load the voice packages with {python}.", install_again()
+    return True, f"The voice environment loads at {python}.", None
+
+
 def row_python(ctx):
     python = rook_python(ctx)
     if not python.exists():
         return False, f"Rook's Python environment is missing at {python}.", install_again()
-    modules = "airtype, sounddevice, soundfile" + ("" if desk.IS_MAC else ", evdev")
+    modules = "airtype, sounddevice, soundfile" + ("" if desk.uses_helper() else ", evdev")
     code, out = bounded([python, "-c", f"import {modules}"], 60)
     if code != 0:
         return False, f"Rook's Python cannot load its packages: {out.splitlines()[-1] if out else 'no answer'}.", install_again()
@@ -1462,7 +1501,8 @@ def row_models(ctx):
     missing = []
     recogniser = settings.RECOGNISER_MODELS.get(saved.get("recogniser_model") or "en")
     code, out = bounded([rook_python(ctx), "-c", "import sys, airtype.asr as a, airtype.registry as r; "
-                         "print('yes' if a.model_exists(r.get_model_spec(sys.argv[1])) else 'no')", recogniser], 30)
+                         "print('yes' if a.model_exists(r.get_model_spec(sys.argv[1])) else 'no')", recogniser], 30,
+                        env=desk.airtype_env())
     if code != 0 or out.splitlines()[-1:] != ["yes"]:
         missing.append(f"the speech recogniser ({recogniser})")
     # The cache the running Rook reads, which may differ from this shell's.
@@ -1506,7 +1546,8 @@ def row_speech(ctx):
     import tempfile
     ffmpeg = desk.find_tool("ffmpeg")
     if not ffmpeg:
-        command = "brew install ffmpeg" if desk.IS_MAC else "sudo pacman -S --needed ffmpeg"
+        command = ("winget install Gyan.FFmpeg" if desk.IS_WINDOWS else
+                   "brew install ffmpeg" if desk.IS_MAC else "sudo pacman -S --needed ffmpeg")
         return False, "The speech round trip needs ffmpeg.", f"Install ffmpeg: {command}"
     if not row_models(ctx)[0]:  # Never a download: the recogniser's loader fetches a missing model by itself.
         return False, "The speech round trip needs every model on disk first.", install_again()
@@ -1514,7 +1555,7 @@ def row_speech(ctx):
         return False, f"The small voice's environment is missing at {voice_python(ctx)}.", install_again()
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
     env["PATH"] = os.pathsep.join([str(Path(ffmpeg).absolute().parent), *os.get_exec_path(env)])
-    if desk.IS_MAC:  # The Mac's runtime folder (~/.cache/rook/run) exists only once Rook has started.
+    if desk.uses_helper():  # A fresh install can verify speech before the launcher starts.
         desk.ensure_dir(desk.runtime_dir())
     with tempfile.TemporaryDirectory(prefix="rook-verify-", dir=desk.runtime_dir()) as folder:
         wav = Path(folder) / "speech.wav"
@@ -1536,7 +1577,7 @@ def row_speech(ctx):
             "a.active_model_spec = lambda: r.get_model_spec(sys.argv[2])\n"
             "model = a.load_model()\n"
             "model = model[0] if isinstance(model, tuple) else model\n"
-            "print(a.transcribe_file(model, sys.argv[1]))\n"), wav, recogniser], 120, env)
+            "print(a.transcribe_file(model, sys.argv[1]))\n"), wav, recogniser], 120, env=desk.airtype_env(env))
     words = set(re.findall(r"[a-z]+", heard.splitlines()[-1].lower())) if code == 0 and heard else set()
     wanted = set(re.findall(r"[a-z]+", TALK_SENTENCE.lower()))
     if len(words & wanted) < 3:
@@ -1547,6 +1588,13 @@ def row_speech(ctx):
 def row_service(ctx):
     state = desk.PLATFORM.service_health()
     running = ctx["running"]
+    if desk.IS_WINDOWS:
+        if not running or not state["active"]:
+            return False, "The Windows launcher has no running Rook session.", "Start Rook and run relay.py verify again."
+        time.sleep(ctx["settle"])
+        if not desk.PLATFORM.service_health()["active"]:
+            return False, "Rook stopped during the check.", "Check the launcher log in .local/state/rook."
+        return True, "Rook answers through the Windows launcher.", None
     start = ("launchctl kickstart -k gui/$(id -u)/com.rook.companion" if desk.IS_MAC else
              "systemctl --user start rook.service")
     if state is None:
@@ -1566,22 +1614,64 @@ def row_service(ctx):
     return True, f"Rook's service is up and stayed up for {ctx['settle']} s.", None
 
 
+def runtime_failure(detail):
+    restart = MAC_KICK if desk.IS_MAC else "relay.py restart" if desk.IS_WINDOWS else "systemctl --user restart rook.service"
+    return False, detail, f"Start or restart Rook: {restart}"
+
+
 def row_desktop(ctx):
-    if desk.IS_MAC:
-        if not ctx["running"]:
-            return None, "Needs Rook running.", None
-        if (ask_rook("probe desktop") or {}).get("panel"):
+    probe = ctx["desktop"]
+    if desk.uses_helper():
+        if probe.get("panel"):
             return True, "Rook's panel runs, at the top centre of the screen.", None
-        return False, "Rook's panel is not running.", f"Restart Rook: {MAC_KICK}"
-    if not ctx["running"]:
-        return None, "Needs Rook running.", None
-    probe = ask_rook("probe desktop") or {}
+        return runtime_failure("Rook's panel is not running.")
+    if probe.get("overlay") is None:
+        return runtime_failure("Rook did not report its desktop.")
     if probe.get("overlay"):
         return True, "Rook's overlay is up" + (" in a Hyprland session." if probe.get("hyprland") else "."), None
     if not probe.get("hyprland"):
         return False, "Rook found no Hyprland desktop session in its service.", \
             "Log out and in once, so the session starts Rook. Then run relay.py verify again."
     return False, "Rook's overlay is not running.", "Restart Rook: systemctl --user restart rook.service"
+
+
+def row_particles(_ctx):
+    native_dir = settings.DATA / "rook/native"
+    override = os.environ.get("ROOK_PARTICLES_LIB")
+    lib = Path(override) if (not desk.IS_MAC and not desk.IS_WINDOWS and override and os.path.isabs(override)) \
+        else native_dir / "librook_particles_v2.so"
+    marker = next((p for p in (lib.with_name("use-gl"), native_dir / "use-gl") if p.exists()), None)
+    if os.environ.get("ROOK_PARTICLES") == "gl" or marker is not None:
+        why = "ROOK_PARTICLES=gl is set" if os.environ.get("ROOK_PARTICLES") == "gl" else f"{marker} exists"
+        target_marker = marker or (native_dir / "use-gl")
+        return False, f"Native Rust particles are disabled ({why}; using legacy fallback).", \
+            f"Remove {target_marker} and unset ROOK_PARTICLES, then restart Rook."
+    if desk.IS_WINDOWS:
+        helper = Path(desk.helper_exe())
+        if helper.is_file() and helper.stat().st_size > 0:
+            return True, f"Native Rust particle helper is installed at {helper}.", None
+        return False, f"Native Rust particle helper is missing at {helper}.", install_again()
+    if desk.IS_MAC:
+        static_lib = native_dir / "librook_particles.a"
+        app_bin = mac_app() / "Contents/MacOS/RookHelper"
+        metal_linked = None
+        if app_bin.is_file() and shutil.which("otool"):
+            code, out = bounded(["otool", "-L", str(app_bin)], 5)
+            if code == 0:
+                metal_linked = "Metal.framework" in out
+        if metal_linked is True:
+            return True, f"Native Rust Metal particles are linked into {app_bin}.", None
+        if metal_linked is False:
+            if static_lib.is_file() and static_lib.stat().st_size > 0:
+                return False, f"{app_bin} was built without Metal (WebKit fallback), though {static_lib} is present.", \
+                    "Rebuild Rook.app with macos/RookHelper/build.sh (or re-run install/install.sh) to link Metal."
+            return False, f"{app_bin} was built without native Rust Metal particles (WebKit fallback).", install_again()
+        if static_lib.is_file() and static_lib.stat().st_size > 0:
+            return True, f"Native Rust Metal particle library is staged at {static_lib}.", None
+        return False, f"Native Rust Metal particle library is missing at {static_lib} (WebKit fallback).", install_again()
+    if lib.is_file() and lib.stat().st_size > 0:
+        return True, f"Native Rust Vulkan particle library is installed at {lib}.", None
+    return False, f"Native Rust Vulkan particle library is missing at {lib} (OpenGL fallback).", install_again()
 
 
 def row_agent(ctx):
@@ -1642,14 +1732,12 @@ MAC_KICK = "launchctl kickstart -k gui/$(id -u)/com.rook.companion"
 def row_mic_mac(ctx):
     """The microphone permission for this Rook.app, asked inside Rook: from the agent's shell, macOS would answer for
     that shell instead."""
-    if not ctx["running"]:
-        return None, "Needs Rook running: only Rook itself can ask macOS about its own microphone permission.", None
-    access = (ask_rook("probe mic") or {}).get("access")
-    if access is None:  # A timed-out probe, or a Rook from before this check.
-        return None, *NO_ANSWER
+    access = ctx["mic"].get("access")
+    if access is None:
+        return runtime_failure("Rook did not report microphone access.")
     if not access:
         return False, "Rook may not use the microphone.", (
-            f"Run open -W -n {mac_app()} --args --request-access microphone, and have the person click Allow. If no "
+            "Run relay.py mac-access ask microphone, and have the person click Allow. If no "
             "dialog appears, they turn on Rook in System Settings, Privacy & Security, Microphone.")
     return True, "Rook may use the microphone.", None
 
@@ -1657,18 +1745,16 @@ def row_mic_mac(ctx):
 def row_keys_mac(ctx):
     """Input Monitoring in force for this build, and the helper's key tap live, both from inside Rook. A switch that
     shows on for an older, differently signed Rook.app reads false here, which is the truth: the key stays deaf."""
-    if not ctx["running"]:
-        return None, "Needs Rook running.", None
-    probe = ask_rook("probe keys") or {}
+    probe = ctx["keys"]
     access, ready = probe.get("access"), probe.get("ready")
-    if access is None:  # A timed-out probe, or a Rook from before this check.
-        return None, *NO_ANSWER
+    if access is None:
+        return runtime_failure("Rook did not report Input Monitoring access.")
     if not access:
         return False, "Input Monitoring is not on for this Rook, so it cannot hear its talk key.", (
-            f"Run relay.py mac-access open input, then open -R {mac_app()}, and tell the person: \"Turn on Rook in "
+            f"Run relay.py mac-access setup. If needed, run open -R {mac_app()} and tell the person: \"Turn on Rook in "
             "Input Monitoring. If Rook is not in the list, drag it in from the Finder window I opened, or click + "
             "and pick it.\" And: \"If Rook already shows on there, remove that entry with -, then add this one.\" "
-            f"Then restart Rook: {MAC_KICK}")
+            "Resume with relay.py mac-access setup.")
     if ready is None:  # The helper never said whether its key listener started.
         return False, "Rook's key listener is not running.", f"Restart Rook: {MAC_KICK}"
     if not ready:
@@ -1681,16 +1767,14 @@ def row_keys_mac(ctx):
     return True, f"Input Monitoring is on for this Rook, and it listens for {heard}.", None
 
 
-NO_ANSWER = ("Rook did not answer this check.",  # A probe that timed out, or a Rook too old to know it.
-             "It may be an older Rook: run relay.py update, then run relay.py verify again.")
-
-
 def row_mic(ctx):
     if desk.IS_MAC:
         return row_mic_mac(ctx)
-    access = (ask_rook("probe mic") or {}).get("access") if ctx["running"] else desk.PLATFORM.mic_access()
+    access = ctx["mic"].get("access")
+    if access is None and desk.IS_WINDOWS and ctx["mic"].get("ok"):
+        return None, "Windows did not report microphone access.", "Check Settings > Privacy & security > Microphone."
     if access is None:
-        return None, *NO_ANSWER
+        return runtime_failure("Rook did not report microphone access.")
     if not access:
         return False, "Rook may not use the microphone.", "Allow it for Rook in your system's privacy settings."
     return True, "Rook may use the microphone.", None
@@ -1699,11 +1783,16 @@ def row_mic(ctx):
 def row_keys(ctx):
     if desk.IS_MAC:
         return row_keys_mac(ctx)
-    if not ctx["running"]:
-        return None, "Needs Rook running.", None
-    access = (ask_rook("probe keys") or {}).get("access")
+    probe = ctx["keys"]
+    if desk.IS_WINDOWS:
+        if probe.get("ready") is None:
+            return runtime_failure("The Windows helper has not reported its talk keys.")
+        if not probe["ready"]:
+            return False, probe.get("reason") or "The talk key listener failed.", "Run relay.py restart."
+        return True, "Rook listens for " + ", ".join(map(settings.key_words, probe.get("keys") or ())) + ".", None
+    access = probe.get("access")
     if access is None:
-        return None, *NO_ANSWER
+        return runtime_failure("Rook did not report keyboard access.")
     if not access:
         return False, "Rook's service is not in the input group, so the talk key cannot reach it.", \
             "Run sudo usermod -aG input \"$USER\" in your own terminal, then log out and in again."
@@ -1740,14 +1829,11 @@ def early_turns(rows):
 def row_talk(ctx):
     """One real first turn: the person holds the talk key and speaks; Rook's own log shows each link of the chain."""
     key = settings.talk_keys_in_force(ctx["saved"], settings.HOLD_KEYS)[0]
-    if desk.IS_MAC:  # The keys RookHelper really armed.
-        key = [k for k in key if k in settings.MAC_TALK_KEY_NAMES] or [settings.MAC_TALK_KEY]
-    name = re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", key[0]).replace("Ctrl", "Control") if key else "the talk key"
-    if desk.IS_MAC:
-        name = name.replace("Alt", "Option").replace("Meta", "Command")
-    if not ctx["running"]:  # Without Rook nothing can answer: say so now, not after the wait.
-        return False, "Rook is not running, so no spoken turn can reach it.", \
-            "Run relay.py verify --only service, fix what it says, then run relay.py verify --only talk again."
+    if desk.uses_helper():
+        key = settings.helper_talk_keys(key)
+    name = settings.key_words(key[0]) if key else "the talk key"
+    if desk.uses_helper() and not ctx["keys"].get("ready"):
+        return row_keys(ctx)
     since = ctx.get("since", turns_rows()[1])
     ctx["say"](f"Waiting for one spoken turn: hold {name}, say hello, and let go. Rook answers out loud.")
     passed = True, "Rook heard you, its agent answered, and its voice spoke.", None
@@ -1787,8 +1873,51 @@ def row_talk(ctx):
 
 
 ROW_CHECKS = {"python": row_python, "models": row_models, "speech": row_speech, "service": row_service,
-              "desktop": row_desktop, "agent": row_agent, "input": row_input, "output": row_output, "mic": row_mic,
-              "keys": row_keys, "talk": row_talk}
+              "desktop": row_desktop, "particles": row_particles, "agent": row_agent, "input": row_input,
+              "output": row_output, "mic": row_mic, "keys": row_keys, "talk": row_talk}
+if desk.IS_WINDOWS:
+    ROW_CHECKS.update({"rook-helper": row_helper, "webview2": row_webview2, "voice": row_voice})
+
+
+def startup_probes(rows, say):
+    """The inbox may answer before the helper has started. Poll unfinished probes on one clock."""
+    if not set(rows).intersection(("service", "desktop", "keys", "mic", "talk")):
+        return {"running": bool((ask_rook("get", wait=5) or {}).get("ok"))}
+    deadline = time.monotonic() + VERIFY_START_WAIT
+    pending = [name for name in ("desktop", "keys", "mic") if name in rows or
+               (name == "keys" and "talk" in rows and desk.uses_helper())]
+    probes = {"running": False, **{name: {} for name in pending}}
+    waiting = False
+    while (left := deadline - time.monotonic()) > 0:
+        if not probes["running"]:
+            answer = ask_rook("get", wait=min(5, left))
+            probes["running"] = bool(answer and answer.get("ok"))
+        if probes["running"]:
+            for name in pending.copy():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                probe = ask_rook(f"probe {name}", wait=min(5, left)) or {}
+                probes[name] = probe
+                if name == "desktop":
+                    ready = probe.get("panel") is True if desk.uses_helper() else probe.get("overlay") is not None
+                elif name == "keys" and desk.uses_helper():
+                    permission = desk.IS_WINDOWS or probe.get("access") is not None
+                    ready = probe.get("access") is False or (permission and probe.get("ready") is not None)
+                else:
+                    ready = probe.get("access") is not None or (desk.IS_WINDOWS and probe.get("ok"))
+                if ready:
+                    pending.remove(name)
+            if not pending:
+                break
+        left = deadline - time.monotonic()
+        if left <= 0 or not (desk.PLATFORM.service_health(timeout=min(5, left)) or {}).get("active"):
+            break
+        if not waiting:
+            say("Waiting for Rook to start...")
+            waiting = True
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+    return probes
 
 
 def verify(rows, say=print, settle=VERIFY_SETTLE, talk_seconds=TALK_SECONDS):
@@ -1801,16 +1930,15 @@ def verify(rows, say=print, settle=VERIFY_SETTLE, talk_seconds=TALK_SECONDS):
     # the early rows were read here already.
     early = rows_before(since, (now - timedelta(seconds=TALK_EARLY)).isoformat())
     started_at = now.isoformat()
-    answer = ask_rook("get", wait=5)
-    ctx = {"saved": read_settings()[0], "running": bool(answer and answer.get("ok")), "settle": settle, "say": say,
+    ctx = {"saved": read_settings()[0], **startup_probes(rows, say), "settle": settle, "say": say,
            "talk_seconds": talk_seconds, "since": since, "started_at": started_at, "early": early}
-    if ctx["running"]:
+    if ctx["running"] and set(rows).intersection(("python", "models", "speech", "voice")):
         found = ask_rook("probe python", wait=5) or {}
         ctx.update(python=found.get("python"), voice=found.get("voice"), hf_home=found.get("hf_home"),
                    cache=found.get("cache"))
     # Nothing in verify downloads: the speech row runs only after the models row found every model on disk.
-    needs = {"models": ("python",), "speech": ("python", "models"), "desktop": ("service",), "keys": ("service",),
-             "talk": ("service",)}
+    needs = {"models": ("python",), "speech": ("python", "models"), "desktop": ("service",), "mic": ("service",),
+             "keys": ("service",), "talk": ("service",)}
     results, failed = [], set()
     for name in rows:
         blocked = next((need for need in needs.get(name, ()) if need in failed), None)
@@ -1821,7 +1949,10 @@ def verify(rows, say=print, settle=VERIFY_SETTLE, talk_seconds=TALK_SECONDS):
             continue
         started = time.monotonic()
         try:
-            ok, detail, fix = ROW_CHECKS[name](ctx)
+            if not ctx["running"] and name in ("desktop", "mic", "keys", "talk"):
+                ok, detail, fix = runtime_failure("Rook is not running or did not answer.")
+            else:
+                ok, detail, fix = ROW_CHECKS[name](ctx)
         except Exception as error:  # noqa: BLE001 - a broken check is one failed row, never a traceback.
             ok, detail, fix = False, f"The check itself failed ({type(error).__name__}: {error}).", None
         if ok is False:
@@ -1850,8 +1981,9 @@ def verify_command(argv):
     rows = (only or list(VERIFY_ROWS)) + (["talk"] if talk and "talk" not in (only or ()) else [])
     results = verify(rows, say=(lambda text: print(text, file=sys.stderr, flush=True)) if as_json else print)
     failed = any(row["ok"] is False for row in results)
+    unchecked = [row["id"] for row in results if row["ok"] is None]
     if as_json:
-        print(json.dumps({"ok": not failed, "rows": results}))
+        print(json.dumps({"ok": not failed, "rows": results, "unchecked": unchecked}))
     else:
         for row in results:
             mark = {True: "ok   ", False: "FIX  ", None: "--   "}[row["ok"]]
@@ -1860,7 +1992,12 @@ def verify_command(argv):
                 print(f"      Fix: {row['fix']}")
             elif row["ok"] is None and row["fix"]:
                 print(f"      By hand: {row['fix']}")
-        print("Every checked piece works." if not failed else "Fix the rows marked FIX, then run relay.py verify again.")
+        if failed:
+            print("Fix the rows marked FIX, then run relay.py verify again.")
+        elif unchecked:
+            print(f"No row needs a fix. Not checked: {', '.join(unchecked)}. Do what each row says by hand.")
+        else:
+            print("Every checked piece works.")
     sys.exit(1 if failed else 0)
 
 
@@ -1895,17 +2032,18 @@ def check_verify():
     with tempfile.TemporaryDirectory(prefix="rv-", dir="/tmp") as scratch:
         base = Path(scratch)
         bin_dir, data, run_dir = base / "bin", base / "data/rook", base / "run"  # data: Rook's own folder.
-        for folder in (bin_dir, data / "venv/bin", data / "voice-phonon/bin", run_dir, base / "state/rook",
-                       base / "config/rook", base / "cache/huggingface/hub"):
+        for folder in (bin_dir, data / "venv/bin", data / "voice-phonon/bin", data / "native", run_dir,
+                       base / "state/rook", base / "config/rook", base / "cache/huggingface/hub"):
             folder.mkdir(parents=True, exist_ok=True)
+        (data / "native/librook_particles_v2.so").write_bytes(b"elf")
         run_dir.chmod(0o700)
 
         def script(path, body):
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o755)
-        script(data / "venv/bin/python", 'case "$2" in *model_exists*) echo yes ;; '
+        script(desk.venv_python(data / "venv"), 'case "$2" in *model_exists*) echo yes ;; '
                '*transcribe_file*) echo "Rook is ready to talk." ;; esac')
-        script(data / "voice-phonon/bin/python", ': > "$3"')
+        script(desk.venv_python(data / "voice-phonon"), ': > "$3"')
         for repo in ("models--gradium--phonon-31m-en", "models--gradium--phonon-voices"):
             (base / "cache/huggingface/hub" / repo / "snapshots/abc").mkdir(parents=True)
             (base / "cache/huggingface/hub" / repo / "snapshots/abc/model.bin").write_text("x")
@@ -1935,9 +2073,9 @@ def check_verify():
             # 1. Rook is not running: the service row says so, and the agent is checked in this shell.
             service.write_text("LoadState=loaded\nActiveState=inactive\nNRestarts=0\n")
             got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
-            assert [got[name]["ok"] for name in ("python", "models", "speech", "input", "output", "mic")] == [True] * 6, got
+            assert [got[name]["ok"] for name in ("python", "models", "speech", "input", "output")] == [True] * 5, got
             assert got["service"]["ok"] is False and "systemctl --user start rook.service" in (got["service"]["fix"] or ""), got
-            assert got["desktop"]["ok"] is None and got["keys"]["ok"] is None, got  # Skipped: no service.
+            assert got["desktop"]["ok"] is None and got["mic"]["ok"] is None and got["keys"]["ok"] is None, got  # Skipped: no service.
             assert got["agent"]["ok"] is False and f"{bin_dir}/claude auth login" in got["agent"]["detail"], got
             assert "in a terminal on this computer" in got["agent"]["detail"], got
             assert got["agent"]["fix"] == "When that is done, run relay.py verify --only agent again.", got
@@ -1946,6 +2084,31 @@ def check_verify():
                 with patch.object(desk, "IS_MAC", is_mac), patch.object(desk, "find_tool", return_value=None):
                     got = by_id(verify(["speech"], say=said.append, settle=0))
                 assert got["speech"]["ok"] is False and got["speech"]["fix"] == f"Install ffmpeg: {command}", got
+
+            for name in ("desktop", "mic", "keys", "talk"):
+                row = verify([name], say=said.append, settle=0)[0]
+                assert row["ok"] is False and "systemctl --user restart" in row["fix"], row
+
+            # The inbox starts first. The panel and key listener answer on different polls of the same clock.
+            clock = [0.0]
+            replies = {"get": [None, {"ok": True}], "probe desktop": [{}, {"panel": False}, {"panel": True}],
+                       "probe keys": [{"access": True, "ready": None}, {"access": True, "ready": True}]}
+
+            def startup(command, wait):
+                assert 0 < wait <= min(5, VERIFY_START_WAIT - clock[0])
+                return replies[command].pop(0) if replies[command] else {}
+
+            with patch.object(desk, "IS_MAC", True), patch.object(desk, "uses_helper", return_value=True), \
+                    patch.object(desk.PLATFORM, "service_health", return_value={"active": True}), \
+                    patch.object(time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(time, "sleep", side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay)), \
+                    patch.dict(globals(), ask_rook=startup):
+                got = verify(["desktop", "keys"], say=said.append)
+                assert all(row["ok"] for row in got) and said.count("Waiting for Rook to start...") == 1, got
+                clock[0] = 0
+                replies["get"] = [{"ok": True}]
+                got = verify(["keys", "desktop"], say=said.append)
+                assert clock[0] == VERIFY_START_WAIT and all(row["ok"] is False and MAC_KICK in row["fix"] for row in got)
 
             # 2. Rook runs: its own process answers the probes, and the service stays up.
             answers = {"get": {"ok": True, "settings": {}},
@@ -1983,6 +2146,51 @@ def check_verify():
             with patch.object(desk, "find_tool", return_value=str(base / "alt/ffmpeg")):
                 got = by_id(verify(list(VERIFY_ROWS), say=said.append, settle=0))
             assert all(row["ok"] is True for row in got.values()), got
+            # Particles row: flags missing library and use-gl fallback clearly on Linux and macOS.
+            so_path = data / "native/librook_particles_v2.so"
+            marker_path = data / "native/use-gl"
+            marker_path.write_text("")
+            got_p = by_id(verify(["particles"], say=said.append, settle=0))
+            assert got_p["particles"]["ok"] is False and "disabled" in got_p["particles"]["detail"], got_p
+            marker_path.unlink()
+            so_path.unlink()
+            got_p = by_id(verify(["particles"], say=said.append, settle=0))
+            assert got_p["particles"]["ok"] is False and "missing" in got_p["particles"]["detail"], got_p
+            so_path.write_bytes(b"elf")
+            # Relative ROOK_PARTICLES_LIB is ignored (matching overlay.py), and override's sibling use-gl disables it.
+            alt_native = base / "alt-native"
+            alt_native.mkdir()
+            alt_so = alt_native / "librook_particles_v2.so"
+            alt_so.write_bytes(b"elf")
+            with patch.dict(os.environ, {"ROOK_PARTICLES_LIB": "relative/lib.so"}):
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is True and str(so_path) in got_p["particles"]["detail"], got_p
+            (alt_native / "use-gl").write_text("")
+            with patch.dict(os.environ, {"ROOK_PARTICLES_LIB": str(alt_so)}):
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is False and "disabled" in got_p["particles"]["detail"], got_p
+            (alt_native / "use-gl").unlink()
+            # macOS uses mac_app() (e.g. /Applications/Rook.app) and inspects otool -L when RookHelper exists.
+            custom_app = base / "Applications/Rook.app"
+            with patch.object(desk, "IS_MAC", True), patch.object(desk, "mac_app", return_value=custom_app):
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is False and "WebKit fallback" in got_p["particles"]["detail"], got_p
+                (data / "native/librook_particles.a").write_bytes(b"ar")
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is True and "Metal" in got_p["particles"]["detail"], got_p
+                helper_bin = custom_app / "Contents/MacOS/RookHelper"
+                helper_bin.parent.mkdir(parents=True)
+                helper_bin.write_bytes(b"macho")
+                otool_out = base / "otool.txt"
+                script(bin_dir / "otool", f'cat "{otool_out}"')
+                otool_out.write_text("\t/System/Library/Frameworks/WebKit.framework/WebKit\n")
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is False and "without Metal" in got_p["particles"]["detail"], got_p
+                otool_out.write_text("\t/System/Library/Frameworks/Metal.framework/Versions/A/Metal\n")
+                got_p = by_id(verify(["particles"], say=said.append, settle=0))
+                assert got_p["particles"]["ok"] is True and str(helper_bin) in got_p["particles"]["detail"], got_p
+                (data / "native/librook_particles.a").unlink()
+                (bin_dir / "otool").unlink()
             assert {"probe agent", "probe keys", "probe mic", "probe desktop", "probe python"} <= set(asked), asked
             assert (base / "alt/used-python").exists() and (base / "alt/used-voice").exists(), "verify did not use Rook's own"
             assert (base / "alt/used-ffmpeg").read_text().strip() == str(base / "alt/ffmpeg")
@@ -1990,7 +2198,7 @@ def check_verify():
             answers["probe keys"] = {"ok": True, "access": True, "ready": True, "keys": ["RightAlt", "RightMeta"]}
             was_mac, desk.IS_MAC = desk.IS_MAC, True
             try:
-                ok, detail, _ = row_keys_mac({"running": True})
+                ok, detail, _ = row_keys_mac({"running": True, "keys": answers["probe keys"]})
             finally:
                 desk.IS_MAC = was_mac
             assert ok is True and detail.endswith("listens for Right Option and Right Command."), detail
@@ -2180,11 +2388,25 @@ def check_verify():
             server.close()
             relay.INBOX.unlink()  # A thread blocked in accept keeps the socket open: remove its name too.
             # Without a running Rook, --only talk says so at once instead of waiting.
+            service.write_text("LoadState=loaded\nActiveState=inactive\nNRestarts=0\n")
             got = by_id(verify(["talk"], say=said.append, settle=0, talk_seconds=30))
             assert got["talk"]["ok"] is False and "Rook is not running" in got["talk"]["detail"] \
                 and got["talk"]["seconds"] < 5, got
 
-            # 4. The command line: JSON, --only, and a refused row name.
+            # 4. The command line: a manual check is neither a fix nor a clean pass.
+            import io
+            with patch.dict(ROW_CHECKS, agent=lambda ctx: (None, "No status.", "Speak to Rook.")):
+                for flags in ([], ["--json"]):
+                    with contextlib.redirect_stdout(io.StringIO()) as report:
+                        try:
+                            verify_command(["--only", "agent", *flags])
+                        except SystemExit as exit_status:
+                            assert exit_status.code == 0
+                    if flags:
+                        assert json.loads(report.getvalue())["unchecked"] == ["agent"]
+                    else:
+                        assert "No row needs a fix. Not checked: agent. Do what each row says by hand." in report.getvalue()
+                        assert "Every checked piece works." not in report.getvalue()
             env = {**os.environ}
             done = subprocess.run([sys.executable, str(SCRIPT), "verify", "--json", "--only", "input,output"],
                                   capture_output=True, text=True, env=env, timeout=60)
@@ -2201,7 +2423,7 @@ def check_verify():
     bench_rep = {
         "voices": [
             {"label": "Fast local voice", "engine": "small", "voice": "Miles", "ttfa": 0.15, "total": 0.40},
-            {"label": "Richer local voice", "engine": "medium", "voice": "late-night-architect", "ttfa": 0.45, "total": 1.20},
+            {"label": "Richer local voice", "engine": "medium", "voice": settings.MEDIUM_VOICES[0], "ttfa": 0.45, "total": 1.20},
         ],
         "timing": {"first_speech": 2.4, "total": 5.1},
         "effort": "medium",
@@ -2248,7 +2470,8 @@ def _bench_small_voice(voice="Miles"):
     )
     try:
         done = subprocess.run([str(vpy), "-c", code, voice, VOICE_BENCH_SAMPLE],
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
+                              **desk.subprocess_kwargs())
         if done.returncode != 0 or not done.stdout.strip():
             return None
         row = json.loads(done.stdout.strip().splitlines()[-1])
@@ -2258,7 +2481,7 @@ def _bench_small_voice(voice="Miles"):
         return None
 
 
-def _bench_medium_voice(url, voice="late-night-architect"):
+def _bench_medium_voice(url, voice=settings.MEDIUM_VOICES[0]):
     """Silently warm up a configured medium voice server, then time a second conversational sentence."""
     import urllib.request
     base = settings.valid_medium_voice_url(url) if url else ""
@@ -2325,7 +2548,7 @@ def voice_bench(small_fn=None, medium_fn=None, timing_fn=None):
     saved = relay.read_settings()[0]
     voice = saved.get("voice") or "Miles"
     med_url = settings.MEDIUM_VOICE_URL or saved.get("medium_voice_url") or settings.medium_voice_url()
-    med_voice = saved.get("voice_medium") or "late-night-architect"
+    med_voice = saved.get("voice_medium") or settings.MEDIUM_VOICES[0]
     effort = saved.get("agent_effort") or "default"
     active_engine = saved.get("voice_engine") or "small"
     results = []

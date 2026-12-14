@@ -24,6 +24,7 @@ import urllib.parse
 import wave
 
 import desk
+import settings
 
 # The medium voice must send its first sound within this many seconds, or the item uses the small voice.
 # 3 s since 2026-12-02: 2.5 s fell back twice while the voice server's machine was busy with tests.
@@ -827,7 +828,8 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                     "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-flush_packets", "1", "pipe:1",
                 ]
                 try:
-                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            **desk.subprocess_kwargs())
                 except OSError as error:
                     if not ffmpeg_warned:
                         ffmpeg_warned = True
@@ -866,16 +868,20 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                 feeder = threading.Thread(target=feed, daemon=True)
                 feeder.start()
                 stdout_fd = proc.stdout.fileno()
+                read_pipe = desk.pipe_reader(proc.stdout, 8192) if desk.IS_WINDOWS else None
                 odd = b""
                 stall_deadline = deadline
                 while not stop.is_set():
                     left = stall_deadline - time.monotonic()
                     if left <= 0:
                         raise TimeoutError
-                    ready, _, _ = select.select([stdout_fd], [], [], min(left, 0.05))
-                    if not ready:
+                    if read_pipe:
+                        audio = read_pipe(min(left, 0.05))
+                    else:
+                        ready, _, _ = select.select([stdout_fd], [], [], min(left, 0.05))
+                        audio = os.read(stdout_fd, 8192) if ready else None
+                    if audio is None:
                         continue
-                    audio = os.read(stdout_fd, 8192)
                     if not audio:
                         break
                     audio, odd = odd + audio, b""
@@ -1382,7 +1388,7 @@ def check_warm():
         small_seen.append(text)
         yield b"\x00\x00" * 240
 
-    def fake_play(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None):
+    def fake_play(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
         b"".join(generate(text, stop))
         on_start()
         plays.append(text)
@@ -1573,7 +1579,10 @@ def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
                     ffmpeg, "-v", "error", "-y", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
                     "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "ipod", m4a_tmp,
                 ]
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    **desk.subprocess_kwargs(),
+                )
                 try:
                     proc.communicate(pcm, timeout=30)
                 except subprocess.TimeoutExpired:
@@ -1598,7 +1607,10 @@ def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
                 "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1",
             ]
             ctype = "audio/ogg"
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                **desk.subprocess_kwargs(),
+            )
             try:
                 out, _ = proc.communicate(pcm, timeout=30)
             except subprocess.TimeoutExpired:
@@ -1609,12 +1621,12 @@ def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
                 return None, "cancelled"
             if proc.returncode != 0 or not out:
                 return None, "ffmpeg could not encode audio."
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            fd = desk.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(out)
             os.replace(tmp, dest)
             return ctype, None
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        fd = desk.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
             with wave.open(handle, "wb") as wav:
                 wav.setnchannels(1)
@@ -1642,7 +1654,7 @@ def main():
                         help="qwen speaks through the medium voice server; cloud speaks through an OpenAI-compatible "
                              "/audio/speech endpoint (OPENAI_API_KEY + optional OPENAI_BASE_URL), with Phonon fallback.")
     parser.add_argument("--url", help="qwen or cloud. Server or OpenAI-compatible base URL.")
-    parser.add_argument("--voice-medium", default="late-night-architect",
+    parser.add_argument("--voice-medium", default=settings.MEDIUM_VOICES[0],
                         help="qwen only. The medium voice server's voice.")
     parser.add_argument("--cloud-model", default="tts-1",
                         help="cloud only. OpenAI-compatible TTS model (default: tts-1).")
@@ -1673,6 +1685,7 @@ def main():
     eof = False
     busy = False  # The model loop is speaking or rendering an item.
     current = threading.Event()
+    muted = threading.Event()
     stdout_lock = threading.Lock()
     encoders = ThreadPoolExecutor(max_workers=2, thread_name_prefix="speech-encode")
 
@@ -1683,7 +1696,7 @@ def main():
     def commands():
         # Desk speak items share the stop event of their generation, so one desk stop skips only queued desk speech.
         # Renders each carry their own stop event, so desk stop never cancels a render and cancel_render never stops speech.
-        nonlocal current, eof
+        nonlocal current, muted, eof
         for line in sys.stdin:
             message = json.loads(line)
             kind = message.get("type")
@@ -1696,8 +1709,13 @@ def main():
                     stop = threading.Event()
                     render_stops[message["id"]] = stop
                     renders.append((message, stop))
+                elif kind == "mute":
+                    if message["on"]:
+                        muted.set()
+                    elif muted.is_set():
+                        muted = threading.Event()  # The playing item keeps its mute even after a quick unmute.
                 elif kind == "warm":  # The owner opened the mic. Only an idle medium voice warms up.
-                    if not (speaks or renders or busy) and hasattr(generate, "warm"):
+                    if not (muted.is_set() or speaks or renders or busy) and hasattr(generate, "warm"):
                         generate.warm(emit)
                 elif kind == "cancel_render":
                     rid = message.get("id")
@@ -1739,6 +1757,7 @@ def main():
             if speaks:
                 kind = "speak"
                 message, stop = speaks.popleft()
+                item_mute = muted
             elif renders:
                 kind = "render"
                 message, stop = renders.popleft()
@@ -1804,25 +1823,39 @@ def main():
             continue
         error = None
         played = [0, 0, 0]
+        started = None
+
+        def start():
+            nonlocal started
+            started = time.monotonic()
+            emit({"id": message["id"], "event": "start"})
+
+        def length(seconds):
+            emit({"id": message["id"], "event": "length", "seconds": seconds})
+
+        volume = message.get("volume", args.volume)
         try:
-            # An item may carry its own volume: a voice swap's silent probe speaks at 0.
-            volume = message.get("volume", args.volume)
-            if not stop.is_set() and volume > 0:
+            if not stop.is_set() and volume > 0 and not item_mute.is_set():
                 levels = LevelMeter(message["id"], sample_rate, stop, emit=emit)
                 error = desk.play_pcm(
                     # An item's own voices, such as an audition line's, reach generate with it.
                     sample_rate, volume, lambda text, stop: generate(text, stop, {**(message.get("voices") or {}), "packed": True}
                                                                      if message.get("packed") else message.get("voices")),
-                    message["text"], stop, voiced,
-                    lambda: emit({"id": message["id"], "event": "start"}),
-                    lambda secs: emit({"id": message["id"], "event": "length", "seconds": secs}),
-                    played, levels=levels,
+                    message["text"], stop, voiced, start, length, played, levels=levels, muted=item_mute,
                 )
+            # A mute stops playback only. Keep the caption until its reading time ends or the owner interrupts.
+            if item_mute.is_set() and not stop.is_set() and message.get("volume") != 0:
+                read = message.get("read", max(0.4, len(message["text"]) * 0.055))
+                if started is None:
+                    start()
+                length(read)
+                stop.wait(max(0.0, read - (time.monotonic() - started)))
         except Exception as exc:
             error = str(exc)
         problem, generate.__dict__["problem"] = getattr(generate, "problem", None), None
         emit({"id": message["id"], "volume": volume, "error": error,
-              "seconds": round(max(0, played[2] - played[1]) / sample_rate, 2),
+              "seconds": 0 if item_mute.is_set() else round(max(0, played[2] - played[1]) / sample_rate, 2),
+              **({"muted": True} if item_mute.is_set() else {}),
               **({"medium_voice": problem} if problem else {})})
     encoders.shutdown(wait=True)
 

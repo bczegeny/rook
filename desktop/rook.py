@@ -70,14 +70,16 @@ elif __name__ == "__main__" and sys.argv[1:2] == ["--check-phone-voice"]:
                       ROOK_NO_MODEL_DOWNLOAD="1")
 
 import desk as _desk  # Platform differences for paths, clock, audio, and Linux-only desk services.
-if _desk.IS_LINUX:
+try:
+    _desk.import_airtype()  # Pin AirType's paths before its submodules load, without changing child environments.
     from airtype.pipeline import AirtypePipeline
+except ImportError:
+    if _desk.IS_LINUX:
+        raise
+    AirtypePipeline = None
+if _desk.IS_LINUX:
     from evdev import InputDevice, ecodes, list_devices
 else:
-    try:
-        from airtype.pipeline import AirtypePipeline
-    except ImportError:
-        AirtypePipeline = None
     try:
         from evdev import InputDevice, ecodes, list_devices
     except ImportError:
@@ -251,8 +253,8 @@ OLD_TRANSCRIPT_BULLETS = (
 
 
 def upgrade_starter_personality(text):
-    """Upgrade an unmodified older default full-transcript bullet on load while preserving any user edit."""
-    if not text or not any(old in text for old in OLD_TRANSCRIPT_BULLETS):
+    """Upgrade stock entries in memory. Only a complete starter gets a new rule."""
+    if not text:
         return text
     try:
         starter = (ROOT / "prompts/personality.md").read_text(errors="replace")
@@ -262,7 +264,10 @@ def upgrade_starter_personality(text):
                         if line.startswith("- **Send their exact words to agents")), None)
     if not replacement:
         return text
-    return "\n".join(replacement if line in OLD_TRANSCRIPT_BULLETS else line for line in text.splitlines())
+    if any(old in text for old in OLD_TRANSCRIPT_BULLETS):
+        text = "\n".join(replacement if line in OLD_TRANSCRIPT_BULLETS else line for line in text.splitlines())
+    previous, marker, _ = starter.partition("- **Agent updates in plain words.**")
+    return starter.rstrip() if marker and text.strip() == previous.strip() else text
 
 
 def extract_sent_quotes(tool_name, tool_input):
@@ -510,14 +515,9 @@ RESUME_GAP_THRESHOLD = 10.0
 # The debug log keeps its newest half once it passes this size, and the replay reads only its tail.
 LOG_LIMIT = 2 * 1024 * 1024
 REPLAY_TAIL = 512 * 1024
-# T3 Code's tool server. Its port is read at each launch. The owner signs Rook in once with
-# claude mcp login t3, and the sign-in belongs to the server name t3 at that URL.
+# T3 Code writes its tool server's address at launch.
 T3_RUNTIME = _desk.LazyPath(lambda: Path.home() / ".t3/userdata/server-runtime.json")
-# What to do when the T3 tools are not signed in, by agent: one plain sentence.
-T3_SIGN_IN = {"claude": "run claude mcp login t3 in a terminal, then restart Rook.",
-              "codex": "run codex mcp login t3 in a terminal, then restart Rook.",
-              "antigravity": "run agy in a terminal, type /mcp, choose t3 and sign in, then restart Rook.",
-              "pi": f"run {_desk.python_exe()} {ROOT}/desktop/relay.py pi t3-login in a terminal, then restart Rook."}
+T3_SIGN_IN = f"run {_desk.python_exe()} {ROOT}/desktop/relay.py t3-pair in a terminal, then restart Rook."
 # T3 tools that a misheard sentence must never run: deleting a project, linking or unlinking a machine,
 # and merging a pull request. Each name is a real tool. Tools that mix safe and destructive actions under one name,
 # such as t3_queue (cancel) and t3_thread_organize (archive), stay, and the prompt rules their use.
@@ -562,6 +562,11 @@ MEDIA_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-media"))
 RENDER_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-render"))
 # Uploaded phone recordings land briefly here, mode 0600, are transcribed, and are deleted in every outcome.
 AUDIO_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-phone-audio"))
+# Ephemeral per-turn window screenshots land here (RAM tmpfs on Linux, private runtime dir on macOS/Windows), mode
+# 0600, rotated to SHOTS_KEEP files, and wiped on startup and clean shutdown so they are never archived.
+SHOTS_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-shots"))
+SHOTS_KEEP = 8
+_SHOT_INIT_LOCK = threading.Lock()
 RENDER_TEXT_LIMIT = 2000  # Characters after spoken_lead's SPOKEN_SENTENCES cap.
 RENDER_SPEECH_SECONDS = 60  # Bound on one render_speech() wait.
 # Phone audio transcription through the live recogniser: bounds on size, decoded length, chunk, and total wait.
@@ -878,7 +883,8 @@ def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
                             "since": seconds(row["started"]), "finished": None,
                             "doing": t3_state.clean(names.get((machine, row["thread"]))) or name,
                             "children": [{"id": child["id"], "name": child["title"] or "A subagent",
-                                          "model": child["model"], "state": "working", "since": seconds(child["started"]),
+                                          "agent": child["provider"], "model": child["model"], "state": "working",
+                                          "since": seconds(child["started"]),
                                           "doing": child["progress"] or child["title"] or "A subagent"}
                                          for child in row["children"]]}
     for row in herdr_rows:
@@ -1321,8 +1327,7 @@ def prepare_audio_chunks(path, max_bytes=TRANSCRIBE_MAX_BYTES, max_seconds=TRANS
     fmt = AUDIO_FORMATS.get(mime) or AUDIO_FORMATS.get(source.suffix.lower())
     if not fmt:
         raise ValueError("unsupported audio format")
-    AUDIO_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    AUDIO_DIR.chmod(0o700)
+    _desk.ensure_dir(AUDIO_DIR)
     tmpdir = Path(tempfile.mkdtemp(prefix="rook-asr-", dir=AUDIO_DIR))
     os.chmod(tmpdir, 0o700)
     try:
@@ -1334,6 +1339,7 @@ def prepare_audio_chunks(path, max_bytes=TRANSCRIBE_MAX_BYTES, max_seconds=TRANS
                  "-t", str(max_seconds + 1), "-ar", "16000", "-ac", "1", "-f", "wav", str(decoded)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=max(1.0, float(timeout)), check=False,
+                **_desk.subprocess_kwargs(),
             )
             if done.returncode != 0 or not decoded.is_file():
                 raise ValueError("could not decode audio")
@@ -1790,7 +1796,29 @@ def work_lines(started, log=None):
         if at < started and row.get("event") == "request" and row.get("source", "spoken") in ("spoken", "typed", "side"):
             spoke = at
     try:
-        return work.catch_up(work.load(STATE / "work.json"), spoke, time.time())
+        work_path = STATE / "work.json"
+        now = time.time()
+        if work_path.exists():
+            active = None
+            watch_path = STATE / "watching.json"
+            if watch_path.exists():
+                try:
+                    raw_watch = json.loads(watch_path.read_text())
+                    if isinstance(raw_watch, list):
+                        active = {(work._machine_name(item.get("machine")), item.get("thread")) for item in raw_watch
+                                  if isinstance(item, dict) and item.get("thread")}
+                        # Include needs_only build threads (omitted from watching.json, synced from settings).
+                        for value in relay.settings.build_thread_details().values():
+                            thread = value.get("thread") if isinstance(value, dict) else value
+                            if isinstance(thread, str) and thread:
+                                machine = (value.get("machine") if isinstance(value, dict) else None) or watch.local_machine()
+                                active.add((work._machine_name(machine), thread))
+                except (OSError, ValueError):
+                    active = None
+            with work.changing(work_path) as data:
+                work.reconcile(data, active, now, watch.recent_main_commits(ROOT))
+            return work.catch_up(data, spoke, now)
+        return work.catch_up(work.empty(), spoke, now)
     except Exception as exc:
         if log:
             log("work_error", error=str(exc) or repr(exc))
@@ -1881,7 +1909,7 @@ def t3_server():
     It is named t3, because the owner's sign-in belongs to that name and URL."""
     try:
         runtime = json.loads(T3_RUNTIME.read_text())
-        return {"type": "http", "url": f"http://{runtime['host']}:{int(runtime['port'])}/mcp"}
+        return {"type": "http", "url": relay.t3_mcp_url(runtime)}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
@@ -1939,8 +1967,8 @@ def write_private(path, data):
     """Replace a JSON file atomically, private to the owner."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        _desk.fchmod(out.fileno(), 0o600)
         json.dump(data, out, indent=1)
     temp.replace(path)
 
@@ -2432,7 +2460,7 @@ def late_recap_note(item):
 def held_since(at):
     """When a held item came in: the clock today, with the day and date before it on any other day."""
     same_day = time.strftime("%Y%m%d", time.localtime(at)) == time.strftime("%Y%m%d", time.localtime())
-    return relay.time_of_day(at) if same_day else time.strftime("%A %-d %B, ", time.localtime(at)) + relay.time_of_day(at)
+    return relay.time_of_day(at) if same_day else _desk.local_date("%A {day} %B, ", at) + relay.time_of_day(at)
 
 
 def held_mail(now, touch=False):
@@ -2524,7 +2552,7 @@ def waiting_line(item, now, title=None, unread=None):
     if item["state"] == "snoozed":
         until = item.get("snoozed_until")
         line += (relay.settings.render(f" | later, until {OWNER} says") if until is None else
-                 f" | later, until {time.strftime('%a %-d %b', time.localtime(until))}, {relay.time_of_day(until)}"
+                 f" | later, until {_desk.local_date('%a {day} %b', until)}, {relay.time_of_day(until)}"
                  if until > now else " | its later time has passed, so it waits again")
     asks = item.get("request")
     if item["kind"] == "needs" and t3 and item.get("thread") and isinstance(asks, dict) and "count" in asks:
@@ -3082,6 +3110,18 @@ class Companion:
     restart_cancelled = ()  # Recently cancelled waiter ids, so a waiting caller sees cancellation on its next poll.
     renders = ()  # id: (speech worker, future, path) for render_speech(); dict in __init__.
     asr_lock = None  # PriorityLock in __init__; serialises live recogniser use across desk and phone.
+    panel_revision = 0
+    panel_open = False
+    panel_width = 360
+    panel_monitor = ""
+    panel_demo = "live"
+    panel_pending = panel_waiter = None
+    call_hold = relay.settings.CALL_HOLD
+    call_epoch = 0
+    call_changed = None
+    voice_muted = relay.settings.VOICE_MUTED
+    pair_on_loopback = relay.settings.PAIR_ON_LOOPBACK
+    speech_rate = SECONDS_PER_CHAR
     media_ducker = None  # Media music ducker with crash-safe restore guard; initialized in __init__.
     duck_task = None  # Serialized duck/restore task on the event loop.
     duck_wanted = False  # Keep media quiet until desk speech and any follow-up listening finish.
@@ -3090,6 +3130,9 @@ class Companion:
     media_recovered = False  # True once start-up crash recovery has run; no speech may duck before then.
     duck_retry_handle = None  # Scheduled retry handle when a restore failed to list or set volume.
     duck_retries = 0  # Short retry counter for failed restores in the current cycle.
+    media_watch_task = None  # On-demand sink-input watcher while duck.json holds pending_apps.
+    media_watch_proc = None  # Live pactl subscribe subprocess owned by media_watch_task.
+    media_watch_settle_seconds = 0.15  # Let WirePlumber apply saved stream volume before inspecting.
     # A video-recording debug replay: Shift+right-click on the resting loop arms a one-shot replay of the owner's last
     # spoken answer, so a good answer can be filmed again. The tape lives in memory only, as it may hold private words,
     # and the replay never reaches the agent: it runs no tool, and the next real turn knows nothing of it.
@@ -3222,7 +3265,6 @@ class Companion:
         self.voice = None
         self.voice_id = None
         self.voice_texts = {}
-        self.speech_rate = SECONDS_PER_CHAR
         self.permission = None
         self.last_reply = {}
         self.turn_started = 0.0
@@ -3361,6 +3403,8 @@ class Companion:
         self.media_recovered = False
         self.duck_retry_handle = None
         self.duck_retries = 0
+        self.media_watch_task = None
+        self.media_watch_proc = None
         self.hush_paused = []
         self.back_at = 0.0  # When the last hold for the owner's absence ended, on the wall clock.
         self.last_key = 0.0  # When a key was last pressed on a keyboard Rook reads. 0 means none yet: the owner is away.
@@ -3397,10 +3441,15 @@ class Companion:
             shutil.rmtree(AGY_SESSIONS, ignore_errors=True)
         shutil.rmtree(RENDER_DIR, ignore_errors=True)
         shutil.rmtree(AUDIO_DIR, ignore_errors=True)
+        shutil.rmtree(SHOTS_DIR, ignore_errors=True)
+        self.shot_lock = threading.Lock()
+        self.shot_files, self.shot_seq, self.shot_last = [], 0, None
         try:
             SKILLS.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:
             print(f"Could not create Rook skills folder: {exc}", file=sys.stderr)
+        self.panel_lock = asyncio.Lock()
+        self.panel_media = {}  # Only the native panel sees the opaque media id. The path stays here.
         self.show_waiters = {}  # path: future for the overlay's answer to a show.
         self.render_waiters = {}  # request id: future for the overlay's answer to a render request.
         self.render_count = 0
@@ -3419,8 +3468,13 @@ class Companion:
         self.session = str(uuid4())
         self.run_id = str(uuid4())
         self.exit = asyncio.Event()
+        self.exit_code = 0
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
         saved_settings = relay.read_settings()[0]
+        self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]
+        self.media_ducker.call_hold = self.call_hold == "on"
+        self.voice_muted = relay.settings.voice_muted_in_force(saved_settings)[0]
+        self.pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved_settings)[0]
         self.agent_choice = {key: value for key, value in saved_settings.items() if key in relay.AGENT_SETTINGS}
         self.harness, problem = harness.pick(self.agent_choice)
         self.speak_thoughts = relay.speak_thoughts_in_force(saved_settings)[0]
@@ -3655,10 +3709,21 @@ class Companion:
 
     def guide(self, value):
         """Show an onboarding guide line or code on the overlay, or clear it with None. No overlay: nothing."""
-        if self.overlay and self.overlay.returncode is None:
-            send(self.overlay, {"guide": value})
+        if getattr(self, "guide_timer", None):
+            self.guide_timer.cancel()
+            self.guide_timer = None
+        if surface := self.flights_surface():
+            self.flights_out(surface, {"guide": value})
+            if (isinstance(value, dict) and hasattr(self, "loop")
+                    and isinstance(seconds := value.get("seconds"), (int, float))
+                    and not isinstance(seconds, bool) and math.isfinite(seconds)):
+                self.guide_timer = self.loop.call_later(max(0.0, float(seconds)), self._expire_guide)
             return True
         return False
+
+    def _expire_guide(self):
+        self.guide_timer = None
+        self.guide(None)
 
     def phone_paired(self):
         """A device paired: the overlay drops its pairing code, and Rook says so when it is free."""
@@ -3685,10 +3750,11 @@ class Companion:
             fields = {"quiet": not self.matt_turn, **fields}
             if getattr(self, "retrying", False) and self.latest_turn in self.pending_turns and "retrying" not in fields:
                 fields = {**fields, "retrying": True}
-        # The Mac panel's overlay line goes on a state change or with more than a level, never with each mic level. A
+        # The helper panel's overlay line goes on a state change or with more than a level, never with each mic level. A
         # send's fan rows go too, with no state: the page draws the send's planets from them.
-        mac_overlay = _desk.IS_MAC and (state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
-                                        or "send" in fields)
+        mac_overlay = _desk.uses_helper() and (
+            state and (state != self.overlay_last.get("state") or set(fields) - {"level"})
+            or fields.keys() - {"level", "caption", "seconds", "seconds_left"})
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
@@ -3715,7 +3781,7 @@ class Companion:
                 if hasattr(self, "loop") and getattr(self, "speech_gap_handle", None) is None:
                     self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
             send(self.overlay, payload)
-        if _desk.IS_MAC:
+        if _desk.uses_helper():
             shown = {key: fields[key] for key in ("caption", "seconds", "seconds_left") if key in fields}
             line = {**({"state": state} if state else {}), **fields}
             self.to_mac_panel(*([{"event": "overlay", "overlay": line}] if mac_overlay else []),
@@ -3723,7 +3789,7 @@ class Companion:
                               *([{"event": "level", "level": fields["level"]}] if "level" in fields else []))
 
     def to_mac_panel(self, *lines):
-        """On a Mac, write lines to RookHelper, which passes them to its presence page: the Mac panel has no overlay.
+        """Write lines to the native helper for its presence page.
         An overlay line carries what the Linux overlay gets, in {"event": "overlay", "overlay": payload}: a state
         change, and the font. Captions and the level keep their own lines."""
         helper = getattr(self, "mac_helper", None)
@@ -3732,7 +3798,7 @@ class Companion:
         # level is harmless. A skipped caption leaves the panel without that piece's words, or a cleared one on screen
         # until the next caption or the listening state. A skipped state only changes how long the panel waits before
         # it follows the active screen.
-        if (_desk.IS_MAC and pipe and not pipe.is_closing()
+        if (_desk.uses_helper() and pipe and not pipe.is_closing()
                 and pipe.transport.get_write_buffer_size() <= pipe.transport.get_write_buffer_limits()[1]):
             try:
                 for line in lines:
@@ -3797,9 +3863,9 @@ class Companion:
                        if isinstance(row.get(key), str))
         try:
             STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-            with os.fdopen(os.open(STATE / "turns.jsonl", flags, 0o600), "a") as log:
-                os.fchmod(log.fileno(), 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            with os.fdopen(_desk.open_file(STATE / "turns.jsonl", flags, 0o600), "a") as log:
+                _desk.fchmod(log.fileno(), 0o600)
                 log.write(json.dumps(row, ensure_ascii=False) + "\n")
                 size = log.tell()
             if size > LOG_LIMIT:
@@ -3814,8 +3880,8 @@ class Companion:
         keep = data[len(data) - LOG_LIMIT // 2:]
         keep = keep[keep.find(b"\n") + 1:]  # Start at a whole line.
         temp = path.with_suffix(".tmp")
-        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as out:
-            os.fchmod(out.fileno(), 0o600)
+        with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as out:
+            _desk.fchmod(out.fileno(), 0o600)
             out.write(keep)
         temp.replace(path)
 
@@ -3889,12 +3955,16 @@ class Companion:
                   + ("" if me == relay.settings.ASSISTANT else f" {OWNER_START} named you {me}, so call yourself {me}. "
                      "Your software is still Rook, so skills, commands and files say Rook.") + "\n\n")
                   + personality + preferences + render("\n\n" +
-                  f"Each request may come with one image: the window that had focus when {OWNER} spoke. The "
-                  "request starts with a line that says whether there is an image and which window it "
-                  f"shows. Treat the image as what {pn('he is', 'they are')} looking at and talking about when {pn('he says', 'they say')} "
-                  "\"this\", \"that error\", or \"here\". Never ask for anything it already shows. Do not "
-                  f"describe the image back to {pn('him')} unless {pn('he asks', 'they ask')}. When there is no image, say so only if "
-                  "the question needs one.\n\n"
+                  f"Each request starts with a line that names any images attached directly (such as photos {OWNER} "
+                  f"pasted or sent) and, when available, the focused window when {OWNER} spoke and the path to an "
+                  "ephemeral screenshot of it. That window screenshot is not attached automatically: inspect it with "
+                  f"your image or file reading tool only when {OWNER} asks you to look at something (\"look at this\", "
+                  "\"this error\", \"here\") or when seeing that window would genuinely help answer the request. For "
+                  "everything else — status checks, background work, questions unrelated to the screen — skip reading "
+                  "the screenshot. When you do inspect it or an image is attached, treat it as what "
+                  f"{pn('he is', 'they are')} looking at, never ask for anything it already shows, and do not describe "
+                  f"it back to {pn('him')} unless {pn('he asks', 'they ask')}. When no screenshot is available, say so "
+                  "only if the question needs one.\n\n"
                   + _slot("desktop_control") +  # Additive paragraph slot: fragment must end with "\n\n".
                   f"When {OWNER} asks you to act on the computer, do it directly when it is safe, "
                   "reversible, and small."
@@ -4116,7 +4186,7 @@ class Companion:
         if t3 := t3_server():
             servers["t3"] = t3
         servers.update(plugin_loader.server_configs())  # Active plugins' tool servers, after Rook's own.
-        self.t3_status = None
+        self.t3_status = "not-running" if not t3 and shutil.which("t3") else None
         workspace = Path(self.args.workspace)
         if not workspace.is_dir():
             workspace = Path.home()
@@ -4143,7 +4213,8 @@ class Companion:
             self.agent_env = env  # A side fork (item 6) runs with the same environment.
             agent = await asyncio.create_subprocess_exec(
                 *argv,
-                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env)
+                cwd=workspace, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=env,
+                **_desk.subprocess_kwargs())
         except Exception as exc:
             if not self.switching:  # A live switch reports its own failure and keeps the old agent.
                 self.note_health(self.agent_name, f"{self.harness.name} could not start: {exc!r}.", tell=False)
@@ -4636,11 +4707,114 @@ class Companion:
         """While dark, a question carries no screenshot, and its first line says why."""
         return ("Mode: World of Warcraft. " if in_game else "") + DARK_IMAGES, []
 
+    def _shot_lock(self):
+        """Per-instance lock serializing ephemeral screenshot file writes, reuse checks, and ring rotation."""
+        lock = getattr(self, "shot_lock", None)
+        if lock is None:
+            with _SHOT_INIT_LOCK:
+                lock = self.__dict__.setdefault("shot_lock", threading.Lock())
+        return lock
+
+    def _save_shot_sync(self, data):
+        """Worker-safe implementation of save_shot: returns (Path | None, error_name | None) without calling self.log."""
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            return None, None
+        digest = hashlib.blake2b(data, digest_size=16).digest()
+        with self._shot_lock():
+            files = getattr(self, "shot_files", None)
+            if files is None:
+                files = self.shot_files = []
+            last = getattr(self, "shot_last", None)
+            if last and last[0] == digest:
+                prev = last[1]
+                try:
+                    shots_dir = Path(SHOTS_DIR)
+                    if _desk.IS_WINDOWS:
+                        _desk.reject_reparse(shots_dir)
+                        _desk.reject_reparse(prev)
+                    dir_info = shots_dir.lstat()
+                    info = prev.lstat()
+                    root = Path(os.path.realpath(shots_dir))
+                    if (stat.S_ISDIR(dir_info.st_mode)
+                            and (_desk.IS_WINDOWS or dir_info.st_uid == os.getuid())
+                            and stat.S_ISREG(info.st_mode)
+                            and (_desk.IS_WINDOWS or info.st_uid == os.getuid())
+                            and prev.parent in (shots_dir, root)
+                            and Path(os.path.realpath(prev)).parent == root):
+                        if prev in files:
+                            files.remove(prev)
+                        files.append(prev)
+                        while len(files) > SHOTS_KEEP:
+                            old = files.pop(0)
+                            with contextlib.suppress(OSError):
+                                old.unlink(missing_ok=True)
+                        return prev, None
+                except OSError:
+                    pass
+            try:
+                folder = _desk.ensure_dir(SHOTS_DIR)
+                mime = harness.image_type(data)
+                ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(mime, ".jpg")
+                seq = getattr(self, "shot_seq", 0) + 1
+                self.shot_seq = seq
+                path = folder / f"turn-{seq:06d}-{secrets.token_hex(4)}{ext}"
+                fd = _desk.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        if not _desk.IS_WINDOWS:
+                            _desk.fchmod(out.fileno(), 0o600)
+                        out.write(data)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
+                    raise
+                self.shot_last = (digest, path)
+                files.append(path)
+                while len(files) > SHOTS_KEEP:
+                    old = files.pop(0)
+                    with contextlib.suppress(OSError):
+                        old.unlink(missing_ok=True)
+                return path, None
+            except OSError as error:
+                return None, type(error).__name__
+
+    def save_shot(self, data):
+        """Write one ephemeral screenshot into SHOTS_DIR (mode 0600, bounded to SHOTS_KEEP) and return its Path.
+        Reuses the previous file when the bytes are unchanged and that file still exists safely in SHOTS_DIR."""
+        path, error = self._save_shot_sync(data)
+        if error and threading.current_thread() is threading.main_thread():
+            self.log("shot_save_failed", error=error)
+        return path
+
+    async def save_shot_async(self, data):
+        """Save one ephemeral screenshot on a worker thread and log any failure on the event loop thread."""
+        path, error = await asyncio.to_thread(self._save_shot_sync, data)
+        if error:
+            self.log("shot_save_failed", error=error)
+        return path
+
     async def game_screenshots(self, window):
         """The game's whole-window capture for a request asked in the game, unless the person turned screenshots off."""
         if relay.read_settings()[0].get("screenshots") == "off":
             return "Mode: World of Warcraft. Images: none. Screenshots are off in Rook's settings.", []
-        return await self.game.screenshots(window)
+        label, shots = await self.game.screenshots(window)
+        if not shots:
+            return label, shots
+        paths = []
+        for shot in shots:
+            path = await self.save_shot_async(shot)
+            if path:
+                paths.append(str(path))
+        if not paths:
+            return "Mode: World of Warcraft. Images: none. The focused window could not be saved.", []
+        first, sep, rest = label.partition("\n")
+        noun = "screenshot" if len(paths) == 1 else "screenshots"
+        where = paths[0] if len(paths) == 1 else ", ".join(paths)
+        note = f"Images: none. Focused window (World of Warcraft); {noun} at {where}."
+        updated = re.sub(r"Images:\s*\d+\s+is\s+.*$", lambda _: note, first, count=1)
+        if updated == first:
+            updated = f"Mode: World of Warcraft. {note}"
+        return f"{updated}{sep}{rest}", []
 
     def no_images(self):
         """Why the images a device sent with a request are dropped, or None: the owner turned screenshots off. Dark
@@ -4670,21 +4844,28 @@ class Companion:
             return f"Images: none. The focused window on the {surface.name} could not be captured.", []
         app, title = window.get("app"), window.get("title")
         named = f"{app}: {title}" if app and title and app != title else app or title or "no name"
-        return f"Images: 1 is the focused window on the {surface.name} ({named}).", [shot]
+        named = " ".join(str(named).split()) or "no name"
+        path = await self.save_shot_async(shot)
+        if not path:
+            return f"Images: none. The focused window on the {surface.name} ({named}) could not be saved.", []
+        return f"Images: none. Focused window on the {surface.name} ({named}); screenshot at {path}.", []
 
     async def screenshot(self, window):
-        """Return (label, shots): the line that says what Claude sees, and the focused window's image,
-        or no image when the focused window cannot be identified with certainty."""
+        """Return (label, shots): the focused window's name and ephemeral screenshot path for on-demand inspection
+        (no auto-attached image bytes), or no screenshot when the focused window cannot be identified with certainty."""
         if relay.read_settings()[0].get("screenshots") == "off":  # The person turned screenshots off.
             return "Images: none. Screenshots are off in Rook's settings.", []
         if capture_focused := getattr(_desk.PLATFORM, "capture_focused", None):
-            # A Mac: Rook.app's helper finds the front app's front window and captures that window only.
+            # The native helper captures only the focused window.
             found = await capture_focused(2000, SHOT_SECONDS)
             if not found:
                 return "Images: none. The focused window could not be captured.", []
             named, shot = found
-            self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
-            return f"Images: 1 is the focused window ({named}).", [shot]
+            named = " ".join(str(named).split()) or "no name"
+            path = await self.save_shot_async(shot)
+            if not path:
+                return f"Images: none. The focused window ({named}) could not be saved.", []
+            return f"Images: none. Focused window ({named}); screenshot at {path}.", []
         if not _desk.PLATFORM.supports_capture:
             return "Images: none. Window capture is not on this system yet.", []
         if not window:
@@ -4702,9 +4883,11 @@ class Companion:
             shot = await self.grab("-T", window["stableId"], "-s", str(min(1, 2000 / (window["size"][0] * scale))))
         if not shot:
             return "Images: none. The focused window could not be captured.", []
-        named = f"{window.get('class')}: {window.get('title')}"
-        self.window_shot = shot, named  # submit() leaves it out when the agent already has this exact frame.
-        return f"Images: 1 is the focused window ({named}).", [shot]
+        named = " ".join(f"{window.get('class')}: {window.get('title')}".split())
+        path = await self.save_shot_async(shot)
+        if not path:
+            return f"Images: none. The focused window ({named}) could not be saved.", []
+        return f"Images: none. Focused window ({named}); screenshot at {path}.", []
 
     def emit_turn_timing(self, timing):
         """Write the owner's finished turn stage timings to stderr once."""
@@ -5051,7 +5234,7 @@ class Companion:
                 f"now.\n\n{OWNER_START}'s request:\n") + text)
             self.log("startup_held", ended=held)
         # Claude Code gives Claude only the date, so every turn carries the local time, and the timers that went off.
-        now = time.strftime(f"Local time: %A %-d %B %Y, {relay.time_of_day(seconds=True)} %Z.\n")
+        now = _desk.local_date("Local time: %A {day} %B %Y, " + relay.time_of_day(seconds=True) + " %Z.\n")
         # The gap the owner lives through: from the real end of Rook's last speech, as the speech worker reports it.
         ago = time.time() - self.spoke_at if self.spoke_at else None
         now += ("Your voice is speaking right now." if self.playing else
@@ -5302,8 +5485,9 @@ class Companion:
             self.note_output(message)
             kind = message.get("type")
             if kind == "system" and message.get("subtype") == "init":
-                self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
-                                       if server.get("name") == "t3"), None)
+                if self.t3_status != "not-running":
+                    self.t3_status = next((server.get("status") for server in message.get("mcp_servers") or ()
+                                           if server.get("name") == "t3"), None)
                 self.log("t3_tools", status=self.t3_status)
             elif kind == "system" and message.get("subtype") == "compact_boundary":  # Older history, images too, is gone.
                 self.frame_sent = None
@@ -6882,8 +7066,7 @@ class Companion:
         if not voice or voice.returncode is not None:
             return None
         try:
-            RENDER_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-            RENDER_DIR.chmod(0o700)
+            _desk.ensure_dir(RENDER_DIR)
         except OSError as exc:
             print(f"rook: speech render failed: {type(exc).__name__}", file=sys.stderr)
             return None
@@ -7163,7 +7346,7 @@ class Companion:
         answers = self._recent_answers()
         if self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"answers": answers})
-        if _desk.IS_MAC and answers:
+        if _desk.uses_helper() and answers:
             self.to_mac_panel({"event": "overlay", "overlay": {"answers": answers}})
 
     def send_font(self):
@@ -7173,6 +7356,7 @@ class Companion:
         font, dust = relay.font_in_force(saved)[0], relay.light_dust_in_force(saved)[0]
         theme_pack = relay.theme_pack_in_force(saved)[0]
         stage = relay.stage_in_force(saved)[0]
+        was_pinned = getattr(self, "companion_screen_on", False)
         companion_screen = relay.companion_screen_in_force(saved)[0]
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
         was, self.debug_replay_on = self.debug_replay_on, relay.settings.debug_replay_in_force(saved)[0] == "on"
@@ -7183,6 +7367,7 @@ class Companion:
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"debug_replay": self.debug_replay_on})  # Shift+left-click on the loop goes to Rook.
         self.flights_view, self.flights_sent = relay.settings.flights_view_in_force(saved)[0], None
+        colors = {"planet_colors": relay.settings.planet_colors_in_force(saved)[0] == "on"}
         if wake := getattr(self, "flights_wake", None):  # The flights task reads now, or stops reading.
             wake.set()
         if self.overlay and self.overlay.returncode is None and (font or dust or theme_pack or self.gone_dark() or self.held_waiting):
@@ -7190,12 +7375,20 @@ class Companion:
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
-                                "flights_view": self.flights_view,
+                                "flights_view": self.flights_view, **colors,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
-        if _desk.IS_MAC:  # The page draws the flights as the overlay does (phone/flights.js).
-            self.to_mac_panel({"event": "overlay", "overlay": {**({"font": font} if font else {}),
-                                                               "flights_view": self.flights_view}})
+        if _desk.uses_helper():
+            panel = {"flights_view": self.flights_view, **colors}
+            if font:
+                panel["font"] = font
+            if dust and ("light_dust" in saved or _desk.IS_WINDOWS):
+                panel["light_dust"] = dust
+            if was or self.debug_replay_on:
+                panel["debug_replay"] = self.debug_replay_on
+            if was_pinned or self.companion_screen_on:
+                panel["companion_screen"] = companion_screen if self.companion_screen_on else None
+            self.to_mac_panel({"event": "overlay", "overlay": panel})
 
     def voice_values(self):
         """The voice settings in force, each as (value, source): the settings file over the flags."""
@@ -7245,7 +7438,9 @@ class Companion:
             str(voice_python), str(ROOT / "desktop/speech.py"), *engine,
             "--volume", str(values["voice_volume"]), "--pace", str(values["voice_pace"]),
             "--temperature", str(values["voice_temperature"]), *model,
-            "--voice", values["voice"], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            "--voice", values["voice"], stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            **_desk.subprocess_kwargs())
+        send(voice, {"type": "mute", "on": self.voice_muted == "on"})
         self.loop.create_task(self.read_voice(voice))
         return voice
 
@@ -7298,6 +7493,11 @@ class Companion:
                                                                     relay.companion_screen_in_force(saved))),
                                              "flights_view": dict(zip(("value", "source"),
                                                                 relay.settings.flights_view_in_force(saved))),
+                                             "planet_colors": dict(zip(("value", "source"),
+                                                                 relay.settings.planet_colors_in_force(saved))),
+                                             "call_hold": dict(zip(("value", "source"), relay.settings.call_hold_in_force(saved))),
+                                             "voice_muted": dict(zip(("value", "source"), relay.settings.voice_muted_in_force(saved))),
+                                             "pair_on_loopback": dict(zip(("value", "source"), relay.settings.pair_on_loopback_in_force(saved))),
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -7355,7 +7555,15 @@ class Companion:
                 eng = settings.get("voice_engine")
                 vkey = "voice_medium" if eng == "medium" else "cloud_voice" if eng == "cloud" else "voice"
                 return (eng, settings.get(vkey), settings.get("voice_pace"))
-            if worker(values) != worker(self.voice_settings) or not self.voice or self.voice.returncode is not None:
+            # Call hold and mute are live controls, independent of the worker's voice and model.
+            saved = relay.read_settings()[0]
+            call_hold = relay.settings.call_hold_in_force(saved)[0]
+            voice_muted = relay.settings.voice_muted_in_force(saved)[0]
+            pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved)[0]
+            controls_changed = (call_hold, voice_muted, pair_on_loopback) != (
+                self.call_hold, self.voice_muted, self.pair_on_loopback)
+            if worker(values) != worker(self.voice_settings) or (
+                    not controls_changed and (not self.voice or self.voice.returncode is not None)):
                 # The new worker loads beside the old one, which keeps speaking, so Rook stays responsive.
                 new = await self.start_voice(values)
                 if new is None:
@@ -7392,13 +7600,24 @@ class Companion:
                 self.log("voice_change", settings=values)
                 if was == "medium" and engine != "medium":
                     self.loop.run_in_executor(None, relay.medium_voice, "/unload")  # Frees nimbus-pc's graphics card.
+            self.set_call_hold(call_hold)
+            if self.voice_muted != voice_muted:
+                self.voice_muted = voice_muted
+                if self.voice and self.voice.returncode is None:
+                    send(self.voice, {"type": "mute", "on": voice_muted == "on"})
+                if voice_muted == "on":
+                    self.restore_media_duck()
+                    self.release_speech()
+            self.pair_on_loopback = pair_on_loopback
+            if self.phone and self.phone.server is not None:
+                self.phone.server.pair_on_loopback = pair_on_loopback == "on"
             self.send_font()  # A font or dust change shows at once; an unchanged one is sent again harmlessly.
-            if say and self.voice and self.voice.returncode is None:
+            said = bool(say and self.voice and self.voice.returncode is None and voice_muted == "off")
+            if said:
                 # An audition line: the owner hears the new voice, and its caption shows the new font.
                 self.voice_id = str(uuid4())
                 self.voice_texts[self.voice_id] = say
                 self.send_speech(self.speech(say))
-            saved = relay.read_settings()[0]
             self.arm_talk_keys(saved)  # A talk key change applies at once: the key reader reads these sets.
             self.speak_thoughts = relay.speak_thoughts_in_force(saved)[0]
             if self.harness is not None:
@@ -7410,6 +7629,8 @@ class Companion:
                                              "theme": relay.theme_pack_in_force(saved)[0],
                                              "stage": relay.stage_in_force(saved)[0],
                                              "companion_screen": relay.companion_screen_in_force(saved)[0],
+                                             "call_hold": self.call_hold, "voice_muted": self.voice_muted,
+                                             "pair_on_loopback": self.pair_on_loopback,
                                              "listen_after": relay.listen_after_in_force(saved)[0],
                                              "smart_turn": relay.smart_turn_in_force(saved)[0],
                                              "smart_turn_threshold": relay.smart_turn_threshold_in_force(saved)[0],
@@ -7418,13 +7639,24 @@ class Companion:
                                              "recording_minutes": relay.recording_minutes_in_force(saved)[0],
                                              "talk_keys": self.talk_key_names,
                                              "side_keys": list(self.side_key_names)},
-                    "said": bool(say and self.voice)}
+                    "said": said}
 
     async def request(self, command, body):
-        """Answer a relay.py request on Rook's socket. Only the owner's user can reach it: the socket is 0600."""
+        """Answer a relay.py request from the private inbox."""
+        if _desk.tcp_inbox() and command in ("stop", "restart"):
+            if not self.exit.is_set():
+                self.exit_code = 75 if command == "restart" else 0
+                self.exit.set()
+            return {"ok": True}
         verb, _, arg = command.partition(" ")
         if verb in ("get", "apply"):
             return await self.settings_request(verb, " ".join(body.split())[:300])
+        if verb == "panel":
+            try:
+                message = json.loads(body)
+            except ValueError:
+                return {"ok": False, "error": "The panel needs a JSON request."}
+            return await self.panel_request(message)
         if verb == "overlay":  # A setting only the overlay reads, such as debug_replay: no voice reload.
             self.send_font()
             return {"ok": True}
@@ -7440,6 +7672,8 @@ class Companion:
             if self.latest_turn in self.phone_turns:
                 return {"ok": False, "refused": "phone",
                         "error": "This turn came from a phone, and the audition plays only at the desk."}
+            if self.voice_muted == "on":
+                return {"ok": False, "refused": "muted", "error": "Unmute Rook to hear an audition."}
             if not self.can_speak_stream():  # The same gate as desk speech.
                 return {"ok": False, "refused": "quiet", "error": "Rook may not speak now: the turn was silenced, "
                         "a permission card is open, or the voice is not running."}
@@ -7464,7 +7698,8 @@ class Companion:
             ends = [done.result() if done.done() else {"late": True} for _, done in heard]
             return {"ok": True, "lines": [{"spoke": bool(end.get("seconds")) and not end.get("medium_voice"),
                                            "stopped": bool(end.get("stopped")),
-                                           "problem": end.get("medium_voice") or end.get("error")
+                                           "problem": ("Rook was muted." if end.get("muted") else None)
+                                           or end.get("medium_voice") or end.get("error")
                                            or (f"it did not finish within {AUDITION_SECONDS} seconds"
                                                if end.get("late") else None)} for end in ends]}
         if verb == "tell":
@@ -7580,12 +7815,12 @@ class Companion:
             if arg in ("keys", "mic"):
                 found = {"ok": True, "access": await asyncio.to_thread(
                     _desk.PLATFORM.talk_key_access if arg == "keys" else _desk.PLATFORM.mic_access)}
-                if arg == "keys" and _desk.IS_MAC:  # Whether the helper's key tap is live, from its own line.
+                if arg == "keys" and _desk.uses_helper():  # Whether the helper's key tap is live, from its own line.
                     found["ready"] = None if self.mac_keys is None else self.mac_keys.get("type") == "keys_ready"
                     found["reason"] = (self.mac_keys or {}).get("reason")
                     found["keys"] = (self.mac_keys or {}).get("keys")
                 return found
-            if arg == "desktop" and _desk.IS_MAC:  # The panel is RookHelper's window.
+            if arg == "desktop" and _desk.uses_helper():  # The panel is RookHelper's window.
                 helper = getattr(self, "mac_helper", None)
                 return {"ok": True, "panel": bool(helper and helper.returncode is None)}
             if arg == "desktop":
@@ -7688,7 +7923,7 @@ class Companion:
             return {"ok": False, "error": "A render request needs a diagram, a step, or clear."}
         if "scene" in data:  # The old scene tool, from an old session or a stale tool list.
             return {"ok": False, "error": SCENE_GONE}
-        if not (self.overlay and self.overlay.returncode is None):
+        if not self.flights_surface():
             return {"ok": False, "error": "The overlay is not running, so nothing can show."}
         self.render_count += 1
         key = str(self.render_count)
@@ -7728,8 +7963,10 @@ class Companion:
     def overlay_off(self):
         """Why no overlay can answer now, or None. No overlay has started on a system without one, or when Rook found
         no layer-shell display, so a caller answers at once instead of waiting for it."""
-        if self.overlay is not None:
+        if self.overlay is not None or self.flights_surface():
             return None
+        if _desk.uses_helper():
+            return "Rook's panel is not running."
         if not getattr(self, "use_overlay", True):
             return "The overlay is not running on this system yet."
         return "Rook found no Wayland layer-shell display, so the overlay is off for now."
@@ -7738,9 +7975,21 @@ class Companion:
         """Show a file in the overlay's viewer and wait for the overlay's answer: shown, or why not."""
         if why := self.overlay_off():
             return {"ok": False, "error": why}
-        waiter = self.show_waiters[path] = self.loop.create_future()
+        show = {"path": path, "title": title}
+        if _desk.uses_helper():
+            register = getattr(self.phone and self.phone.server, "register_media", None)
+            if not register:
+                return {"ok": False, "error": "The panel's media viewer is unavailable."}
+            try:
+                media_id, kind = register(path)
+            except (OSError, ValueError, TypeError) as error:
+                return {"ok": False, "error": str(error)}
+            self.panel_media[media_id] = path
+            show = {"media_id": media_id, "kind": kind, "title": title}
+        key = show.get("media_id", path)
+        waiter = self.show_waiters[key] = self.loop.create_future()
         before = self.viewing  # What the viewer shows now, which the overlay's "closed" for a replace clears.
-        self.show(None, show={"path": path, "title": title})
+        self.show(None, show=show)
         if self.phone and self.phone.subscribers and self.latest_turn in self.pending_turns:
             self.phone.activity(self.latest_turn, "show")
         try:
@@ -7748,7 +7997,9 @@ class Companion:
         except TimeoutError:
             answer = {"ok": False, "error": "The overlay did not answer. It may still show the file."}
         finally:
-            self.show_waiters.pop(path, None)
+            self.show_waiters.pop(key, None)
+            if "media_id" in show and waiter.cancelled():
+                self.release_panel_media(show["media_id"])
         if answer.get("ok"):
             if before:
                 answer["said"] = f"Shown, in place of {before[1] or os.path.basename(before[0])}."
@@ -7771,7 +8022,7 @@ class Companion:
         try:
             stat = await asyncio.create_subprocess_exec(*watch.on(machine, *_desk.remote_size_command(path)),
                                                         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                                                        stderr=asyncio.subprocess.PIPE)
+                                                        stderr=asyncio.subprocess.PIPE, **_desk.subprocess_kwargs())
             out, err = await asyncio.wait_for(stat.communicate(), 20)
         except (OSError, TimeoutError):
             raise ValueError(f"Could not reach {machine} to read {name}.") from None
@@ -7781,15 +8032,14 @@ class Companion:
             raise ValueError(f"{name} is {int(out) // 2 ** 20} MB, and Rook copies at most {MEDIA_LIMIT // 2 ** 20} MB.")
         if int(out) == 0:
             raise ValueError(f"{name} on {machine} is empty.")
-        MEDIA_DIR.mkdir(mode=0o700, exist_ok=True)
-        MEDIA_DIR.chmod(0o700)
+        _desk.ensure_dir(MEDIA_DIR)
         dest = MEDIA_DIR / f"{uuid4().hex}.part"
         copy = await asyncio.create_subprocess_exec(*watch.on(machine, "head", "-c", str(MEDIA_LIMIT + 1), "--", path),
                                                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                                                    stderr=asyncio.subprocess.DEVNULL)
+                                                    stderr=asyncio.subprocess.DEVNULL, **_desk.subprocess_kwargs())
         size = 0
         try:
-            with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as out:
+            with os.fdopen(_desk.open_file(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
                 try:
                     chunk = await asyncio.wait_for(copy.stdout.readexactly(16), 60)
                 except asyncio.IncompleteReadError:
@@ -8260,7 +8510,7 @@ class Companion:
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "ROOK_GAME_EVENTS": "1" if self.game else "0"}
         proc = await asyncio.create_subprocess_exec(
             _desk.python_exe(), str(ROOT / "desktop/relay.py"), name, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, env=env)
+            stdout=asyncio.subprocess.PIPE, env=env, **_desk.subprocess_kwargs())
         try:
             while line := await proc.stdout.readline():
                 try:
@@ -8456,8 +8706,7 @@ class Companion:
         in the timer list marked as held, show on the presence and phone at due time, and fire once the call
         ends with the time they came due."""
         while True:
-            # ponytail: checks once a second, so a timer may go off up to a second late.
-            await asyncio.sleep(1)
+            await self.wait_call_tick()
             if self.dark and self.dark["until"] and self.dark["until"] <= time.time() and not self.handsoff():
                 self.end_dark("time")
             self.handsoff_tick()
@@ -8545,7 +8794,7 @@ class Companion:
         else:
             self.show(None, caption=line, seconds=round(len(line) * self.speech_rate, 2))
             self.loop.call_later(15, lambda: None if self.voice_texts else self.show(None, caption=""))
-        return spoken
+        return spoken and self.voice_muted == "off"
 
     def fire(self, timer):
         now = time.time()
@@ -8650,7 +8899,8 @@ class Companion:
             return False if any("WORKSPACE" not in reasons for reasons in blockers) else None
         try:
             check = await asyncio.create_subprocess_exec(
-                LOCK_CHECK, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                LOCK_CHECK, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                **_desk.subprocess_kwargs())
             try:
                 return {0: True, 1: False}.get(await asyncio.wait_for(check.wait(), TURN_PROBE_SECONDS))
             except TimeoutError:
@@ -8804,9 +9054,8 @@ class Companion:
         """Fill the talk key sets in place from the talk_keys setting, else --hold-key, so the key reader uses them at
         once. Return the names. An unknown name raises ValueError."""
         names = relay.settings.talk_keys_in_force(saved, getattr(self.args, "hold_key", None))[0]
-        if _desk.IS_MAC:  # RookHelper reads the keys: the saved ones a Mac has, else the default, never none.
-            names = ([name for name in names if name in relay.settings.MAC_TALK_KEY_NAMES]
-                     or [relay.settings.MAC_TALK_KEY])
+        if _desk.uses_helper():
+            names = relay.settings.helper_talk_keys(names)
             helper = getattr(self, "mac_helper", None)
             if (names != self.talk_key_names and helper and helper.returncode is None and helper.stdin
                     and not helper.stdin.is_closing()):
@@ -9095,7 +9344,7 @@ class Companion:
                     continue
                 name = os.path.basename(path)
                 try:  # Non-blocking, so a pipe left in the folder never holds Rook up.
-                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+                    fd = os.open(name, os.O_RDONLY | _desk.O_NOFOLLOW | _desk.O_NONBLOCK, dir_fd=folder)
                     with os.fdopen(fd, "rb") as f:
                         info = os.fstat(f.fileno())
                         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
@@ -9158,44 +9407,72 @@ class Companion:
         return self.loop.create_task(self.no_shots(in_game) if self.gone_dark() and not DARK_SCREENSHOTS else
                                      self.game_screenshots(window) if in_game else self.screenshot(window))
 
+    def release_panel_media(self, media_id):
+        server = self.phone.server if self.phone else None
+        if server and getattr(server, "is_panel_media", lambda _id: False)(media_id):
+            return
+        self.panel_media.pop(media_id, None)
+        if server:
+            server.revoke_media(media_id)
+
+    def panel_event(self, message, helper=False):
+        """Apply a desk action. Only the local overlay can name a file by path."""
+        if helper and message.get("event") in ("shown", "closed", "show_error", "open_media"):
+            media_id = message.get("media_id")
+            if not isinstance(media_id, str) or media_id not in self.panel_media:
+                return
+            if message["event"] == "open_media":
+                try:
+                    self.phone.server.open_media(media_id)
+                except (OSError, ValueError) as error:
+                    self.log("media_error", path=self.panel_media[media_id], error=str(error))
+                return
+            message = {**message, "path": self.panel_media[media_id]}
+            if message["event"] != "shown":
+                self.release_panel_media(media_id)
+        match message.get("event"):
+            case "interrupt":
+                self.stop_turn()
+            case "debug_replay":
+                if message.get("shift", helper) or self.shift_held():
+                    self.toggle_replay()
+            case "loop_click":
+                if not self.wake_replay_click(message.get("shift")) and (surface := self.flights_surface()):
+                    self.flights_out(surface, {"toggle_answer": True})
+            case "answer_closed":
+                self.pin_answer(message.get("answer"), message.get("newest"))
+            case "permission":
+                self.answer_permission(message.get("allow") is True, message.get("answers"), message.get("card"))
+            case "shown" | "show_error" as event:
+                path = message.get("path") or ""
+                answer = ({"ok": True, "said": "Shown.", **{k: message.get(k) for k in ("kind", "width", "height")}}
+                          if event == "shown" else {"ok": False, "error": message.get("error")})
+                if event == "show_error":
+                    self.log("media_error", path=path, error=message.get("error"))
+                    self.drop_media_file(path)
+                key = message.get("media_id") if helper else path
+                if (waiter := self.show_waiters.get(key)) and not waiter.done():
+                    waiter.set_result(answer)
+            case "rendered":
+                if (waiter := self.render_waiters.get(str(message.get("id")))) and not waiter.done():
+                    waiter.set_result({k: v for k, v in message.items() if k not in ("event", "id")})
+            case "closed":
+                self.log("media_closed", path=message.get("path"), why=message.get("why"))
+                self.drop_media_file(message.get("path") or "")
+        if message.get("event") in ("closed", "show_error") and self.viewing \
+                and self.viewing[0] == message.get("path"):
+            self.viewing = None
+
     async def read_overlay(self):
         while True:
             async for message in messages(self.overlay.stdout, private=True):
                 match message.get("event"):
-                    case "interrupt":
-                        self.stop_turn()
-                    case "debug_replay":
-                        if message.get("shift") or self.shift_held():
-                            self.toggle_replay()
-                    case "loop_click":
-                        if not self.wake_replay_click(message.get("shift")) and self.overlay.returncode is None:
-                            send(self.overlay, {"toggle_answer": True})
-                    case "answer_closed":
-                        self.pin_answer(message.get("answer"), message.get("newest"))
                     case "typed":
                         self.typed(message.get("text"), self.pasted(message.get("images")))
                     case "paste_stuck":
                         self.paste_stuck(message.get("sent") is True)
-                    case "permission":
-                        self.answer_permission(message.get("allow", False), message.get("answers"), message.get("card"))
-                    case "shown" | "show_error" as event:
-                        path = message.get("path") or ""
-                        answer = ({"ok": True, "said": "Shown.", **{k: message.get(k) for k in ("kind", "width", "height")}}
-                                  if event == "shown" else {"ok": False, "error": message.get("error")})
-                        if event == "show_error":
-                            self.log("media_error", path=path, error=message.get("error"))
-                            self.drop_media_file(path)
-                        if (waiter := self.show_waiters.get(path)) and not waiter.done():
-                            waiter.set_result(answer)
-                    case "rendered":
-                        if (waiter := self.render_waiters.get(str(message.get("id")))) and not waiter.done():
-                            waiter.set_result({k: v for k, v in message.items() if k not in ("event", "id")})
-                    case "closed":
-                        self.log("media_closed", path=message.get("path"), why=message.get("why"))
-                        self.drop_media_file(message.get("path") or "")
-                if message.get("event") in ("closed", "show_error") and self.viewing \
-                        and self.viewing[0] == message.get("path"):
-                    self.viewing = None
+                    case _:
+                        self.panel_event(message)
             # The overlay closes when Rook stops. When it dies on its own, it starts again. systemd stops every
             # process of Rook at once, so a moment's wait lets a stop under way show first. A reload that
             # relay.py asked for does not count as a death.
@@ -9553,7 +9830,7 @@ class Companion:
                   else "busy" if self.busy_with() or self.turn_lock.locked()
                   else "scene" if self.scene_showing() or self.staged
                   else "speech" if self.voice_texts or self.playing
-                  else "muted" if not (self.voice_settings or {}).get("voice_volume") else None)
+                  else "muted" if self.voice_muted == "on" or not (self.voice_settings or {}).get("voice_volume") else None)
         if reason:
             self.log("listen_after", outcome="skipped", reason=reason)
         return not reason
@@ -9849,7 +10126,7 @@ class Companion:
             try:
                 proc = await asyncio.create_subprocess_exec(
                     _desk.python_exe(), str(ROOT / "desktop/relay.py"), name, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, **_desk.subprocess_kwargs())
             except OSError:
                 continue
             try:
@@ -9860,12 +10137,45 @@ class Companion:
                 await proc.wait()
         return False
 
+    def set_call_hold(self, mode):
+        if mode == self.call_hold:
+            return
+        self.call_hold = mode
+        if self.media_ducker is not None:
+            self.media_ducker.call_hold = mode == "on"
+        if mode == "off":
+            self.call_epoch += 1
+            self.call_asks = getattr(self, "call_asks", 0) + 1
+            self.call_release = None
+            self.call_seen_at = 0.0
+            if self.hold_seen is not None:
+                self.hold_seen.pop("call", None)
+            if self.deliver_hold_reason == "microphone":
+                self.deliver_hold_reason = None
+                self.clear_held_notice("deliver")
+            self.clear_held_notice("call_timers")
+            if self.call_changed:
+                self.call_changed.set()
+                self.call_changed = None
+
+    async def wait_call_tick(self):
+        """Wake both the timer and delivery loops as soon as call hold ends."""
+        if self.call_changed is None:
+            self.call_changed = asyncio.Event()
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self.call_changed.wait(), 1)
+
     async def microphone_busy(self, timeout=None):
         """The call streams that hold Rook, as microphone_streams reads them, less the call the owner released with
         relay.py call muted. The release ends once none of its streams is left, so a new call holds again. A caller
         it does not cover still holds, and an unknown read (None) holds as before."""
+        if self.call_hold == "off":
+            return []
+        epoch = self.call_epoch
         release = getattr(self, "call_release", None)  # Taken before the read: a muted or back meanwhile wins.
         callers = await self.microphone_streams(timeout)
+        if epoch != self.call_epoch:
+            return []
         if not release or callers is None:
             return callers
         kept = release & {call_key(caller) for caller in callers}  # A released stream that ended leaves the release.
@@ -9880,6 +10190,8 @@ class Companion:
         self.call_asks = getattr(self, "call_asks", 0) + 1  # The latest request wins over one still reading.
         ask = self.call_asks
         if command == "muted":
+            if self.call_hold == "off":
+                return {"ok": False, "error": "Call hold is already off."}
             callers = await self.microphone_streams(TURN_PROBE_SECONDS)
             if ask != self.call_asks:
                 return {"ok": True, "released": bool(getattr(self, "call_release", None))}
@@ -9904,11 +10216,10 @@ class Companion:
     async def microphone_streams(self, timeout=None):
         """Return active call streams as caller dicts ({name, pid, binary, stream}), empty when none is in a call.
         With a timeout, a read that fails or runs longer returns None, which hush paths treat as busy."""
-        if _desk.IS_MAC:
+        if _desk.uses_helper():
             try:
                 if timeout is None:
-                    result = await asyncio.to_thread(_desk.microphone_busy)
-                    return [] if result is None else result
+                    return await asyncio.to_thread(_desk.microphone_busy)
                 return await asyncio.wait_for(asyncio.to_thread(_desk.microphone_busy, timeout), timeout)
             except TimeoutError:
                 return None
@@ -9971,9 +10282,10 @@ class Companion:
     def send_speech(self, message):
         """Send one desk speech item to the voice. The first item of a speech burst waits until a playing video is
         paused, so Rook never talks over it. The wait is one media read, and _sync_media_duck always ends it."""
-        self.begin_media_duck()
-        if "text" in message:  # A spelling from this agent's prompt that the file dropped: the voice gets a known one.
-            message = {**message, "text": speech.unstale(message["text"])}
+        if self.voice_muted == "off":
+            self.begin_media_duck()
+        text = message["text"]
+        message = {**message, "text": speech.unstale(text), "read": round(max(0.4, len(text) * self.speech_rate), 2)}
         if self.speech_held is not None:
             self.speech_held.append(message)
         else:
@@ -10090,6 +10402,8 @@ class Companion:
                         self.log("media_duck", streams=self.media_ducker.summary())
                     elif self.media_ducker.last_skip:
                         self.log("media_duck_skipped", reason=self.media_ducker.last_skip)
+                    if not self._has_pending_media_apps() and self.media_watch_task is not None:
+                        await self._stop_media_watch()
                 except Exception as exc:
                     self.log("media_error", action="duck", error=repr(exc))
                     self.release_speech()
@@ -10114,6 +10428,10 @@ class Companion:
                     result = await asyncio.to_thread(self.media_ducker.restore)
                     if result["restored"] or result["user_changed"] or result["dropped"]:
                         self.log("media_restore", **result)
+                    if self._has_pending_media_apps():
+                        self._ensure_media_watch()
+                    elif self.media_watch_task is not None:
+                        await self._stop_media_watch()
                     if result.get("pending"):
                         self.log("media_restore_pending", failed=result.get("failed") or [],
                                  pending=result["pending"])
@@ -10142,6 +10460,8 @@ class Companion:
             result = await asyncio.to_thread(self.media_ducker.recover)
             if result and (result["restored"] or result["user_changed"] or result["dropped"]):
                 self.log("media_recover", **result)
+            if self._has_pending_media_apps():
+                self._ensure_media_watch()
             if result and result.get("pending"):
                 self.log("media_restore_pending", failed=result.get("failed") or [],
                          pending=result["pending"])
@@ -10154,10 +10474,109 @@ class Companion:
         finally:
             self.media_recovered = True
 
+    def _has_pending_media_apps(self):
+        return bool(self.media_ducker is not None
+                    and getattr(self.media_ducker, "has_pending_apps", lambda: False)())
+
+    def _ensure_media_watch(self):
+        if (not _desk.has_media() or self.exit.is_set() or not self._has_pending_media_apps()
+                or not hasattr(self, "loop")):
+            return
+        if self.media_watch_task is not None and not self.media_watch_task.done():
+            return
+        cmd = _desk.sink_input_watch_command()
+        if not cmd:
+            return
+        self.media_watch_task = self.loop.create_task(self._watch_pending_media(cmd))
+
+    async def _stop_media_watch(self):
+        proc, self.media_watch_proc = self.media_watch_proc, None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        task, self.media_watch_task = self.media_watch_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.wait_for(task, 1.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), 0.5)
+            except (ProcessLookupError, TimeoutError, Exception):
+                pass
+
+    async def _watch_pending_media(self, cmd):
+        """Watch PipeWire/PulseAudio sink-input events only while a closed app still owes a volume restore."""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={**os.environ, "LC_ALL": "C"}, **_desk.subprocess_kwargs(),
+            )
+            self.media_watch_proc = proc
+            # Close the race window where the app opened a stream between restore() and subscribe starting.
+            if not self.duck_wanted and self._has_pending_media_apps():
+                res = await asyncio.to_thread(self.media_ducker.restore_pending_apps)
+                if res["restored"] or res["user_changed"]:
+                    self.log("media_restore", **res)
+            while not self.exit.is_set() and self._has_pending_media_apps():
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").lower()
+                if "sink-input" not in line or ("'new'" not in line and "'change'" not in line):
+                    continue
+                # Let WirePlumber apply its persisted stream volume and coalesce burst events.
+                deadline = self.loop.time() + self.media_watch_settle_seconds
+                while True:
+                    left = deadline - self.loop.time()
+                    if left <= 0:
+                        break
+                    try:
+                        extra = await asyncio.wait_for(proc.stdout.readline(), timeout=left)
+                        if not extra:
+                            break
+                    except TimeoutError:
+                        break
+                if self.exit.is_set() or self.duck_wanted or not self._has_pending_media_apps():
+                    continue
+                res = await asyncio.to_thread(self.media_ducker.restore_pending_apps)
+                if res["restored"] or res["user_changed"]:
+                    self.log("media_restore", **res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log("media_error", action="watch", error=repr(exc))
+        finally:
+            if self.media_watch_proc is proc:
+                self.media_watch_proc = None
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), 0.5)
+                except (TimeoutError, Exception):
+                    try:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(), 0.5)
+                    except (ProcessLookupError, TimeoutError, Exception):
+                        pass
+
     async def shutdown_media_duck(self):
         """At shutdown, immediately restore any ducked music stream before exiting."""
         if self.media_ducker is None:
             return
+        await self._stop_media_watch()
         self.hush_hold = False
         self.restore_media_duck()
         if self.duck_task and not self.duck_task.done():
@@ -10165,6 +10584,7 @@ class Companion:
                 await asyncio.wait_for(asyncio.shield(self.duck_task), 1.0)
             except (TimeoutError, Exception):
                 pass
+        await self._stop_media_watch()
         if self.media_ducker.active or self.media_ducker.has_note():
             try:
                 await asyncio.to_thread(self.media_ducker.restore, True)
@@ -10721,8 +11141,9 @@ class Companion:
             roster and roster.title(watch.machine_for(args.get("environmentId")), thread)) or next(
             (entry.get("title") for entry in watched.values() if entry.get("thread") == thread and entry.get("title")),
             None) or "A thread"
+        # Only a launch starts a thread, so only a launch gets the big bang, whether or not its thread is known.
         row = {"id": key, "name": " ".join(str(name).split())[:200], "outcome": "pending",
-               "machine": watch.machine_for(args.get("environmentId"))}
+               "machine": watch.machine_for(args.get("environmentId")), "launch": tool == "t3_thread_launch"}
         if isinstance(args.get("projectId"), str):
             row["project"] = args["projectId"][:60]
         if tool == "t3_thread_launch" and isinstance(args.get("modelSelection"), dict):  # Its planet's kind (fan_flight).
@@ -10749,12 +11170,12 @@ class Companion:
             pass
 
     def flights_surface(self):
-        """Where the flights' news goes: the overlay while it runs, else on a Mac RookHelper's presence page, or None."""
+        """Where the flights' news goes: the overlay while it runs, else the helper panel, or None."""
         overlay = getattr(self, "overlay", None)  # Stand-ins in the checks may have none.
         if overlay and overlay.returncode is None:
             return overlay
         helper = getattr(self, "mac_helper", None)
-        return helper if _desk.IS_MAC and helper and helper.returncode is None else None
+        return helper if _desk.uses_helper() and helper and helper.returncode is None else None
 
     def flights_out(self, surface, payload):
         """Send the flights' news to surface (see flights_surface): RookHelper takes it as an overlay line."""
@@ -10802,10 +11223,20 @@ class Companion:
                              if e.get("thread") and e.get("state") in work.OPEN and work.is_open(e)})
         return found, problem, names, here
 
+    async def keep_remote_flights(self):
+        """Poll remote T3 state separately so SSH never delays this machine's planets."""
+        while True:
+            if self.flights_view == "off" or self.flights_surface() is None:
+                await asyncio.sleep(FLIGHT_SECONDS)
+                continue
+            due = time.monotonic() + watch.REMOTE_FLIGHT_SECONDS
+            await watch.refresh_remote_flights(self.roster, self.log)
+            await asyncio.sleep(max(1.0, due - time.monotonic()))
+
     async def keep_flights(self):
         """Keep the overlay's flights list: each FLIGHT_SECONDS one read on a worker thread, never on the event loop,
         while flights_view is not off and the overlay runs. The list goes to the overlay only when it changed, and once
-        after each overlay start. Another machine's flights come with the roster's refresh there."""
+        after each overlay start. Remote flights come from keep_remote_flights."""
         self.flights_wake = asyncio.Event()
         flights, names, problem = {}, (None, {}), None
         while True:
@@ -10819,7 +11250,7 @@ class Companion:
                 if why != problem and why:
                     self.log("flights_unknown", machine=here, why=why)
                 problem, fresh, now = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS, time.time()
-                t3 = {machine: data if time.monotonic() - at < fresh else None
+                t3 = {machine: data if begun - at < 3 * watch.REMOTE_FLIGHT_SECONDS else None
                       for machine, (at, data) in self.roster.flights.items()}
                 t3[here] = found
                 # Herdr rows only from a machine whose Herdr answered lately, or that Rook's own send just touched:
@@ -10829,8 +11260,8 @@ class Companion:
                     key[1] in known or now - self.roster.touched.get(key, 0) < fresh)]
                 flights = flight_list(flights, t3, rows, known, names[1], here, now)
                 for fid, (at, flight) in list((self.launched or {}).items()):
-                    # A launch's planet is born with its send's burst, though another machine's threads are read only
-                    # each ROSTER_SECONDS. It holds until a read that began after the launch says whether it still runs.
+                    # A launch's planet appears with the burst. Keep it until a read that began after launch
+                    # says whether it still runs.
                     read = begun if flight["machine"] == here else self.roster.flights_begun.get(flight["machine"], -math.inf)
                     if (flights.get(fid, {}).get("state") in ("working", "asking") or read > at
                             or time.monotonic() - at > fresh):
@@ -11641,7 +12072,7 @@ class Companion:
                         return "yield_timer"
                     elif not blocked and self.inbox.has_urgent(ahead):
                         return "yield"
-                    await asyncio.sleep(1)
+                    await self.wait_call_tick()
                     continue
                 if reason == "video":
                     if video_wait_seq is None:
@@ -12153,7 +12584,9 @@ class Companion:
                     "\n\nThe T3 tools are not signed in, so you reach threads through the t3 command. "
                     f"End your report with one more short sentence that says so, and that {OWNER} can sign "
                     f"you in to T3 when {pn('he wants', 'they want')}: "
-                    f"{T3_SIGN_IN.get(self.agent_name, T3_SIGN_IN['claude'])}")
+                    f"{T3_SIGN_IN}")
+            elif event == "startup" and self.t3_status == "not-running":
+                text += "\n\nMention that T3 Code is not running. Ask the owner to open it and restart Rook."
             if event == "startup" and getattr(self, "voice", None) is None and relay.voice_python(DATA.parent) is None:
                 # Said once per start: with no voice model installed, every answer shows as text only.
                 text += relay.settings.render(
@@ -12246,39 +12679,126 @@ class Companion:
             is_talking=self.talking,
         )
 
+    async def write_panel(self):
+        """Control messages must reach the helper even when it skips animation frames."""
+        helper = getattr(self, "mac_helper", None)
+        if not helper or helper.returncode is not None or not helper.stdin or helper.stdin.is_closing():
+            raise BrokenPipeError
+        send(helper, self.panel_pending or {"event": "panel", "revision": self.panel_revision,
+                                            "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo})
+        await asyncio.wait_for(helper.stdin.drain(), 1)
+
+    async def panel_request(self, message):
+        action = message.get("action") if isinstance(message, dict) else None
+        if action not in ("open", "close", "toggle", "status", "demo"):
+            return {"ok": False, "error": "The panel takes open, close, toggle, demo or status."}
+        requested = message.get("width")
+        if requested is not None and type(requested) is not int:
+            return {"ok": False, "error": "The panel width must be a whole number of pixels."}
+        if action == "demo" and message.get("mode") not in ("live", "rest", "listen", "think", "speak", "orrery"):
+            return {"ok": False, "error": "Choose live, rest, listen, think, speak or orrery."}
+        try:
+            async with asyncio.timeout(4), self.panel_lock:  # relay.py waits five seconds, including the queue.
+                if action == "toggle":
+                    action = "close" if self.panel_open else "open"
+                if action != "status":
+                    demo = message["mode"] if action == "demo" else "live" if action == "close" else self.panel_demo
+                    opened = action == "open" or action == "demo" and (self.panel_open or demo != "live")
+                    if action != "open" and (self.panel_open or not opened):
+                        requested = self.panel_width
+                    width = max(280, min(480, 360 if requested is None else requested))
+                    self.panel_revision += 1
+                    self.panel_pending = {"event": "panel", "revision": self.panel_revision,
+                                          "open": opened, "width": width, "demo": demo}
+                    self.panel_waiter = asyncio.Event()
+                    try:
+                        await self.write_panel()
+                        await self.panel_waiter.wait()
+                        if self.panel_pending is not None:
+                            raise BrokenPipeError
+                    finally:
+                        self.panel_pending = self.panel_waiter = None
+                return {"ok": True, "open": self.panel_open, "width": self.panel_width,
+                        "monitor": self.panel_monitor, "demo": self.panel_demo}
+        except TimeoutError:
+            return {"ok": False, "error": "The desktop helper did not confirm the panel change in time."}
+        except (OSError, RuntimeError):
+            return {"ok": False, "error": "The desktop helper is unavailable."}
+
+    def panel_docked(self, opened):
+        self.panel_open = opened
+        if notify := getattr(getattr(self.phone, "server", None), "set_panel_docked", None):
+            notify(opened)
+
+    def panel_disconnected(self):
+        self.panel_docked(False)
+        self.panel_monitor, self.panel_demo = "", "live"
+        if self.panel_waiter:
+            self.panel_waiter.set()
+
     async def read_mac_helper(self, helper_proc):
-        """Read JSON talk_key events from RookHelper.app stdout and route them through MacTalkRouter."""
+        """Route native key events and presence page actions from the helper's JSON stream."""
         router = self.make_mac_talk_router()
         if helper_proc.stdout is None:
             return
-        async for event in messages(helper_proc.stdout, private=True):  # Any length: a typed paste can be long.
-            if isinstance(event, dict) and event.get("type") in ("keys_ready", "keys_unavailable"):
-                self.mac_keys = event  # relay.py verify's keys row reads it through probe keys.
-            if isinstance(event, dict) and event.get("type") == "talk_keys_armed" and self.mac_keys \
-                    and self.mac_keys.get("type") == "keys_ready":
-                self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
-            if isinstance(event, dict) and event.get("type") == "talk_keys_refused":
-                self.log("talk_keys_refused", reason=event.get("reason"))
-            if isinstance(event, dict) and event.get("type") == "ready":
-                self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
-                self.send_answers()
-            if isinstance(event, dict) and event.get("type") == "typed":  # The owner typed on the panel's card.
-                images = []
-                for data in event.get("images") if isinstance(event.get("images"), list) else ():
-                    try:  # The page's pasted images, as base64.
-                        images.append(base64.b64decode(data, validate=True))
-                    except (TypeError, ValueError):
-                        self.log("paste_lost", error="not base64")
-                self.typed(event.get("text"), images)
-            if isinstance(event, dict) and event.get("type") == "talk_key":
-                self.last_key = time.monotonic()
-                self.save_presence()
-                router.handle(event)
+        try:
+            async for event in messages(helper_proc.stdout, private=True):  # Any length: a typed paste can be long.
+                if not isinstance(event, dict):
+                    continue
+                kind = event.get("type") or event.get("event")
+                if kind in ("keys_ready", "keys_unavailable"):
+                    self.mac_keys = {**event, "type": kind}  # relay.py verify's keys row reads it through probe keys.
+                elif kind == "talk_keys_armed" and self.mac_keys \
+                        and self.mac_keys.get("type") == "keys_ready":
+                    self.mac_keys = {**self.mac_keys, "keys": event.get("keys")}
+                elif kind == "talk_keys_refused":
+                    self.log("talk_keys_refused", reason=event.get("reason"))
+                elif kind == "ready":
+                    self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
+                    self.send_answers()
+                    try:
+                        await self.write_panel()
+                    except (OSError, RuntimeError) as exc:
+                        self.log("panel_replay_failed", error=repr(exc))
+                elif kind == "panel_applied":
+                    if (type(event.get("revision")) is not int or event["revision"] != self.panel_revision
+                            or not isinstance(event.get("open"), bool)
+                            or type(event.get("width")) is not int or not isinstance(event.get("monitor"), str)
+                            or not isinstance(event.get("demo"), str)):
+                        continue
+                    self.panel_width, self.panel_monitor, self.panel_demo = event["width"], event["monitor"], event["demo"]
+                    if self.panel_open != event["open"]:
+                        self.panel_docked(event["open"])
+                    self.panel_pending = None
+                    if self.panel_waiter:
+                        self.panel_waiter.set()
+                elif kind == "panel_close":
+                    self.loop.create_task(self.panel_request({"action": "close"}))  # This reader must take the reply.
+                elif kind == "typed":  # The owner typed on the panel's card.
+                    images = []
+                    for data in event.get("images") if isinstance(event.get("images"), list) else ():
+                        try:  # The page's pasted images, as base64.
+                            images.append(base64.b64decode(data, validate=True))
+                        except (TypeError, ValueError):
+                            self.log("paste_lost", error="not base64")
+                    self.typed(event.get("text"), images)
+                elif kind == "talk_key":
+                    self.last_key = time.monotonic()
+                    self.save_presence()
+                    router.handle({**event, "type": kind})
+                elif kind in ("permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
+                              "shown", "closed", "show_error", "open_media", "rendered"):
+                    self.panel_event({**event, "event": kind}, helper=True)
+        finally:
+            self.panel_disconnected()
+            self.panel_media.clear()
+            if self.phone and self.phone.server and hasattr(self.phone.server, "clear_media"):
+                self.phone.server.clear_media()
 
     async def run(self):
         # Restore any music left ducked by an earlier crash first, before voice, socket, or agent launch.
         await self.recover_media_duck()
-        use_keys = self.use_keys and ecodes is not None
+        use_keys = not _desk.uses_helper() and self.use_keys and ecodes is not None
         key = chord = None
         supers = modifiers = set()
         talk_keys, chord_keys = self.talk_keys, self.chord_keys  # Filled in place, so a setting change applies at once.
@@ -12304,13 +12824,13 @@ class Companion:
                 hint = f"Hold {names} to talk, or tap it to start and tap it again to send. "
             hint += f"Super+{letter.upper()}" + (f" or {self.args.key.upper()}" if key else "")
             hint += " starts a recording, and a second press sends it. Press and say nothing to silence Rook."
-        elif _desk.IS_MAC and self.use_keys:  # RookHelper reads the key; the names are what talk_keys reports.
+        elif _desk.uses_helper() and self.use_keys:  # RookHelper reads the key; the names are what talk_keys reports.
             saved = relay.read_settings()[0]
             names = " or ".join(map(relay.settings.key_words, self.arm_talk_keys(saved)))
             hint = f"Hold {names} to talk, or tap it to start and tap it again to send."
             wanted = relay.settings.talk_keys_in_force(saved, self.args.hold_key)[0]
-            if (dropped := [name for name in wanted if name not in relay.settings.MAC_TALK_KEY_NAMES]) or not wanted:
-                hint += f" The saved talk key {', '.join(dropped) or 'none'} does not work on a Mac."
+            if (dropped := [name for name in wanted if name not in self.talk_key_names]) or not wanted:
+                hint += f" The saved talk key {', '.join(dropped) or 'none'} does not work on this system."
         else:
             hint = "Send requests through relay.py ask or the phone app."
         self._ready_hint = hint
@@ -12540,8 +13060,12 @@ class Companion:
                       "run sudo usermod -aG input \"$USER\", then log out and in again."), file=sys.stderr)
             watcher = self.loop.create_task(watch_devices())
             key_poll = self.loop.create_task(poll_keys())
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            self.loop.add_signal_handler(signum, self.exit.set)
+        if _desk.IS_WINDOWS:
+            for signum in (signal.SIGINT, signal.SIGBREAK):
+                signal.signal(signum, lambda *_: self.loop.call_soon_threadsafe(self.exit.set))
+        else:
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                self.loop.add_signal_handler(signum, self.exit.set)
         # Rook reports that it is back before it delivers any message that arrives during the start. Like every
         # unprompted turn, the report waits while the owner is away. Timers do not wait.
         # The note is read once, here, and travels with the report, however long the report is held.
@@ -12550,23 +13074,23 @@ class Companion:
         self.recap = self.loop.create_task(self.mail(mailbox_recap))  # The report waits for it, a while at most.
         # asyncio replaces a stale socket file left by an earlier run.
         _desk.ensure_dir(INBOX.parent)
-        inbox = await asyncio.start_unix_server(self.receive, INBOX)
-        INBOX.chmod(0o600)
+        inbox = await _desk.serve_inbox(INBOX, self.receive)
         await self.launch_if_closed()  # A talk key pressed during the start may have launched it already.
         if self.journal:  # The phone's server, on loopback, a task of its own: it never holds the start up.
-            self.phone_task = self.loop.create_task(self.phone.start())
-        mac_helper_path = getattr(self.args, "mac_helper", None) or os.environ.get("ROOK_MAC_HELPER")
-        if _desk.IS_MAC and mac_helper_path and Path(mac_helper_path).is_file():
+            self.phone_task = self.loop.create_task(self.phone.start(pair_on_loopback=self.pair_on_loopback == "on"))
+        mac_helper_path = getattr(self.args, "mac_helper", None) or _desk.helper_exe() if _desk.uses_helper() else None
+        if mac_helper_path and Path(mac_helper_path).is_file():
             if self.phone_task is not None:
                 await self.phone_task
-            if self.phone.server is not None:
+            if self.phone and self.phone.server is not None:
                 helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
                 helper_args = [str(mac_helper_path), "--url", f"http://127.0.0.1:{self.phone.server.port}/presence",
                                "--width", "560", "--height", "340"]  # Room for the captions under the form.
-                if getattr(self.args, "keys", False):
+                if self.use_keys:
                     helper_args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
                 self.mac_helper = await asyncio.create_subprocess_exec(
-                    *helper_args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=helper_env
+                    *helper_args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=helper_env,
+                    **_desk.subprocess_kwargs(),
                 )
                 self.loop.create_task(self.read_mac_helper(self.mac_helper))
         # Delivery starts after the launch, so a turn cannot start a second Claude process.
@@ -12577,6 +13101,7 @@ class Companion:
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
         self.keep("blocked-thread scan", lambda: self.watcher.scan_forever(self.wow_focused), optional=True)
+        self.keep("remote flights", self.keep_remote_flights, optional=True)
         self.keep("flights", self.keep_flights, optional=True)  # The threads in flight, for the overlay.
         self.keep("attention", self.nudge_loop, optional=True)  # The one nudge about what waits on the owner.
         self.keep("timers", self.run_timers, optional=True)
@@ -12592,8 +13117,11 @@ class Companion:
             self.keep("desktop start", lambda: self.watch_desktop_start(start_state), optional=True)
         self.log("service_started", agent=self.agent_name, model=self.harness.model, effort=self.harness.effort)
         self.ready = True
+        if _desk.IS_WINDOWS and self.deploy_attempt:
+            import deploy
+            deploy.windows_ready(self.deploy_attempt, self.started_commit)
         print(f"Rook is ready. {hint}", flush=True)
-        if _desk.IS_MAC:
+        if _desk.IS_MAC or _desk.IS_WINDOWS:
             start_limit.cleared()  # A good start: the failed ones before it no longer count.
         try:
             await self.exit.wait()
@@ -12610,10 +13138,11 @@ class Companion:
             if listening:
                 listening[1].set()
             inbox.close()
-            INBOX.unlink(missing_ok=True)
+            _desk.inbox_file(INBOX).unlink(missing_ok=True)
             if self.phone_task:  # A start still running must not open the server after this stop.
                 self.phone_task.cancel()
                 await asyncio.gather(self.phone_task, return_exceptions=True)
+            self.panel_disconnected()
             await self.phone.stop()
             for task in self.tasks.values():
                 task.cancel()
@@ -12641,6 +13170,7 @@ class Companion:
                 await asyncio.gather(self.switch_task, return_exceptions=True)
             await asyncio.gather(*(self.stop_child(process) for process in
                                    (self.overlay, getattr(self, "mac_helper", None), self.voice, self.agent) if process))
+            shutil.rmtree(SHOTS_DIR, ignore_errors=True)
             await self.leave_session_record(grant)
 
     def keeps_session(self, grant):
@@ -12679,7 +13209,10 @@ class Companion:
             await asyncio.wait_for(process.wait(), 5)
         except TimeoutError:
             try:
-                process.terminate()
+                if _desk.IS_WINDOWS:
+                    await asyncio.to_thread(_desk.kill_tree, process, force=True)
+                else:
+                    process.terminate()
             except ProcessLookupError:
                 pass
             await process.wait()
@@ -12749,7 +13282,8 @@ def probe():
         try:
             done = subprocess.run([str(python), "-c", "import sys; sys.path.insert(0, sys.argv[1]); import "
                                    + Path(entry).stem, str(ROOT / "desktop")], capture_output=True, text=True,
-                                  timeout=60, env=quiet, stdin=subprocess.DEVNULL, cwd=ROOT)
+                                  timeout=60, env=quiet, stdin=subprocess.DEVNULL, cwd=ROOT,
+                                  **_desk.subprocess_kwargs())
         except (OSError, subprocess.TimeoutExpired) as error:
             problems.append(f"{label} could not be imported: {error}")
             continue
@@ -12804,7 +13338,7 @@ def main():
     parser.add_argument("--listen-style", default="helix",
                         help="The shape the grains take while you talk: orb, halo, helix, ridges, or burst. "
                              "Several, separated by commas, take turns.")
-    parser.add_argument("--voice-pace", type=float, default=-0.25,
+    parser.add_argument("--voice-pace", type=float, default=relay.settings.DEFAULT_VOICE_PACE,
                         help="Negative speaks faster, positive slower, from about -0.5 to 0.5.")
     parser.add_argument("--voice-model", help="Default: phonon-31m-en. Takes hf://owner/name or a local folder.")
     parser.add_argument("--voice", help="A Phonon catalog voice (default Miles).")
@@ -12824,12 +13358,12 @@ def main():
         sys.exit("World of Warcraft mode (--wow) is not installed in this copy of Rook.")
     # One Rook at a time: a second would take the socket, and delete it when it stops. The kernel drops the lock when
     # this process ends, a crash included, and children never inherit it. Exit 0, so systemd and launchd let it be.
-    import fcntl
     _desk.ensure_dir(INBOX.parent)
-    single = open(INBOX.with_name("rook.lock"), "a")  # Held open until this process ends.
+    single = _desk.open_file(INBOX.with_name("rook.lock"), os.O_WRONLY | os.O_CREAT)  # Held until exit.
     try:
-        fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _desk.lock_file(single, wait=False)
     except BlockingIOError:
+        os.close(single)
         print("Rook is already running.", flush=True)
         return
     import restart_needs  # The commit this start runs, beside the lock, so relay.py needs knows FROM.
@@ -12854,15 +13388,15 @@ def main():
                                    (companion.overlay, companion.voice, companion.agent) if process),
                                  return_exceptions=True)
             raise
-        return companion.failure
+        return companion.failure, companion.exit_code
 
     # A clean stop exits 0. A child that keeps dying, or a crash, exits non-zero, so systemd restarts Rook.
-    failure = asyncio.run(run())
+    failure, exit_code = asyncio.run(run())
     if failure:
         print(f"Rook stopped: {failure}", file=sys.stderr)
-        if _desk.IS_MAC:
+        if _desk.IS_MAC or _desk.IS_WINDOWS:
             start_limit.failed()  # The fifth failure in 300 s notifies once and exits 0, so launchd stops.
-    _desk.exit_process(1 if failure else 0)
+    _desk.exit_process(1 if failure else exit_code)
 
 
 if __name__ == "__main__":

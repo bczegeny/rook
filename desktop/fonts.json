@@ -1,7 +1,13 @@
 [
   {
+    "name": "sans",
+    "description": "The default. A clear sans serif with lightly spaced labels.",
+    "caption": {"family": "Noto Sans", "weight": 600, "size": 21, "line_spacing": 1.35},
+    "label": {"family": "Noto Sans", "weight": 600, "size": 12, "spacing": 1.2}
+  },
+  {
     "name": "serif",
-    "description": "Today's look: a sturdy book serif in bold, warm and easy to read.",
+    "description": "A sturdy book serif in bold, warm and easy to read.",
     "caption": {"family": "Noto Serif", "weight": 700, "size": 21, "line_spacing": 1.35},
     "label": {"family": "Noto Serif", "weight": 900, "size": 10, "spacing": 2.4}
   },

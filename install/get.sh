@@ -5,7 +5,8 @@
 # SOURCE is a git URL, a local Rook checkout, or a .tar.gz URL. Without it, ROOK_PUBLIC_SOURCE is used.
 # This script only gets uv and the code. install/install.sh does the real work, with these defaults:
 # the agent found on PATH, both speech models, and the login service. The voice is the medium voice when
-# install/medium-voice.sh --check passes (an NVIDIA card it can run on), and the small voice otherwise.
+# install/medium-voice.sh --check passes (an NVIDIA card on Linux, or an Apple Silicon Mac, which runs it on MLX).
+# Other computers use the small voice.
 # Any install.sh option after SOURCE overrides a default, for example --agent codex or --dry-run.
 set -eu
 
@@ -176,18 +177,23 @@ main() {
 
   # 4. Install. The models download here: the small voice (about 65 MB) and AirType's recogniser (about 480 MB for English, 490 MB with --recogniser-model multi).
   # The medium voice (about 3.3 GB on disk, 2.5 GB on a Mac) too, when this computer can run it.
-  voice=medium
-  why=$(sh "$code/install/medium-voice.sh" --check) || { voice=small; say "$why"; }
-  case "$voice $*" in
-    "medium "*--voice*) ;;
-    medium*)
-      size="3.3 GB"; [ "$(uname -s)" != Darwin ] || size="2.5 GB"
-      say "Rook also gets its medium voice, a $size voice model. The install option --voice small skips it." ;;
-  esac
+  # Leave a saved engine to install.sh unless the caller explicitly selects a voice.
+  settings="${XDG_CONFIG_HOME:-$HOME/.config}/rook/settings.json"
+  if ! grep -Eq '"voice_engine"[[:space:]]*:[[:space:]]*"(small|medium)"' "$settings" 2>/dev/null; then
+    voice=medium
+    why=$(sh "$code/install/medium-voice.sh" --check) || { voice=small; say "$why"; }
+    case "$voice $*" in
+      "medium "*--voice*) ;;
+      medium*)
+        size="3.3 GB"; [ "$(uname -s)" != Darwin ] || size="2.5 GB"
+        say "Rook also gets its medium voice, a $size voice model. The install option --voice small skips it." ;;
+    esac
+    set -- --voice "$voice" "$@"
+  fi
   rc=0
   # A .tar.gz is cloned from a folder that this run deletes, so its checkout updates from the public repository.
   ROOK_GET_STARTS_ROOK=1 ROOK_ORIGIN="${tar_origin:-}" bash "$code/install/install.sh" --source "$source" \
-    --voice "$voice" --voice-model yes --recogniser yes --service yes "$@" </dev/null || rc=$?
+    --voice-model yes --recogniser yes --service yes "$@" </dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     say ""
     say "Rook is not installed yet. Fix the problem above, then run the same install command again."
@@ -207,17 +213,10 @@ main() {
   if [ "$(uname -s)" = Darwin ] && [ -f "$plist" ]; then
     # Through launchd only, so the permissions belong to Rook.app. A Rook that is already loaded keeps running.
     launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || launchctl bootstrap "gui/$(id -u)" "$plist"
-    # The app the launchd agent runs, wherever the installer put it: /Applications or ~/Applications.
-    app=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$plist" 2>/dev/null)
-    app=${app%/Contents/MacOS/RookHelper}
-    app=${app:-$HOME/Applications/Rook.app}
     say ""
-    say "Rook is starting. Give it the microphone and the talk key first:"
-    say "  open -W -n \"$app\" --args --request-access microphone   (click Allow)"
-    say "  open -W -n \"$app\" --args --request-access input        (switch Rook on, then click Later)"
-    say "  If no dialog appears, add Rook by hand: System Settings > Privacy & Security > Input Monitoring, click +, pick $app."
-    say "  launchctl kickstart -k gui/$(id -u)/$label"
-    say "Then hold Right Option and say hello: Rook takes it from there."
+    say "Rook is starting. Run this command to grant permissions in macOS."
+    say "  \"$rook/venv/bin/python\" \"$rook/live/desktop/relay.py\" mac-access setup"
+    say "Then hold Right Option and say hello."
     say "Next, check every piece: $verify   (each row marked FIX prints its fix)"
   elif [ "$(uname -s)" = Darwin ]; then
     say ""

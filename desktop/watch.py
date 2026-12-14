@@ -139,6 +139,21 @@ def machines():
     return {host: {"environmentId": "", "run": [], "t3": "t3", "code": str(Path.home() / "Code")}}
 
 
+def recent_main_commits(repo=None):
+    """Commit SHAs from the last 14 days on origin/main and main in Rook's repo for merged-work reconciliation."""
+    root = Path(repo) if repo else Path(__file__).resolve().parent.parent
+    found = set()
+    for ref in ("origin/main", "main"):
+        try:
+            done = subprocess.run(["git", "-C", str(root), "log", "--since=14 days ago", "--format=%H", ref],
+                                  capture_output=True, text=True, timeout=2, **desk.subprocess_kwargs())
+            if done.returncode == 0 and done.stdout.strip():
+                found.update(ln.strip().lower() for ln in done.stdout.splitlines() if ln.strip())
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return found
+
+
 def local_machine():
     """Name of the local machine entry (empty run prefix), or this host's short name when none is configured."""
     for name, entry in machines().items():
@@ -1109,6 +1124,8 @@ class Watcher:
             # A needs-only watch outlives a dead link: it watches for a wait that must never be missed.
             if gone or not entry.get("needs_only") and now - entry["failed_since"] > UNREACHABLE_SECONDS:
                 self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=error)
+                if gone:
+                    self.keep_work(work.thread_gone, *key, error)
                 self.drop(key, f"Rook's watcher let it go, since it cannot be read: {error}")
             return
         entry["failed_since"] = None
@@ -1446,6 +1463,11 @@ class Watcher:
                 self.sync_build_threads()
                 if self.entries:
                     await self.poll(None if full else dirty)
+                if full and (getattr(self, "_work_reconciled_at", None) is None
+                             or time.monotonic() - self._work_reconciled_at >= 600):
+                    self._work_reconciled_at = time.monotonic()
+                    merged = await asyncio.to_thread(recent_main_commits)
+                    self.keep_work(lambda data, now, m=merged: work.reconcile(data, set(self.entries), now, m))
                 self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))
@@ -1599,7 +1621,7 @@ ROSTER_FIRST_SECONDS = 30  # The first refresh waits this long, so a start does 
 ROSTER_BUSY_SECONDS = 60  # A refresh put off while the owner uses Rook or plays tries again after this long.
 LIST_SECONDS = 90  # One machine's thread lists, all its projects in one command, may take this long.
 SETTLED_KEEP_SECONDS = 24 * 3600  # A settled thread stays in the roster this long after its last change.
-T3_STATE_SOURCE = None  # t3_state's own source, which a refresh on another machine runs there with python3 -c.
+REMOTE_FLIGHT_SECONDS = 10  # Read the small flight list even while the full roster waits.
 ROSTER_ROW = {"orchestrator": "t3", "machine": "", "project": "", "id": "", "title": "", "status": "", "settled": False,
               "snoozed": False, "updated_at": 0.0, "scope": ""}  # scope: what one list reads, a project or "herdr".
 
@@ -2293,6 +2315,31 @@ def run(argv, seconds):
     return subprocess.CompletedProcess(argv, process.returncode, output, error)
 
 
+async def refresh_remote_flights(roster, log):
+    """Read each remote T3 directly. The project lists and the roster's busy check do not gate the overlay."""
+    remotes = {name: entry["run"] for name, entry in machines().items() if entry.get("run")}
+    if not remotes:
+        return
+    source = await asyncio.to_thread(Path(t3_state.__file__).read_text)
+    command = shlex.join(["python3", "-c", source])
+
+    async def read(machine, prefix):
+        begun = time.monotonic()
+        output, error = await output_of([*prefix, command], REMOTE_FLIGHT_SECONDS)
+        try:
+            flights = json.loads(output.strip().splitlines()[-1]) if output and not error else None
+        except (IndexError, ValueError):
+            flights = None
+        if not isinstance(flights, list):
+            flights = None
+            if roster.flights.get(machine, (0, []))[1] is not None:
+                log("flights_unknown", machine=machine, why=error or "no answer from t3_state there")
+        roster.flights[machine] = (time.monotonic(), flights)
+        roster.flights_begun[machine] = begun
+
+    await asyncio.gather(*(read(machine, prefix) for machine, prefix in remotes.items()))
+
+
 async def refresh_roster(roster, log, projects=None, local=True):
     """Read every machine's T3 threads and every Herdr agent once, machines side by side, and fold them in. A machine
     or project that does not answer keeps its rows. projects is {machine: [(name, path)]}, by default the owner's table.
@@ -2312,29 +2359,10 @@ async def refresh_roster(roster, log, projects=None, local=True):
         # One command for all of a machine's projects: one SSH connection, not one per project.
         script = "; ".join(f"{shlex.quote(entry['t3'])} thread list --project {shlex.quote(scope)} --json 2>/dev/null; "
                            "printf '\\n##%s\\n' $?" for scope in scopes)
-        remote = machine != local_machine()
-        if remote:  # The same command reads what is in flight there, for the overlay: no SSH call of its own.
-            global T3_STATE_SOURCE
-            if T3_STATE_SOURCE is None:  # Read once, the first time, off the event loop.
-                T3_STATE_SOURCE = await asyncio.to_thread(Path(t3_state.__file__).read_text)
-            script += (f"; python3 -c {shlex.quote(T3_STATE_SOURCE)} 2>/dev/null; "
-                       "printf '\\n##%s\\n' $?")
-        begun = time.monotonic()
         output, error = await output_of(on_quietly(machine, "sh", "-c", script), LIST_SECONDS)
         if error:
             log("roster_unreachable", machine=machine, error=error)
         sections = split_sections(output or "")  # A timeout keeps the projects listed before it.
-        if remote:
-            try:
-                ok, text = sections[len(scopes)]
-                flights = json.loads(text.strip().splitlines()[-1]) if ok else None
-            except (IndexError, ValueError):
-                flights = None
-            flights = flights if isinstance(flights, list) else None
-            if flights is None and roster.flights.get(machine, (0, []))[1] is not None:
-                log("flights_unknown", machine=machine, why=error or "no answer from t3_state there")
-            roster.flights[machine] = (time.monotonic(), flights)
-            roster.flights_begun[machine] = begun
         if error and not sections:
             return
         fresh, done = {}, set()
@@ -3828,17 +3856,16 @@ def _check():
             asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), projects))
             assert "host-a" not in roster.herdr_seen, roster.herdr_seen
             agents.write_text("[]")
-            # Another machine: the same one command also runs t3_state's source there, and its answer lands in
-            # roster.flights. A machine whose prefix is a plain sh stands in for SSH.
+            # Remote flights need no project list or roster refresh. A plain sh stands in for SSH.
             machines_text = (cfg / "rook/machines.json").read_text()
             (cfg / "rook/machines.json").write_text(json.dumps({
                 "host-a": {"environmentId": "env-a", "run": [], "t3": "t3", "code": "/c"},
                 "host-r": {"environmentId": "env-r", "run": ["sh", "-c"], "t3": "t3", "code": "/c"}}))
             t3_home, saved_home = base / "t3-home", os.environ.get("T3CODE_HOME")
             os.environ["T3CODE_HOME"] = str(t3_home)
-            remote_projects, logs[:] = {"host-r": [("rp", "/c/notes")]}, []
+            logs[:] = []
             try:
-                asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), remote_projects))
+                asyncio.run(refresh_remote_flights(roster, lambda event, **fields: logs.append(event)))
                 assert roster.flights["host-r"][1] is None and logs == ["flights_unknown"], (roster.flights, logs)
                 (t3_home / "userdata").mkdir(parents=True)
                 db = sqlite3.connect(t3_home / "userdata/statev2.sqlite")
@@ -3850,8 +3877,9 @@ def _check():
                            "requested_at, payload_json) VALUES ('r1', 'tr', 1, 'codex', 'running', 'x', '{}')")
                 db.commit()
                 db.close()
-                asyncio.run(refresh_roster(roster, lambda event, **fields: logs.append(event), remote_projects))
+                asyncio.run(refresh_remote_flights(roster, lambda event, **fields: logs.append(event)))
                 assert [(f["thread"], f["title"]) for f in roster.flights["host-r"][1]] == [("tr", "Remote work")]
+                assert "host-a" not in roster.flights and "host-r" in roster.flights_begun
                 assert logs == ["flights_unknown"], logs  # Logged once, when it went unknown.
             finally:
                 (cfg / "rook/machines.json").write_text(machines_text)

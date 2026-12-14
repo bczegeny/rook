@@ -397,7 +397,7 @@ const ThemePresence = (() => {
 
     function stateFor(m, k) {
       if (m === "thinking" && KIND_STATES[k]) return KIND_STATES[k];
-      return { resting: "rest", dark: "rest", away: "rest" }[m] ?? m;
+      return { resting: "rest", quiet: "rest", dark: "rest", away: "rest" }[m] ?? m;
     }
     function fit() {
       const box = canvas.getBoundingClientRect();

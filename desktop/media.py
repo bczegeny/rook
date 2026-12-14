@@ -27,6 +27,7 @@ MUSIC_APPS = frozenset({
     "audacious", "elisa", "lollypop", "cmus", "mpd", "mopidy", "amberol", "gapless", "tidal-hifi",
     "youtube-music", "pear-desktop", "feishin", "sonixd", "supersonic", "plexamp", "quodlibet",
     "deadbeef", "cantata", "musikcube", "shortwave", "goodvibes", "nuclear",
+    "applemusic", "tidal", "foobar2000", "spotify.exe", "musicbee", "musicbee.exe", "itunes", "itunes.exe", "wmplayer", "wmplayer.exe",
 })
 
 # Known music web sites (matched against xesam:url or a browser window title). Checked before video sites
@@ -70,7 +71,7 @@ VIDEO_SITES = (
 # Web browsers that expose a shared MPRIS player across all their tabs.
 BROWSERS = frozenset({
     "chromium", "chrome", "google-chrome", "brave", "vivaldi", "edge", "microsoft-edge", "opera",
-    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium",
+    "firefox", "zen", "librewolf", "floorp", "waterfox", "helium", "msedge",
 })
 
 AUDIO_EXTENSIONS = (
@@ -105,7 +106,7 @@ def _player_tokens(player):
     if bus_k:
         tokens.add(bus_k)
     for field in ("identity", "desktop_entry", "process", "name"):
-        raw = str(player.get(field) or "").strip().lower()
+        raw = str(player.get(field) or "").strip().lower().removesuffix(".exe")
         if raw:
             tokens.add(raw)
             first = raw.split()[0]
@@ -658,8 +659,8 @@ def _write_private_json(path, data):
     path = Path(path)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as out:
-        os.fchmod(out.fileno(), 0o600)
+    with os.fdopen(_desk.open_file(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        _desk.fchmod(out.fileno(), 0o600)
         json.dump(data, out)
     temp.replace(path)
 
@@ -669,14 +670,18 @@ class Ducker:
 
     Before the first volume change, the original per-channel PipeWire volumes are saved to
     state_path (mode 0600, atomic replace). restore() always returns each stream to its exact
-    saved values unless the stream disappeared from a successful list or the person changed its
-    volume while ducked. Failed lists or failed volume sets keep the note for retry, and duck()
-    never saves a new original while a note for that stream still exists.
+    saved values unless the person changed its volume while ducked. If an application (such as
+    Chromium) recycles or closes its stream while ducked, PipeWire/WirePlumber persists the ducked
+    volume per application; restore() restores any live replacement or sibling stream of that
+    application, or remembers the application in duck.json (pending_apps) so its next stream is
+    restored to the saved original as soon as it opens (and duck() never records the ducked
+    volume as a new original). Failed lists or failed volume sets keep the note for retry.
     """
 
     def __init__(self, state_path, *, ratio=DUCK_RATIO, steps=DUCK_STEPS,
                  step_seconds=DUCK_STEP_SECONDS, tolerance=DUCK_TOLERANCE):
         self.state_path = Path(state_path)
+        self.call_hold = True
         self.ratio = float(ratio)
         self.steps = max(1, int(steps))
         self.step_seconds = max(0.0, float(step_seconds))
@@ -684,6 +689,7 @@ class Ducker:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._records = []
+        self._pending_apps = []
         self.last_skip = None
 
     @property
@@ -693,12 +699,58 @@ class Ducker:
     def has_note(self):
         return self.state_path.exists()
 
+    def has_pending_apps(self):
+        if self._pending_apps:
+            return True
+        if not self._records and self.state_path.exists():
+            _, pending = self._read_disk_state()
+            return bool(pending)
+        return False
+
     def summary(self):
         return [r.get("app") or r.get("binary") or str(r.get("index")) for r in self._records]
 
     def cancel(self):
         """Abort an in-progress duck ramp so restore() can take over at once."""
         self._cancel.set()
+
+    @staticmethod
+    def _app_key(item):
+        app = (item.get("app") or "").strip().lower()
+        binary = (item.get("binary") or "").strip().lower()
+        if not app and not binary:
+            return None
+        return (app, binary)
+
+    @staticmethod
+    def _same_app(rec, stream):
+        r_app = (rec.get("app") or "").strip().lower()
+        s_app = (stream.get("app") or "").strip().lower()
+        r_bin = (rec.get("binary") or "").strip().lower()
+        s_bin = (stream.get("binary") or "").strip().lower()
+        if r_app and s_app and r_app != s_app:
+            return False
+        if r_bin and s_bin and r_bin != s_bin:
+            return False
+        return bool((r_app and s_app) or (r_bin and s_bin))
+
+    @staticmethod
+    def _merge_pending_app(records):
+        """Collapse one or more missing records for the same app into one pending-app restore entry."""
+        primary = max(records, key=lambda r: max(r["original"]))
+        targets = []
+        for rec in records:
+            for t in rec.get("targets") or [rec["target"]]:
+                if t not in targets:
+                    targets.append(list(t))
+        return {
+            "app": primary.get("app") or "",
+            "binary": primary.get("binary") or "",
+            "original": list(primary["original"]),
+            "target": list(primary["target"]),
+            "targets": targets,
+            "ramping": any(bool(r.get("ramping")) for r in records),
+        }
 
     def _find_music_streams(self, timeout=0.4, state=None):
         """Find uncorked user streams that belong to playing music (never videos, calls, or Rook's voice)."""
@@ -712,14 +764,11 @@ class Ducker:
         streams = [s for s in raw if _stream_is_duckable(s, own_pid)]
         if not streams:
             return []
-        # Never duck while any other program uses the microphone, or when call status cannot be read.
-        callers = _desk.microphone_busy(timeout=timeout)
-        if callers is None:
-            self.last_skip = "microphone_unknown"
-            return []
-        if callers:
-            self.last_skip = "microphone_busy"
-            return []
+        if self.call_hold:
+            callers = _desk.microphone_busy(timeout=timeout)
+            if self.call_hold and (callers is None or callers):
+                self.last_skip = "microphone_unknown" if callers is None else "microphone_busy"
+                return []
         state = state or attention(timeout=timeout)
         players = state["players"]
         music_players = state["music"]
@@ -754,7 +803,7 @@ class Ducker:
         state is an attention() result the caller already read, so the players are read once."""
         with self._lock:
             self._cancel.clear()
-            existing = self._load_records()
+            existing, pending_apps = self._load_state()
             if self._records and len(self._records) == len(existing):
                 return False
             streams = self._find_music_streams(timeout=timeout, state=state)
@@ -762,7 +811,9 @@ class Ducker:
                 return False
             by_index = {rec["index"]: rec for rec in existing}
             all_records = list(existing)
+            consumed_pending = set()
             to_duck = []
+            promoted = False
             for stream in streams:
                 idx = stream["index"]
                 saved = by_index.get(idx)
@@ -775,7 +826,35 @@ class Ducker:
                         saved["ramping"] = True
                         to_duck.append((saved, curr))
                     continue
-                orig = list(stream["volumes"])
+                curr = list(stream["volumes"])
+                pending_match = next((p for p in pending_apps if self._same_app(p, stream)), None)
+                if pending_match is not None:
+                    consumed_pending.add(id(pending_match))
+                    if (self._volumes_match_duck(pending_match, curr)
+                            and not self._already_at_original(pending_match, curr)):
+                        # This new stream inherited our ducked volume from WirePlumber/PulseAudio: keep the true
+                        # saved original so restore() returns it to 100% and never double-ducks it to 25%.
+                        rec = {
+                            "index": idx,
+                            "app": stream.get("app") or pending_match.get("app") or "",
+                            "binary": stream.get("binary") or pending_match.get("binary") or "",
+                            "original": list(pending_match["original"]),
+                            "target": list(pending_match["target"]),
+                            "ramping": False,
+                        }
+                        if pending_match.get("targets"):
+                            rec["targets"] = [list(t) for t in pending_match["targets"]]
+                        all_records.append(rec)
+                        by_index[idx] = rec
+                        if len(curr) == len(rec["target"]) and any(
+                            c > t + self.tolerance for c, t in zip(curr, rec["target"])
+                        ):
+                            rec["ramping"] = True
+                            to_duck.append((rec, curr))
+                        else:
+                            promoted = True
+                        continue
+                orig = curr
                 target = [max(1, round(v * self.ratio)) if v > 0 else 0 for v in orig]
                 if target == orig:
                     continue
@@ -790,17 +869,16 @@ class Ducker:
                 all_records.append(rec)
                 by_index[idx] = rec
                 to_duck.append((rec, orig))
-            if not to_duck or self._cancel.is_set():
-                if existing:
+            remaining_pending = [p for p in pending_apps if id(p) not in consumed_pending]
+            if (not to_duck and not promoted) or self._cancel.is_set():
+                if not self._cancel.is_set() and remaining_pending != pending_apps:
+                    self._persist_state(existing, remaining_pending)
+                elif existing:
                     self._records = existing
+                    self._pending_apps = pending_apps
                 return False
             # Persist before the very first volume change so a crash can always restore it.
-            self._records = all_records
-            _write_private_json(self.state_path, {
-                "version": 1,
-                "ducked_at": time.time(),
-                "streams": all_records,
-            })
+            self._persist_state(all_records, remaining_pending)
 
             applied = False
             landed = set()  # Streams whose last step was set. Any other may sit part way down.
@@ -822,30 +900,56 @@ class Ducker:
                 for rec, _ in to_duck:
                     if rec["index"] in landed:
                         rec["ramping"] = False
-                _write_private_json(self.state_path, {
-                    "version": 1,
-                    "ducked_at": time.time(),
-                    "streams": all_records,
-                })
-            return applied
+                self._persist_state(all_records, remaining_pending)
+            return applied or promoted
 
-    def _load_records(self):
-        if self._records:
-            return list(self._records)
+    def _read_disk_state(self):
         try:
             data = json.loads(self.state_path.read_text())
         except (OSError, ValueError):
-            return []
-        streams = data.get("streams") if isinstance(data, dict) else None
-        if not isinstance(streams, list):
-            return []
-        valid = []
-        for rec in streams:
-            if (isinstance(rec, dict) and isinstance(rec.get("index"), int)
-                    and isinstance(rec.get("original"), list) and isinstance(rec.get("target"), list)
-                    and rec["original"] and len(rec["original"]) == len(rec["target"])):
-                valid.append(rec)
-        return valid
+            return [], []
+        if not isinstance(data, dict):
+            return [], []
+        valid_streams = []
+        streams = data.get("streams")
+        if isinstance(streams, list):
+            for rec in streams:
+                if (isinstance(rec, dict) and isinstance(rec.get("index"), int)
+                        and isinstance(rec.get("original"), list) and isinstance(rec.get("target"), list)
+                        and rec["original"] and len(rec["original"]) == len(rec["target"])):
+                    valid_streams.append(rec)
+        valid_pending = []
+        pending = data.get("pending_apps")
+        if isinstance(pending, list):
+            for rec in pending:
+                if (isinstance(rec, dict) and self._app_key(rec) is not None
+                        and isinstance(rec.get("original"), list) and isinstance(rec.get("target"), list)
+                        and rec["original"] and len(rec["original"]) == len(rec["target"])):
+                    valid_pending.append(rec)
+        return valid_streams, valid_pending
+
+    def _load_state(self):
+        if self._records or self._pending_apps:
+            return list(self._records), list(self._pending_apps)
+        return self._read_disk_state()
+
+    def _load_records(self):
+        return self._load_state()[0]
+
+    def _persist_state(self, streams, pending_apps):
+        self._records = list(streams)
+        self._pending_apps = list(pending_apps)
+        if streams or pending_apps:
+            payload = {
+                "version": 1,
+                "ducked_at": time.time(),
+                "streams": self._records,
+            }
+            if self._pending_apps:
+                payload["pending_apps"] = self._pending_apps
+            _write_private_json(self.state_path, payload)
+        else:
+            self.state_path.unlink(missing_ok=True)
 
     def _same_stream(self, rec, stream):
         if stream["index"] != rec["index"]:
@@ -856,100 +960,251 @@ class Ducker:
             return False
         return True
 
-    def _user_changed(self, rec, curr):
+    def _already_at_original(self, rec, curr):
         orig = rec["original"]
-        target = rec["target"]
-        if len(curr) != len(orig):
-            return True
-        if rec.get("ramping"):
-            return any(
-                c < min(o, t) - self.tolerance or c > max(o, t) + self.tolerance
+        return len(curr) == len(orig) and all(abs(c - o) <= self.tolerance for c, o in zip(curr, orig))
+
+    def _target_matches(self, orig, target, curr, ramping):
+        if len(curr) != len(orig) or len(target) != len(orig):
+            return False
+        if ramping:
+            return all(
+                min(o, t) - self.tolerance <= c <= max(o, t) + self.tolerance
                 for c, o, t in zip(curr, orig, target)
             )
-        return any(abs(c - t) > self.tolerance for c, t in zip(curr, target))
+        return all(abs(c - t) <= self.tolerance for c, t in zip(curr, target))
+
+    def _volumes_match_duck(self, rec, curr):
+        orig = rec["original"]
+        ramping = bool(rec.get("ramping"))
+        targets = rec.get("targets") or [rec["target"]]
+        return any(self._target_matches(orig, t, curr, ramping) for t in targets)
+
+    def _user_changed(self, rec, curr):
+        return not self._volumes_match_duck(rec, curr)
 
     def restore(self, immediate=False, timeout=0.5):
-        """Restore saved stream volumes unless gone from a successful list or changed by the person.
+        """Restore saved stream volumes unless changed by the person.
 
+        When a ducked stream disappears (e.g. a browser recycles its sink-input mid-speech),
+        restores any live replacement or sibling stream of the same application, or remembers
+        the application in pending_apps so its next stream is restored as soon as it opens.
         A failed stream list, failed set call, or unverified read-back keeps the note on disk for retry.
         """
         self._cancel.set()
         with self._lock:
-            records = self._load_records()
-            result = {"restored": [], "dropped": [], "user_changed": [], "failed": [], "pending": 0}
-            if not records:
-                self._records = []
-                self.state_path.unlink(missing_ok=True)
+            return self._restore_locked(immediate=immediate, timeout=timeout, pending_only=False)
+
+    def restore_pending_apps(self, timeout=0.5):
+        """Immediately restore any newly opened stream belonging to an app in pending_apps.
+
+        Does nothing while active ducked streams exist (speech is still holding them ducked).
+        """
+        with self._lock:
+            return self._restore_locked(immediate=True, timeout=timeout, pending_only=True)
+
+    def _restore_locked(self, *, immediate=False, timeout=0.5, pending_only=False):
+        records, pending_apps = self._load_state()
+        result = {
+            "restored": [], "dropped": [], "user_changed": [], "failed": [],
+            "waiting_apps": [], "pending": 0,
+        }
+        if pending_only:
+            if records or not pending_apps:
                 return result
-            raw = _desk.sink_inputs(timeout=timeout)
-            if raw is None:
-                # Stream list failed or timed out: keep every record and duck.json for retry.
-                self._records = records
+        elif not records and not pending_apps:
+            self._persist_state([], [])
+            return result
+
+        raw = _desk.sink_inputs(timeout=timeout)
+        if raw is None:
+            # Stream list failed or timed out: keep every record and duck.json for retry.
+            self._records = records
+            self._pending_apps = pending_apps
+            if records:
                 result["failed"] = [r.get("app") or r.get("binary") or str(r["index"]) for r in records]
                 result["pending"] = len(records)
-                return result
-
-            current = {s["index"]: s for s in raw}
-            to_restore = []
-            for rec in records:
-                label = rec.get("app") or rec.get("binary") or str(rec["index"])
-                stream = current.get(rec["index"])
-                if stream is None or not self._same_stream(rec, stream):
-                    result["dropped"].append(label)
-                    continue
-                if self._user_changed(rec, stream["volumes"]):
-                    result["user_changed"].append(label)
-                    continue
-                to_restore.append((rec, stream["volumes"], label))
-
-            remaining = []
-            if to_restore:
-                steps = 1 if immediate or self.steps <= 1 else self.steps
-                final_ok = {}
-                for step in range(1, steps + 1):
-                    frac = step / steps
-                    for rec, start_vols, _ in to_restore:
-                        if step == steps:
-                            vals = list(rec["original"])
-                        else:
-                            vals = [round(s + (o - s) * frac) for s, o in zip(start_vols, rec["original"])]
-                        ok, _ = _desk.set_sink_input_volume(rec["index"], vals, timeout=timeout)
-                        if step == steps:
-                            final_ok[rec["index"]] = ok
-                    if step < steps and self.step_seconds > 0:
-                        time.sleep(self.step_seconds)
-
-                verify_raw = _desk.sink_inputs(timeout=timeout)
-                verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
-                for rec, _, label in to_restore:
-                    if steps > 1 and not final_ok.get(rec["index"]):  # A ramp cut short: it may sit anywhere between.
-                        rec["ramping"] = True
-                    if not final_ok.get(rec["index"]) or verify_map is None:
-                        remaining.append(rec)
-                        result["failed"].append(label)
-                        continue
-                    after = verify_map.get(rec["index"])
-                    if after is None or not self._same_stream(rec, after):
-                        result["dropped"].append(label)
-                    elif (len(after["volumes"]) == len(rec["original"])
-                          and all(abs(a - o) <= self.tolerance for a, o in zip(after["volumes"], rec["original"]))):
-                        result["restored"].append(label)
-                    else:
-                        remaining.append(rec)
-                        result["failed"].append(label)
-
-            if remaining:
-                self._records = remaining
-                _write_private_json(self.state_path, {
-                    "version": 1,
-                    "ducked_at": time.time(),
-                    "streams": remaining,
-                })
-                result["pending"] = len(remaining)
-            else:
-                self._records = []
-                self.state_path.unlink(missing_ok=True)
+            result["waiting_apps"] = [p.get("app") or p.get("binary") or "" for p in pending_apps]
             return result
+
+        current = {s["index"]: s for s in raw}
+        matched_indices = set()
+        # Each entry: (rec, stream_index, start_vols, label, kind) where kind is "active" | "sibling" | "app".
+        to_restore = []
+        restored_by_app = {}
+        user_changed_apps = set()
+        missing_records = []
+
+        # Pass 1: exact-index matches for active ducked records.
+        for rec in records:
+            label = rec.get("app") or rec.get("binary") or str(rec["index"])
+            app_key = self._app_key(rec)
+            stream = current.get(rec["index"])
+            if stream is None or not self._same_stream(rec, stream):
+                missing_records.append(rec)
+                continue
+            matched_indices.add(stream["index"])
+            if self._already_at_original(rec, stream["volumes"]):
+                result["restored"].append(label)
+                if app_key is not None and app_key not in restored_by_app:
+                    restored_by_app[app_key] = rec
+                continue
+            if self._user_changed(rec, stream["volumes"]):
+                result["user_changed"].append(label)
+                if app_key is not None:
+                    user_changed_apps.add(app_key)
+                continue
+            to_restore.append((rec, stream["index"], list(stream["volumes"]), label, "active"))
+            if app_key is not None and app_key not in restored_by_app:
+                restored_by_app[app_key] = rec
+
+        # Pass 2: missing active records — match replacement streams of the same app, or save to pending_apps.
+        next_pending_by_key = {}
+        handled_missing_apps = set()
+        missing_by_app = {}
+        for rec in missing_records:
+            label = rec.get("app") or rec.get("binary") or str(rec["index"])
+            app_key = self._app_key(rec)
+            if app_key is None or app_key in restored_by_app or app_key in user_changed_apps:
+                result["dropped"].append(label)
+                continue
+            missing_by_app.setdefault(app_key, []).append(rec)
+
+        for app_key, app_recs in missing_by_app.items():
+            handled_missing_apps.add(app_key)
+            merged = self._merge_pending_app(app_recs)
+            label = merged.get("app") or merged.get("binary") or ""
+            candidates = [
+                s for s in raw
+                if s["index"] not in matched_indices and not s.get("fixed") and self._same_app(merged, s)
+            ]
+            if not candidates:
+                for rec in app_recs:
+                    result["dropped"].append(rec.get("app") or rec.get("binary") or str(rec["index"]))
+                next_pending_by_key[app_key] = merged
+                continue
+            restored_any = False
+            already_orig = False
+            for stream in candidates:
+                if self._already_at_original(merged, stream["volumes"]):
+                    already_orig = True
+                    continue
+                if self._volumes_match_duck(merged, stream["volumes"]):
+                    matched_indices.add(stream["index"])
+                    to_restore.append((merged, stream["index"], list(stream["volumes"]), label, "app"))
+                    restored_any = True
+            if not restored_any:
+                if already_orig:
+                    result["restored"].append(label)
+                else:
+                    result["user_changed"].append(label)
+
+        # Pass 3: sibling streams of restored apps that spawned mid-speech and inherited the ducked volume.
+        for app_key, rec in restored_by_app.items():
+            label = rec.get("app") or rec.get("binary") or str(rec["index"])
+            for stream in raw:
+                if stream["index"] in matched_indices or stream.get("fixed") or not self._same_app(rec, stream):
+                    continue
+                if self._volumes_match_duck(rec, stream["volumes"]) and not self._already_at_original(
+                    rec, stream["volumes"]
+                ):
+                    matched_indices.add(stream["index"])
+                    to_restore.append((rec, stream["index"], list(stream["volumes"]), label, "sibling"))
+
+        # Pass 4: pre-existing pending_apps waiting for their application to open a new stream.
+        for prec in pending_apps:
+            app_key = self._app_key(prec)
+            if (app_key is None or app_key in restored_by_app or app_key in user_changed_apps
+                    or app_key in handled_missing_apps):
+                continue
+            label = prec.get("app") or prec.get("binary") or ""
+            candidates = [
+                s for s in raw
+                if s["index"] not in matched_indices and not s.get("fixed") and self._same_app(prec, s)
+            ]
+            if not candidates:
+                next_pending_by_key.setdefault(app_key, prec)
+                continue
+            restored_any = False
+            already_orig = False
+            for stream in candidates:
+                if self._already_at_original(prec, stream["volumes"]):
+                    already_orig = True
+                    continue
+                if self._volumes_match_duck(prec, stream["volumes"]):
+                    matched_indices.add(stream["index"])
+                    to_restore.append((prec, stream["index"], list(stream["volumes"]), label, "app"))
+                    restored_any = True
+            if not restored_any and not already_orig:
+                result["user_changed"].append(label)
+
+        # Pass 5: ramp volumes back to original and verify read-back.
+        remaining = []
+        verified_restored_apps = set()
+        if to_restore:
+            steps = 1 if immediate or self.steps <= 1 else self.steps
+            final_ok = {}
+            for step in range(1, steps + 1):
+                frac = step / steps
+                for rec, stream_idx, start_vols, _, _ in to_restore:
+                    if step == steps:
+                        vals = list(rec["original"])
+                    else:
+                        vals = [round(s + (o - s) * frac) for s, o in zip(start_vols, rec["original"])]
+                    ok, _ = _desk.set_sink_input_volume(stream_idx, vals, timeout=timeout)
+                    if step == steps:
+                        final_ok[stream_idx] = ok
+                if step < steps and self.step_seconds > 0:
+                    time.sleep(self.step_seconds)
+
+            verify_raw = _desk.sink_inputs(timeout=timeout)
+            verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
+            vanished_active = []
+            for rec, stream_idx, _, label, kind in to_restore:
+                app_key = self._app_key(rec)
+                if steps > 1 and not final_ok.get(stream_idx):  # A ramp cut short: it may sit anywhere between.
+                    rec["ramping"] = True
+                if not final_ok.get(stream_idx) or verify_map is None:
+                    if kind == "active":
+                        remaining.append(rec)
+                        result["failed"].append(label)
+                    elif app_key is not None:
+                        next_pending_by_key.setdefault(app_key, self._merge_pending_app([rec]))
+                    continue
+                after = verify_map.get(stream_idx)
+                same = self._same_stream(rec, after) if (after is not None and kind == "active") else (
+                    after is not None and self._same_app(rec, after)
+                )
+                if after is None or not same:
+                    if kind == "active":
+                        result["dropped"].append(label)
+                        vanished_active.append(rec)
+                    elif app_key is not None:
+                        next_pending_by_key.setdefault(app_key, self._merge_pending_app([rec]))
+                elif self._already_at_original(rec, after["volumes"]):
+                    result["restored"].append(label)
+                    if app_key is not None:
+                        verified_restored_apps.add(app_key)
+                else:
+                    if kind == "active":
+                        remaining.append(rec)
+                        result["failed"].append(label)
+                    elif app_key is not None:
+                        next_pending_by_key.setdefault(app_key, self._merge_pending_app([rec]))
+            for rec in vanished_active:
+                app_key = self._app_key(rec)
+                if app_key is not None and app_key not in verified_restored_apps:
+                    next_pending_by_key.setdefault(app_key, self._merge_pending_app([rec]))
+
+        # Any app that got at least one stream verified back to original has also refreshed WirePlumber's state.
+        for app_key in verified_restored_apps:
+            next_pending_by_key.pop(app_key, None)
+
+        next_pending = list(next_pending_by_key.values())
+        self._persist_state(remaining, next_pending)
+        result["pending"] = len(remaining)
+        result["waiting_apps"] = [p.get("app") or p.get("binary") or "" for p in next_pending]
+        return result
 
     def recover(self, timeout=0.5):
         """On start-up, restore any stream left ducked by a crash, or return None if no note exists."""

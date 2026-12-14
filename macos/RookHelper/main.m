@@ -13,6 +13,10 @@
 #include <stdlib.h>
 #include <sys/wait.h>
 
+#ifdef ROOK_METAL
+#import "MetalDust.h"
+#endif
+
 extern char **environ;
 
 // A press of a modifier talk key becomes a talk only after it stays alone this long, or on a clean release.
@@ -56,6 +60,52 @@ static void emitJSON(NSDictionary *payload) {
     NSMutableData *line = [data mutableCopy];
     [line appendBytes:"\n" length:1];
     [[NSFileHandle fileHandleWithStandardOutput] writeData:line];
+}
+
+static BOOL isJSONBool(id value) {
+    return [value isKindOfClass:[NSNumber class]] && CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID();
+}
+
+static BOOL validDimension(id value) {
+    if (![value isKindOfClass:NSNumber.class] || isJSONBool(value)) return NO;
+    double n = [value doubleValue];
+    return n >= 1 && n <= UINT32_MAX && n == floor(n);
+}
+
+static void emitViewerEvent(NSString *action, NSDictionary *body) {
+    NSMutableDictionary *event = [@{@"event": action} mutableCopy];
+    if ([action isEqualToString:@"rendered"]) {
+        if (![body[@"id"] isKindOfClass:NSString.class] || ![body[@"id"] length] || !isJSONBool(body[@"ok"])) return;
+        event[@"id"] = body[@"id"];
+        event[@"ok"] = body[@"ok"];
+        for (NSString *key in @[@"said", @"error"]) {
+            if (!body[key]) continue;
+            if (![body[key] isKindOfClass:NSString.class]) return;
+            event[key] = body[key];
+        }
+        if (body[@"errors"]) {
+            if (![body[@"errors"] isKindOfClass:NSArray.class]) return;
+            for (id error in body[@"errors"]) if (![error isKindOfClass:NSString.class]) return;
+            event[@"errors"] = body[@"errors"];
+        }
+    } else {
+        NSString *key = body[@"media_id"] ? @"media_id" : @"path";
+        NSString *value = body[key];
+        if (![value isKindOfClass:NSString.class] || !value.length) return;
+        if (body[@"media_id"] && (value.length != 24 ||
+            [value rangeOfString:@"[^A-Za-z0-9_-]" options:NSRegularExpressionSearch].location != NSNotFound)) return;
+        event[key] = value;
+        if ([action isEqualToString:@"shown"]) {
+            if (![@[@"image", @"animation", @"video"] containsObject:body[@"kind"]]
+                || !validDimension(body[@"width"]) || !validDimension(body[@"height"])) return;
+            for (NSString *field in @[@"kind", @"width", @"height"]) event[field] = body[field];
+        } else if (![action isEqualToString:@"open_media"]) {
+            NSString *field = [action isEqualToString:@"closed"] ? @"why" : @"error";
+            if (![body[field] isKindOfClass:NSString.class]) return;
+            event[field] = body[field];
+        }
+    }
+    if (event.count == body.count) emitJSON(event);
 }
 
 // Pure state machine for one macOS talk key with the chord rule. European layouts type @ and accents with Option,
@@ -441,6 +491,7 @@ static const double kFollowSettle = 0.6;
 static const double kFollowRest = 2.5;
 // A check once a second catches a move no app switch reports, as Linux's _check_focus does once a second.
 static const double kFollowCheck = 1.0;
+static const double kReturnSeconds = 4.0;
 // The last-answer panel, with the Linux panel's numbers (TERM_W, TERM_SHARE, TERM_MARGIN in desktop/overlay.py). The
 // page draws it from kAnswerTop down, where the captions start, so the open window grows to hold it.
 static const CGFloat kAnswerTop = 228.0;
@@ -468,13 +519,42 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
     return windows;
 }
 
+@interface FirstMouseView : NSView
+@end
+
+@implementation FirstMouseView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+@end
+
+@interface PresenceWebView : WKWebView
+@end
+
+@implementation PresenceWebView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
+@end
+
 @interface PresencePanel : NSPanel
-@property (nonatomic, assign) BOOL takesKeys;  // Only while the answer panel is open, for copying and Escape.
+@property (nonatomic, assign) BOOL takesKeys;  // The answer panel and permission questions can take the keyboard.
+@property (nonatomic, weak) NSView *focusView; // The WKWebView that should become first responder when key.
 @end
 
 @implementation PresencePanel
 - (BOOL)canBecomeKeyWindow { return self.takesKeys; }
 - (BOOL)canBecomeMainWindow { return NO; }
+
+// If a key-taking panel is not key yet when clicked (for example after focus moved elsewhere), make it key before
+// AppKit handles the click so the first click reaches the button instead of only focusing the panel.
+- (void)sendEvent:(NSEvent *)event {
+    if (self.takesKeys && !self.isKeyWindow
+        && (event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeRightMouseDown)) {
+        [self makeKeyWindow];
+        if (self.focusView && self.firstResponder != self.focusView) {
+            [self makeFirstResponder:self.focusView];
+        }
+    }
+    [super sendEvent:event];
+}
 
 // An accessory app has no Edit menu, so with the answer panel open Cmd+X, Cmd+V, Cmd+Z and Shift+Cmd+Z go to the page
 // here, for its typing box. Cmd+C and Cmd+A stay with the page (presence-host.js).
@@ -514,6 +594,9 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, copy) NSString *token;
 @property (nonatomic, strong) PresencePanel *panel;
 @property (nonatomic, strong) WKWebView *webView;
+#ifdef ROOK_METAL
+@property (nonatomic, strong) MetalDust *dust;
+#endif
 @property (nonatomic, strong) EventTapHost *eventTap;
 @property (nonatomic, assign) BOOL finishedLoad;
 @property (nonatomic, copy) NSString *allowedScheme;
@@ -521,6 +604,14 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, strong) NSNumber *allowedPort;
 @property (nonatomic, assign) BOOL atRest;
 @property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, strong) id outsideMonitor;
+@property (nonatomic, assign) NSPoint dragOffset;
+@property (nonatomic, assign) BOOL dragging;
+@property (nonatomic, strong) NSTimer *returnTimer;
+@property (nonatomic, strong) NSTimer *motionTimer;
+@property (nonatomic, assign) BOOL dockOpen;
+@property (nonatomic, strong) NSNumber *dockDisplay;
+@property (nonatomic, copy) NSDictionary *dockCommand;
 @property (nonatomic, copy) NSArray<NSValue *> *hitRects;  // Where the page takes the pointer, in page points.
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
@@ -561,6 +652,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     panel.hasShadow = NO;
     panel.animationBehavior = NSWindowAnimationBehaviorNone;  // A resize for the orbits or the answer lands at once.
     panel.ignoresMouseEvents = YES;
+    panel.acceptsMouseMovedEvents = YES;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces
                                 | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -572,16 +664,49 @@ static BOOL isLoopbackURL(NSURL *url) {
     PanelScriptProxy *scriptProxy = [[PanelScriptProxy alloc] init];
     scriptProxy.target = self;
     [config.userContentController addScriptMessageHandler:scriptProxy name:@"rookPanel"];
-    WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
-                                            configuration:config];
+#ifdef ROOK_METAL
+    if (useMetal()) {
+        self.dust = [[MetalDust alloc] initWithFrame:NSZeroRect];
+        self.dust.wantsLayer = YES;
+        self.dust.hidden = YES;
+        self.dust.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
+        if (self.smokeSeconds) {
+            DustLayer *layer = (DustLayer *)self.dust.layer;
+            layer.samples = [NSMutableArray array];
+            layer.callbacks = [NSMutableArray array];
+        }
+        [config.userContentController addScriptMessageHandlerWithReply:self.dust
+                                                          contentWorld:WKContentWorld.pageWorld name:@"rookMetalEngine"];
+    }
+#endif
+    WKWebView *webView = [[PresenceWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
+                                                  configuration:config];
+    [webView addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:(NSTrackingActiveAlways | NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect)
+        owner:webView userInfo:nil]];
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     webView.navigationDelegate = self;
     [webView setValue:@NO forKey:@"drawsBackground"];
 
-    panel.contentView = webView;
+#ifdef ROOK_METAL
+    if (self.dust) {
+        self.dust.webView = webView;
+        NSView *stack = [[FirstMouseView alloc] initWithFrame:webView.frame];
+        stack.wantsLayer = YES;
+        [stack addSubview:self.dust];
+        [stack addSubview:webView];
+        panel.contentView = stack;
+    } else
+#endif
+    {
+        panel.contentView = webView;
+    }
+    panel.focusView = webView;
     [panel orderFrontRegardless];
     self.panel = panel;
     self.webView = webView;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:)
+        name:NSApplicationDidChangeScreenParametersNotification object:nil];
 
     [self loadPresenceInto:webView];
 
@@ -600,7 +725,7 @@ static BOOL isLoopbackURL(NSURL *url) {
         [weakFollower followActiveScreen];
     }];
     // Take the pointer only over the boxes the page reports, so the rest of the screen stays clickable.
-    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+    [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         [weakFollower updateMouseHitTest];
     }];
@@ -626,9 +751,33 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [self watchOutsideClicks:NO];
+    [self cancelMotion];
+#ifdef ROOK_METAL
+    [self.dust stop];
+#endif
     if (self.activityToken) {
         [[NSProcessInfo processInfo] endActivity:self.activityToken];
         self.activityToken = nil;
+    }
+}
+
+- (void)dealloc {
+    if (_outsideMonitor) [NSEvent removeMonitor:_outsideMonitor];
+}
+
+- (void)watchOutsideClicks:(BOOL)watch {
+    if (!watch && self.outsideMonitor) {
+        [NSEvent removeMonitor:self.outsideMonitor];
+        self.outsideMonitor = nil;
+    } else if (watch && !self.outsideMonitor) {
+        __weak typeof(self) weakSelf = self;
+        // AppKit delivers global events on the main thread, only for clicks sent to other apps.
+        self.outsideMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
+            handler:^(NSEvent *event) {
+                (void)event;
+                [weakSelf.webView evaluateJavaScript:@"window.rookPresenceHost?.closeAnswer()" completionHandler:nil];
+            }];
     }
 }
 
@@ -646,7 +795,97 @@ static BOOL isLoopbackURL(NSURL *url) {
     // Room the page asks for: the orbits round the loop. The top stays put, so the window grows down and out.
     w = MAX(w, MIN(self.minWidth, screenFrame.size.width));
     h = MAX(h, MIN(self.minHeight, screenFrame.size.height - 24));
-    return NSMakeRect(round(NSMidX(fullFrame) - w / 2), round(NSMaxY(screenFrame) - h - 24), w, h);
+    w = MIN(w, NSWidth(screenFrame));
+    h = MIN(h, NSHeight(screenFrame));
+    CGFloat homeX = MAX(NSMinX(screenFrame), MIN(round(NSMidX(fullFrame) - w / 2), NSMaxX(screenFrame) - w));
+    CGFloat homeY = MAX(NSMinY(screenFrame), round(NSMaxY(screenFrame) - h - 24));
+    CGFloat x = MAX(NSMinX(screenFrame), MIN(homeX + self.dragOffset.x, NSMaxX(screenFrame) - w));
+    CGFloat y = MAX(NSMinY(screenFrame), MIN(homeY + self.dragOffset.y, NSMaxY(screenFrame) - h));
+    if (self.dragging || self.returnTimer) self.dragOffset = NSMakePoint(x - homeX, y - homeY);
+    return NSMakeRect(x, y, w, h);
+}
+
+- (void)cancelMotion {
+    [self.followTimer invalidate];
+    self.followTimer = nil;
+    [self.returnTimer invalidate];
+    self.returnTimer = nil;
+    [self.motionTimer invalidate];
+    self.motionTimer = nil;
+    self.dragging = NO;
+    self.dragOffset = NSZeroPoint;
+}
+
+- (void)moveOn:(NSScreen *)screen to:(NSRect)target seconds:(double)seconds {
+    NSRect start = self.panel.frame;
+    if (seconds <= 0 || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || NSEqualRects(start, target)) {
+        [self.panel setFrame:target display:YES];
+        return;
+    }
+    double began = NSProcessInfo.processInfo.systemUptime;
+    __weak typeof(self) weakSelf = self;
+    self.motionTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
+        AppDelegate *app = weakSelf;
+        double t = (NSProcessInfo.processInfo.systemUptime - began) / seconds;
+        // The page may change its minimum size while the overlay returns.
+        NSRect end = app.dockOpen ? target : [app panelFrameOn:screen];
+        if (!app || t >= 1) {
+            [timer invalidate];
+            app.motionTimer = nil;
+            [app.panel setFrame:end display:YES];
+            return;
+        }
+        CGFloat mix = t * t * (3 - 2 * t);
+        NSRect frame = NSMakeRect(NSMinX(start) + mix * (NSMinX(end) - NSMinX(start)),
+                                  NSMinY(start) + mix * (NSMinY(end) - NSMinY(start)),
+                                  NSWidth(start) + mix * (NSWidth(end) - NSWidth(start)),
+                                  NSHeight(start) + mix * (NSHeight(end) - NSHeight(start)));
+        [app.panel setFrame:NSIntegralRect(frame) display:YES];
+    }];
+}
+
+- (void)applyDock:(NSDictionary *)command screen:(NSScreen *)screen seconds:(double)seconds {
+    [self cancelMotion];
+    self.dockCommand = command;
+    self.dockOpen = [command[@"open"] boolValue] && screen != nil;
+    self.dockDisplay = self.dockOpen ? screen.deviceDescription[@"NSScreenNumber"] : nil;
+    [self watchOutsideClicks:self.panelOpen && !self.dockOpen];
+    NSRect area = screen.visibleFrame;
+    NSInteger requested = [command[@"width"] isKindOfClass:NSNumber.class] ? [command[@"width"] integerValue] : 360;
+    NSInteger width = MAX(1, MIN(MAX(280, MIN(480, requested)), (NSInteger)(NSWidth(area) * 0.30)));
+    NSRect target = self.dockOpen ? NSMakeRect(NSMaxX(area) - width, NSMinY(area), width, NSHeight(area))
+                                  : [self panelFrameOn:screen];
+    [self moveOn:screen to:target seconds:seconds];
+    NSDictionary *state = @{@"event": @"panel_applied", @"revision": command[@"revision"], @"open": @(self.dockOpen),
+                            @"width": @(width), @"monitor": screen.localizedName ?: @"", @"demo": command[@"demo"]};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+    NSString *js = [NSString stringWithFormat:@"window.rookPresenceHost?.setPanelDock(%@)",
+                    [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+    emitJSON(state);
+}
+
+- (void)screensChanged:(NSNotification *)notification {
+    (void)notification;
+    if (!self.dockOpen) {
+        BOOL onLiveScreen = self.panel.screen && [NSScreen.screens containsObject:self.panel.screen];
+        if (!onLiveScreen || self.dragging || self.returnTimer || self.motionTimer) {
+            [self cancelMotion];
+            NSScreen *target = onLiveScreen ? self.panel.screen : NSScreen.mainScreen;
+            if (target) [self.panel setFrame:[self panelFrameOn:target] display:YES];
+        }
+        return;
+    }
+    for (NSScreen *screen in NSScreen.screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] isEqual:self.dockDisplay]) {
+            [self applyDock:self.dockCommand screen:screen seconds:0];
+            return;
+        }
+    }
+    NSMutableDictionary *close = self.dockCommand.mutableCopy;
+    close[@"open"] = @NO;
+    close[@"demo"] = @"live";
+    [self applyDock:close screen:NSScreen.mainScreen seconds:0];
 }
 
 // The panel stays click-through except over the boxes the page reports: the swarm while there is an answer, the
@@ -663,12 +902,31 @@ static BOOL isLoopbackURL(NSURL *url) {
         }
         if (!take && !self.panel.ignoresMouseEvents && NSEvent.pressedMouseButtons != 0) take = YES;
     }
+    BOOL wasInteractive = !self.panel.ignoresMouseEvents;
+    if (wasInteractive && !take) {
+        // Once ignoresMouseEvents is YES, AppKit stops delivering mouse events so WKWebView never fires pointerleave.
+        // Move the pointer out of bounds for CSS :hover and clear JS hover state directly.
+        NSEvent *leave = [NSEvent mouseEventWithType:NSEventTypeMouseMoved
+                                            location:NSMakePoint(-1, -1)
+                                       modifierFlags:0
+                                           timestamp:NSProcessInfo.processInfo.systemUptime
+                                        windowNumber:self.panel.windowNumber
+                                             context:nil
+                                         eventNumber:0
+                                          clickCount:0
+                                            pressure:0];
+        if (leave) [self.webView mouseMoved:leave];
+    }
     if (self.panel.ignoresMouseEvents == take) self.panel.ignoresMouseEvents = !take;
+    if (wasInteractive && !take) {
+        [self.webView evaluateJavaScript:@"window.rookPresenceHost?.clearHover()" completionHandler:nil];
+    }
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)controller;
-    if (![message.name isEqualToString:@"rookPanel"] || ![message.body isKindOfClass:[NSDictionary class]]) return;
+    if (!message.frameInfo.isMainFrame || ![message.name isEqualToString:@"rookPanel"]
+        || ![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *body = (NSDictionary *)message.body;
     NSString *action = [body[@"action"] isKindOfClass:[NSString class]] ? body[@"action"] : @"";
     if ([action isEqualToString:@"panel_state"]) {
@@ -696,9 +954,12 @@ static BOOL isLoopbackURL(NSURL *url) {
         self.minHeight = nextHeight;
         // keys turns off at once when the answer panel closes; open stays on while it fades out.
         BOOL nextKeys = [body[@"keys"] respondsToSelector:@selector(boolValue)] ? [body[@"keys"] boolValue] : nextOpen;
+        BOOL becomeKey = NO;
         if (nextKeys != self.panel.takesKeys && self.panel) {
             self.panel.takesKeys = nextKeys;
-            if (!nextKeys && self.panel.isKeyWindow) {
+            if (nextKeys && self.smokeSeconds == nil) {
+                becomeKey = YES;
+            } else if (!nextKeys && self.panel.isKeyWindow) {
                 // Hand the keyboard back to the app the owner was in: a panel ordered out gives up key.
                 [self.panel orderOut:nil];
                 [self.panel orderFrontRegardless];
@@ -708,12 +969,57 @@ static BOOL isLoopbackURL(NSURL *url) {
             self.panelOpen = nextOpen;
             resize = YES;
         }
-        if (resize && self.panel) {
+        [self watchOutsideClicks:self.panelOpen && !self.dockOpen && ![body[@"docked"] isEqual:@YES]];
+        if (resize && self.panel && !self.dockOpen && !self.motionTimer) {
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
             NSRect next = [self panelFrameOn:scr];
             if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
         }
+        if (becomeKey && self.panel && self.panel.takesKeys) {
+            // Non-activating panel: becoming key routes keyboard input and first-click controls immediately without
+            // activating RookHelper or stealing menu-bar focus from the front app.
+            [self.panel makeKeyAndOrderFront:nil];
+            if (self.webView && self.panel.firstResponder != self.webView) {
+                [self.panel makeFirstResponder:self.webView];
+            }
+        }
+#ifdef ROOK_METAL
+        NSArray *stage = body[@"stage"];
+        if (self.dust && [stage isKindOfClass:NSArray.class] && stage.count == 3) {
+            for (id n in stage) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
+            CGFloat zoom = MIN(4, MAX(0.1, [stage[2] doubleValue]));
+            CGFloat anchor = NSHeight(self.dust.superview.bounds) - 110 - NSMidY(self.dust.frame);
+            [self.dust.layer setAffineTransform:CGAffineTransformMake(zoom, 0, 0, zoom, [stage[0] doubleValue],
+                                                                    -[stage[1] doubleValue] + anchor * (1 - zoom))];
+        } else if (self.dust) {
+            [self.dust.layer setAffineTransform:CGAffineTransformIdentity];
+        }
+#endif
         [self updateMouseHitTest];
+    } else if ([action isEqualToString:@"drag"] && !self.dockOpen) {
+        if (![body[@"dx"] isKindOfClass:NSNumber.class] || ![body[@"dy"] isKindOfClass:NSNumber.class]) return;
+        double dx = [body[@"dx"] doubleValue], dy = [body[@"dy"] doubleValue];
+        if (!isfinite(dx) || !isfinite(dy)) return;
+        NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
+        if (!self.dragging) {
+            [self cancelMotion];
+            NSRect current = self.panel.frame, home = [self panelFrameOn:screen];
+            self.dragOffset = NSMakePoint(NSMinX(current) - NSMinX(home), NSMinY(current) - NSMinY(home));
+            self.dragging = YES;
+        }
+        self.dragOffset = NSMakePoint(self.dragOffset.x + dx, self.dragOffset.y - dy);
+        [self.panel setFrame:[self panelFrameOn:screen] display:YES];
+    } else if ([action isEqualToString:@"drag_end"] && self.dragging) {
+        self.dragging = NO;
+        __weak typeof(self) weakSelf = self;
+        self.returnTimer = [NSTimer scheduledTimerWithTimeInterval:kReturnSeconds repeats:NO block:^(NSTimer *timer) {
+            (void)timer;
+            AppDelegate *app = weakSelf;
+            app.returnTimer = nil;
+            app.dragOffset = NSZeroPoint;
+            NSScreen *screen = app.panel.screen ?: NSScreen.mainScreen;
+            [app moveOn:screen to:[app panelFrameOn:screen] seconds:0.7];
+        }];
     } else if ([action isEqualToString:@"open_url"]) {
         NSString *raw = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
         NSURL *url = raw ? [NSURL URLWithString:raw] : nil;
@@ -725,6 +1031,27 @@ static BOOL isLoopbackURL(NSURL *url) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : @"";
         NSArray *images = [body[@"images"] isKindOfClass:[NSArray class]] ? body[@"images"] : @[];  // base64, in order.
         if (text.length > 0 || images.count > 0) emitJSON(@{@"type": @"typed", @"text": text, @"images": images});
+    } else if ([action isEqualToString:@"permission"]) {
+        NSString *card = body[@"card"];
+        NSDictionary *answers = body[@"answers"];
+        if (![card isKindOfClass:[NSString class]] || !card.length || !isJSONBool(body[@"allow"])
+            || ![answers isKindOfClass:[NSDictionary class]]) return;
+        for (id key in answers) {
+            if (![key isKindOfClass:[NSString class]] || ![answers[key] isKindOfClass:[NSString class]]) return;
+        }
+        emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
+    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"panel_close"]) {
+        emitJSON(@{@"event": action});
+    } else if ([action isEqualToString:@"debug_replay"]) {
+        if (body[@"shift"] && (!isJSONBool(body[@"shift"]) || ![body[@"shift"] boolValue])) return;
+        emitJSON(@{@"event": action, @"shift": @YES});
+    } else if ([@[@"shown", @"closed", @"show_error", @"rendered", @"open_media"] containsObject:action]) {
+        emitViewerEvent(action, body);
+    } else if ([action isEqualToString:@"loop_click"] && isJSONBool(body[@"shift"])) {
+        emitJSON(@{@"event": action, @"shift": body[@"shift"]});
+    } else if ([action isEqualToString:@"answer_closed"] && [body[@"answer"] isKindOfClass:[NSString class]]
+               && isJSONBool(body[@"newest"])) {
+        emitJSON(@{@"event": action, @"answer": body[@"answer"], @"newest": body[@"newest"]});
     } else if ([action isEqualToString:@"copy_text"]) {
         NSString *text = [body[@"text"] isKindOfClass:[NSString class]] ? body[@"text"] : nil;
         if (text.length > 0) {
@@ -762,6 +1089,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 // Focus is on the active screen. If that is another screen, the panel moves there once focus has stayed there
 // kFollowSettle in a turn or kFollowRest at rest, so a quick pass never moves it. With one screen nothing happens.
 - (void)followActiveScreen {
+    if (self.dockOpen || self.dragging || self.returnTimer || self.motionTimer) return;
     NSScreen *target = NSScreen.screens.count > 1 ? [self activeScreen] : nil;
     if (!target) return;
     if (NSEqualRects(target.frame, self.panel.screen.frame)) {  // Back on the panel's screen: a pending move ends.
@@ -825,6 +1153,13 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
+#ifdef ROOK_METAL
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    (void)webView; (void)navigation;
+    [self.dust stop];
+}
+#endif
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
     self.finishedLoad = YES;
@@ -852,6 +1187,18 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     BOOL ignores = self.panel.ignoresMouseEvents;
     BOOL opaque = self.panel.isOpaque;
     void (^finish)(NSDictionary *) = ^(NSDictionary *hostInfo) {
+#ifdef ROOK_METAL
+        DustLayer *layer = (DustLayer *)self.dust.layer;
+        if ([hostInfo[@"metal"] boolValue]) {
+            NSMutableDictionary *info = hostInfo.mutableCopy;
+            info[@"frames"] = @(self.dust.frames);
+            hostInfo = info;
+        }
+        @synchronized(layer.samples) {
+            if (layer.callbacks.count) emitJSON(@{@"type": @"metal_callbacks", @"seconds": layer.callbacks.copy});
+            if (layer.samples.count) emitJSON(@{@"type": @"metal_presented", @"seconds": layer.samples.copy});
+        }
+#endif
         emitJSON(@{
             @"type": @"smoke",
             @"loaded": @(self.finishedLoad),
@@ -875,6 +1222,16 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 // Kinds the helper handles itself, on the main queue. Return NO to send the line to the page.
 - (BOOL)handleNativeKind:(NSString *)kind message:(NSDictionary *)message {
+    if ([kind isEqualToString:@"panel"]) {
+        NSNumber *revision = message[@"revision"];
+        if (![revision isKindOfClass:NSNumber.class] || isJSONBool(revision) || revision.doubleValue < 0
+            || revision.doubleValue != floor(revision.doubleValue) || !isJSONBool(message[@"open"])
+            || ![message[@"demo"] isKindOfClass:NSString.class]) return YES;
+        NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
+        BOOL open = [message[@"open"] boolValue];
+        [self applyDock:message screen:screen seconds:open ? 0.8 : (self.dockOpen ? 0.7 : 0)];
+        return YES;
+    }
     if ([kind isEqualToString:@"talk_keys"]) {
         [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime] isDown:nil];
         return YES;
@@ -1018,7 +1375,12 @@ static int runRequestAccess(NSString *grant) {
             dispatch_semaphore_signal(answered);
         }];
         dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)));
-    } else if ([grant isEqualToString:@"input"]) {
+        return runCheckAccess();
+    }
+    NSApplication *app = NSApplication.sharedApplication;
+    [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [app finishLaunching];
+    if ([grant isEqualToString:@"input"]) {
         CGRequestListenEventAccess();
     } else if ([grant isEqualToString:@"screen"]) {
         CGRequestScreenCaptureAccess();
@@ -1028,6 +1390,8 @@ static int runRequestAccess(NSString *grant) {
         fprintf(stderr, "Usage: RookHelper --request-access microphone|input|screen|accessibility\n");
         return 2;
     }
+    // Let LaunchServices register the accessory while macOS presents its asynchronous prompt.
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
     return runCheckAccess();
 }
 

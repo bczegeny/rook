@@ -1,0 +1,123 @@
+mod card;
+mod diagram;
+mod engine;
+mod genesis;
+pub mod gpu;
+mod json;
+mod live;
+mod live_filament;
+mod orbit;
+mod pack;
+pub mod presence;
+mod raster;
+mod sketch;
+mod thinking;
+mod voice;
+#[cfg(windows)]
+pub use live::VisualEngine;
+pub use orbit::Orbit;
+
+pub const HZ: u64 = 60;
+pub const DT: f32 = 1.0 / HZ as f32;
+
+pub struct Timeline {
+    pub tick: u64,
+    pub orbit: Orbit,
+    pub opened: bool,
+    pub want_crescent: bool,
+    pub closing: bool,
+    pub family: bool,
+    pub hover: Option<usize>,
+    pub envelope: f32,
+    progress: f32,
+    voice: f32,
+    voice_end: u64,
+    floor: f32,
+    peak: f32,
+}
+
+impl Timeline {
+    pub fn new(seeds: Vec<[f32; 12]>, opened: bool, family: bool) -> Self {
+        Self {
+            tick: 0,
+            orbit: Orbit::new(seeds),
+            opened,
+            want_crescent: false,
+            family,
+            closing: false,
+            hover: None,
+            envelope: 0.,
+            progress: if opened { 1. } else { 0. },
+            voice: 0.,
+            voice_end: 0,
+            floor: 1.,
+            peak: 0.,
+        }
+    }
+
+    pub fn raw_level(&self) -> Option<f32> {
+        (self.tick + 17 == self.voice_end).then_some(self.voice)
+    }
+
+    pub fn mic(&mut self, rms: f32) {
+        self.floor = self.floor.min(rms);
+        self.peak = rms.max(self.floor + (self.peak - self.floor) * 0.994);
+        let normalized = (rms - self.floor) / (self.peak - self.floor).max(0.003);
+        self.level(if rms < 0.015 {
+            0.
+        } else {
+            normalized.clamp(0., 1.).powf(0.55)
+        });
+    }
+
+    pub fn level(&mut self, level: f32) {
+        self.voice = level.clamp(0., 1.);
+        self.voice_end = self.tick + 18;
+    }
+
+    pub fn open(&self) -> f32 {
+        self.progress * self.progress * (3. - 2. * self.progress)
+    }
+
+    pub fn step(&mut self) {
+        self.tick += 1;
+        let target = if self.tick < self.voice_end {
+            self.voice.powf(0.55)
+        } else {
+            0.
+        };
+        let tau = if target > self.envelope { 0.04 } else { 0.12 };
+        self.envelope += (target - self.envelope) * (1. - (-DT / tau).exp());
+        if self.progress == 0. && self.orbit.crescent != self.want_crescent {
+            self.orbit.set_crescent(self.want_crescent);
+        }
+        let want_open = self.opened && self.orbit.crescent == self.want_crescent;
+        let close_secs = if self.orbit.crescent { 0.7 } else { 2. };
+        self.progress = if want_open {
+            (self.progress + DT / 0.56).min(1.)
+        } else {
+            (self.progress - DT / close_secs).max(0.)
+        };
+        if self.progress < 0.00001 && !want_open {
+            self.progress = 0.;
+            if self.orbit.crescent != self.want_crescent {
+                self.orbit.set_crescent(self.want_crescent);
+            }
+        }
+        // Only the full Orrery swirls in on close; the resting crescent fades out cleanly in place.
+        self.closing = !self.orbit.crescent
+            && self.progress > 0.
+            && self.progress < 1.
+            && (!want_open || self.closing);
+        if self.progress > 0. {
+            if self.progress < 1. {
+                self.hover = None;
+            }
+            self.orbit.step(
+                DT,
+                self.hover,
+                if self.closing { 1. - self.open() } else { 0. },
+            );
+        }
+    }
+}

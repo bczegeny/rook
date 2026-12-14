@@ -1,6 +1,8 @@
 """Export the desktop swarm's forms for the phone, from desktop/overlay.py itself.
 
     scripts/capped env -u WAYLAND_DISPLAY -u DISPLAY /usr/bin/python phone/forms.py            writes phone/forms.json
+    scripts/capped env -u WAYLAND_DISPLAY -u DISPLAY /usr/bin/python phone/forms.py --check    fails if it, or the
+                                                                    engine's activities.txt, drifts from Linux
     scripts/capped env -u WAYLAND_DISPLAY -u DISPLAY /usr/bin/python phone/forms.py --desktop DIR
                                                                     also draws the desktop's own swarm per state
 
@@ -16,7 +18,6 @@ read from the branch DEVS_REF with git show, into a temporary folder, without to
 
 import base64
 import json
-import math
 import random
 import struct
 import subprocess
@@ -52,18 +53,12 @@ def devs_pack():
 
 
 def devs_forms(pack, n):
-    """The forms exported dynamically for the phone: restored flat loop, organic halo, and 3D helix."""
+    """The forms exported dynamically for the phone: restored flat loop and 3D helix. The desktop has no halo now."""
     seed = lambda name: random.Random(sum(map(ord, name)))
     loop_pts = overlay._form("loop")
-    halo_pts = overlay._form("halo")
     helix = pack.build_helix_3d(n, seed("helix"))
     return {
         "loop": {"type": "loop2", "along": pack_(p[0] for p in loop_pts), "off": pack_(p[1] for p in loop_pts)},
-        # The Devs halo's ring grains carry None in p[2] and their radial offset in p[4]; its ripple and core grains
-        # draw as the phone's inner echo ring.
-        "halo": {"type": "halo2", "a": pack_(math.atan2(p[1], p[0]) for p in halo_pts),
-                 "echo": pack_((p[2] is not None for p in halo_pts), 1),
-                 "off": pack_((p[4] if p[2] is None else 0 for p in halo_pts))},
         "helix": {"type": "helix3", "u": pack_((p[2] for p in helix), 10000), "turn": pack_((p[3] > 0 for p in helix), 1),
                   "rung": pack_((p[4] is not None for p in helix), 1), "v": pack_((p[4] or 0 for p in helix)),
                   "oy": pack_(p[5] for p in helix), "oz": pack_(p[6] for p in helix)},
@@ -73,11 +68,31 @@ def devs_forms(pack, n):
 def pack_(values, scale=1000):
     return pack(list(values), scale)
 
-# The phone's forms: its thinking pair, the sphere it speaks with (the loop, halo and helix come from devs_forms),
-# and the form each kind of activity takes on the desktop (ACTIVITY_FORMS), by the tool that kind stands for.
-SPIN_FORMS = ["lattice", "rook", "sphere", "globe"]
-STILL_FORMS = ["rows", "question", "sink", "page", "magnifier", "prompt", "quill", "send_turbine", "send_array",
-               "hourglass", "spinner", "film", "cog", "sword", "eye", "overlook", "message"]
+# The phone's forms: the spinning lattice, rook and sphere (the loop and helix come from devs_forms), the
+# states' own forms, plain thinking's rotation, and every form an activity takes on the desktop (ACTIVITY_FORMS).
+SPIN_FORMS = ["lattice", "rook", "sphere"]
+
+
+def activities():
+    """Each activity's forms as the desktop shows them while thinking, rotations kept. A send's form shows only with
+    its fan, so the send tools are left out: the page shows them from the send's own kind."""
+    out = {}
+    for name, forms in overlay.ACTIVITY_FORMS.items():
+        forms = list(forms) if isinstance(forms, tuple) else [forms]
+        if not set(forms) & set(overlay.devs_pack.SEND_FORMS):
+            out[name] = forms
+    return out
+
+
+def think_forms():
+    """Plain thinking's rotation: the anchor, then each of the theme's thinking forms in turn."""
+    return [overlay.devs_pack.THINK_ANCHOR, *overlay.devs_pack.THINK_OTHERS]
+
+
+def still_forms():
+    named = [overlay.FORM_FOR_STATE[s] for s in ("transcribing", "permission", "error")]
+    named += think_forms() + [f for forms in activities().values() for f in forms]
+    return list(dict.fromkeys(f for f in named if f not in SPIN_FORMS))
 
 
 def pack(values, scale):
@@ -95,7 +110,7 @@ def export():
         forms[name] = {"type": "spin", "spin": overlay.SPIN[name], "fit": [k, dx, dy],
                        "x": pack([p[0] for p in points], 10), "y": pack([p[1] for p in points], 10),
                        "z": pack([p[2] for p in points], 10)}
-    for name in STILL_FORMS:
+    for name in still_forms():
         # The desktop's own targets, settled: a flowing send or the hourglass is taken five seconds in, mid-flow.
         scene.state, scene.state_at, scene.form, scene.form_at = "transcribing", -99.0, name, 0.0
         tx, ty, tb = scene._targets(name, 5.0)
@@ -114,11 +129,23 @@ def export():
         "tones": [list(t) for t in dark["tones"]], "blueTone": list(dark["blue"]), "spark": list(dark["spark"]),
         "sparkAlpha": dark["spark_alpha"], "ember": list(dark["ember"]),
         "labels": {**overlay.LABELS}, "grain": grains, "forms": forms,
-        "look": devs.LOOK, "meta": {"helix": devs.FORMS_META["helix"]},
+        "activities": activities(), "activityLabels": overlay.ACTIVITY_LABELS, "thinkForms": think_forms(),
+        "look": {**devs.LOOK, "world": overlay.WORLD_GLSL}, "meta": {"helix": devs.FORMS_META["helix"]},
     }
-    out = HERE / "forms.json"
-    out.write_text(json.dumps(data, separators=(",", ":")) + "\n")
-    print(f"Wrote {out} ({out.stat().st_size // 1024} KiB, {len(forms)} forms).")
+    return json.dumps(data, separators=(",", ":")) + "\n"
+
+
+def check():
+    """Mac, Windows and the phone show what Linux shows: forms.json is baked from the desktop's forms as they are now,
+    and the native engine's activity table (scripts/particles/reference.py writes it) matches ACTIVITY_FORMS."""
+    assert (HERE / "forms.json").read_text() == export(), "phone/forms.json is stale: run phone/forms.py"
+    want = []
+    for activity, forms in sorted(overlay.ACTIVITY_FORMS.items()):
+        forms = overlay.SEND_CYCLE if forms in overlay.devs_pack.SEND_FORMS else forms
+        want.append(" ".join([activity, *([forms] if isinstance(forms, str) else forms)]))
+    have = (HERE.parent / "scripts" / "particles" / "activities.txt").read_text().splitlines()
+    assert have == want, f"scripts/particles/activities.txt differs from ACTIVITY_FORMS: {set(have) ^ set(want)}"
+    print("phone forms: forms.json and the engine's activities match the desktop.")
 
 
 # The desktop's own swarm for each phone state, drawn offscreen on black for the side-by-side comparison.
@@ -138,7 +165,7 @@ def desktop(out, scale=3):
     import cairo
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    overlay.FORM_FOR_STATE["listening"] = "halo"  # The ring the owner calls "the circular thing that says listening".
+    overlay.FORM_FOR_STATE["listening"] = "helix"  # Listening is the helix on the desktop and the phone.
     for name, script, at in DESKTOP_STATES:
         scene, t = overlay._simulate(script, at, overlay._phrase if name == "listening" else overlay._speech, 0)
         w, h = overlay.ORB_W, overlay.ORB_H
@@ -153,6 +180,10 @@ def desktop(out, scale=3):
 
 
 if __name__ == "__main__":
-    export()
+    if "--check" in sys.argv:
+        sys.exit(check())
+    out = HERE / "forms.json"
+    out.write_text(export())
+    print(f"Wrote {out} ({out.stat().st_size // 1024} KiB).")
     if "--desktop" in sys.argv:
         desktop(sys.argv[sys.argv.index("--desktop") + 1])

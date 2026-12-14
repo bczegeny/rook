@@ -2,7 +2,9 @@
 
 A person pasted something like "install Rook from https://github.com/topmass/rook" into you, their coding agent (Claude Code, Codex, Antigravity or Pi). Set Rook up with them, step by step, until `relay.py verify` says every piece works. After that, Rook's own voice onboarding only asks their preferences.
 
-Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/python" "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/desktop/relay.py"`.
+**On Windows**, follow the rules and the [Windows steps](#windows-1011-x86_64) only.
+
+On Linux and macOS, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/python" "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/desktop/relay.py"`.
 
 ## Rules
 
@@ -15,7 +17,56 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
 - Never click, approve or script a permission for the person. Tell them what to click, and wait.
 - Offer each optional extra once. Install it only after a clear yes.
 
-## Steps
+## Windows 10/11 (x86_64)
+
+**Use a normal PowerShell window** on Windows 10 build 19041 or later. The installer refuses Administrator sessions.
+
+1. **Check the prerequisites.** Run `Get-Command git, uv, ffmpeg, claude, codex, pi -ErrorAction SilentlyContinue`. Rook needs one signed-in agent. Ask the person to sign in with `claude auth login` or `codex login` if needed. Pi also works with `-Agent pi`.
+
+2. **Install missing tools** with the commands below. The person handles any elevation prompts. Open a new PowerShell window after installation. Git for Windows includes the required `sh.exe`.
+
+   ```powershell
+   winget install --id Git.Git -e
+   winget install --id astral-sh.uv -e
+   winget install --id Gyan.FFmpeg -e
+   winget install --id Microsoft.EdgeWebView2Runtime -e
+   ```
+
+3. **Install Rook** with the first available CLI in this order, Claude Code, Codex, then Pi. Tell the person the installer downloads about 1 GB and starts Rook at login.
+
+   ```powershell
+   irm https://raw.githubusercontent.com/topmass/rook/main/install/get.ps1 | iex
+   ```
+
+   **To select a specific agent**, use these commands instead. Replace `codex` with the person's choice.
+
+   ```powershell
+   git clone --depth 1 https://github.com/topmass/rook.git rook-source
+   .\rook-source\install\install.ps1 -Yes -Agent codex -Service yes
+   ```
+
+   **The preview helper is unsigned.** If Defender or SmartScreen warns, pause for the person to review the source and release checksum. Never disable protection or approve a warning for them. If the release lacks a Windows ZIP, follow the [local build instructions](windows/README.md).
+
+4. **Verify the installation** after Rook starts. Repeat the check after each fix.
+
+   ```powershell
+   $rook = "$HOME\.local\share\rook"
+   $python = "$rook\venv\Scripts\python.exe"
+   $relay = "$rook\live\desktop\relay.py"
+   & $python $relay verify
+   ```
+
+   - **A blank panel** can indicate a missing WebView2 Evergreen Runtime. Install it with the command above and restart Rook.
+   - **For microphone access**, open `Start-Process ms-settings:privacy-microphone`. Ask the person to allow desktop apps and select the correct input under Sound.
+   - **For a silent talk key**, run `& $python $relay get talk_keys`. Check for conflicting shortcuts and confirm `Get-Process rook-helper` finds the helper.
+
+5. **Test a voice turn.** Ask the person to hold Right Control, say hello, then release it. Run `& $python $relay verify --only talk` with a three-minute timeout. Confirm they heard the answer. Stop here on Windows.
+
+**For an update**, run `& "$rook\live\install\install.ps1" -Upgrade -Yes`. A running launcher swaps the staged helper when Rook restarts.
+
+**To remove Rook**, run `& "$rook\live\install\uninstall.ps1" -DryRun` from outside the checkout. Review the paths, then repeat without `-DryRun`. Add `-KeepData` to retain models. Rook keeps settings, notes and logs.
+
+## Linux and macOS steps
 
 1. **System.** Run `uname -sm`, and on Linux `cat /etc/os-release`. Rook runs on Arch Linux with Hyprland, and on an Apple Silicon Mac. On anything else, stop and say so.
 
@@ -33,18 +84,20 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
    ```
    Then run `tail -n 5 ~/rook-install.log` every 30 seconds until it shows `install exit=`. If that is not `install exit=0`, the log says why: fix that, then run the same command again. The log can stay quiet for many minutes while the medium voice downloads, because that download shows no progress. So while `kill -0 "$(cat ~/rook-install.pid)" 2>/dev/null` succeeds, the install is still running: keep waiting, and never start a second one. If it still runs after 60 minutes, tell the person how long it has run and the log's last line, and ask whether to keep waiting; ask again every 60 minutes after that. Only when that check fails and the log has no `install exit=`, the install stopped before it finished. Then ask the person to run, in their own terminal, `sh ~/rook-get.sh` with the same options you started it with, such as `--agent claude` and `--voice small`. After `install exit=0`, run `rm ~/rook-get.sh ~/rook-install.log ~/rook-install.pid`. Check: `relay.py verify --only python,models,speech`.
 
-4. **Service.** Check: `relay.py verify --only service,desktop,keys,mic`. On Linux, the first time, the person logs out and in once, so the `input` group and the desktop session reach Rook. The logout ends this session too, so tell them first how to bring you back. They open a terminal in this same folder and run `claude --continue` (Codex: `codex resume --last`, Antigravity: `agy --continue`, Pi: `pi --continue`). Then they say "carry on with step 4". Then check again.
+4. **Service.** On a Mac, run `relay.py verify --only service,desktop`. On Linux, run `relay.py verify --only service,desktop,keys,mic`. On Linux, the first time, the person logs out and in once, so the `input` group and the desktop session reach Rook. The logout ends this session too, so tell them first how to bring you back. They open a terminal in this same folder and run `claude --continue` (Codex: `codex resume --last`, Antigravity: `agy --continue`, Pi: `pi --continue`). Then they say "carry on with step 4". Then check again.
 
-5. **Sign-in (the person).** Check: `relay.py verify --only agent`. If it marks FIX, ask the person to run the command it prints in their own terminal on this computer. On a Mac, they sign in from Terminal on this Mac, not over ssh: over ssh the Mac keeps the sign-in where Rook's own session cannot read it, and this check, run inside Rook, then marks FIX. Antigravity and Pi have no sign-in status to check: step 10 proves them. With T3 Code, Codex needs `codex mcp login t3` once, and Pi needs `relay.py pi t3-login` while T3 Code runs, then a Rook restart.
+5. **Sign-in (the person).** Check: `relay.py verify --only agent`. If it marks FIX, ask the person to run the command it prints in their own terminal on this computer. On a Mac, they sign in from Terminal on this Mac, not over ssh: over ssh the Mac keeps the sign-in where Rook's own session cannot read it, and this check, run inside Rook, then marks FIX. Antigravity and Pi have no sign-in status to check: step 10 proves them.
 
-6. **Microphone permission (Mac, the person).** Run `open -W -n <Rook.app> --args --request-access microphone`, using the Rook.app path the installer printed. Tell them: "A dialog asks about the microphone. Click Allow." Check: `relay.py verify --only mic`. It asks inside Rook, so it reports this Rook.app's own permission. If no dialog appeared, they turn on Rook in System Settings, Privacy & Security, Microphone.
+6. **Connect T3 Code.** Ask whether the person wants T3 Code for background work. If so, have them install it from https://t3.codes and open it. Run `relay.py t3-pair --check`. If the agent needs pairing, tell them to paste the clipboard into the browser when it asks. Run `relay.py t3-pair` with a timeout longer than five minutes. Never ask them to share the code. For Antigravity, have them run `agy`, type `/mcp`, choose `t3` and select Authenticate. Check again with `relay.py t3-pair --check`. If the command requests a restart, run `relay.py restart` before using the tools.
 
-7. **Microphone.** Check: `relay.py verify --only input,output`. A FIX here means a virtual device, such as a loopback driver, is in use. Ask them to plug in or pick a real microphone and speakers.
+7. **Mac permissions.** Run `relay.py mac-access` to confirm the Rook.app path. Tell the person to allow the microphone and enable Rook in Input Monitoring, Screen & System Audio Recording and Accessibility. Ask them to choose Later if macOS offers to quit Rook. Run `relay.py mac-access setup`. The wizard skips existing grants and restarts Rook once after changes. Repeat the command to resume. For one prompt, use `relay.py mac-access ask microphone`, `input`, `screen` or `accessibility`.
 
-8. **Talk key, screenshot and play/pause key permissions (Mac, the person).** Run `relay.py mac-access open input`, then `open -R <Rook.app>`. Tell them: "Turn on Rook in Input Monitoring. If Rook is not in the list, drag it in from the Finder window I opened, or click + and pick it." macOS often shows no dialog here, so do not wait for one. For screenshots, run `open -W -n <Rook.app> --args --request-access screen`, then `relay.py mac-access open screen`. Tell them: "Turn on Rook in Screen & System Audio Recording too, and click Later if macOS offers to quit it." Then run `launchctl kickstart -k gui/$(id -u)/com.rook.companion`, which brings in both, and check: `relay.py verify --only keys`. It asks inside Rook, so a switch that shows on for an older Rook.app still marks FIX. Only if it marks FIX while they see Rook switched on, tell them: "Remove the Rook entry with the minus button, then add this one." Kick Rook again and check again. It says ok only when the permission is in force and Rook listens for its talk keys, which it names. The play/pause key lets Rook pause a browser or video player while it speaks. Run `relay.py mac-access ask accessibility`. Tell them: "A dialog asks about Accessibility. Click Open System Settings, and turn on Rook." Then run `relay.py mac-access wait accessibility`. It takes effect at once, with no restart.
+   Check with `relay.py verify --only mic,keys`. If Input Monitoring shows an older Rook, run `relay.py mac-access open input` and `open -R <Rook.app>`. Ask them to remove the old entry and drag the current app into the list. Restart Rook and check again.
+
+8. **Microphone and speakers.** Run `relay.py verify --only input,output`. If the command reports a virtual device, ask them to choose a real microphone and speakers.
 
 9. **Extras, offered once.** Ask about each one in a single sentence. Run it only on a yes.
-   - Background work: Rook hands long work to T3 Code or Herdr. T3 Code: they download it from https://t3.codes and open it. Herdr: `relay.py herdr install`.
+   - For background work with Herdr, run `relay.py herdr install`.
    - The same memory for all their Claude Code projects: `relay.py memory install-shared`.
    - One shared instruction file and skills folder for all their coding agents (only with two or more agents): `relay.py shared-agents`.
    - Everystate, a free checker for a Rook build thread in T3 Code (only with T3 Code): `relay.py everystate install`.
@@ -59,6 +112,24 @@ Below, `relay.py` means `"${XDG_DATA_HOME:-$HOME/.local/share}/rook/venv/bin/pyt
   The update does not restart the local medium voice server. When an update adds or removes voices, restart it: `systemctl --user restart rook-medium-voice.service` on Linux, or `launchctl kickstart -k gui/$(id -u)/com.rook.medium-voice` on a Mac.
 - Remove: `bash "${XDG_DATA_HOME:-$HOME/.local/share}/rook/live/install/uninstall.sh" --dry-run`, then without `--dry-run`. Add `--purge` to remove settings and logs too. It prints each cache it leaves, with its size and how to remove it.
 - `install/install.sh --help` lists every install option, such as `--voice small`, `--service no` or `--dry-run`.
+
+## Native particles
+
+**Rook tries a verified library** before it uses OpenGL on Linux or WebKit on Mac. The installer skips downloads until a release has a pinned SHA-256 hash. Use `--no-particles` to skip installation and preserve existing files.
+
+**For an offline install**, put the matching `.tar.gz` and trusted release `SHA256SUMS.txt` in `DIR/particles/`. Pass `--from-cache DIR`. Alternatively, set `ROOK_PARTICLES_TARBALL` to the archive path. A custom HTTPS `ROOK_PARTICLES_URL` needs the archive hash in `ROOK_PARTICLES_SHA256` or a matching installer pin. For a `.tar.zst` archive, install zstd and supply its own SHA-256 hash.
+
+**For a local build**, pass `--build-particles` or set `ROOK_BUILD_PARTICLES=1`. The installer tries Cargo only if the prebuilt library is unavailable. With `--from-cache`, Cargo uses its existing offline cache. Linux loads `$XDG_DATA_HOME/rook/native/librook_particles_v2.so`. The Mac helper links `librook_particles.a` from that directory.
+
+**To package a release**, run `scripts/package-particles.sh --version 0.1.0 --out dist`. Use `--check` to inspect the target without Cargo. The script creates `rook-particles-<version>-<target>.tar.gz` and, when zstd is available, a `.tar.zst` archive. Each archive contains the stripped library, its `SHA256SUMS.txt`, and `particles-manifest.json`. The manifest records ABI 2, the target, version, filename, SHA-256 and raw and gzipped library sizes. The external manifest also lists each archive's size in bytes.
+
+**Push a `particles-v<version>` tag** or select that tag in the release workflow. The workflow publishes both library archives and the Windows helper ZIP with one manifest and one checksum list. Copy the gzip archive hashes into `install/install.sh` alongside the matching `PARTICLES_VERSION`. The installer verifies the archive before it reads the manifest and verifies the library before installation.
+
+## Python package storage
+
+**Keep the uv cache** on the same filesystem as Rook so uv can share package data. The Rook and small voice environments now use one NumPy 2.5.5 wheel per platform. This avoids a separate 56,387,772-byte unpacked NumPy 2.5.4 cache entry on Linux x86-64 with Python 3.12.
+
+**The default link mode** and `--link-mode=hardlink` each used 172,032 exclusive bytes for two NumPy environments in a Btrfs test. The installer preserves your uv settings and shared cache. Disabling or pruning that cache can prevent offline reinstalls.
 
 ## Models and licences
 

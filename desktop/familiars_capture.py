@@ -229,7 +229,7 @@ LIFE_PRE = 3.2  # Seconds of scene before the clip: the loop rests, then the sen
 def life_script():
     S = -2.4  # The send form starts here; its strand fires about 2.43 s later, near the clip's start.
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
-             (S + 0.05, {"send": [{"id": "t0", "name": "Tech"}]}),
+             (S + 0.05, {"send": [{"id": "t0", "name": "Tech", "launch": True}]}),
              (0.9, {"send": [{"id": "t0", "outcome": "landed"}]}), (1.0, {"state": "ready"})]
     events = [
         (0.52, "birth", "t0", "Tech", "opus", 0.7),  # It takes a seat on the near arc, below and right of the loop.
@@ -1029,11 +1029,13 @@ def bloom_input(rows, x0, y0, w, h):
                 if u2 < 1.0:
                     hdr[py * w + px] += v * math.exp(-k * u2) * (1.0 - u2)
     for i in range(0, len(rows), 11):
-        x, y, d, _, _, _, rad, base, _, tone, _ = rows[i:i + 11]
+        x, y, d, _, _, _, rad, base, _, tone, rank = rows[i:i + 11]
         if d <= 0.002:
             continue
         nb = min(1.0, max(0.0, (base - 0.18) / 0.82))
-        if fm._spark(i // 11) and sum(1 for px, py, pd in lit if (px - x) ** 2 + (py - y) ** 2 < 2.25
+        if rank < 0:  # The surface never sparkles. Assume a bright crest across the entire face.
+            splat(x, y, rad, 0.0, d)
+        elif fm._spark(i // 11) and sum(1 for px, py, pd in lit if (px - x) ** 2 + (py - y) ** 2 < 2.25
                                       and pd >= 0.1 * d) > 1:
             splat(x, y, rad, 3.95, spark_lum * (0.72 + 0.28 * nb) * 2.25 * 1.24 * d * 1.22)  # Twinkle at its peak.
             splat(x, y, 3.5, 3.4, spark_lum * 0.28 * 1.24 * d)
@@ -1244,10 +1246,10 @@ def p1_strip(out):
     hand_names_to({"new"})
     S = -2.4  # As life_script: the send form starts here, and its strand fires near 0.
     scene = [(-LIFE_PRE, {"state": "ready"}), (S - 0.1, {"state": "thinking"}), (S, {"activity": "t3_thread_send"}),
-             (S + 0.05, {"send": [{"id": "new", "name": TITLES[6]}]}),
+             (S + 0.05, {"send": [{"id": "new", "name": TITLES[6], "launch": True}]}),
              (0.9, {"send": [{"id": "new", "outcome": "landed"}]}), (1.0, {"state": "ready"}),
              (2.6, {"state": "thinking"}), (2.7, {"activity": "t3_thread_send"}),
-              (2.75, {"send": [{"id": "f1", "name": "Docs Pass"}, {"id": "f2", "name": "Voice Takes"}]}),
+              (2.75, {"send": [{"id": "f1", "name": "Docs Pass", "launch": True}, {"id": "f2", "name": "Voice Takes", "launch": True}]}),
               (5.3, {"send": [{"id": "f1", "outcome": "landed"}, {"id": "f2", "outcome": "landed"}]}),
               (5.4, {"state": "ready"})]
     scene.sort(key=lambda s: s[0])
@@ -1680,6 +1682,7 @@ def condense_check(stage, n):
         settled = fm._planet_shape(b.grains, b.mats(), x, y, size, light, b.breath(now), 1.0)
         for o, k in flock._sparks(b):  # Its sparkle slots, evened out as _body_rows draws them.
             settled[o] *= k
+        flock._surface(settled, b, x, y, size, light * b.breath(now) ** fm.SCREEN_GAMMA, b.spec.phase)
         for part, idx in parts.items():
             if part != "of" and part not in done and idx and all(math.hypot(pts[i * 11] - settled[i * 11], pts[i * 11 + 1] - settled[
                     i * 11 + 1]) < 0.5 and abs(pts[i * 11 + 2] - settled[i * 11 + 2]) < 0.002 for i in idx):

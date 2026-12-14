@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Rook Presence</title>
 <link rel="stylesheet" href="/presence.css">
 <script src="/presence.js" defer></script>
@@ -12,13 +12,44 @@
 <script src="/presence-host.js" defer></script>
 </head>
 <body>
+<div id="presence-form">
 <canvas id="dust" aria-hidden="true"></canvas>
-<button id="swarm-hit" type="button" aria-label="Show the last answer"></button>
+<div id="swarm">
+  <button id="swarm-hit" type="button" aria-label="Show the last answer"></button>
+  <button id="stop" type="button" hidden>Stop</button>
+</div>
 <div id="flights" aria-hidden="true"></div>
 <div id="planet-hits" aria-hidden="true"></div>
 <div id="label" aria-hidden="true"><div></div><div></div></div>
+<div id="diagram-labels" aria-hidden="true"></div>
+</div>
 <div id="caption" aria-hidden="true"></div>
 <div id="read-more" aria-hidden="true">READ MORE</div>
+<aside id="panel-dock" hidden aria-label="Rook panel">
+  <header>
+    <span id="panel-status"></span>
+    <button id="panel-pending" hidden type="button"></button>
+    <button id="panel-close" type="button">Overlay</button>
+  </header>
+  <div id="panel-feed">
+    <div id="panel-caption"></div>
+    <div id="panel-error" role="status"></div>
+    <details open><summary>Mailbox</summary><div id="panel-mailbox"></div></details>
+    <details><summary>Later</summary><div id="panel-later"></div></details>
+    <details open><summary>In flight</summary><div id="panel-flights"></div></details>
+    <details open><summary>Assets</summary><div id="panel-assets"></div></details>
+    <details><summary>Pull requests</summary><div id="panel-prs"></div></details>
+    <details><summary>Recent work</summary><div id="panel-recent"></div></details>
+    <details id="panel-history"><summary>Answer history</summary></details>
+  </div>
+  <footer><button id="panel-send" type="button">Send</button></footer>
+</aside>
+<div id="guide" hidden role="status"><div id="guide-code"></div><div id="guide-row"><div id="guide-text"></div><button id="guide-dismiss" type="button" hidden aria-label="Dismiss guide" title="Dismiss">✕</button></div></div>
+<section id="permission" hidden aria-labelledby="permission-title">
+  <header><span id="permission-title"></span><span id="permission-count" hidden></span></header>
+  <div id="permission-body"></div>
+  <footer></footer>
+</section>
 <section id="answer-panel" hidden aria-label="Last answer">
   <header class="term-head">
     <span class="title"><b>rook</b> · last answer</span>
@@ -31,6 +62,19 @@
   <div id="answer-body" tabindex="-1"></div>
   <div class="compose"><div id="answer-pasted" hidden></div><textarea id="answer-compose" rows="1"
     aria-label="Type to Rook"></textarea></div>
+</section>
+<section id="viewer" hidden aria-labelledby="viewer-title">
+  <header>
+    <span id="viewer-title"></span>
+    <button type="button" id="viewer-open">Open in app</button>
+    <button type="button" id="viewer-close">Close</button>
+  </header>
+  <div id="viewer-content"></div>
+  <footer hidden>
+    <button type="button" id="viewer-play">Play</button>
+    <input id="viewer-seek" type="range" min="0" value="0" step="0.05" aria-label="Video position">
+    <output id="viewer-time"></output>
+  </footer>
 </section>
 </body>
 </html>

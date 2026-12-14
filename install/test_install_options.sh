@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run with scripts/release-checks install-options. Every installer invocation is a dry run.
+# Run with scripts/release-checks install-options.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,6 +26,10 @@ dry_run() {
 }
 
 source="https://example.invalid/rook.git"
+out="$(dry_run --build-particles)"
+[[ "$out" == *"librook_particles.a"* && "$out" == *"Would try Cargo"* ]]
+out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
+[[ "$out" == *"Skipped native particles"* && "$out" != *"Would try Cargo"* ]]
 expected="$(dry_run --source "$source" --from-cache "$cache" --voice small)"
 for form in split equals; do
   if [ "$form" = split ]; then
@@ -44,4 +48,158 @@ out="$(ROOK_TEST_MEMSIZE=8589934592 sh "$root/install/get.sh" "$root" --dry-run 
 [[ "$out" == *"needs Apple Silicon and 16 GB of memory"* && "$out" == *"Voice:      small"* ]]
 out="$(ROOK_TEST_MEMSIZE=8589934592 dry_run --voice medium)"
 [[ "$out" == *"needs Apple Silicon and 16 GB of memory"* && "$out" == *"Voice:      small"* ]]
+
+# Keep the offline install away from the release runner's links to real speech caches.
+export XDG_DATA_HOME="$cache/data" XDG_CACHE_HOME="$cache" XDG_CONFIG_HOME="$cache/config"
+data="$XDG_DATA_HOME/rook"
+legacy="$HOME/Library/Caches/airtype/models/example"
+model="$cache/custom models/example"
+settings="$XDG_CONFIG_HOME/rook/settings.json"
+mkdir -p "$data/live/desktop" "$data/venv/bin" "$data/voice-phonon/bin" "$legacy"
+touch "$data/live/desktop/rook.py"
+stub uv 'exit 0'
+# Stand in for package imports, Phonon and AirType. Run the real settings writer.
+cat >"$data/venv/bin/python" <<'SH'
+#!/bin/sh
+case "$1:$2" in
+  -c:import*|-:*/snapshots/*) exit 0 ;;
+  -:parakeet-*)
+    if [ "$#" = 3 ]; then
+      printf valid | cmp -s - "$3/tokens.txt"
+      exit $?
+    fi
+    dir="$XDG_CACHE_HOME/custom models/example"
+    printf "%s\n" "$2" example 1KB example.invalid "$dir"
+    if [ -f "$dir/tokens.txt" ]; then echo 1; else echo 0; fi ;;
+  -:*/settings.json|*/desktop/relay.py:verify) exec /usr/bin/python3 "$@" ;;
+  *) exit 97 ;;
+esac
+SH
+chmod +x "$data/venv/bin/python"
+ln -s "$data/venv/bin/python" "$data/voice-phonon/bin/python"
+cat >"$data/live/desktop/relay.py" <<'PY'
+import os, sys
+assert sys.argv[1:] == ["verify", "--only", "python,models"]
+assert "XDG_CONFIG_HOME" not in os.environ and "XDG_CACHE_HOME" not in os.environ
+print("Verified without XDG")
+if os.getenv("FAIL_VERIFY"):
+    sys.exit("Fix: Restore the model.")
+PY
+install_mac() {
+  bash "$root/install/install.sh" --from-cache "$cache" --use-existing-env --no-particles \
+    --voice-model no --recogniser no --service no --agent codex
+}
+
+printf wrong >"$legacy/tokens.txt"
+rc=0
+out="$(install_mac)" || rc=$?
+[[ "$rc" == 2 && ! -e "$model" && "$out" != *"Verified without XDG"* ]]
+grep -qx wrong "$legacy/tokens.txt"
+python3 -c 'import json, sys
+saved = json.load(open(sys.argv[1]))
+assert saved["voice_pace"] == -0.2 and saved["voice_medium"] == "sound-engineer"
+saved.update(voice_pace=0.1, voice_medium="quiet-pilot", voice_engine="medium")
+json.dump(saved, open(sys.argv[1], "w"))' "$settings"
+
+printf valid >"$legacy/tokens.txt"
+out="$(install_mac)"
+cmp "$legacy/tokens.txt" "$model/tokens.txt"
+[[ "$out" == *"$legacy ("[0-9]* && "$out" == *"Verified without XDG"* && "$out" != *"Download the speech recogniser"* ]]
+python3 -c 'import json, sys
+saved = json.load(open(sys.argv[1]))
+assert (saved["voice_pace"], saved["voice_medium"], saved["voice_engine"]) == (0.1, "quiet-pilot", "medium")' "$settings"
+
+rc=0
+out="$(FAIL_VERIFY=1 install_mac 2>&1)" || rc=$?
+[[ "$rc" == 1 && "$out" == *"Fix: Restore the model."* && "$out" != *"Rook install complete"* ]]
+
+mv "$model" "$model.saved"
+ln -s "$model.missing" "$model"
+rc=0
+out="$(install_mac)" || rc=$?
+[[ "$rc" == 2 && -L "$model" && ! -e "$model.missing" ]]
+out="$(sh "$root/install/get.sh" "$root" --dry-run --use-existing-env --service no)"
+[[ "$out" == *"Voice:      medium (kept from your settings)"* ]]
+
+# Verify package-particles.sh --check across all four Linux + macOS release targets.
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+  out="$(sh "$root/scripts/package-particles.sh" --check --version main --target "$target")"
+  [[ "$out" == *"rook-particles-main-$target.tar.gz"* && "$out" == *"ABI 2"* ]]
+done
+
+# Verify dry-run shows native-main prebuilt fetch, and invalid ROOK_PARTICLES_RELEASE dies cleanly.
+out="$(dry_run --use-existing-env)"
+[[ "$out" == *"aarch64-apple-darwin"* && "$out" == *"native-main"* ]]
+rc=0
+out="$(ROOK_PARTICLES_RELEASE=bad dry_run --use-existing-env 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$out" == *"Invalid ROOK_PARTICLES_RELEASE"* && "$out" != *"command not found"* ]]
+
+# Verify prebuilt native-main download, SHA-256 check, and tamper rejection without Cargo or rustup.
+rm -f "$model"
+mv "$model.saved" "$model"
+release_dir="$cache/release"
+mkdir -p "$release_dir"
+python3 - "$release_dir" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+from pathlib import Path
+
+out = Path(sys.argv[1])
+lib_name = "librook_particles.a"
+lib_bytes = b"!<arch>\nfake-metal-staticlib"
+lib_sha = hashlib.sha256(lib_bytes).hexdigest()
+manifest = dict(version="main", abi_version=2, target="aarch64-apple-darwin", filename=lib_name,
+                sha256=lib_sha, raw_bytes=len(lib_bytes), commit="a" * 40)
+tar_buf = io.BytesIO()
+with tarfile.open(fileobj=tar_buf, mode="w") as tar:
+    for fname, payload in [(lib_name, lib_bytes), ("SHA256SUMS.txt", f"{lib_sha}  {lib_name}\n".encode()),
+                           ("particles-manifest.json", json.dumps(manifest).encode())]:
+        info = tarfile.TarInfo(fname)
+        info.size = len(payload)
+        tar.addfile(info, io.BytesIO(payload))
+archive_name = "rook-particles-main-aarch64-apple-darwin.tar.gz"
+archive_bytes = gzip.compress(tar_buf.getvalue(), 9, mtime=0)
+(out / archive_name).write_bytes(archive_bytes)
+(out / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n")
+PY
+
+stub uv 'case "$1" in python) echo "cpython-3.12.14-macos-aarch64-none";; esac; exit 0'
+stub cargo 'echo "cargo should not be invoked" >&2; exit 97'
+stub rustup 'echo "rustup must never be invoked" >&2; exit 97'
+cat >"$bin/curl" <<SH
+#!/bin/sh
+set -eu
+out=""
+proto=""
+url=""
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    --proto) proto="\$2"; shift 2 ;;
+    --max-time) shift 2 ;;
+    --) shift; url="\$1"; shift ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+[ "\$proto" = "=https" ] || exit 91
+case "\$url" in
+  https://github.com/topmass/rook/releases/download/native-main/SHA256SUMS.txt)
+    cp "$release_dir/SHA256SUMS.txt" "\$out" ;;
+  https://github.com/topmass/rook/releases/download/native-main/rook-particles-main-aarch64-apple-darwin.tar.gz)
+    cp "$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz" "\$out" ;;
+  *) exit 92 ;;
+esac
+SH
+chmod +x "$bin/curl"
+
+# Point HOME to scratch so ~/.cargo/bin on the host never leaks into the test.
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex)"
+[[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (prebuilt (native-main))"* ]]
+[[ "$(cat "$data/native/librook_particles.a")" == *"fake-metal-staticlib"* ]]
+
+# Tampered archive must be rejected loudly and never staged (no cargo, no rustup).
+rm -f "$data/native/librook_particles.a" "$bin/cargo"
+printf 'corrupt' >"$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz"
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
+[[ ! -e "$data/native/librook_particles.a" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* ]]
 printf 'Installer options passed.\n'
