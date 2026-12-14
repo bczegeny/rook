@@ -139,6 +139,21 @@ def machines():
     return {host: {"environmentId": "", "run": [], "t3": "t3", "code": str(Path.home() / "Code")}}
 
 
+def recent_main_commits(repo=None):
+    """Commit SHAs from the last 14 days on origin/main and main in Rook's repo for merged-work reconciliation."""
+    root = Path(repo) if repo else Path(__file__).resolve().parent.parent
+    found = set()
+    for ref in ("origin/main", "main"):
+        try:
+            done = subprocess.run(["git", "-C", str(root), "log", "--since=14 days ago", "--format=%H", ref],
+                                  capture_output=True, text=True, timeout=2, **desk.subprocess_kwargs())
+            if done.returncode == 0 and done.stdout.strip():
+                found.update(ln.strip().lower() for ln in done.stdout.splitlines() if ln.strip())
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return found
+
+
 def local_machine():
     """Name of the local machine entry (empty run prefix), or this host's short name when none is configured."""
     for name, entry in machines().items():
@@ -1109,6 +1124,8 @@ class Watcher:
             # A needs-only watch outlives a dead link: it watches for a wait that must never be missed.
             if gone or not entry.get("needs_only") and now - entry["failed_since"] > UNREACHABLE_SECONDS:
                 self.log("watch_dropped", thread=entry["thread"], machine=entry["machine"], error=error)
+                if gone:
+                    self.keep_work(work.thread_gone, *key, error)
                 self.drop(key, f"Rook's watcher let it go, since it cannot be read: {error}")
             return
         entry["failed_since"] = None
@@ -1446,6 +1463,11 @@ class Watcher:
                 self.sync_build_threads()
                 if self.entries:
                     await self.poll(None if full else dirty)
+                if full and (getattr(self, "_work_reconciled_at", None) is None
+                             or time.monotonic() - self._work_reconciled_at >= 600):
+                    self._work_reconciled_at = time.monotonic()
+                    merged = await asyncio.to_thread(recent_main_commits)
+                    self.keep_work(lambda data, now, m=merged: work.reconcile(data, set(self.entries), now, m))
                 self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))
