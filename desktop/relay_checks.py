@@ -3807,6 +3807,94 @@ def check_deploy():
         c5 = commit({"prompts/house-style.md": "v2\n"})
         git_out("checkout", "-q", "--detach", c3)
         assert run(c5) == 0 and calls.count("restart cold") == 1 and "restart" not in calls, (said, calls)
+        # 9. update_command: rejects conflicting particle flags, supports same-commit --build-particles repair with
+        # ~/.cargo/bin on PATH, and restores backed-up native library + 0600 manifest on installer failure.
+        for bad_flags in (["--build-particles", "--prebuilt-particles"],):
+            try:
+                update_command(bad_flags)
+                raise AssertionError("conflicting particle flags must exit")
+            except SystemExit as exc:
+                assert "only one" in str(exc), exc
+        if not desk.IS_WINDOWS:
+            data_root = repo.parent / "upd-data"
+            rook_data = data_root / "rook"
+            native_dir = rook_data / "native"
+            native_dir.mkdir(parents=True)
+            manifest_path = rook_data / "install-manifest.json"
+            orig_manifest = json.dumps({"version": 2, "particles_mode": "prebuilt",
+                                        "entries": [{"path": str(repo), "created": True}]}).encode()
+            manifest_path.write_bytes(orig_manifest)
+            os.chmod(manifest_path, 0o600)
+            orig_lib = native_dir / "librook_particles_v2.so"
+            orig_lib.write_bytes(b"original-native-lib")
+            os.chmod(orig_lib, 0o755)
+            # Point origin to itself so git fetch main succeeds at same commit, and stub install/install.sh.
+            git_out("branch", "-f", "main", "HEAD")
+            git_out("remote", "add", "origin", str(repo))
+            inst = repo / "install/install.sh"
+            inst.parent.mkdir(parents=True, exist_ok=True)
+            inst_log = repo.parent / "inst.log"
+            inst.write_text(f"""#!/bin/sh
+printf '%s\\n%s\\n' "$*" "$PATH" > "{inst_log}"
+printf 'corrupted' > "{orig_lib}"
+printf '{{"broken":true}}' > "{manifest_path}"
+exit 1
+""")
+            old_root, old_xdg = globals()["ROOT"], os.environ.get("XDG_DATA_HOME")
+            try:
+                globals()["ROOT"] = repo
+                os.environ["XDG_DATA_HOME"] = str(data_root)
+                try:
+                    update_command(["--build-particles"])
+                    raise AssertionError("failed installer must exit")
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+            finally:
+                globals()["ROOT"] = old_root
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+            logged = inst_log.read_text().splitlines()
+            assert "--build-particles" in logged[0] and str(Path.home() / ".cargo/bin") in logged[1].split(os.pathsep), logged
+            assert orig_lib.read_bytes() == b"original-native-lib"
+            assert json.loads(manifest_path.read_text()) == json.loads(orig_manifest.decode())
+            assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
+            # No prior particle library on disk: installer writes a new library + another entry then fails.
+            # Rollback must unlink the orphan library and revert particle fields while keeping non-particle entries.
+            orig_lib.unlink()
+            new_lib = native_dir / "librook_particles.a"
+            inst.write_text(f"""#!/bin/sh
+printf 'new-orphan-lib' > "{new_lib}"
+python3 -c 'import json, pathlib
+p = pathlib.Path("{manifest_path}")
+d = json.loads(p.read_text())
+d["particles_mode"] = "local"
+d["entries"].append({{"path": "{new_lib}", "role": "particles", "created": True}})
+d["entries"].append({{"path": "{rook_data / "venv"}", "role": "rook_venv", "created": True}})
+p.write_text(json.dumps(d))'
+exit 1
+""")
+            try:
+                globals()["ROOT"] = repo
+                os.environ["XDG_DATA_HOME"] = str(data_root)
+                try:
+                    update_command(["--build-particles"])
+                    raise AssertionError("failed installer must exit")
+                except SystemExit as exc:
+                    assert "kept the previous native particles" in str(exc), exc
+            finally:
+                globals()["ROOT"] = old_root
+                if old_xdg is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = old_xdg
+            assert not new_lib.exists(), "orphan native library was not removed on rollback"
+            rolled = json.loads(manifest_path.read_text())
+            assert rolled["particles_mode"] == "prebuilt"
+            assert not any(e.get("role") == "particles" for e in rolled["entries"])
+            assert any(e.get("role") == "rook_venv" for e in rolled["entries"])
+            assert stat.S_IMODE(manifest_path.stat().st_mode) == 0o600
     print("Relay deploy: all checks passed.")
 
 

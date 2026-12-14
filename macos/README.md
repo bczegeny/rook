@@ -23,3 +23,24 @@
 **Local rebuilds retain permissions** because the signing requirement binds the bundle identifier to the certificate. Keep the same certificate across builds.
 
 **A future public release** can use an Apple Developer ID Application certificate through `ROOK_SIGN_IDENTITY`. Apple notarization with `xcrun notarytool` and `xcrun stapler` lets Gatekeeper accept the app on other Macs.
+
+## Corporate Macs and local Rust particle builds
+
+Standard Mac installs download the verified prebuilt Rust particle library from `native-main` (no Rust/Cargo needed). On corporate Macs where downloaded binaries are blocked — or on contributor machines — switch to persisted local Cargo builds:
+
+```sh
+# Fresh install using local Cargo (skips GitHub Releases download):
+bash install/install.sh --build-particles
+
+# Switch or repair an existing install (persists across future relay.py update runs):
+~/.local/share/rook/venv/bin/python ~/.local/share/rook/live/desktop/relay.py update --build-particles
+```
+
+Maintainers working in a developer checkout can build incrementally without `relay.py update`:
+
+```sh
+sh scripts/package-particles.sh --lib-only --out dist                  # static archive (.a)
+sh scripts/package-particles.sh --lib-only --format dylib --out dist   # dynamic library (.dylib)
+```
+
+To return an installed Mac to verified prebuilt binaries, run `relay.py update --prebuilt-particles`.

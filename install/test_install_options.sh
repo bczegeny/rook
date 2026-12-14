@@ -27,9 +27,9 @@ dry_run() {
 
 source="https://example.invalid/rook.git"
 out="$(dry_run --build-particles)"
-[[ "$out" == *"librook_particles.a"* && "$out" == *"Would try Cargo"* ]]
+[[ "$out" == *"librook_particles.a"* && "$out" == *"Would build"* && "$out" == *"skipping prebuilt download"* ]]
 out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
-[[ "$out" == *"Skipped native particles"* && "$out" != *"Would try Cargo"* ]]
+[[ "$out" == *"Skipped native particles"* && "$out" != *"Would build"* ]]
 expected="$(dry_run --source "$source" --from-cache "$cache" --voice small)"
 for form in split equals; do
   if [ "$form" = split ]; then
@@ -121,11 +121,17 @@ out="$(install_mac)" || rc=$?
 out="$(sh "$root/install/get.sh" "$root" --dry-run --use-existing-env --service no)"
 [[ "$out" == *"Voice:      medium (kept from your settings)"* ]]
 
-# Verify package-particles.sh --check across all four Linux + macOS release targets.
+# Verify package-particles.sh --check across all four Linux + macOS release targets (static + macOS dylib) and --fingerprint.
 for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
   out="$(sh "$root/scripts/package-particles.sh" --check --version main --target "$target")"
   [[ "$out" == *"rook-particles-main-$target.tar.gz"* && "$out" == *"ABI 2"* ]]
 done
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  out="$(sh "$root/scripts/package-particles.sh" --check --format dylib --version main --target "$target")"
+  [[ "$out" == *"rook-particles-dylib-main-$target.tar.gz (librook_particles.dylib, ABI 2)"* ]]
+done
+fp="$(sh "$root/scripts/package-particles.sh" --fingerprint)"
+[[ "$fp" =~ ^[0-9a-f]{64}$ ]]
 
 # Verify dry-run shows native-main prebuilt fetch, and invalid ROOK_PARTICLES_RELEASE dies cleanly.
 out="$(dry_run --use-existing-env)"
@@ -197,9 +203,65 @@ out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-e
 [[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (prebuilt (native-main))"* ]]
 [[ "$(cat "$data/native/librook_particles.a")" == *"fake-metal-staticlib"* ]]
 
-# Tampered archive must be rejected loudly and never staged (no cargo, no rustup).
-rm -f "$data/native/librook_particles.a" "$bin/cargo"
+# Tampered archive must be rejected loudly and never staged — AND must never implicitly invoke cargo!
+rm -f "$data/native/librook_particles.a"
+stub cargo 'echo "implicit cargo must not run on download failure" >&2; exit 97'
 printf 'corrupt' >"$release_dir/rook-particles-main-aarch64-apple-darwin.tar.gz"
 out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
-[[ ! -e "$data/native/librook_particles.a" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* ]]
+[[ ! -e "$data/native/librook_particles.a" && "$out" == *"WARNING: Could not fetch verified prebuilt native Rust particles"* && "$out" == *"--build-particles"* ]]
+
+# --build-particles skips curl completely, runs local build, persists mode="local", and skips rebuild when unchanged!
+stub curl 'echo "curl must not run in local build mode" >&2; exit 97'
+stub cargo 'exit 0'
+mkdir -p "$data/live/scripts"
+cat >"$data/live/scripts/package-particles.sh" <<'SH'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "--fingerprint" ]; then
+  echo "1111111111111111111111111111111111111111111111111111111111111111"
+  exit 0
+fi
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'local-built-staticlib' >"$out/librook_particles.a"
+if [ -n "${ROOK_TEST_BUILD_LOG:-}" ]; then echo built >>"$ROOK_TEST_BUILD_LOG"; fi
+SH
+chmod +x "$data/live/scripts/package-particles.sh"
+build_log="$cache/local-builds.log"
+rm -f "$build_log"
+out="$(ROOK_TEST_BUILD_LOG="$build_log" HOME="$cache/empty-home" bash "$root/install/install.sh" --build-particles --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
+[[ "$out" == *"Native Rust particle library at $data/native/librook_particles.a (local Cargo build)"* ]]
+[[ "$(wc -l < "$build_log")" -eq 1 ]]
+python3 -c 'import json, sys
+m = json.load(open(sys.argv[1]))
+assert m["particles_mode"] == "local", m
+pe = [e for e in m["entries"] if e.get("role") == "particles"][0]
+assert pe["mode"] == "local" and pe["source_fingerprint"] == "1" * 64, pe' "$data/install-manifest.json"
+
+# Rerun without flags honors persisted local mode AND skips recompiling when source fingerprint is unchanged!
+out="$(ROOK_TEST_BUILD_LOG="$build_log" HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
+[[ "$out" == *"already up to date at $data/native/librook_particles.a (local Cargo build)"* ]]
+[[ "$(wc -l < "$build_log")" -eq 1 ]]
+
+# --no-particles preserves stored local mode.
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --no-particles --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)"
+[[ "$out" == *"Skipped native particles"* ]]
+python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["particles_mode"] == "local"' "$data/install-manifest.json"
+
+# --prebuilt-particles fails cleanly without flipping persisted local mode when fetch fails.
+rc=0
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --prebuilt-particles --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$out" == *"kept existing mode untouched"* ]]
+python3 -c 'import json, sys; assert json.load(open(sys.argv[1]))["particles_mode"] == "local"' "$data/install-manifest.json"
+
+# Local mode without cargo stops cleanly with an actionable error when a rebuild is needed.
+rm -f "$bin/cargo" "$data/native/librook_particles.a"
+rc=0
+out="$(HOME="$cache/empty-home" bash "$root/install/install.sh" --use-existing-env --voice-model no --recogniser no --service no --agent codex 2>&1)" || rc=$?
+[[ "$rc" -ne 0 && "$out" == *"Cargo is not installed"* && "$out" == *"--prebuilt-particles"* ]]
 printf 'Installer options passed.\n'
