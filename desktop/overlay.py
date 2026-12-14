@@ -16513,7 +16513,8 @@ class Overlay(Gtk.Application):
             return False
         stage = getattr(self, "companion_stage", None)
         if stage is not None:
-            rect = stage.guide_rect(scene)
+            guide_rect = getattr(stage, "guide_rect", None)
+            rect = guide_rect(scene) if guide_rect else None
         elif scene.guide_shown[2]:
             cx = self._canvas_cx(self.area.get_width() or self._win_width)
             top = scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY
@@ -17325,7 +17326,7 @@ class Overlay(Gtk.Application):
                     rects.append((area[0] + cx + bx_ * z, area[1] + cy + by_ * z, bw_ * z, bh_ * z))
             if self.details.strip() and self.answer and not self.answer_open and (caption := stage.caption_rect(scene)):
                 rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
-            if guide_box := stage.guide_rect(scene):
+            if (guide_rect := getattr(stage, "guide_rect", None)) and (guide_box := guide_rect(scene)):
                 rects.append((area[0] + guide_box[0], area[1] + guide_box[1], guide_box[2], guide_box[3]))
         elif (working or loop) and (area := origin(self.area)):
             x, y, w, _ = area
