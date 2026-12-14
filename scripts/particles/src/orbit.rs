@@ -476,7 +476,7 @@ impl Orbit {
         let previous = self.targets[self.crescent as usize];
         self.targets = fits;
         if open && previous.span == TAU && fits[self.crescent as usize].span < TAU {
-            self.slots();
+            self.slots(None);
         } else if open && previous.span < TAU && fits[self.crescent as usize].span == TAU {
             for p in &mut self.planets {
                 let raw = p.seat.value + self.trace_phase;
@@ -512,22 +512,27 @@ impl Orbit {
         self.place();
     }
 
-    // Freeze the circular order when the window trims or the roster changes.
-    // A seat crossing the back of the ellipse must never swap the two end slots.
-    fn slots(&mut self) {
+    // Only new planets use the circular seat. A drag can move the seam past a seated planet.
+    fn slots(&mut self, previous: Option<&Self>) {
         let arc = self.targets[self.crescent as usize].arc;
-        let mut order: Vec<_> = (0..self.len()).collect();
-        order.sort_by(|&a, &b| {
-            let relative = |i: usize| signed(self.planets[i].seat.value + self.trace_phase - arc);
-            relative(a).total_cmp(&relative(b))
-        });
-        for (rank, i) in order.into_iter().enumerate() {
-            self.planets[i].slot = (rank as f64 + 0.5) / self.len() as f64 - 0.5;
+        let mut order: Vec<_> = self.planets.iter_mut().collect();
+        for p in &mut order {
+            p.slot = previous
+                .and_then(|o| o.planets.iter().find(|old| old.id == p.id))
+                .map_or_else(
+                    || signed(p.seat.value + self.trace_phase - arc) / TAU,
+                    |old| old.slot,
+                );
+        }
+        order.sort_by(|a, b| a.slot.total_cmp(&b.slot));
+        let count = order.len() as f64;
+        for (rank, p) in order.into_iter().enumerate() {
+            p.slot = (rank as f64 + 0.5) / count - 0.5;
         }
     }
 
     fn place(&mut self) {
-        self.slots();
+        self.slots(None);
         self.advance_planets(0.);
     }
 
@@ -617,16 +622,16 @@ impl Orbit {
         if open {
             next.population = self.population;
             next.population.target = next.len() as f64;
-            let same_ids = self.len() == next.len() && next.planets.iter().all(|p| self.index(&p.id).is_some());
             next.rebalance(self, values);
             next.sway = self.sway;
+            next.hover_k = self.hover_k;
+            next.hover_a = self.hover_a;
             next.targets = self.targets;
-            next.place();
+            let partial = self.targets[self.crescent as usize].span < TAU;
+            next.slots(partial.then_some(self));
+            next.advance_planets(0.);
             for p in &mut next.planets {
                 if let Some(old) = self.planets.iter().find(|q| q.id == p.id) {
-                    if same_ids {
-                        p.slot = old.slot;
-                    }
                     p.angle = old.angle;
                     p.spin = old.spin;
                     p.place(
@@ -640,8 +645,6 @@ impl Orbit {
         next.y = self.y;
         next.targets = self.targets;
         next.velocities = self.velocities;
-        next.hover_k = self.hover_k;
-        next.hover_a = self.hover_a;
         next
     }
 

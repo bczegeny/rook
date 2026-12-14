@@ -675,7 +675,7 @@ impl Engine {
         let active = self.presence.active();
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
         let (width, height, cy) = if wide {
-            (align(768.), align(320.), 128.)
+            (align(768.), align(448.), 128.)
         } else if active {
             (align(256.), align(192.), 96.)
         } else {
@@ -709,15 +709,14 @@ impl Engine {
                 .write_buffer(&self.braid, 0, cast_slice(&p.strands));
         }
         let wave_age = self.time.orbit.wave();
-        let wave = wave_age.is_some();
         if busy {
             let mut bodies = self.time.orbit.bodies();
-            count = self.count;
+            let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
+            count = self.count + wave_grains;
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
                 p.extra,
                 self.count as f32,
-                (wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1.)
-                    as u8 as f32,
+                wave_grains as f32,
             ]);
             for (id, tick) in &self.throws {
                 let Some(target) = self.time.orbit.index(id) else {
@@ -742,9 +741,6 @@ impl Engine {
             }
             self.queue
                 .write_buffer(&self.bodies, 0, cast_slice(&bodies));
-            if wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1. {
-                count += WAVE;
-            }
         } else {
             self.queue.write_buffer(
                 &self.bodies,

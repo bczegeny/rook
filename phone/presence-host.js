@@ -251,6 +251,7 @@
     if (!flights || !presence?.stats?.metalV2) return;
     const now = performance.now() / 1000;
     flights.syncMetal(now, flightContext(now));
+    if (docked) drawFlightLabels(0, 0);
     syncForm();
     syncFlightHits(0);
   }
@@ -1636,6 +1637,7 @@
       closeAnswer();
       clearTimeout(closing);
       docked = open;
+      clearHover();
       park();
       document.body.classList.toggle("docked", open);
       dock.hidden = !open;

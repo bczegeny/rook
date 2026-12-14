@@ -573,13 +573,14 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     use std::f32::consts::TAU;
     let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
-    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     for (w, height, x, y, n) in [
         (1280., 800., 640., 400., 16),
         (640., 480., 284., 240., 3),
         (1280., 800., 0., 0., 6),
         (1280., 800., 1280., 800., 1),
     ] {
+        // A fresh buffer keeps earlier launches and larger rosters out of the unused wave rows.
+        let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
         let layout = peek_vector(&vectors, w, height, x, y);
         let surface = &layout["surface"];
         let fit = &layout["orbit"];
@@ -653,8 +654,11 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                         inside(p[0], p[1], p[6]);
                     }
                 }
-                if orbit.wave().is_some() || h.gpu.time.open() < 1. {
-                    let wave = &rows[end..end + 480];
+                let wave = &rows[end..end + 480];
+                if !genesis {
+                    assert!(orbit.wave().is_none());
+                    assert!(wave.iter().all(|p| p[2] == 0.), "opening ring at {frame}");
+                } else if orbit.wave().is_some() {
                     assert!(wave.iter().any(|p| p[2] > 0.), "dark wave at {frame}");
                     waves += 1;
                     for (i, p) in wave.iter().enumerate() {
@@ -688,11 +692,55 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                     }
                 }
             }
-            assert_eq!(waves, if genesis { 53 } else { 33 }, "roster {n}");
+            assert_eq!(waves, if genesis { 53 } else { 0 }, "roster {n}");
             assert_eq!(h.gpu.time.open(), 1.);
         }
         h.command(br#"{"cmd":"close"}"#).unwrap();
         assert!(h.tick(2.1, None, 1., 0., 0.));
+    }
+}
+
+#[test]
+fn partial_arc_roster_keeps_order_after_drag_and_seam_crossing() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let fit = |arc| format!(r#"{{"cmd":"orbit_fit2","span":3.141592653589793,"arc":{arc}}}"#);
+    for (n, start, end) in [(3, 0., 1.8), (4, -0.01, 0.01)] {
+        h.gpu.time = Timeline::new(vec![], false, false);
+        h.command(roster(n).as_bytes()).unwrap();
+        h.command(fit(start).as_bytes()).unwrap();
+        h.command(br#"{"cmd":"open"}"#).unwrap();
+        for _ in 0..60 {
+            h.gpu.time.step();
+        }
+        let mut prev = h.gpu.time.orbit.bodies();
+        let mut order: Vec<_> = (0..n).collect();
+        order.sort_by(|&a, &b| prev[SYSTEMS + a][2].total_cmp(&prev[SYSTEMS + b][2]));
+        let mut peak = 0_f32;
+        for frame in 0..480 {
+            if frame < 90 {
+                let arc = start + (end - start) * (frame + 1) as f64 / 90.;
+                h.command(fit(arc).as_bytes()).unwrap();
+            }
+            if frame == 120 || frame == 300 {
+                h.command(roster(if frame == 120 { n + 1 } else { n }).as_bytes()).unwrap();
+            }
+            h.gpu.time.step();
+            let next = h.gpu.time.orbit.bodies();
+            for pair in order.windows(2) {
+                assert!(
+                    next[SYSTEMS + pair[0]][2] < next[SYSTEMS + pair[1]][2],
+                    "planets {pair:?} crossed at {frame} for {start} to {end}"
+                );
+            }
+            for i in 0..n {
+                let delta = (next[i][0] - prev[i][0]).hypot(next[i][1] - prev[i][1]);
+                assert!(delta.is_finite());
+                peak = peak.max(delta);
+            }
+            prev = next;
+        }
+        assert!(peak < 18., "peak {peak} for {start} to {end}");
     }
 }
 
@@ -1322,13 +1370,12 @@ fn track_free_orbits_and_panel_header() {
     use std::f32::consts::{PI, TAU};
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
-    let mut revision = 0;
-    let mut scene = |h: &mut EngineHandle, mode: &str, fit: &str, threads: &str| {
-        revision += 1;
+    let scene = |h: &mut EngineHandle, mode: &str, fit: &str, threads: &str, open: bool| {
+        let revision = h.revision.unwrap_or(0) + 1;
         h.command(
             format!(
                 r#"{{"cmd":"snapshot","revision":{revision},"mode":"{mode}","orbit_fit":{fit},
-            "threads":[{threads}],"orrery":{{"want_open":true}}}}"#
+            "threads":[{threads}],"orrery":{{"want_open":{open}}}}}"#
             )
             .as_bytes(),
         )
@@ -1340,7 +1387,7 @@ fn track_free_orbits_and_panel_header() {
         ("peek", r#"{"span":3.141592653589793}"#, PI),
         ("companion", "{}", TAU),
     ] {
-        scene(&mut h, mode, fit, roster);
+        scene(&mut h, mode, fit, roster, true);
         assert!(h.tick(1., None, 1., 0., 0.));
         let o = &h.gpu.time.orbit;
         let [rx, ry] = o.curve().map(|x| x as f32);
@@ -1413,7 +1460,7 @@ fn track_free_orbits_and_panel_header() {
         } else {
             assert!(wave[0][2] > 0.1 && wave[479][2] > 0.1);
         }
-        scene(&mut h, mode, fit, "");
+        scene(&mut h, mode, fit, "", true);
         assert!(h.tick(DT, None, 1., 0., 0.));
         let data = read(&h.gpu, &h.gpu.rows);
         assert!(
@@ -1424,11 +1471,27 @@ fn track_free_orbits_and_panel_header() {
         h.command(br#"{"cmd":"close"}"#).unwrap();
         assert!(h.tick(2.1, None, 1., 0., 0.));
     }
-    scene(&mut h, "companion", "{}", roster);
+    for mode in ["overlay", "peek"] {
+        scene(&mut h, mode, "{}", roster, true);
+        h.command(br#"{"cmd":"hover","index":0}"#).unwrap();
+        assert!(h.tick(1., None, 1., 0., 0.));
+        h.command(br#"{"cmd":"return","index":1}"#).unwrap();
+        assert_eq!(h.gpu.time.hover, Some(0));
+        assert!(h.gpu.time.orbit.bodies()[SYSTEMS + 1][6] >= 0.);
+        scene(&mut h, "panel", "{}", roster, true);
+        assert_eq!(h.gpu.time.hover, None);
+        assert_eq!(h.gpu.time.orbit.len(), 0);
+        scene(&mut h, mode, "{}", r#"{"id":"a"}"#, false);
+        assert!(h.tick(DT, None, 1., 0., 0.));
+        assert_eq!(h.gpu.time.open(), 0.);
+        assert_eq!(h.gpu.time.orbit.len(), 1);
+        assert_eq!(h.gpu.time.orbit.bodies()[0][3], 1.);
+    }
+    scene(&mut h, "companion", "{}", roster, true);
     assert!(h.tick(0.6, None, 1., 0., 0.));
     let [x, y, ..] = h.gpu.time.orbit.bodies()[0];
     assert_eq!(h.hit(x, y), 0);
-    scene(&mut h, "panel", "{}", roster);
+    scene(&mut h, "panel", "{}", roster, true);
     h.command(br#"{"cmd":"effect","event_id":99999,"effect":"launch","thread_id":"a"}"#)
         .unwrap();
     h.command(br#"{"cmd":"roster","planets":[{"id":"a"}]}"#).unwrap();

@@ -3510,8 +3510,7 @@ def wave_rows(flock, now, out):
     taken in as it meets it (the line then flashes: see Familiars._shock_lift). A ring stage draws none."""
     st = flock.stage
     live = [at for at in flock.shocks if 0.0 <= now - at < WAVE_TRAVEL + 0.12]
-    opening = st.base is ORRERY and 0.0 < flock.open_k < 1.0 and not flock.closing  # It spirals in with no ripple.
-    if st.rings or not (live or opening):
+    if st.rings or not live:
         return
     ly, rad = flock.loop_y, st.grain_rad
     key = (st, flock.orbit_fit, ly)
@@ -3527,15 +3526,6 @@ def wave_rows(flock, now, out):
             nx, ny, _ = _ellipse(st, flock.orbit_fit, th + 0.02)
             ring.append((ox, oy - ly, z, nx - ox, ny - oy, _window_fade(u) if span < TAU else 1))
         flock._ring = (key, ring)
-    if opening:  # The view opens (or closes) on a ripple: the orbit's line runs out of the loop to its place.
-        k = flock.open_k
-        s = 1.0 if flock.orbit_fit else 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
-        # It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
-        light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.2) * (1.0 - smooth((k - 0.5) / 0.5))
-        for i, (ox, oy, z, dx, dy, fade) in enumerate(flock._ring[1]):
-            q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)
-            v = light * fade * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * (i % 2))
-            out.extend((s * ox, ly + s * oy, v, 0.45 * z, dx * q, dy * q, rad, 0.6, 1.0, 2.0, 1.0))
     for at in live:
         age = now - at
         u = min(1.0, age / WAVE_TRAVEL)

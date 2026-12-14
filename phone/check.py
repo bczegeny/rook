@@ -727,7 +727,7 @@ def check_presence(phone, scratch):
         phone.js("""
           let now = performance.now(); performance.now = () => now;
           overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
-          window.layout = () => RookPresence._onMetalLayout({form:"loop", open:1, closing:false, offset_y:0,
+          window.layout = (capabilities = []) => RookPresence._onMetalLayout({capabilities, form:"loop", open:1, closing:false, offset_y:0,
             planets:[{id:"f", index:0, x:100, y:40, radius:12, label_left:60, label_right:140,
                       label_top:70, label_alpha:1}]});
           layout();
@@ -1011,8 +1011,32 @@ def check_presence(phone, scratch):
         assert phone.js("""commands.findLast(c => c.cmd === 'orrery').open &&
             !commands.findLast(c => c.cmd === 'orrery').crescent && host.info().flights.drop === 0 &&
             commands.findLast(c => c.cmd === 'offset_y').value === host.info().peek.fy""")
-        phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
-        assert phone.js("!host.info().peek && rect('dust').width === 740")
+        # The Metal bridge may stop sending layouts as soon as the Panel opens.
+        phone.js("""
+          overlay({state:"ready", flights_view:"off"});
+          const build = {id:"f", name:"Build", state:"working"};
+          const lastFlight = cmd => commands.findLast(c => c.cmd === cmd);
+          const hoverFlights = () => {
+            overlay({flights_view:"hover", flights:[build, {id:"g", name:"Test", state:"working"}]});
+            el("swarm").dispatchEvent(new PointerEvent("pointerenter"));
+            layout(["orbit_fit2"]);
+            document.querySelector(".planet-hit").dispatchEvent(new PointerEvent("pointerenter"));
+            overlay({flights:[build]});
+          };
+        """)
+        for revision in (9, 11):
+            phone.js("hoverFlights()")
+            assert phone.js("""lastFlight("orrery").open && lastFlight("hover").index === 0 &&
+                lastFlight("roster").planets.length === 2 && +el("flights").firstChild.style.opacity > 0""")
+            phone.js(f"dockPanel({revision}, true)")
+            assert phone.js("""!lastFlight("orrery").open && lastFlight("hover").index === null &&
+                !lastFlight("roster").planets.length && !+el("flights").firstChild.style.opacity &&
+                !document.querySelector(".planet-hit:not([hidden])")""")
+            phone.js(f"dockPanel({revision + 1}, false)")
+            assert phone.js("""!lastFlight("orrery").open && lastFlight("roster").planets.map(p => p.id).join() === "f" """)
+            if revision == 9:
+                phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
+                assert phone.js("!host.info().peek && rect('dust').width === 740")
         assert phone.js("""(async () => {
           const {sendCommand: send, _onMetalLayout: layout} = RookPresence;
           layout({capabilities:["scene_snapshot_v3"], form:"loop", open:0, planets:[], offset_y:0});
@@ -1034,6 +1058,20 @@ def check_presence(phone, scratch):
             commands[6].origin === null && commands[7].x === undefined && commands[8].origin === null &&
             commands[8].voice.state === "rest";
         })()""")
+        # Exercise the fallback while a second planet and a moon are still fading.
+        phone.js("""
+          RookPresence._metalFailed();
+          const flock = RookFlights.create(), ctx = {mode:"overlay", resting:true, drawable:true};
+          flock.apply([{...build, children:[{id:"moon"}]}, {id:"g", name:"Test", state:"working"}], 0);
+          flock.pointer(true, "f", 0);
+          for (let i = 0; i <= 25; i++) flock.step(i / 10, ctx);
+          flock.apply([build], 2.5);
+        """)
+        assert phone.js("""flock.info().out === 1 && flock.info().bodies === 2 &&
+            flock.labels.some(l => l.kind === "detail")""")
+        assert phone.js("""!flock.step(2.51, {mode:"panel"}).count && !flock.labels.length &&
+            !flock.boxes().length && flock.info().bodies === 1""")
+        assert phone.js("!flock.step(2.52, ctx).count && !flock.info().out")
         assert not phone.js("errors"), phone.js("errors")
     finally:
         shutdown()

@@ -268,20 +268,6 @@ fn comet(i: u32, slot: u32) -> Particle {
     return Particle(vec4f(xy,light,0.3),vec4f(dir*select(14.0,9.0,tail),rad,0.6),vec4f(1,2,1,0));
 }
 
-fn wave(i: u32, j: u32) -> Particle {
-    let a = f32(j)/480.0;
-    let p = orbit(a);
-    let k = lane.open;
-    let u = max(0.0,1.0-k/0.55);
-    let spread = 1.0 - 0.75*u*u*u*(1.0-lane.peek);
-    let velocity = (5.0+10.0*spread)*normalize(orbit_tangent(p.xy - lane.center));
-    // In Peek the light and streaks change while the wave stays on the fitted ellipse.
-    var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
-    v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u))*window_fade(a);
-    if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }
-    return Particle(vec4f(mix(lane.fit_origin,p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
-}
-
 @compute @workgroup_size(64)
 fn advance(@builtin(global_invocation_id) id: vec3u) {
     let i = id.x;
@@ -294,10 +280,12 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     }
     if i >= u32(bodies[ORBIT].motion.y) {
         let slot = i-u32(bodies[ORBIT].motion.y);
-        if lane.wave_age>=-0.30 && lane.wave_age<0.57 && slot<480u {
-            rows[i]=genesis_wave(i,slot,lane.wave_age+0.30);
-        } else if lane.crescent == 0.0 && lane.closing == 0.0 && lane.open < 1.0 && slot<480u { rows[i] = wave(i,slot); }
-        else { rows[i] = comet(i,slot-u32(bodies[ORBIT].motion.z)*480u); }
+        let wave_grains = u32(bodies[ORBIT].motion.z);
+        if slot < wave_grains {
+            rows[i] = genesis_wave(i,slot,lane.wave_age+0.30);
+        } else {
+            rows[i] = comet(i,slot-wave_grains);
+        }
         return;
     }
     let s = seeds[i];

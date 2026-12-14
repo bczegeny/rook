@@ -5553,10 +5553,19 @@ class FlightsState:
         if docked:
             self.native_open = self.native_away = False
             self.native_hit = None
-            self.out_p = self.give_p = self.out = self.give = self.flock.open_k = 0.0
-            self.boxes, self.spots = [], []
+            self.spots = []
             self.clear_hover()
+            self.card_on = False
+            self.y_anchor, self.y_vel, self.fan_k = None, 0.0, 0.0
+            if self.flock.stage is not want or self.visible():
+                # Rebuild from the live roster so returning planets and moons arrive immediately.
+                self._rebuild(now, want)
+            self.out_p = self.give_p = self.out = self.give = self.flock.open_k = 0.0
             self.flock.closing = False
+            self.flock.throws.clear()
+            self.flock.beams.clear()
+            self.flock.shocks.clear()
+            self.flock.ripples.clear()
             self.flock.expire_events(now)
             return
         out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
@@ -12022,7 +12031,7 @@ class _ParticleEngine:
         fl = scene.flights
         flock = fl.flock if fl else None
         panel = scene.rail_half is not None and scene.game_origin is None and not scene.flights_staged
-        ids = flock.order[:16] if flock else []
+        ids = flock.order[:16] if flock and not panel else []
         key = (v3, flock, fl.known if fl else None, ids, flock.stage if flock else None, _flight_font())
         if key != self.roster_key:
             planets = []
@@ -12086,7 +12095,7 @@ class _ParticleEngine:
         if self.wide or orbit and (scene.orbit_fit or scene.flights_staged):
             return 0, 0, width, height
         if orbit:
-            w, h, y = 768, 360, cy + scene.flights_y_offset()
+            w, h, y = 768, 448, cy + scene.flights_y_offset()
         elif self.carry:  # Grains trail up to 70 px from the form as the window glides (see carried in motion.wgsl).
             w, h, y = 448, 256, (cy + scene.rest_y_offset() if at_rest else cy)
         elif self.glide or not at_rest or self.layout.get("active"):
@@ -12168,7 +12177,7 @@ class _ParticleEngine:
         if scene.form != form:
             scene.prev, scene.prev_at = scene.form, scene.form_at
             scene.form, scene.form_at = form, scene.last
-        if scene.flights:
+        if scene.flights and not (scene.rail_half is not None and scene.game_origin is None and not scene.flights_staged):
             scene.flights.native_layout(scene, self.layout)
         # GSK can retain this frame after the next tick reuses the buffer. PyGObject copies bytes in bulk.
         return Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
@@ -20642,6 +20651,30 @@ def _check_rail_orrery():
             assert not rows and not fl.spots and not fl.boxes and not fl.native_open
         return lit, t + seconds
 
+    for fit in (None, peek.layout(640, 400, dict(x=0, y=0, w=1280, h=800))["orbit"]):
+        sc = Scene(0.0)
+        sc.orbit_fit = fit
+        sc.handle({"state": "ready", "flights": flights(2)}, 0.0)
+        fl = sc.flights
+        run(sc, 0.0, 1.0, None)
+        fl.pointer(True, 1.0)
+        run(sc, 1.0, 1.5, None)
+        assert fl.visible() and fl.spots and fl.boxes
+        fl.flock.hover("oak/t0")
+        run(sc, 2.5, 0.3, None)
+        sc.handle({"flights": [dict(flights(1)[0], children=[])]}, 2.8)
+        assert fl.flock.hover_a and fl.flock.bodies["oak/t1"].finish_at is not None
+        assert all(y.gone is not None for y in fl.flock.bodies["oak/t0"].young)
+        sc.rail_half = fl.rail_half = 180
+        fl.step(sc, 2.81, False)
+        assert not fl.visible() and not fl.spots and not fl.boxes and not fl.hover_on and fl.hover_until == -math.inf
+        assert fl.flock.hovered is None and not fl.flock.hover_k and not fl.flock.hover_a
+        assert fl.y_anchor is None and not fl.y_vel and not fl.fan_k
+        assert fl.flock.order == ["oak/t0"] and not fl.flock.bodies["oak/t0"].young
+        sc.rail_half = fl.rail_half = None
+        run(sc, 2.82, 0.3, None)
+        assert not fl.out and not fl.boxes and not fl.spots
+
     for rw in (280, 360, 480):
         half = rw / 2.0
         # Sweep a full orbit, including the largest seed at maximum hover. Project the tilted moon orbit
@@ -21411,11 +21444,16 @@ def _check_particle_snapshots():
                     assert any(c["cmd"] == "state" and c["state"] == "quiet" for c in calls)
                     snapshot = engine.snapshot
                 assert snapshot["voice"] == {"state": "quiet"} and snapshot["theme"] == "light"
-                assert [p["id"] for p in snapshot["threads"]] == ["a"]
+                assert snapshot["threads"] == []
+                if not immediate and not frame:
+                    assert {"cmd": "roster", "planets": []} in calls
                 assert not snapshot["orrery"]["want_open"] and snapshot["rest_y"] == scene.rest_y_offset()
                 assert snapshot["orbit_y"] == -64 and snapshot["loop_scale"] == familiars.panel_loop_scale(102)
                 lib.rook_engine_command.reset_mock()
                 scene.last += 1 / 60
+            scene.rail_half = None
+            engine.draw(scene, WIDTH, 640, (WIDTH / 2, 448), 1)
+            assert [p["id"] for p in engine.snapshot["threads"]] == ["a"]
         engine.close()
 
 

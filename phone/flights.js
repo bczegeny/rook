@@ -212,7 +212,8 @@ const RookFlights = (() => {
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
       if (!ctx.thinking) fl.turnFire = null;
       if (ctx.mode === "panel") {
-        labels.length = metalBoxes.length = 0;
+        resetPanel(now);
+        metalBoxes.length = 0;
         snapshot = null;
         returning.clear();
       }
@@ -556,12 +557,23 @@ const RookFlights = (() => {
           }
         }
         for (const m of b.moons) if (m.gone === null && !kids.has(m.id)) m.gone = shown ? now : -Infinity;
-        if (native()) b.moons = b.moons.filter((m) => m.gone === null);
+        if (native() || !shown) b.moons = b.moons.filter((m) => m.gone === null);
       }
       const ids = new Set(flights.map((f) => f.id));
       for (const b of [...bodies.values()]) if (!ids.has(b.id) && b.finishAt === null) finish(b, now);
       fl.known = new Map(flights.map((f) => [f.id, f]));
       rosterDirty = true;
+    }
+
+    function resetPanel(now) {
+      fl.hoverOn = false;
+      fl.hoverUntil = -Infinity;
+      fl.hovered = fl.fan = fl.turnFire = null;
+      fl.hoverK = fl.hoverA = fl.fanK = 0;
+      fl.shocks.length = labels.length = 0;
+      if (fl.visible || metalOpen || fl.throws.length || fl.beams.length || fl.ripples.length) {
+        rebuild(CRESCENT, now);
+      }
     }
 
     // The stage changed while hidden: the same flights, seated afresh, with no births.
@@ -574,7 +586,8 @@ const RookFlights = (() => {
           bodies.delete(b.id);
           gone = true;
         } else {
-          Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat, angle: null });
+          b.moons = b.moons.filter((m) => m.gone === null);
+          Object.assign(b, { origin: false, bangAt: null, nameA: 1, seatAt: -Infinity, theta: b.seat, angle: null, liftK: 0 });
         }
       }
       if (gone) {  // A flight that woke while thinning takes its seat on the new stage.
@@ -839,13 +852,14 @@ const RookFlights = (() => {
       }
     }
 
-    // The genesis waves in flight, and the orrery's opening ripple: a line of light in the orbit's own shape.
+    // Only a launch sends a wave across the orbit.
     function waves(now) {
       const st = fl.stage;
-      const live = fl.shocks.filter((s) => now - s >= 0 && now - s < WAVE_TRAVEL + 0.12);
-      const opening = st === ORRERY && fl.out > 0 && fl.out < 1 && !fl.closing;  // It spirals in with no ripple.
-      if (!live.length && !opening) return;
-      const ring = (s, light, band) => {
+      for (const s0 of fl.shocks) {
+        const age = now - s0;
+        if (age < 0 || age >= WAVE_TRAVEL + 0.12) continue;
+        const progress = min(1, age / WAVE_TRAVEL), s = WAVE_FROM + (1 - WAVE_FROM) * (1 - (1 - progress) ** 1.6);
+        const light = WAVE_LIGHT * (1 - 0.4 * progress) * smooth(age / 0.06) * (1 - smooth((age - WAVE_TRAVEL + 0.04) / 0.16));
         for (let i = 0; i < WAVE_GRAINS; i++) {
           const u = i / WAVE_GRAINS, span = fit?.span ?? st.span;
           const a = (fit?.arc ?? 0) + span * (u - 0.5);
@@ -853,19 +867,10 @@ const RookFlights = (() => {
           at(th, p3, fit);
           const ox = p3[0], oy = p3[1], z = p3[2];
           at(th + 0.02, p3, fit);
-          const dx = p3[0] - ox, dy = p3[1] - oy, q = (5 + 10 * s) / (hypot(dx, dy) || 1), b = band ? i % 2 : 0;
+          const dx = p3[0] - ox, dy = p3[1] - oy, q = (5 + 10 * s) / (hypot(dx, dy) || 1), b = i % 2;
           const k = fit ? 1 : s * (1 - 0.02 * b);
-          put(k * ox, k * oy, light * (span < TAU ? windowFade(u) : 1) * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * (i % 2)), 0.45 * z, dx * q, dy * q);
+          put(k * ox, k * oy, light * (span < TAU ? windowFade(u) : 1) * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * b), 0.45 * z, dx * q, dy * q);
         }
-      };
-      if (opening) {
-        const k = fl.out, s = fit ? 1 : 0.25 + 0.75 * easeOut(min(1, k / 0.55));
-        // It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
-        ring(s, WAVE_LIGHT * 0.8 * smooth(k / 0.2) * (1 - smooth((k - 0.5) / 0.5)), false);
-      }
-      for (const s0 of live) {
-        const age = now - s0, u = min(1, age / WAVE_TRAVEL), s = WAVE_FROM + (1 - WAVE_FROM) * (1 - (1 - u) ** 1.6);
-        ring(s, WAVE_LIGHT * (1 - 0.4 * u) * smooth(age / 0.06) * (1 - smooth((age - WAVE_TRAVEL + 0.04) / 0.16)), true);
       }
     }
 
@@ -1140,9 +1145,10 @@ const RookFlights = (() => {
       const dt = fl.last === null ? 0 : max(0, min(0.1, now - fl.last));
       fl.last = now;
       if (ctx.mode === "panel") {
+        resetPanel(now);
         fl.outP = fl.out = fl.giveP = fl.give = fl.dropVel = fl.drop = n = 0;
         fl.visible = fl.drawable = fl.closing = false;
-        labels.length = frame.count = frame.offsetY = 0;
+        frame.count = frame.offsetY = 0;
         return frame;
       }
       fl.drawable = Boolean(ctx.drawable) && fl.view !== "off" && (!fit || fit.open);
