@@ -12,9 +12,11 @@ or named by path.
 The tables hold the only Claude-only strings. Each entry must still be in its source text, so an edit that breaks
 one fails loudly at launch. Run `python3 antigravity_home.py check` to test them.
 """
+import glob
 import json
 import ntpath
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -441,6 +443,49 @@ def commands(command):
     return found
 
 
+def _protected_delete_roots():
+    """All roots that file-deletion commands may never target through a /tmp path or symlink."""
+    return tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in (
+        *_roots(), desk.data_dir() / "rook", desk.state_dir() / "rook", desk.config_dir() / "rook",
+        desk.runtime_dir())))
+
+
+def _is_safe_temp_path(arg):
+    """True only for literal POSIX child paths under /tmp/ or /var/tmp/ with no traversal, shell expansion,
+    or symlink escape into Rook's code, state, data, config, runtime, or protected roots."""
+    if desk.IS_WINDOWS or not isinstance(arg, str) or not arg:
+        return False
+    if any(ch in arg for ch in ("\\", ":", "$", "`", "~", "\n", "\r")):
+        return False
+    if not (arg.startswith("/tmp/") or arg.startswith("/var/tmp/")):
+        return False
+    if ".." in arg.split("/"):
+        return False
+    norm = posixpath.normpath(arg)
+    if not (norm.startswith("/tmp/") or norm.startswith("/var/tmp/")):
+        return False
+    roots = _protected_delete_roots()
+
+    def in_protected(path):
+        real = Path(os.path.realpath(path))
+        return any(real == root or root in real.parents for root in roots)
+
+    def escapes(candidate):
+        real = Path(os.path.realpath(candidate))
+        if any(real == root or root in real.parents or real in root.parents for root in roots):
+            return True
+        return in_protected(os.path.dirname(candidate))
+
+    if any(ch in norm for ch in "*?["):
+        if in_protected(os.path.dirname(norm)):
+            return False
+        for hit in glob.glob(norm):
+            if escapes(hit):
+                return False
+        return True
+    return not escapes(norm)
+
+
 def stops_rook(command):
     """Whether a command stops or restarts Rook through systemctl, launchctl, kill or relay's module, or merges a pull request
     through GitHub's API. Judged on program words, never on quoted text."""
@@ -453,8 +498,12 @@ def stops_rook(command):
                 or name in ("sc", "net") and rook and verb.lower() in ("stop", "delete", "disable", "config", "pause")
                 or name == "reg" and verb.lower() in ("add", "delete", "import", "restore", "copy")
                 and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))
-                or name in ("remove-item", "del", "erase", "rd", "rmdir", "ri", "rm", "set-itemproperty",
-                            "remove-itemproperty", "new-itemproperty") and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))):
+                or name in ("set-itemproperty", "remove-itemproperty", "new-itemproperty")
+                and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))
+                or name in ("remove-item", "del", "erase", "rd", "rmdir", "ri", "rm")
+                and (any("rook" in arg.lower() and not _is_safe_temp_path(arg) for arg in args)
+                     or any(re.search(r"[\\/]run(?:once)?\b", arg, re.I) and not _is_safe_temp_path(arg)
+                            for arg in args))):
             return True
         hidden = any("$" in arg or "`" in arg for arg in args) or name == "kill" and not args  # A pid from elsewhere.
         if (name == "systemctl" and rook and verb not in SYSTEMCTL_READS
@@ -899,6 +948,31 @@ def check():
                     r"Remove-Item -Recurse \\server\share\Rook\live", "cmd /c sc.exe stop Rook"):
         assert denied_command(command), command
     assert not denied_command('echo "Stop-Process -Name rook"')
+    # Safe /tmp/rook-* and /var/tmp/rook-* cleanup is allowed while Rook's own dirs, traversal, and symlinks stay denied.
+    for command in (
+        "du -shc /tmp/rook-parity-1 /tmp/rook-parity-2 && rm -r -- /tmp/rook-parity-1 /tmp/rook-parity-2",
+        "rm -rf /tmp/rook-checks-*",
+        "rm -r /var/tmp/rook-scratch",
+        "rm -r /tmp/rook-test/run",
+    ):
+        assert not denied_command(command), command
+    for command in (
+        "rm -rf /tmp/rook-parity-1/../../home/topmass/.local/share/rook",
+        "rm -rf /tmp/rook-parity-*/../etc",
+        "rm -r -- /tmp/rook-parity-1 /home/topmass/.local/share/rook/live",
+        "rm -rf ~/.local/share/rook",
+        "rm -rf ~/.local/state/rook",
+        "rm -rf ~/.config/rook",
+        "rm -rf $HOME/rook",
+        "rm -rf /run/user/1000/rook.sock",
+        "rmdir /home/topmass/.local/share/rook",
+    ):
+        assert denied_command(command), command
+    with tempfile.TemporaryDirectory(prefix="rook-guard-", dir="/tmp") as tmp_dir:
+        link = Path(tmp_dir) / "rook-link"
+        link.symlink_to(ROOT)
+        assert denied_command(f"rm -r {link}"), link
+        assert denied_command(f"rm -r {tmp_dir}/rook-*"), tmp_dir
     has_wow_skill = (ROOT / "wow/skills/wow/SKILL.md").is_file()
     has_wow_server = "wow" in ROOK_SERVERS
     with tempfile.TemporaryDirectory() as scratch:
