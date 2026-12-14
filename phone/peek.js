@@ -4,9 +4,16 @@
   else root.RookPeek = factory();
 })(typeof window === "object" ? window : globalThis, function () {
   "use strict";
-  const { min, max, abs, floor, ceil } = Math;
+  const { min, max, abs, floor, ceil, hypot } = Math;
   const MARGIN = 12, EDGE = 346, MIN_SCALE = 0.8, WAVE = 66, LABEL = 48;
+  const DOCK = 128, ARM = 64, RELEASE = 88, REVEAL = 320, TETHER_K = 48;
+  const EDGE_ENTER = 32, EDGE_EXIT = 48, SEAM_TOL = 2, DWELL = 0.35, SEAM_DELAY = 0.07, DETACH = 72;
   const clamp = (v, lo, hi) => min(max(v, lo), hi);
+  const smoothstep = (lo, hi, v) => {
+    if (hi <= lo) return v >= hi ? 1 : 0;
+    const t = clamp((v - lo) / (hi - lo), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
 
   function rooms(cx, cy, area) {
     const x = cx - area.x, y = cy - area.y;
@@ -134,8 +141,109 @@
     return result;
   }
 
-  return { MARGIN, rooms, park_clamp, form_dy, stack_side, stop_side, orbit_fit, seat, place_box,
-    surface_box, to_spot, from_spot, layout };
+  function tether_pos(origin_anchor, pointer, press, k = TETHER_K) {
+    const dx = pointer.x - press.x, dy = pointer.y - press.y;
+    const d = max(abs(dx), abs(dy));
+    const gain = 1 / (1 + d / k);
+    return { x: origin_anchor.x + dx * gain, y: origin_anchor.y + dy * gain, d, broken: d > RELEASE };
+  }
+
+  function detached(dx, dy) {
+    return hypot(dx, dy) >= DETACH;
+  }
+
+  function dock_rect(home, area) {
+    const x0 = max(area.x, home.x - DOCK / 2);
+    const y0 = max(area.y, home.y - DOCK / 2);
+    const x1 = min(area.x + area.w, home.x + DOCK / 2);
+    const y1 = min(area.y + area.h, home.y + DOCK / 2);
+    return { x: x0, y: y0, w: max(0, x1 - x0), h: max(0, y1 - y0) };
+  }
+
+  function seams(frames, i, y) {
+    const cur = frames[i];
+    let left = false, right = false;
+    for (let j = 0; j < frames.length; j++) {
+      if (j === i) continue;
+      const f = frames[j];
+      if (f.y <= y && y < f.y + f.h) {
+        if (abs((f.x + f.w) - cur.x) <= SEAM_TOL) left = true;
+        if (abs(f.x - (cur.x + cur.w)) <= SEAM_TOL) right = true;
+      }
+    }
+    return { left, right };
+  }
+
+  function snap(pointer, anchor, screen, prev = null, dwell = 0, strict = false, suppress_edge = null) {
+    const home = screen.home != null ? screen.home : null;
+    let dock_armed = false, dock_glow = 0, mag_x = anchor.x, mag_y = anchor.y;
+    if (home) {
+      const dock_d = max(abs(anchor.x - home.x), abs(anchor.y - home.y));
+      dock_armed = prev === "dock" ? dock_d <= RELEASE : dock_d <= ARM;
+      dock_glow = 1 - smoothstep(ARM, REVEAL, dock_d);
+      const mag_w = 1 - smoothstep(0, RELEASE, dock_d);
+      mag_x = anchor.x + (home.x - anchor.x) * (0.35 * mag_w);
+      mag_y = anchor.y + (home.y - anchor.y) * (0.35 * mag_w);
+    }
+
+    const area = screen.area;
+    const d_left = pointer.x - area.x;
+    const d_right = (area.x + area.w) - pointer.x;
+    const suppress_cleared = suppress_edge == null
+      || (suppress_edge === "left" && d_left > EDGE_EXIT)
+      || (suppress_edge === "right" && d_right > EDGE_EXIT);
+
+    let edge_candidate = null, retained = false;
+    if ((prev === "left" || prev === "right") && (suppress_cleared || prev !== suppress_edge)) {
+      if (prev === "left" ? d_left <= EDGE_EXIT : d_right <= EDGE_EXIT) {
+        edge_candidate = prev;
+        retained = true;
+      }
+    }
+    if (!edge_candidate) {
+      const left_ok = d_left <= EDGE_ENTER && !(suppress_edge === "left" && !suppress_cleared);
+      const right_ok = d_right <= EDGE_ENTER && !(suppress_edge === "right" && !suppress_cleared);
+      if (left_ok && right_ok) edge_candidate = d_left <= d_right ? "left" : "right";
+      else if (left_ok) edge_candidate = "left";
+      else if (right_ok) edge_candidate = "right";
+    }
+
+    const is_seam = Boolean(edge_candidate && screen.seams && screen.seams[edge_candidate]);
+    const needs_dwell = Boolean(strict || is_seam);
+    let edge_armed = false, edge_glow = 0;
+    if (edge_candidate) {
+      if (retained || !needs_dwell) {
+        edge_armed = true;
+        edge_glow = 1;
+      } else {
+        edge_armed = dwell >= DWELL;
+        edge_glow = dwell < SEAM_DELAY ? 0 : clamp((dwell - SEAM_DELAY) / (DWELL - SEAM_DELAY), 0, 1);
+      }
+    }
+
+    let zone = null, shown;
+    if (dock_armed) {
+      zone = "dock";
+      edge_candidate = null;
+      edge_glow = 0;
+      shown = { x: mag_x, y: mag_y };
+    } else if (edge_armed) {
+      zone = edge_candidate;
+      dock_glow = 0;
+      shown = { x: anchor.x, y: anchor.y };
+    } else if (edge_glow > 0) {
+      dock_glow = 0;
+      shown = { x: anchor.x, y: anchor.y };
+    } else {
+      shown = dock_glow > 0 ? { x: mag_x, y: mag_y } : { x: anchor.x, y: anchor.y };
+    }
+
+    return { zone, candidate: edge_candidate, seam: is_seam, dock_glow, edge_glow, shown, suppress_cleared };
+  }
+
+  return { MARGIN, EDGE, MIN_SCALE, WAVE, LABEL, DOCK, ARM, RELEASE, REVEAL, TETHER_K, EDGE_ENTER, EDGE_EXIT,
+    SEAM_TOL, DWELL, SEAM_DELAY, DETACH, rooms, park_clamp, form_dy, stack_side, stop_side, orbit_fit, seat,
+    place_box, surface_box, to_spot, from_spot, layout, tether_pos, detached, dock_rect, seams, snap };
 });
 
 if (typeof module === "object" && module.exports && require.main === module) {
@@ -159,5 +267,20 @@ if (typeof module === "object" && module.exports && require.main === module) {
     }
     compare(peek.from_spot(...p.spot, v.area), [p.cx, p.cy], i + ".from_spot");
   }
-  console.log("Peek: " + vectors.length + " vectors agree within 1e-6.");
+  let snapCount = 0;
+  if (process.argv[4]) {
+    const snapVectors = JSON.parse(require("node:fs").readFileSync(process.argv[4], "utf8"));
+    snapCount = snapVectors.length;
+    for (const [i, sv] of snapVectors.entries()) {
+      let got;
+      if (sv.kind === "tether") got = peek.tether_pos(sv.origin, sv.pointer, sv.press, sv.k);
+      else if (sv.kind === "detached") got = peek.detached(sv.dx, sv.dy);
+      else if (sv.kind === "dock_rect") got = peek.dock_rect(sv.home, sv.area);
+      else if (sv.kind === "seams") got = peek.seams(sv.frames, sv.i, sv.y);
+      else if (sv.kind === "snap") got = peek.snap(sv.pointer, sv.anchor, sv.screen, sv.prev ?? null, sv.dwell ?? 0, sv.strict ?? false, sv.suppress_edge ?? null);
+      else throw new Error("Unknown snap vector kind: " + sv.kind);
+      compare(got, sv.expected, "snap[" + i + "]:" + (sv.label || sv.kind));
+    }
+  }
+  console.log("Peek: " + vectors.length + " layout vectors and " + snapCount + " snap vectors agree within 1e-6.");
 }

@@ -13,10 +13,29 @@ MIN_SCALE = 0.8
 # The opening wave reaches 3r, beyond the 2.4r birth burst.
 WAVE = 66
 LABEL = 48
+# Spatial drag-to-switch constants (keep EDGE = 346 untouched for orbit geometry).
+DOCK = 128
+ARM = 64
+RELEASE = 88
+REVEAL = 320
+TETHER_K = 48
+EDGE_ENTER = 32
+EDGE_EXIT = 48
+SEAM_TOL = 2
+DWELL = 0.35
+SEAM_DELAY = 0.07
+DETACH = 72
 
 
 def _clamp(value, low, high):
     return min(max(value, low), high)
+
+
+def _smoothstep(lo, hi, value):
+    if hi <= lo:
+        return 1.0 if value >= hi else 0.0
+    t = _clamp((value - lo) / (hi - lo), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
 
 
 def rooms(cx, cy, area):
@@ -169,6 +188,101 @@ def layout(cx, cy, area):
     return result
 
 
+def tether_pos(origin_anchor, pointer, press, k=TETHER_K):
+    """Elastic bubblegum tether from origin_anchor using pointer travel from original press."""
+    dx, dy = pointer["x"] - press["x"], pointer["y"] - press["y"]
+    d = max(abs(dx), abs(dy))
+    gain = 1.0 / (1.0 + d / k)
+    return dict(x=origin_anchor["x"] + dx * gain, y=origin_anchor["y"] + dy * gain, d=d, broken=d > RELEASE)
+
+
+def detached(dx, dy):
+    """True once Panel header drag travel reaches Euclidean DETACH radius."""
+    return math.hypot(dx, dy) >= DETACH
+
+
+def dock_rect(home, area):
+    """Intersection of the home-centered DOCK x DOCK square with work area."""
+    x0 = max(area["x"], home["x"] - DOCK / 2)
+    y0 = max(area["y"], home["y"] - DOCK / 2)
+    x1 = min(area["x"] + area["w"], home["x"] + DOCK / 2)
+    y1 = min(area["y"] + area["h"], home["y"] + DOCK / 2)
+    return dict(x=x0, y=y0, w=max(0.0, x1 - x0), h=max(0.0, y1 - y0))
+
+
+def seams(frames, i, y):
+    """Whether monitor i has an adjacent monitor touching its left or right full-frame edge at logical y."""
+    cur = frames[i]
+    left = any(j != i and abs((f["x"] + f["w"]) - cur["x"]) <= SEAM_TOL and f["y"] <= y < f["y"] + f["h"]
+               for j, f in enumerate(frames))
+    right = any(j != i and abs(f["x"] - (cur["x"] + cur["w"])) <= SEAM_TOL and f["y"] <= y < f["y"] + f["h"]
+                for j, f in enumerate(frames))
+    return dict(left=left, right=right)
+
+
+def snap(pointer, anchor, screen, prev=None, dwell=0.0, strict=False, suppress_edge=None):
+    """Evaluate spatial snap target with priority dock > armed edge > free Peek."""
+    home = screen.get("home")
+    if home is not None:
+        dock_d = max(abs(anchor["x"] - home["x"]), abs(anchor["y"] - home["y"]))
+        dock_armed = (dock_d <= RELEASE) if prev == "dock" else (dock_d <= ARM)
+        dock_glow = 1.0 - _smoothstep(ARM, REVEAL, dock_d)
+        mag_w = 1.0 - _smoothstep(0.0, RELEASE, dock_d)
+        mag_x = anchor["x"] + (home["x"] - anchor["x"]) * (0.35 * mag_w)
+        mag_y = anchor["y"] + (home["y"] - anchor["y"]) * (0.35 * mag_w)
+    else:
+        dock_armed, dock_glow = False, 0.0
+        mag_x, mag_y = anchor["x"], anchor["y"]
+
+    area = screen["area"]
+    d_left = pointer["x"] - area["x"]
+    d_right = (area["x"] + area["w"]) - pointer["x"]
+    suppress_cleared = (suppress_edge is None
+                        or (suppress_edge == "left" and d_left > EDGE_EXIT)
+                        or (suppress_edge == "right" and d_right > EDGE_EXIT))
+
+    edge_candidate, retained = None, False
+    if prev in ("left", "right") and (suppress_cleared or prev != suppress_edge):
+        if (d_left <= EDGE_EXIT) if prev == "left" else (d_right <= EDGE_EXIT):
+            edge_candidate, retained = prev, True
+    if edge_candidate is None:
+        left_ok = d_left <= EDGE_ENTER and not (suppress_edge == "left" and not suppress_cleared)
+        right_ok = d_right <= EDGE_ENTER and not (suppress_edge == "right" and not suppress_cleared)
+        if left_ok and right_ok:
+            edge_candidate = "left" if d_left <= d_right else "right"
+        elif left_ok:
+            edge_candidate = "left"
+        elif right_ok:
+            edge_candidate = "right"
+
+    is_seam = bool((screen.get("seams") or {}).get(edge_candidate)) if edge_candidate else False
+    needs_dwell = strict or is_seam
+    if edge_candidate is None:
+        edge_armed, edge_glow = False, 0.0
+    elif retained or not needs_dwell:
+        edge_armed, edge_glow = True, 1.0
+    else:
+        edge_armed = dwell >= DWELL
+        edge_glow = 0.0 if dwell < SEAM_DELAY else _clamp((dwell - SEAM_DELAY) / (DWELL - SEAM_DELAY), 0.0, 1.0)
+
+    if dock_armed:
+        zone, edge_candidate, edge_glow = "dock", None, 0.0
+        shown = dict(x=mag_x, y=mag_y)
+    elif edge_armed:
+        zone, dock_glow = edge_candidate, 0.0
+        shown = dict(x=anchor["x"], y=anchor["y"])
+    else:
+        zone = None
+        if edge_glow > 0.0:
+            dock_glow = 0.0
+            shown = dict(x=anchor["x"], y=anchor["y"])
+        else:
+            shown = dict(x=mag_x, y=mag_y) if dock_glow > 0.0 else dict(x=anchor["x"], y=anchor["y"])
+
+    return dict(zone=zone, candidate=edge_candidate, seam=is_seam, dock_glow=dock_glow, edge_glow=edge_glow,
+                shown=shown, suppress_cleared=suppress_cleared)
+
+
 def _check():
     import desk
     desk.refuse_real_state()
@@ -265,14 +379,47 @@ def _check():
     # Compact boxes stay docked beside Rook whenever their own height fits on the chosen side.
     docked = layout(640, 440, dict(x=0, y=0, w=1280, h=800))
     assert all(not docked[k]["centered"] for k in ("caption", "guide", "quick", "quick_rest")), docked
+    snap_path = Path(__file__).with_name("snap_vectors.json")
+    snap_vectors = json.loads(snap_path.read_text())
+    assert len(snap_vectors) >= 40, len(snap_vectors)
+
+    def compare(actual, expected, where):
+        if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+            assert isinstance(actual, (int, float)) and not isinstance(actual, bool) and abs(actual - expected) <= eps, (
+                where, actual, expected)
+        elif isinstance(expected, dict):
+            assert set(actual) == set(expected), (where, actual, expected)
+            for k in expected:
+                compare(actual[k], expected[k], f"{where}.{k}")
+        else:
+            assert actual == expected, (where, actual, expected)
+
+    for idx, sv in enumerate(snap_vectors):
+        kind = sv["kind"]
+        if kind == "tether":
+            got = tether_pos(sv["origin"], sv["pointer"], sv["press"], sv.get("k", TETHER_K))
+        elif kind == "detached":
+            got = detached(sv["dx"], sv["dy"])
+        elif kind == "dock_rect":
+            got = dock_rect(sv["home"], sv["area"])
+        elif kind == "seams":
+            got = seams(sv["frames"], sv["i"], sv["y"])
+        elif kind == "snap":
+            got = snap(sv["pointer"], sv["anchor"], sv["screen"], sv.get("prev"), sv.get("dwell", 0.0),
+                       sv.get("strict", False), sv.get("suppress_edge"))
+        else:
+            raise AssertionError(f"Unknown snap vector kind: {kind}")
+        compare(got, sv["expected"], f"snap[{idx}]:{sv.get('label', kind)}")
+
     import shutil
     import subprocess
-    if node := shutil.which("node"):
-        done = subprocess.run([node, str(Path(__file__).resolve().parent.parent / "phone/peek.js"),
-                               "--check", str(Path(__file__).with_name("peek_vectors.json"))],
-                              capture_output=True, text=True, timeout=15)
-        assert done.returncode == 0, done.stderr or done.stdout
-    print(f"Peek: {len(vectors)} vectors, {count} boundary positions, both planet arcs.")
+    node = shutil.which("node")
+    assert node, "node is required for peek.py / phone/peek.js parity check (no silent skip)"
+    done = subprocess.run([node, str(Path(__file__).resolve().parent.parent / "phone/peek.js"),
+                           "--check", str(Path(__file__).with_name("peek_vectors.json")), str(snap_path)],
+                          capture_output=True, text=True, timeout=15)
+    assert done.returncode == 0, done.stderr or done.stdout
+    print(f"Peek: {len(vectors)} layout vectors, {len(snap_vectors)} snap vectors, {count} boundary positions, Node parity ok.")
 
 
 if __name__ == "__main__":
