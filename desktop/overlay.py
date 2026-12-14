@@ -137,6 +137,7 @@ Use --listen helix,orb to alternate on each turn.
 import io
 import colorsys
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -5654,7 +5655,8 @@ class FlightsState:
         for b in flock.bodies.values():
             b.last = None
         for p in layout["planets"]:
-            b = flock.bodies[p["id"] if isinstance(p["id"], str) else scene.engine.ids[p["index"]]]
+            tid = p["id"] if isinstance(p["id"], str) else scene.engine.ids[p["index"]]
+            b = flock.bodies[scene.engine.aliases.get(tid, tid)]
             x, y = p["x"], p["y"] - self.y_anchor
             b.last = x, y, p["depth"], p["radius"], 1.0
             b.behind, b.name_a = float(p["behind"]), p["label_alpha"]
@@ -11862,6 +11864,7 @@ class _ParticleEngine:
         self.pixels = self.last = self.pack = self.roster_key = None
         self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
+        self.aliases = {}
         self.unsupported = set()
         self.snapshot = {"voice": {}, "orrery": {}, "offset_y": 0.0}
         self.pending = []
@@ -11881,7 +11884,8 @@ class _ParticleEngine:
     def hit(self, x, y):
         if self.hit_thread and self.supports("scene_snapshot_v3"):
             n = self.hit_thread(self.handle, x, y, self.hit_buf, len(self.hit_buf))
-            return self.hit_buf[:n].decode() if 0 < n <= len(self.hit_buf) else None
+            tid = self.hit_buf[:n].decode() if 0 < n <= len(self.hit_buf) else None
+            return self.aliases.get(tid, tid)
         i = self.lib.rook_engine_hit_test(self.handle, x, y)
         return self.ids[i] if 0 <= i < len(self.ids) else None
 
@@ -11893,10 +11897,13 @@ class _ParticleEngine:
             if not self.supports("shimmer"):
                 return False
             args.setdefault("kind", "containment_break")
-        if not self.supports("scene_snapshot_v3") or cmd == "manifest":
+        v3 = self.supports("scene_snapshot_v3")
+        if cmd == "manifest" or not v3 and cmd in ("carry", "mic_rms", "speech_level"):
             return self._send(cmd, **args)
         # Collect all state changes before the draw. Effects follow the revision that names their targets.
         if cmd in ("throw", "bang", "return", "shimmer"):
+            if not v3:
+                return self._send(cmd, **args)
             self.event_id += 1
             effect = {"throw": "send", "bang": "launch", "return": "complete", "shimmer": "shimmer"}[cmd]
             self.pending.append(dict(event_id=self.event_id, effect=effect, **args))
@@ -11910,13 +11917,14 @@ class _ParticleEngine:
         elif cmd == "orrery":
             self.snapshot["orrery"].update(want_open=args["open"], crescent=args["crescent"])
         elif cmd == "hover":
-            self.snapshot["orrery"]["hovered_thread_id"] = args["thread_id"]
+            index = args.get("index")
+            self.snapshot["orrery"]["hovered_thread_id"] = self.ids[index] if index is not None else args.get("thread_id")
         elif cmd in ("orbit_fit", "carry"):
             self.snapshot[cmd] = args
         else:
             self.snapshot[cmd] = args["value"]
         self.dirty = True
-        return True
+        return v3 or self._send(cmd, **args)
 
     def _flush(self, scene, width, height, centre, scale, x, y):
         mode = ("peek" if scene.orbit_fit else "companion" if scene.flights_staged else
@@ -12002,13 +12010,22 @@ class _ParticleEngine:
         fl = scene.flights
         flock = fl.flock if fl else None
         ids = flock.order[:16] if flock else []
-        key = (flock, fl.known if fl else None, ids, flock.stage if flock else None, _flight_font())
+        key = (v3, flock, fl.known if fl else None, ids, flock.stage if flock else None, _flight_font())
         if key != self.roster_key:
             planets = []
+            self.aliases.clear()
             for i, tid in enumerate(ids):
                 b = flock.bodies[tid]
                 b.name_half = fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
-                planets.append(dict(id=tid if v3 or len(tid.encode()) <= 256 else i, size=b.spec.size, rhythm=b.rhythm,
+                wire_id = tid
+                if v3 and not 0 < len(tid.encode()) <= 800:
+                    wire_id = hashlib.sha256(tid.encode()).hexdigest()
+                    while wire_id in ids or wire_id in self.aliases:
+                        wire_id += "_"
+                    self.aliases[wire_id] = tid
+                elif not v3 and len(tid.encode()) > 256:
+                    wire_id = i
+                planets.append(dict(id=wire_id, size=b.spec.size, rhythm=b.rhythm,
                                     lap=b.spec.lap, family=familiars.HUES.get(b.family, 0), seed=b.seed,
                                     moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
                 if v3:
@@ -12021,7 +12038,7 @@ class _ParticleEngine:
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
         hover = flock.hovered if opened and (v3 or self.layout.get("open") == 1) else None
         if v3:
-            self.change("hover", thread_id=hover if hover in ids else None)
+            self.change("hover", thread_id=self.snapshot["threads"][ids.index(hover)]["id"] if hover in ids else None)
         else:
             self.change("hover", index=ids.index(hover) if hover in ids else None)
         due = set()
@@ -12042,7 +12059,7 @@ class _ParticleEngine:
                     due.remove((cmd, tid, at))
                 continue
             if v3:
-                self.command(cmd, thread_id=tid)
+                self.command(cmd, thread_id=self.snapshot["threads"][ids.index(tid)]["id"])
             else:
                 self.command(cmd, index=ids.index(tid))
             if not v3 and cmd == "bang":
@@ -12109,10 +12126,11 @@ class _ParticleEngine:
             scene.window_moved = (0.0, 0.0)
         else:
             self.carry = max(0.0, self.carry - dt)
-        x, y, visible, height = self._crop(scene, width, height, centre, scale, at_rest)
+        x, y, visible, crop_height = self._crop(scene, width, height, centre, scale, at_rest)
         self.origin = x, y
         if self.supports("scene_snapshot_v3"):
             self._flush(scene, width, height, centre, scale, x, y)
+        height = crop_height
         # Pad only the readback when the window itself is narrower than an aligned crop.
         width = (visible + 63) // 64 * 64
         size = width * height * 4
@@ -17942,8 +17960,9 @@ class Overlay(Gtk.Application):
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
         caption_hit = bool(scene.captions and scene.caption_box and self.details.strip() and self.answer
                            and not self.answer_open)
-        if parked and scene.guide and self._peek_guide.get_visible() and (guide := origin(self._peek_guide)):
-            rects.append(guide)
+        if (parked and scene.guide and self._peek_guide.get_visible() and (guide := origin(self._peek_guide))
+                and (guide_box := scene.guide_rect(guide[0] + guide[2] / 2, guide[1] + 4))):
+            rects.append(guide_box)
         guide_hit = bool(not parked and scene.guide_shown and not scene.guide_shown[2])
         if (stage is None and not self._rail_pinned() and not self._viewer_drawing()
                 and (caption_hit or guide_hit) and (captions := origin(self.caption_area))):
@@ -21349,10 +21368,52 @@ def _check_answer_while_busy():
     print("the answer card while busy, and its typing box: ok")
 
 
+def _check_particle_snapshots():
+    """The first two draws keep the same scene even if the first render reveals v3 support."""
+    from unittest.mock import Mock, patch
+
+    def layout(*args):
+        buf, _, length = args[-3:]
+        buf.value = (b'{"capabilities":["scene_snapshot_v3"],"open":0,"form":"loop",'
+                     b'"offset_y":0,"orbit_y":-64,"closing":false,"planets":[]}')
+        length._obj.value = len(buf.value)
+        return True
+
+    for immediate in (True, False):
+        lib = Mock()
+        lib.rook_engine_layout.side_effect = layout if immediate else lambda *_: False
+        lib.rook_engine_step_render_rgba.side_effect = layout
+        engine, scene = _ParticleEngine(lib), Scene(0.)
+        scene.spring_gl = True
+        scene.handle({"state": "ready", "flights": [{"id": "a", "state": "working", "name": "A"}]}, 0.)
+        scene.step(1 / 60, engine=engine)
+        scene.quiet, scene.lift, scene.rail_half = True, 360, 102
+        scene.flights.native_open, scene.flights.y_anchor = True, -64
+        with patch.dict(globals(), PALETTE=THEMES["light"]):
+            for frame in range(2):
+                engine.draw(scene, WIDTH, 640 + frame, (WIDTH / 2, 448), 1)
+                calls = [json.loads(c.args[1]) for c in lib.rook_engine_command.call_args_list]
+                if immediate or frame:
+                    assert len(calls) == 1 and calls[0]["cmd"] == "snapshot"
+                    snapshot = calls[0]
+                    assert snapshot["bounds"]["height"] == 640 + frame
+                else:
+                    assert any(c["cmd"] == "state" and c["state"] == "quiet" for c in calls)
+                    snapshot = engine.snapshot
+                assert snapshot["voice"] == {"state": "quiet"} and snapshot["theme"] == "light"
+                assert [p["id"] for p in snapshot["threads"]] == ["a"]
+                assert snapshot["orrery"]["want_open"] and snapshot["rest_y"] == scene.rest_y_offset()
+                assert snapshot["orbit_y"] == -64 and snapshot["loop_scale"] == familiars.panel_loop_scale(102)
+                lib.rook_engine_command.reset_mock()
+                scene.last += 1 / 60
+        engine.close()
+
+
 def _check_rust_engine():
     """Run the GTK points path against the real v2 library without a desktop window."""
     from unittest.mock import patch
 
+    _check_particle_snapshots()
     ctx, why = _surfaceless_gl()
     assert ctx, why
     gl = _NativeDust.create(None, ctx)

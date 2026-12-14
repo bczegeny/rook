@@ -1222,7 +1222,7 @@ fn scene_snapshot_and_idempotent_effects() {
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
     let initial = br#"{"cmd":"snapshot","revision":9007199254740992,"mode":"peek",
-        "bounds":{"width":768,"height":320,"anchor":{"x":384,"y":128}},
+        "bounds":{"width":768,"height":320,"anchor":{"x":300,"y":100}},"origin":{"x":384,"y":128},
         "voice":{"state":"rest"},"threads":[{"id":"a"},{"id":"b"}],
         "orrery":{"want_open":true,"hovered_thread_id":"a"}}"#;
     h.command(initial).unwrap();
@@ -1303,6 +1303,11 @@ fn scene_snapshot_and_idempotent_effects() {
     let events = h.gpu.time.orbit.bodies();
     assert!((events[SYSTEMS][6] - 0.25).abs() < 1e-5);
     assert_eq!(events[SYSTEMS + 1][6], -1.);
+    assert_eq!(h.gpu.presence.name, "send_genesis");
+    assert!(h.tick(1., None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert_eq!(h.gpu.presence.name, "loop");
+    assert_eq!(h.gpu.throws.len(), 1);
     h.command(br#"{"cmd":"effect","event_id":5,"effect":"launch","thread_id":"later"}"#)
         .unwrap();
     assert_eq!(h.pending.len(), 1);
@@ -1321,6 +1326,82 @@ fn scene_snapshot_and_idempotent_effects() {
     }
     assert_eq!(h.recent.len(), EVENT_HISTORY);
     assert_eq!(h.recent.front(), Some(&45));
+}
+
+#[test]
+fn closing_cancels_send_and_orphaned_effects_expire() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(
+        br#"{"cmd":"snapshot","revision":1,"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+    )
+    .unwrap();
+    assert!(h.tick(0.15, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"effect","event_id":1,"effect":"send","thread_id":"a"}"#)
+        .unwrap();
+    assert_eq!(h.pending.len(), 1);
+    h.command(
+        br#"{"cmd":"snapshot","revision":2,"threads":[{"id":"a"}],"orrery":{"want_open":false}}"#,
+    )
+    .unwrap();
+    assert!(h.pending.is_empty());
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 0.);
+    h.command(
+        br#"{"cmd":"snapshot","revision":3,"threads":[{"id":"a"}],"orrery":{"want_open":true}}"#,
+    )
+    .unwrap();
+    assert!(h.tick(0.6, None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.open(), 1.);
+    assert!(h.gpu.throws.is_empty());
+
+    for id in 2..=EVENT_HISTORY + 1 {
+        h.command(
+            format!(
+                r#"{{"cmd":"effect","event_id":{id},"effect":"launch","thread_id":"missing-{id}"}}"#
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(h.pending.len(), EVENT_HISTORY);
+    assert!(h.tick(239. * DT, None, 1., 0., 0.));
+    assert_eq!(h.pending.len(), EVENT_HISTORY);
+    assert!(h.tick(DT, None, 1., 0., 0.));
+    assert!(h.pending.is_empty());
+    h.command(br#"{"cmd":"effect","event_id":999,"effect":"send","thread_id":"a"}"#)
+        .unwrap();
+    assert_eq!(h.gpu.throws.len(), 1);
+}
+
+#[test]
+fn snapshot_preserves_native_origin_and_diagram_close() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"origin","x":88,"y":296}"#).unwrap();
+    h.command(
+        br#"{"cmd":"snapshot","revision":1,"bounds":{"anchor":{"x":384,"y":128}},
+        "voice":{"diagram":{}}}"#,
+    )
+    .unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert!(h.tick(0.5, None, 1., 0., 0.));
+    h.command(
+        br#"{"cmd":"snapshot","revision":2,"origin":null,"voice":{"keep":true,"level":0.3}}"#,
+    )
+    .unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert_eq!(h.gpu.presence.name, "render");
+    h.command(br#"{"cmd":"clear"}"#).unwrap();
+    let close = h.gpu.time.tick + 1;
+    h.command(br#"{"cmd":"snapshot","revision":3,"voice":{"state":"rest"}}"#)
+        .unwrap();
+    assert!(h.tick(24. * DT, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.close, Some(close));
+    assert_eq!(h.gpu.presence.name, "render");
+    assert!(h.tick(DT, None, 1., 0., 0.));
+    assert_eq!(h.gpu.presence.close, None);
+    assert_eq!(h.gpu.presence.name, "loop");
 }
 
 #[test]

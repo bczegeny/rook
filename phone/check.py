@@ -1011,6 +1011,24 @@ def check_presence(phone, scratch):
             commands.findLast(c => c.cmd === 'offset_y').value === host.info().peek.fy""")
         phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
         assert phone.js("!host.info().peek && rect('dust').width === 740")
+        assert phone.js("""(async () => {
+          const {sendCommand: send, _onMetalLayout: layout} = RookPresence;
+          layout({capabilities:["scene_snapshot_v3"], form:"loop", open:0, planets:[], offset_y:0});
+          await Promise.resolve();
+          commands.length = 0;
+          const diagram = send({cmd:"diagram", plan:{labels:[]}});
+          send({cmd:"step", index:0});
+          send({cmd:"speech_level", value:0.5});
+          send({cmd:"manifest", manifest:null});
+          send({cmd:"hover", thread_id:null});
+          send({cmd:"clear"});
+          const rest = send({cmd:"theme", value:"light"});
+          return await diagram && await rest &&
+            commands.map(c => c.cmd).join() === "snapshot,step,snapshot,manifest,snapshot,clear,snapshot" &&
+            commands[0].voice.diagram.plan && commands[2].voice.level === 0.5 &&
+            [2,4].every(i => commands[i].voice.keep && !commands[i].voice.diagram) &&
+            commands[6].voice.state === "rest";
+        })()""")
         assert not phone.js("errors"), phone.js("errors")
     finally:
         shutdown()

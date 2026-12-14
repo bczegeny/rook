@@ -25,8 +25,9 @@ fn strand_point(i: u32) -> vec2f {
     let xy = (viewport.origin * viewport.scale)+(strand_point(i)+normal*across*width*min(1.0,icon.style.w))*viewport.scale;
     let gold = mix(look.gold[1].rgb+vec3f(0,0.14*z,0.01+0.12*max(0.0,z)),look.ember.rgb,icon.mode.w);
     let amber = mix(look.mid.rgb,vec3f(0.70,0.18,0.10),icon.mode.w);
-    let color = select(gold*0.56*brightness*(0.85+0.35*level)*fade*look.energy.y,amber*min(1.0,fade),light);
-    return StrandVertex(vec4f(xy/viewport.rect.zw*vec2f(2,-2)+vec2f(-1,1),0,1),icon_color(i, strand_point(i), color),across);
+    let color = select(gold*0.56*brightness*(0.85+0.35*level)*fade*look.energy.y,amber,light);
+    let lit = icon_color(i, strand_point(i), color)*select(1.0,min(1.0,fade),light);
+    return StrandVertex(vec4f(xy/viewport.rect.zw*vec2f(2,-2)+vec2f(-1,1),0,1),lit,across);
 }
 
 @fragment fn ribbon(v: StrandVertex) -> @location(0) vec4f {

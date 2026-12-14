@@ -52,8 +52,6 @@ enum SceneMode {
 }
 
 struct Bounds {
-    work_area: [f32; 4],
-    anchor: Option<[f32; 2]>,
     tether: [f32; 2],
     carry: [f32; 2],
 }
@@ -70,7 +68,7 @@ struct SceneSnapshot<'a> {
     offset_y: f32,
     viewport: Option<bool>,
     origin: Option<[f32; 2]>,
-    voice: Selection,
+    voice: Option<Selection>,
     level: Option<f32>,
     rms: Option<f32>,
     threads: Vec<ThreadSpec>,
@@ -131,13 +129,10 @@ impl<'a> SceneSnapshot<'a> {
             },
             _ => return None,
         };
-        let work_area = [
-            number(&bounds["x"], 0.)?,
-            number(&bounds["y"], 0.)?,
-            number(&bounds["width"], 0.)?,
-            number(&bounds["height"], 0.)?,
-        ];
-        if work_area[2] < 0. || work_area[3] < 0. {
+        number(&bounds["x"], 0.)?;
+        number(&bounds["y"], 0.)?;
+        pair(&bounds["anchor"])?;
+        if number(&bounds["width"], 0.)? < 0. || number(&bounds["height"], 0.)? < 0. {
             return None;
         }
         let threads = match &cmd["threads"] {
@@ -149,16 +144,17 @@ impl<'a> SceneSnapshot<'a> {
             if !matches!(diagram, Json::Object(_)) {
                 return None;
             }
-            Selection::Diagram(diagram.clone())
+            Some(Selection::Diagram(diagram.clone()))
         } else if voice["frame"] != Json::Null {
-            Selection::Frame(frame_size(&voice["frame"])?)
+            Some(Selection::Frame(frame_size(&voice["frame"])?))
         } else {
             let key = ["form", "activity", "state"]
                 .into_iter()
                 .find(|k| voice[*k] != Json::Null);
             match key {
-                Some(k) => Selection::Named(k, voice[k].text()?.to_owned()),
-                None => Selection::Named("state", "rest".into()),
+                Some(k) => Some(Selection::Named(k, voice[k].text()?.to_owned())),
+                None if flag(&voice["keep"])? => None,
+                None => Some(Selection::Named("state", "rest".into())),
             }
         };
         let loop_scale = number(&cmd["loop_scale"], 1.)?;
@@ -178,8 +174,6 @@ impl<'a> SceneSnapshot<'a> {
                 },
             },
             bounds: Bounds {
-                work_area,
-                anchor: pair(&bounds["anchor"])?,
                 tether,
                 carry: pair(&bounds["carry"])?.unwrap_or_default(),
             },
@@ -227,6 +221,12 @@ impl<'a> SceneSnapshot<'a> {
 }
 
 const EVENT_HISTORY: usize = 256;
+const PENDING_TICKS: u64 = 240;
+
+struct PendingEffect {
+    event: EffectEvent,
+    queued_tick: u64,
+}
 
 enum EffectEvent {
     Launch { event_id: u64, thread_id: String },
@@ -296,7 +296,7 @@ pub(crate) struct EngineHandle {
     revision: Option<u64>,
     selection: Option<Selection>,
     threads: Option<Vec<ThreadSpec>>,
-    pending: VecDeque<EffectEvent>,
+    pending: VecDeque<PendingEffect>,
     recent: VecDeque<u64>,
     fraction: f64,
     offset: f32,
@@ -410,7 +410,7 @@ impl EngineHandle {
     fn replace_roster(&mut self, threads: &[ThreadSpec]) {
         let next = self.gpu.prepare_roster(threads);
         let old = &self.gpu.time.orbit;
-        self.pending.retain(|event| {
+        self.pending.retain(|PendingEffect { event, .. }| {
             event
                 .thread()
                 .is_none_or(|id| old.thread_index(id).is_none() || next.thread_index(id).is_some())
@@ -420,8 +420,14 @@ impl EngineHandle {
 
     fn snapshot(&mut self, scene: SceneSnapshot) -> Option<()> {
         // Prepare every fallible change before publishing any part of this revision.
-        let leaving_launch = !scene.want_open && self.gpu.presence.name == "send_genesis";
-        self.select(scene.voice, leaving_launch)?;
+        if let Some(voice) = scene.voice {
+            let p = &self.gpu.presence;
+            let closing =
+                p.close.is_some() && matches!(&voice, Selection::Named("state", s) if s == "rest");
+            if !closing {
+                self.select(voice, !scene.want_open && p.name == "send_genesis")?;
+            }
+        }
         if self.threads.as_ref() != Some(&scene.threads) {
             self.replace_roster(&scene.threads);
             self.threads = Some(scene.threads);
@@ -453,12 +459,10 @@ impl EngineHandle {
         if dx != 0. || dy != 0. {
             g.carry(dx, dy);
         }
-        self.origin = scene.origin.or_else(|| {
-            scene.bounds.anchor.map(|[x, y]| {
-                let [left, top, ..] = scene.bounds.work_area;
-                [x - left, y - top]
-            })
-        });
+        // The native surface owns the origin until the host supplies an explicit override.
+        if let Some(origin) = scene.origin {
+            self.origin = Some(origin);
+        }
         self.offset = scene.offset_y;
         self.wide = scene.viewport;
         self.revision = Some(scene.revision);
@@ -468,7 +472,7 @@ impl EngineHandle {
 
     fn effect(&mut self, event: EffectEvent) -> Option<()> {
         let id = event.id();
-        if self.recent.contains(&id) || self.pending.iter().any(|e| e.id() == id) {
+        if self.recent.contains(&id) || self.pending.iter().any(|e| e.event.id() == id) {
             return Some(());
         }
         if let EffectEvent::Shimmer { kind, .. } = event {
@@ -477,7 +481,10 @@ impl EngineHandle {
             if self.pending.len() >= EVENT_HISTORY {
                 return None;
             }
-            self.pending.push_back(event);
+            self.pending.push_back(PendingEffect {
+                event,
+                queued_tick: self.gpu.time.tick,
+            });
             self.fire_pending();
         }
         if self.recent.len() == EVENT_HISTORY {
@@ -489,7 +496,14 @@ impl EngineHandle {
 
     fn fire_pending(&mut self) {
         let g = &mut self.gpu;
-        self.pending.retain(|event| {
+        let opened = g.time.opened;
+        self.pending.retain(|pending| {
+            let event = &pending.event;
+            if g.time.tick - pending.queued_tick >= PENDING_TICKS
+                || !opened && matches!(event, EffectEvent::Send { .. })
+            {
+                return false;
+            }
             let Some(index) = event.thread().and_then(|id| g.time.orbit.thread_index(id)) else {
                 return true;
             };
@@ -503,7 +517,6 @@ impl EngineHandle {
                 }
                 EffectEvent::Send { .. } => {
                     if g.time.open() != 1.
-                        || !g.time.opened
                         || g.time.orbit.crescent != g.time.want_crescent
                         || g.throws
                             .last()
@@ -581,15 +594,18 @@ impl EngineHandle {
                 self.threads = None;
                 self.fire_pending();
             }
-            "orrery" => {
-                let open = cmd["open"].flag().or(value.flag())?;
-                if cmd["crescent"] != Json::Null {
+            "orrery" | "close" => {
+                let open = key != "close" && cmd["open"].flag().or(value.flag())?;
+                if key == "orrery" && cmd["crescent"] != Json::Null {
                     g.time.want_crescent = cmd["crescent"].flag()?;
                 }
                 g.time.opened = open;
+                if !open {
+                    self.pending
+                        .retain(|e| !matches!(e.event, EffectEvent::Send { .. }));
+                }
             }
             "open" => g.time.opened = true,
-            "close" => g.time.opened = false,
             "family" => g.time.family = value.flag()?,
             "colors" => {
                 g.time.family = match name()? {
@@ -765,6 +781,15 @@ impl EngineHandle {
         for remaining in (1..=n).rev() {
             self.gpu.time.step();
             self.fire_pending();
+            let p = &mut self.gpu.presence;
+            let tick = self.gpu.time.tick;
+            if p.name == "send_genesis"
+                && p.age(tick) >= crate::genesis::SEND_END
+                && let Some(Selection::Named("state", state)) = &self.selection
+                && matches!(state.as_str(), "rest" | "quiet")
+            {
+                p.select(state, tick);
+            }
             self.gpu.render(
                 if remaining == 1 { out } else { None },
                 scale,

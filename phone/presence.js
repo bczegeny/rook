@@ -560,6 +560,8 @@ const RookPresence = (() => {
     const bridge = metal;
     metal = null;
     stats.metal = stats.metalV2 = false;
+    stats.sceneV3 = stats.shimmer = stats.orbitFit = false;
+    pending.length = 0;
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
     observer.disconnect();
     lightMode.removeEventListener("change", sendTheme);
@@ -574,17 +576,25 @@ const RookPresence = (() => {
   const pending = [];
 
   function publish() {
-    if (!scheduled) scheduled = Promise.resolve().then(() => {
-      scheduled = null;
-      const snapshot = { cmd: "snapshot", revision: ++revision, ...scene, reduced_motion: view.reduce,
-                         voice: { ...scene.voice }, orrery: { ...scene.orrery } };
-      delete scene.voice.level;
-      delete scene.voice.rms;
-      const sent = postCommand(snapshot);
-      for (const event of pending.splice(0)) postCommand(event);
-      return sent;
-    });
-    return scheduled;
+    if (!scheduled) {
+      // A direct command can flush this batch before its microtask runs. Both share the same reply.
+      let sent;
+      const flush = () => sent ??= sendSnapshot();
+      scheduled = { flush, promise: Promise.resolve().then(flush) };
+    }
+    return scheduled.promise;
+  }
+
+  function sendSnapshot() {
+    scheduled = null;
+    const snapshot = { cmd: "snapshot", revision: ++revision, ...scene, reduced_motion: view.reduce,
+                       voice: { ...scene.voice }, orrery: { ...scene.orrery } };
+    delete scene.voice.level;
+    delete scene.voice.rms;
+    if (scene.voice.diagram) scene.voice = { keep: true };
+    const sent = postCommand(snapshot);
+    for (const event of pending.splice(0)) postCommand(event);
+    return sent;
   }
 
   function sendCommand(command) {
@@ -592,14 +602,17 @@ const RookPresence = (() => {
     const { cmd, ...args } = command;
     switch (cmd) {
       case "configure":
-        scene.bounds = { width: args.width, height: args.height, anchor: { x: args.width / 2, y: args.top } };
+        scene.bounds = { width: args.width, height: args.height };
         if (stats.sceneV3) publish();
         return postCommand(command);
       case "mode": scene.mode = args.value; return stats.sceneV3 && publish();
       case "state": case "form": case "activity": scene.voice = args; break;
       case "frame": scene.voice = { frame: args }; break;
       case "diagram": scene.voice = { diagram: args }; break;
-      case "clear": scene.voice = { state: "rest" }; return postCommand(command);
+      case "clear": case "step": case "manifest":
+        scheduled?.flush();
+        if (cmd === "clear") scene.voice = { state: "rest" };
+        return postCommand(command);
       case "mic_rms": scene.voice.rms = args.value; break;
       case "speech_level": scene.voice.level = args.value; break;
       case "theme": case "colors": case "rest_y": case "orbit_y": case "form_y":

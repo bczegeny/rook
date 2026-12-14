@@ -61,8 +61,8 @@ The revision is a required uint64. The engine ignores repeated or older revision
 Invalid snapshots leave the previous scene intact. Omitted fields use these defaults.
 - mode accepts overlay (default), peek, panel or companion.
 - bounds uses logical pixels. The work area starts at x,y and has nonnegative width and height.
-  The optional anchor uses work-area coordinates. The renderer subtracts the work area's top left.
-  An explicit surface origin overrides the anchor. If neither exists, the tick supplies the origin.
+  The optional anchor uses work-area coordinates. Only an explicit origin changes the surface origin.
+  If no command has set the origin, the tick supplies it.
   drag.state accepts idle (default), tether with dx and dy, free or settling.
   carry supplies the window displacement since the last revision. Omit it when stationary.
 - viewport accepts auto (default), compact or wide. All offsets default to zero.
@@ -70,6 +70,7 @@ Invalid snapshots leave the previous scene intact. Omitted fields use these defa
 - voice selects one of {"state":"rest"} (default), {"form":"helix"}, {"activity":"Read"},
   {"frame":{"width":384,"height":192}} or {"diagram":{"plan":...}}.
   The diagram also accepts {"path":"diagram.z"} or {} for the built-in diagram.
+  Use {"keep":true} to retain the current selection without repeating the diagram plan.
   Frame width is 48 to 736 and height is 48 to 240. Supply rms or level for each fresh audio sample.
   Unchanged selections keep their clocks. Use step and clear for diagram playback.
 - threads defaults to []. It accepts up to 16 unique, nonempty string IDs of up to 800 UTF-8 bytes.
@@ -88,6 +89,7 @@ Invalid snapshots leave the previous scene intact. Omitted fields use these defa
 
 Use a distinct uint64 event_id per handle. Rust remembers the last 256 IDs and all pending events.
 Only launch starts a birth. Events wait for their thread. Removing a thread cancels its pending events.
+Pending events expire after 240 ticks. Closing the orbit cancels pending sends.
 Send waits until the requested orbit fully opens. Multiple sends fire on successive ticks.
 Shimmer lasts 24 simulation ticks. The fifth concurrent effect replaces the oldest.
 Unknown effect names and shimmer kinds log a warning and succeed. The shorthand {"cmd":"shimmer"}
