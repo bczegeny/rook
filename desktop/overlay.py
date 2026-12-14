@@ -13293,6 +13293,9 @@ class Overlay(Gtk.Application):
             if getattr(self, "_rail_glide", None) is not None:
                 start, end, at, seconds = self._rail_glide
                 self._rail_glide = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
+            if getattr(self, "flight", None) is not None:
+                start, end, at, seconds = self.flight
+                self.flight = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
         LayerShell.set_exclusive_zone(self.rail_win, zone)
 
     def _rail_focus(self, win, _property):
@@ -16558,7 +16561,7 @@ class Overlay(Gtk.Application):
             self.carry[3] = True
             was_flight = self.flight is not None
             self.return_at = self.flight = None
-            if was_flight:
+            if was_flight or (self.left, self.top) != (x0, y0):
                 self.carry[1] = (self.left, self.top)
                 x0, y0 = self.left, self.top
                 if start is not None:
@@ -16647,6 +16650,7 @@ class Overlay(Gtk.Application):
         reading surface or exploding particle springs. An open answer panel keeps Rook aside at rest, and a gear-card
         reading holds the return until it ends."""
         if (self.return_at is not None and now >= self.return_at and self.carry is None
+                and getattr(self, "_rail_glide", None) is None
                 and not (self.answer_open and self.scene.home) and self.scene.reading is None):
             self.return_at = None
             if self._away():
@@ -19204,6 +19208,36 @@ def _check_placement():
                     assert ov.flight is not None and ov.return_at is None
                     ov._step_home(ov.flight[2] + ov.flight[3])
                     assert not ov._away() and ov.flight is None
+                    # _step_home defers while _rail_glide is active, and _rail_size shifts an active flight in lockstep
+                    # with left/home_xy when a left-docked WoW panel toggles its exclusive zone.
+                    ov.rail_body = types.SimpleNamespace(add_css_class=lambda *_: None, remove_css_class=lambda *_: None,
+                                                         set_size_request=lambda *_: None)
+                    ov.rail_win = types.SimpleNamespace(set_default_size=lambda *_: None)
+                    ov.rail_width, ov.rail_side = 360, "left"
+                    ov._rail_layer, ov._rail_reserved_left = LayerShell.Layer.TOP, 360
+                    ov._carry_begin(None, 0.0, 0.0)
+                    ov._carry_update(None, 240.0, 80.0)
+                    ov._carry_end(None, 240.0, 80.0)
+                    back = ov.return_at
+                    ov._rail_glide = ((ov.left, ov.top), ov.home_xy, back, 0.28)
+                    ov._step_home(back + 0.1)
+                    assert ov.flight is None and ov.return_at == back, "flight started during _rail_glide"
+                    ov._rail_glide = None
+                    ov._step_home(back + 0.1)
+                    assert ov.flight is not None and ov.return_at is None
+                    f0 = ov.flight
+                    saved_ls_rail = LayerShell.set_layer, LayerShell.set_exclusive_zone
+                    try:
+                        LayerShell.set_layer = lambda *_: None
+                        LayerShell.set_exclusive_zone = lambda *_: None
+                        ov.game_focused = True
+                        ov._rail_size()
+                        assert ov.flight[0] == (f0[0][0] + 360, f0[0][1]) and ov.flight[1] == (f0[1][0] + 360, f0[1][1]), (f0, ov.flight)
+                        ov._step_home(ov.flight[2] + ov.flight[3])
+                        assert (ov.left, ov.top) == ov.home_xy and not ov._away() and ov.flight is None, (ov.left, ov.top, ov.home_xy)
+                    finally:
+                        LayerShell.set_layer, LayerShell.set_exclusive_zone = saved_ls_rail
+                        ov._rail_reserved_left = 0
                     # A press on Rook in the game, held as the game loses focus to a window on the same monitor: the
                     # leave wait at rest, and the press mid-turn, hold it there until the release.
                     ov.area.get_width = lambda: ORB_W
