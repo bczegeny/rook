@@ -12,6 +12,7 @@
     dark: false,
     card: null,
     activity: null,
+    linuxActivity: "",  // Rook's exact activity, from the overlay line Linux gets.
     quiet: false,
     font: "",
     lightDust: "",
@@ -163,7 +164,8 @@
     const sending = /^(?:send_|breath$)/.test(form);
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
-    return { resting: moodAndKind(now)[0] === "resting", thinking: demo === "live" && state.rook === "thinking",
+    const mood = moodAndKind(now)[0];
+    return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery",
              drawable: (demo !== "live" || !state.dark) && !panelOpen && !diagram && !media, form, measure: measureName };
   }
@@ -172,8 +174,8 @@
   function measureName(name) {
     nameContext ??= document.createElement("canvas").getContext("2d");
     const face = getComputedStyle(document.getElementById("flights")).getPropertyValue("--face");
-    nameContext.font = `600 13px ${face}`;
-    return Math.ceil(nameContext.measureText(name).width);
+    nameContext.font = `600 15px ${face}`;  // As #flights > .name draws it, with its 0.15px tracking.
+    return Math.ceil(nameContext.measureText(name).width + 0.15 * [...name].length);
   }
 
   function syncMetalFlights() {
@@ -713,7 +715,13 @@
     if (state.card || state.rook === "permission") return ["waiting", null, null];
     if (state.rook === "thinking") {
       const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
-      return ["thinking", held || state.activity?.kind || null, state.activity?.n, held];
+      if (state.quiet && !held) return ["quiet", null, null];  // Rests on the loop with its glare, as on Linux.
+      // Rook's exact activity picks the desktop's own form, as on Linux. A send shows its form only with its fan.
+      const linux = presence?.linux?.(state.linuxActivity);
+      const exact = linux?.form && state.linuxActivity;
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      const kind = send ? null : state.activity?.kind;
+      return ["thinking", held || exact || kind || null, state.activity?.n, held];
     }
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
     if (["listening", "transcribing", "speaking", "error"].includes(state.rook)) return [state.rook, null, null];
@@ -739,9 +747,15 @@
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
-    } else if (state.rook === "thinking" && state.activity) {  // Only while thinking, as on Linux.
-      text = (state.activity.label || STATE_LABELS.thinking).replace(/\.$/, "");
-      detail = state.activity.detail || "";
+    } else if (state.rook === "thinking" && moodAndKind()[3]) {
+      // A send's fan shows its own names, as on Linux.
+    } else if (state.rook === "thinking" && (state.activity || state.linuxActivity)) {  // Only while thinking, as on Linux.
+      // Linux names the running tool. After a send's fan, it thinks on.
+      const linux = presence?.linux?.(state.linuxActivity);
+      const send = (linux?.label && !linux.form) || ["sending", "launching"].includes(state.activity?.kind);
+      text = linux?.form ? linux.label : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
+      text = text.replace(/\.$/, "");
+      detail = send ? "" : state.activity?.detail || "";
     } else {
       text = STATE_LABELS[state.rook] || "";
     }
@@ -1203,7 +1217,10 @@
     state.rook = data.state;
     if (state.rook !== "thinking") state.quiet = false;
     if (state.rook !== "permission") permission.hidden = true;
-    if (state.rook !== "thinking") state.activity = null;
+    if (state.rook !== "thinking") {
+      state.activity = null;
+      state.linuxActivity = "";  // Linux drops the activity with the thinking state.
+    }
   }
 
   // Metal can skip unchanged layouts. Check the fan until it releases the latest live activity.
@@ -1216,7 +1233,10 @@
       holdFrame = requestAnimationFrame(() => {
         holdFrame = 0;
         syncForm();
-        if (!holdFrame) syncMetalFlights();
+        if (!holdFrame) {
+          syncMetalFlights();
+          drawLabel();  // The fan let go: the label comes back.
+        }
       });
     }
   }
@@ -1227,7 +1247,7 @@
     stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
     if (docked) {
       const mood = moodAndKind()[0];
-      const status = mood === "resting" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
+      const status = mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
       document.getElementById("panel-status").textContent = demo === "live" ? status : `Demo · ${demo}`;
     }
     reportHits();
@@ -1302,6 +1322,9 @@
       if (o.toggle_answer === true) toggleAnswer();
       if ("guide" in o) showGuide(o.guide);
       updateState(o);
+      // After the state, as on Linux; "" clears it. Only thinking shows it.
+      if (typeof o.activity === "string") state.linuxActivity = o.activity;
+      if (o.activity === "") state.activity = null;  // Plain thinking, as on Linux: no tool runs now.
       if (o.state === "permission") showPermission(o);
       else if ("count" in o && !permission.hidden) cardCount(o.count);
       if (typeof o.state === "string") state.quiet = o.state === "thinking" && o.quiet === true;
@@ -1317,7 +1340,11 @@
         const flights = liveFlights;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);
         flights.setColors(o.planet_colors);
-        if (Array.isArray(o.send)) flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        // Linux starts a send's fan only while Rook thinks aloud. Outcomes still reach a fan that shows.
+        const fan = state.rook === "thinking" && !state.quiet && !state.dark;
+        if (Array.isArray(o.send) && (fan || !o.send.some((e) => e?.name || e?.thread))) {
+          flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
+        }
         if (Array.isArray(o.flights)) flights.apply(o.flights, now);
         if (o.flight_pulse && typeof o.flight_pulse === "object") flights.pulse(o.flight_pulse.id, o.flight_pulse.way, now);
       }
