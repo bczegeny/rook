@@ -1267,7 +1267,7 @@
     const r = dock.getBoundingClientRect();
     const ready = document.body.classList.contains("at-rest") && !diagram;
     const scale = diagram ? Math.min(1, r.width / 680) : Math.min(ready ? 0.625 : 0.82, r.width / 350);
-    const x = diagram ? r.width / 2 : 10 + 90 * scale, y = diagram ? 112 : ready ? 60 : 90;
+    const x = r.width / 2, y = diagram ? 112 : ready ? 84 : 114;
     form.style.setProperty("--dock-x", (r.left + x) + "px");
     form.style.setProperty("--dock-y", y + "px");
     form.style.setProperty("--dock-scale", scale);

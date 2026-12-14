@@ -382,10 +382,11 @@ body.spatial:not(.peek, .docked, .companion) #swarm-hit {
   }
 }
 
-/* Stop touches the swarm's pointer box so the pointer can reach it without leaving Rook. */
+/* Stop sits centred right over the bottom edge of whatever animation is playing. */
 #stop {
-  inset-block-start: 92px;
-  inset-inline-start: calc(50% + 89px);
+  inset-block-start: calc(174px + var(--flight-drop, 0px));
+  inset-inline-start: 50%;
+  translate: -50% 0;
 }
 
 #permission:not([hidden]) {
@@ -938,12 +939,9 @@ body.peek.at-rest #swarm-hit {
   block-size: 64px;
 }
 body.peek #stop {
-  inset-inline-start: calc(var(--rook-x) + 89px);
-  inset-block-start: calc(var(--rook-y) + var(--form-dy) - 18px);
-}
-body.peek[data-stop="left"] #stop {
-  inset-inline-start: calc(var(--rook-x) - 89px);
-  translate: -100% 0;
+  inset-inline-start: var(--rook-x);
+  inset-block-start: calc(var(--rook-y) + var(--form-dy) + 64px);
+  translate: -50% 0;
 }
 body.peek #flights { --flight-x: var(--rook-x); }
 body.peek :is(#flights, #diagram-labels) {
@@ -1085,26 +1083,20 @@ body.spatial.docked #presence-form {
   transform: translate(calc(var(--dock-x) - 50%), calc(var(--dock-y) - 110px)) scale(var(--dock-scale));
 }
 body.spatial.docked #label { visibility: hidden; }
-body.spatial.docked #panel-dock { grid-template-rows: 120px 0 minmax(0, 1fr) auto; }
+body.spatial.docked #panel-dock { grid-template-rows: 146px 0 minmax(0, 1fr) auto; }
 body.spatial.docked:not(.at-rest) #panel-dock,
-body.spatial.docked.diagram #panel-dock { grid-template-rows: 196px 0 minmax(0, 1fr) auto; }
+body.spatial.docked.diagram #panel-dock { grid-template-rows: 216px 0 minmax(0, 1fr) auto; }
 body.spatial #panel-dock > header {
   background: transparent;
   pointer-events: none;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  align-content: center;
-  padding-inline-start: min(126px, 48%);
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  padding: 8px 12px 0 14px;
 }
 body.spatial #panel-dock > header button { pointer-events: auto; }
-body.spatial:not(.at-rest) #panel-dock > header {
-  padding-inline-start: min(180px, 60%);
-  flex-direction: column;
-  align-content: flex-end;
-}
-body.spatial #panel-status { margin-inline: 0; padding: 0; }
-body.spatial.diagram #panel-dock > header { align-content: start; padding-inline-start: 10px; }
-body.spatial.docked #stop { inset-inline-start: calc(50% - 30px); inset-block-start: 198px; }
+body.spatial #panel-status { margin-inline: 0 auto; padding: 0; }
+body.spatial.diagram #panel-dock > header { align-content: start; padding-inline-start: 14px; }
 body.docked :is(#caption, #read-more) { visibility: hidden; }
 body.docked #permission, body.docked #guide { z-index: 1; }
 body.docked #viewer { z-index: 2; }

@@ -88,7 +88,8 @@
       if (best && best[1] - best[0] >= 8) {
         const regime = n === 64 ? "full" : half === Math.PI / 2 ? "half" : "quadrant";
         return { open: true, regime, scale: s, fy, arc: (best[0] + best[1]) / 2 * STEP,
-          span: (best[1] - best[0]) * STEP, left: -min(EDGE * s, r.L), right: min(EDGE * s, r.R), blocked };
+          span: (best[1] - best[0]) * STEP, left: -min(EDGE * s, max(0, r.L)),
+          right: min(EDGE * s, max(0, r.R)), blocked };
       }
     }
     return { open: false, regime: "closed", scale: MIN_SCALE, fy, arc: 0, span: 2 * Math.PI,

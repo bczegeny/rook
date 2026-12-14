@@ -119,8 +119,8 @@ def orbit_fit(cx, cy, fy, area, prev=None):
         if best and best[1] - best[0] >= 8:
             regime = "full" if n == 64 else "half" if half == math.pi / 2 else "quadrant"
             return dict(open=True, regime=regime, scale=s, fy=fy, arc=(best[0] + best[1]) / 2 * STEP,
-                        span=(best[1] - best[0]) * STEP, left=-min(EDGE * s, r["L"]), right=min(EDGE * s, r["R"]),
-                        blocked=blocked)
+                        span=(best[1] - best[0]) * STEP, left=-min(EDGE * s, max(0, r["L"])),
+                        right=min(EDGE * s, max(0, r["R"])), blocked=blocked)
     return dict(open=False, regime="closed", scale=MIN_SCALE, fy=fy, arc=0.0, span=math.tau,
                 left=-EDGE * MIN_SCALE, right=EDGE * MIN_SCALE, blocked=[])
 

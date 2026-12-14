@@ -717,9 +717,18 @@ def check_presence(phone, scratch):
         """)
         phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=370, y=110)
         phone.wait("!el('stop').hidden && hit('stop')")
-        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=480, y=110)
+        assert phone.js("""(() => {
+            const s = el('stop').getBoundingClientRect(), h = el('swarm-hit').getBoundingClientRect();
+            return Math.abs((s.left + s.right) / 2 - (h.left + h.right) / 2) < 2 &&
+                s.top >= h.bottom - 30 && s.top <= h.bottom + 8;
+        })()""")
+        stop_x, stop_y = phone.js("""(() => {
+            const s = el('stop').getBoundingClientRect();
+            return [Math.round((s.left + s.right) / 2), Math.round((s.top + s.bottom) / 2)];
+        })()""")
+        phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=stop_x, y=stop_y)
         for kind in ("mousePressed", "mouseReleased"):
-            phone.page.call("Input.dispatchMouseEvent", type=kind, x=480, y=110, button="left", clickCount=1)
+            phone.page.call("Input.dispatchMouseEvent", type=kind, x=stop_x, y=stop_y, button="left", clickCount=1)
         assert phone.js("events.filter(e => !['panel_state','permission'].includes(e.action))") == [
             {"action": "debug_replay", "shift": True}, {"action": "loop_click", "shift": True},
             {"action": "loop_click", "shift": False}, {"action": "answer_closed", "answer": "First", "newest": False},
@@ -997,7 +1006,8 @@ def check_presence(phone, scratch):
                 assert phone.js("host.info().peek.stack_side") == ("above" if y > 1080 else "below")
                 assert phone.js("host.info().peek.stop_side") == ("left" if x > 1920 else "right")
                 assert phone.js("rect('caption').bottom < rect('stop').top") == (y > 1080)
-                assert phone.js("rect('stop').left < rect('swarm-hit').left") == (x > 1920)
+                assert phone.js("""Math.abs((rect('stop').left + rect('stop').right) / 2 - (rect('swarm-hit').left + rect('swarm-hit').right) / 2) < 2 &&
+                    rect('stop').top >= rect('swarm-hit').bottom - 30 && rect('stop').top <= rect('swarm-hit').bottom + 8""")
                 phone.js("host.toggleQuickType('open')")
                 assert phone.js("inside('answer-panel') && rect('answer-panel').width === 520 && panel().quick")
                 phone.js("overlay({state:'permission', card:'peek', details:'Long request. '.repeat(500)})")
@@ -1247,18 +1257,19 @@ def check_spatial(phone, base, pointer):
         host.info().docked && el("panel-dock").dataset.side === "left" """)
     phone.js("result(13,true)")
     phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
-    assert phone.js("""rect("panel-dock").left === 0 && center()[0] < 70 && center()[1] === 60 &&
-        document.elementFromPoint(...center()) === el("swarm-hit") && rect("swarm-hit").right < rect("panel-status").left &&
-        panel().stage[0] < -500 && editor.value === "draft" """)
+    assert phone.js("""rect("panel-dock").left === 0 && Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
+        center()[1] === 84 && document.elementFromPoint(...center()) === el("swarm-hit") &&
+        rect("panel-status").bottom < rect("swarm-hit").top + 20 && editor.value === "draft" """)
     phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
-    assert phone.js("""rect("swarm-hit").right < rect("panel-status").left &&
+    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
+        rect("panel-status").bottom < rect("swarm-hit").top + 10 &&
         rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
         events.at(-1).action === "close" && host.info().docked""")
     phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
       host.apply("overlay",{state:"ready"})""")
     phone.js("editor.focus()")
     press()
-    assert phone.js("""tick(9,90) && host.info().docked && !panel().keys && tick(9,150) &&
+    assert phone.js("""tick(150,100) && host.info().docked && !panel().keys && tick(9,150) &&
         !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170) &&
         tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
     phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
