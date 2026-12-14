@@ -35,8 +35,7 @@ from uuid import uuid4
 import wave
 
 import start_limit  # Before Rook's own modules: on a Mac, a start that dies, even on an import error, counts.
-if __name__ == "__main__" and not sys.argv[1:2] or __name__ == "__main__" and not sys.argv[1].startswith(("--check",
-                                                                                                         "--probe")):
+if __name__ == "__main__" and (not sys.argv[1:2] or not sys.argv[1].startswith(("--check", "--probe", "--reset-peek"))):
     start_limit.install()  # A real start, not a self-check or a deploy's probe. It does nothing on Linux.
 
 if __name__ == "__main__" and sys.argv[1:2] and sys.argv[1].startswith("--check"):
@@ -70,6 +69,44 @@ elif __name__ == "__main__" and sys.argv[1:2] == ["--check-phone-voice"]:
                       ROOK_NO_MODEL_DOWNLOAD="1")
 
 import desk as _desk  # Platform differences for paths, clock, audio, and Linux-only desk services.
+import settings
+
+PEEK_STATE = _desk.LazyPath(lambda: _desk.state_dir() / "rook/peek.json")
+PEEK_HOME = [0.5, 0.14]
+
+
+def valid_spot(spot):
+    return (isinstance(spot, list) and len(spot) == 2
+            and all(type(n) in (int, float) and 0 <= n <= 1 for n in spot))
+
+
+def read_peek():
+    try:
+        state = json.loads(PEEK_STATE.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    revision, monitor, spots = state.get("revision"), state.get("monitor"), state.get("spots")
+    return (revision if type(revision) is int and revision >= 0 else 0, monitor if isinstance(monitor, str) else "",
+            {m: list(map(float, spot)) for m, spot in spots.items() if valid_spot(spot)} if isinstance(spots, dict) else {})
+
+
+def write_peek(revision, monitor, spots):
+    state = {"revision": revision, "monitor": monitor, "spots": spots}
+    settings.atomic_write_text(PEEK_STATE, json.dumps(state, allow_nan=False) + "\n", mode=0o600)
+
+
+# The offline relay can reset a spot with system Python, before Rook loads any audio dependencies.
+if __name__ == "__main__" and sys.argv[1:] == ["--reset-peek"]:
+    try:
+        revision, monitor, spots = read_peek()
+        write_peek(revision + 1, monitor, {**spots, monitor: PEEK_HOME})
+    except (OSError, ValueError) as error:
+        sys.exit(f"Rook could not reset the Peek position. {error}")
+    sys.exit(0)
+
+
 try:
     _desk.import_airtype()  # Pin AirType's paths before its submodules load, without changing child environments.
     from airtype.pipeline import AirtypePipeline
@@ -3094,6 +3131,7 @@ class Companion:
     panel_monitor = ""
     panel_demo = "live"
     panel_pending = panel_waiter = None
+    peek_waiter = quick_key_waiter = quick_key_pending = quick_key_armed = None
     call_hold = relay.settings.CALL_HOLD
     call_epoch = 0
     call_changed = None
@@ -3444,6 +3482,7 @@ class Companion:
             self.game = Game(self, toplevels)
         self.session = str(uuid4())
         self.run_id = str(uuid4())
+        self.init_peek()
         self.exit = asyncio.Event()
         self.exit_code = 0
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
@@ -7293,6 +7332,7 @@ class Companion:
         self.scene_at = self.staged = self.staged_item = None  # A new overlay shows no scene.
         self.send_font()  # At start, and after every restart of the overlay.
         self.send_answers()
+        await self.replay_presence(self.overlay)
 
     def _recent_answers(self):
         """Return the last 10 non-passed written answers from turns.jsonl for the overlay/Mac answer panel."""
@@ -7454,6 +7494,9 @@ class Companion:
                                              "light_dust": {"value": dust, "source": dust_source},
                                              "theme": {"value": theme_pack, "source": theme_source},
                                              "stage": {"value": stage, "source": stage_source},
+                                             "presence_mode": dict(zip(("value", "source"), settings.presence_mode_in_force(saved))),
+                                             "quick_key": {**dict(zip(("value", "source"), settings.quick_key_in_force(saved))),
+                                                           "armed": self.quick_key_armed},
                                              "companion_screen": dict(zip(("value", "source"),
                                                                     relay.companion_screen_in_force(saved))),
                                              "flights_view": dict(zip(("value", "source"),
@@ -7609,11 +7652,19 @@ class Companion:
         verb, _, arg = command.partition(" ")
         if verb in ("get", "apply"):
             return await self.settings_request(verb, " ".join(body.split())[:300])
-        if verb == "panel":
+        if verb in ("panel", "peek", "quick_type", "quick_key"):
             try:
                 message = json.loads(body)
             except ValueError:
-                return {"ok": False, "error": "The panel needs a JSON request."}
+                return {"ok": False, "error": f"The {verb} command needs a JSON request."}
+            if not isinstance(message, dict):
+                return {"ok": False, "error": f"The {verb} command needs a JSON object."}
+            if verb == "peek":
+                return await self.peek_request(message.get("action"))
+            if verb == "quick_type":
+                return await self.quick_type_request(message.get("action"))
+            if verb == "quick_key":
+                return await self.quick_key_request(message.get("key"))
             return await self.panel_request(message)
         if verb == "overlay":  # A setting only the overlay reads, such as debug_replay: no voice reload.
             self.send_font()
@@ -9375,6 +9426,8 @@ class Companion:
 
     def panel_event(self, message, helper=False):
         """Apply a desk action. Only the local overlay can name a file by path."""
+        if "event" not in message and "type" in message:
+            message = {**message, "event": message["type"]}
         if helper and message.get("event") in ("shown", "closed", "show_error", "open_media"):
             media_id = message.get("media_id")
             if not isinstance(media_id, str) or media_id not in self.panel_media:
@@ -9389,6 +9442,29 @@ class Companion:
             if message["event"] != "shown":
                 self.release_panel_media(media_id)
         match message.get("event"):
+            case "peek_parked":
+                self.peek_parked(message)
+            case "peek_applied":
+                if type(message.get("revision")) is int and message["revision"] == self.peek_revision:
+                    if isinstance(message.get("monitor"), str):
+                        self.peek_current = message["monitor"]
+                    if isinstance(message.get("on"), bool):
+                        self.peek_visible = message["on"]
+                    if self.peek_waiter:
+                        self.peek_waiter.set()
+            case "quick_key_armed" | "quick_key_refused" as kind:
+                pending = self.quick_key_pending
+                if pending and message.get("request_id") == pending["request_id"]:
+                    self.quick_key_pending = None
+                    if kind == "quick_key_armed":
+                        self.quick_key_armed = pending["key"]
+                    else:
+                        self.log(kind, owner=message.get("owner"), reason=message.get("reason"))
+                    if self.quick_key_waiter and not self.quick_key_waiter.done():
+                        self.quick_key_waiter.set_result(message)
+            case "quick_key":
+                if not (helper and _desk.IS_MAC):  # RookHelper already toggled its page on the key press.
+                    self.loop.create_task(self.quick_type_request("toggle"))
             case "interrupt":
                 self.stop_turn()
             case "debug_replay":
@@ -9434,6 +9510,7 @@ class Companion:
             # The overlay closes when Rook stops. When it dies on its own, it starts again. systemd stops every
             # process of Rook at once, so a moment's wait lets a stop under way show first. A reload that
             # relay.py asked for does not count as a death.
+            self.quick_key_armed = None
             reload, self.overlay_reload = self.overlay_reload, None
             if not reload and not self.exit.is_set():
                 await asyncio.sleep(1)
@@ -12636,14 +12713,165 @@ class Companion:
             is_talking=self.talking,
         )
 
+    def init_peek(self):
+        self.peek_lock, self.quick_key_lock = asyncio.Lock(), asyncio.Lock()
+        try:
+            self.peek_revision, self.peek_monitor, self.peek_spots = read_peek()
+        except OSError as exc:
+            self.log("peek_read_failed", error=str(exc))
+            self.peek_revision, self.peek_monitor, self.peek_spots = 0, "", {}
+        self.peek_current, self.peek_visible = "", None
+        self.peek_session, self.peek_gen, self.peek_retired = None, -1, set()
+
+    def peek_control(self):
+        # Send the base preference even while docked. The renderer knows when the pinned screen disconnects.
+        mode = settings.presence_mode_in_force(relay.read_settings()[0])[0]
+        rx, ry = self.peek_spots.get(self.peek_monitor, PEEK_HOME)
+        return {"event": "peek", "revision": self.peek_revision, "on": mode == "peek",
+                "monitor": self.peek_monitor, "rx": rx, "ry": ry}
+
+    def peek_active(self, mode, saved):
+        if mode != "peek" or self.panel_open or self.peek_visible is False:
+            return False
+        screen = relay.companion_screen_in_force(saved)[0]
+        return screen == "off" or not _desk.companion_screen_monitor(_desk.hyprland_json("monitors"), screen)
+
+    def peek_parked(self, message):
+        revision, session_id, gen = message.get("revision"), message.get("session"), message.get("gen")
+        monitor, spot = message.get("monitor"), [message.get("rx"), message.get("ry")]
+        if (type(revision) is not int or revision != self.peek_revision or not isinstance(session_id, str)
+                or not session_id or session_id in self.peek_retired or type(gen) is not int or gen < 0
+                or (session_id == self.peek_session and gen <= self.peek_gen)
+                or not isinstance(monitor, str) or not monitor or not valid_spot(spot)):
+            return
+        saved = relay.read_settings()[0]
+        if not self.peek_active(settings.presence_mode_in_force(saved)[0], saved):
+            return
+        spots = {**self.peek_spots, monitor: list(map(float, spot))}
+        try:
+            write_peek(revision, monitor, spots)
+        except (OSError, ValueError) as exc:
+            self.log("peek_save_failed", error=str(exc))
+            return
+        if self.peek_session and session_id != self.peek_session:
+            self.peek_retired.add(self.peek_session)
+        self.peek_session, self.peek_gen = session_id, gen
+        self.peek_current = self.peek_monitor = monitor
+        self.peek_spots = spots
+
+    async def write_control(self, surface, message):
+        if not surface or surface.returncode is not None or not surface.stdin or surface.stdin.is_closing():
+            raise BrokenPipeError
+        send(surface, message)
+        await asyncio.wait_for(surface.stdin.drain(), 1)
+
+    def quick_key_control(self, chord):
+        self.quick_key_pending = {"event": "quick_key", "key": None if chord == "off" else chord,
+                                  "request_id": str(uuid4())}
+        return self.quick_key_pending
+
+    async def replay_presence(self, surface):
+        # The reader itself calls this. It can drain the pipe here, but must read the acknowledgements later.
+        self.peek_visible = None
+        try:
+            await self.write_control(surface, self.peek_control())
+        except (OSError, RuntimeError) as exc:
+            self.log("peek_replay_failed", error=repr(exc))
+        try:
+            if self.quick_key_waiter:
+                control = self.quick_key_pending
+                if not control:  # The acknowledgement arrived while the Peek line drained.
+                    return
+            else:
+                control = self.quick_key_control(settings.quick_key_in_force(relay.read_settings()[0])[0])
+            await self.write_control(surface, control)
+        except (OSError, RuntimeError) as exc:
+            self.log("quick_key_replay_failed", error=repr(exc))
+
+    async def peek_request(self, action):
+        if action not in ("open", "close", "toggle", "reset", "status"):
+            return {"ok": False, "error": "Peek Mode takes open, close, toggle, reset or status."}
+        try:
+            async with asyncio.timeout(4), self.peek_lock:
+                saved = relay.read_settings(strict=True)[0]
+                mode = settings.presence_mode_in_force(saved)[0]
+                if action != "status":
+                    monitor, spots = self.peek_monitor, self.peek_spots
+                    if action == "reset":
+                        monitor = self.peek_current or monitor
+                        spots = {**spots, monitor: PEEK_HOME}
+                    else:
+                        mode = "peek" if action == "open" or (action == "toggle" and mode == "overlay") else "overlay"
+                        relay.save_presence_setting("presence_mode", mode)
+                    write_peek(self.peek_revision + 1, monitor, spots)
+                    self.peek_revision += 1
+                    self.peek_monitor, self.peek_spots, self.peek_visible = monitor, spots, None
+                    if surface := self.flights_surface():
+                        self.peek_waiter = asyncio.Event()
+                        try:
+                            await self.write_control(surface, self.peek_control())
+                            await self.peek_waiter.wait()
+                        finally:
+                            self.peek_waiter = None
+                monitor = self.peek_current or self.peek_monitor
+                on = self.peek_active(mode, saved)
+                return {"ok": True, "on": on, "mode": mode, "monitor": monitor,
+                        "spot": self.peek_spots.get(monitor, PEEK_HOME)}
+        except TimeoutError:
+            return {"ok": False, "error": "The desktop did not confirm the Peek change in time."}
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": f"Rook could not apply the Peek change. {exc or 'The desktop closed.'}"}
+
+    async def quick_type_request(self, action):
+        if action not in ("open", "close", "toggle"):
+            return {"ok": False, "error": "Quick-Type takes open, close or toggle."}
+        if action != "close" and (self.permission or self.viewing):
+            return {"ok": False, "error": "Close the permission card or viewer before opening Quick-Type."}
+        try:
+            await self.write_control(self.flights_surface(), {"event": "quick_type", "action": action})
+        except (OSError, RuntimeError) as exc:
+            self.log("quick_type_failed", error=repr(exc))
+            return {"ok": False, "error": "The desktop is unavailable."}
+        return {"ok": True}
+
+    async def quick_key_request(self, key):
+        if not (chord := settings.parse_chord(key)):
+            return {"ok": False, "error": "Choose a Quick-Type shortcut such as Alt+Space, or off."}
+        try:
+            async with asyncio.timeout(4), self.quick_key_lock:
+                surface = self.flights_surface()
+                if surface and not _desk.IS_WINDOWS:
+                    self.quick_key_waiter = self.loop.create_future()
+                    try:
+                        await self.write_control(surface, self.quick_key_control(chord))
+                        reply = await self.quick_key_waiter
+                    finally:
+                        self.quick_key_waiter = self.quick_key_pending = None
+                    if reply["event"] == "quick_key_refused":
+                        owner = str(reply.get("owner") or "")
+                        reason = str(reply.get("reason") or "The desktop refused the shortcut").rstrip(".")
+                        name = settings.chord_words(chord)
+                        conflict = f"{owner} owns {name}. " if owner and owner not in reason else ""
+                        hint = " Try Option+Space." if owner == "Spotlight" else ""
+                        return {"ok": False, "error": f"{conflict}{reason}.{hint}"}
+                try:
+                    relay.save_presence_setting("quick_key", chord)
+                except (OSError, ValueError):
+                    if surface and not _desk.IS_WINDOWS:
+                        old = settings.quick_key_in_force(relay.read_settings()[0])[0]
+                        await self.write_control(surface, self.quick_key_control(old))
+                    raise
+                return {"ok": True, "quick_key": chord, "armed": self.quick_key_armed}
+        except TimeoutError:
+            return {"ok": False, "error": "The desktop did not confirm the Quick-Type shortcut in time."}
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"ok": False, "error": f"Rook could not change the Quick-Type shortcut. {exc}"}
+
     async def write_panel(self):
         """Control messages must reach the helper even when it skips animation frames."""
-        helper = getattr(self, "mac_helper", None)
-        if not helper or helper.returncode is not None or not helper.stdin or helper.stdin.is_closing():
-            raise BrokenPipeError
-        send(helper, self.panel_pending or {"event": "panel", "revision": self.panel_revision,
-                                            "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo})
-        await asyncio.wait_for(helper.stdin.drain(), 1)
+        control = self.panel_pending or {"event": "panel", "revision": self.panel_revision,
+                                         "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo}
+        await self.write_control(getattr(self, "mac_helper", None), control)
 
     async def panel_request(self, message):
         action = message.get("action") if isinstance(message, dict) else None
@@ -12717,6 +12945,7 @@ class Companion:
                         await self.write_panel()
                     except (OSError, RuntimeError) as exc:
                         self.log("panel_replay_failed", error=repr(exc))
+                    await self.replay_presence(self.mac_helper)
                 elif kind == "panel_applied":
                     if (type(event.get("revision")) is not int or event["revision"] != self.panel_revision
                             or not isinstance(event.get("open"), bool)
@@ -12743,10 +12972,12 @@ class Companion:
                     self.last_key = time.monotonic()
                     self.save_presence()
                     router.handle({**event, "type": kind})
-                elif kind in ("permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
+                elif kind in ("peek_parked", "peek_applied", "quick_key_armed", "quick_key_refused", "quick_key",
+                              "permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
                               "shown", "closed", "show_error", "open_media", "rendered"):
                     self.panel_event({**event, "event": kind}, helper=True)
         finally:
+            self.quick_key_armed = None
             self.panel_disconnected()
             self.panel_media.clear()
             if self.phone and self.phone.server and hasattr(self.phone.server, "clear_media"):

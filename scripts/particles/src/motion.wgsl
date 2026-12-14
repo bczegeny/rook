@@ -4,6 +4,7 @@ struct Frame {
     clock: vec4f, mode: vec4f, motion: vec4f, spring: vec4f, kick: vec4f,
     wave_age: f32, shift_y: f32, held_y: f32, crescent: f32,
     rest_y: f32, loop_scale: f32, form_y: f32, orbit_y: f32,
+    orbit_fit: vec4f, // Horizontal offset, vertical sign, scale and padding.
 }
 struct Particle { a0: vec4f, a1: vec4f, a2: vec4f }
 struct Seed { id: vec4f, geometry: vec4f, color: vec4f, axis: vec4f }
@@ -105,12 +106,31 @@ fn arc_u(theta: f32) -> f32 {
     return fract((theta + 3.14159265) / TAU);
 }
 
+fn orbit_center() -> vec2f {
+    let cy = select(24.0, 20.0, frame.crescent > 0.0);
+    return vec2f(frame.orbit_fit.x, frame.orbit_y + cy * frame.orbit_fit.y * frame.orbit_fit.z);
+}
+
+fn orbit_tangent(delta: vec2f, depth: f32) -> vec2f {
+    let radii = bodies[ORBIT].place.yz;
+    let aspect = radii.x / radii.y;
+    // Keep the nominal horizontal reach when the lane bends around the loop.
+    let tx = select(delta.y * aspect, depth * radii.x * frame.orbit_fit.z, bodies[ORBIT].motion.w > 0.0);
+    return vec2f(tx, -delta.x / aspect);
+}
+
 fn orbit(a: f32) -> vec3f {
     let crescent = frame.crescent > 0.0;
     let th = select(a - 0.22 * sin(2.0 * a), asin((2.0 * arc_u(a) - 1.0) * sin(1.5)), crescent);
-    let radii = bodies[ORBIT].place.yz;
-    let cy = select(24.0, 20.0, crescent);
-    return vec3f(radii.x * sin(th), frame.orbit_y + cy + radii.y * cos(th), cos(th));
+    let scale = frame.orbit_fit.z;
+    let depth = cos(th);
+    var xy = orbit_center() + scale * bodies[ORBIT].place.yz * vec2f(sin(th), frame.orbit_fit.y * depth);
+    if bodies[ORBIT].motion.w > 0.0 {
+        let side = select(select(-1.0, 1.0, depth >= 0.0), frame.orbit_fit.y, crescent);
+        let t = smoothstep(0.0, 16.0, 94.0 + 66.0 * scale - abs(xy.x));
+        xy.y += side * max(0.0, 40.0 + 66.0 * scale - side * (xy.y - frame.orbit_y)) * t;
+    }
+    return vec3f(xy, depth);
 }
 
 fn trace(s: Seed) -> Particle {
@@ -121,7 +141,7 @@ fn trace(s: Seed) -> Particle {
     let progress = 1.0 - frame.clock.y;
     var xy = pt.xy;
     if !crescent && frame.clock.z == 0.0 {
-        xy = mix(pt.xy, vec2f(0,frame.orbit_y), 0.75*progress*progress*progress);
+        xy = mix(pt.xy, vec2f(frame.orbit_fit.x,frame.orbit_y), 0.75*progress*progress*progress);
     }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
     if !crescent && frame.clock.z == 0.0 {
@@ -169,10 +189,12 @@ fn trace(s: Seed) -> Particle {
             let lag = min(1.0,(end-a)/sweep);
             let u = peel(progress,lag);
             let t = u - 1.65*u*u*(1.0-u)*lag;
-            var th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
-            th += -0.22*sin(2.0*th) + swirl(progress,lag).y;
+            let th = angle + min(end-a,(a-start)*sweep/(span-sweep))*gather;
             let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
-            let rim_pt = vec2f(0,frame.orbit_y+24.0)+bodies[ORBIT].place.yz*vec2f(sin(th),cos(th));
+            let point = orbit(th);
+            let delta = point.xy - orbit_center();
+            let turn = swirl(progress,lag).y;
+            let rim_pt = orbit_center() + delta*cos(turn) + orbit_tangent(delta,point.z)*sin(turn);
             xy = mix(rim_pt,vec2f(0,fold_y),t);
             let rim = 1.0-smoothstep(0.15,0.55,progress);
             let glow = 0.55*gather;
@@ -247,7 +269,9 @@ fn comet(i: u32, slot: u32) -> Particle {
     let side = select(-1.0,1.0,b.x >= 0.0);
     let start = vec2f(side*9.0*frame.loop_scale,select(frame.rest_y,frame.form_y,frame.mode.y > 0.0));
     let d = b.xy-start;
-    let mid = start + vec2f(side*max(70.0,0.5*length(d)),0) + 0.25*d;
+    var mid = start + vec2f(side*max(70.0*frame.orbit_fit.z,0.5*length(d)),0) + 0.25*d;
+    let reach = 346.0 * frame.orbit_fit.z - 8.0;
+    mid.x = clamp(mid.x, frame.orbit_fit.x-reach, frame.orbit_fit.x+reach);
     let end = b.xy-normalize(b.xy-mid)*b.z;
     let t = send.y;
     let tail = j >= 24u;
@@ -289,7 +313,7 @@ fn wave(i: u32, j: u32) -> Particle {
     var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
     v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u));
     if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }
-    return Particle(vec4f(mix(vec2f(0,frame.orbit_y),p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
+    return Particle(vec4f(mix(vec2f(frame.orbit_fit.x,frame.orbit_y),p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
 }
 
 @compute @workgroup_size(64)

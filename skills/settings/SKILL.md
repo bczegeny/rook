@@ -1,13 +1,14 @@
 ---
 name: settings
-description: "Switch between the desktop Panel and Overlay, or change basic settings by voice: voice and engine, mute, call hold, speed, volume, expressiveness, caption font, light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, main agent and model, names Rook uses, update checks, nightly reflection, memory, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one, such as \"change your voice\", \"use Quiet Pilot\", \"use your medium voice\", \"talk slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change light mode dust\", \"listen after you ask me\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Colours, layout and behaviour go to the build thread."
-allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py panel *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py agent use *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
+description: "Switch between Panel, Overlay and Peek Mode, change the Quick-Type hotkey, or change basic settings by voice: voice and engine, mute, call hold, speed, volume, expressiveness, caption font, light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, main agent and model, names Rook uses, update checks, nightly reflection, memory, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one, such as \"switch to peek mode\", \"change my quick-type hotkey\", \"change your voice\", \"use Quiet Pilot\", \"use your medium voice\", \"talk slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change light mode dust\", \"listen after you ask me\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Colours, layout and behaviour go to the build thread."
+allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py peek *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py quick-type*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py panel *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py agent use *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
 ---
 
 # Rook's settings
 
-For “go to Panel”, run `relay.py panel open`. For “switch to Overlay”, run `relay.py panel close`.
-Use `relay.py panel status` to check the current mode. The Panel occupies the right side of the screen.
+For "go to Panel", run `relay.py panel open`. Use `relay.py panel status` to check whether the Panel is open.
+A connected Companion Screen takes priority over the Panel. The Panel takes priority over Peek Mode and Overlay.
+Closing the Panel with `relay.py panel close` restores the saved mode when no Companion Screen is connected.
 
 You may change exactly the settings in this table yourself. Everything else about you, such as your other colours, layout, prompt, or behaviour, is a change to Rook's code. Hand that to the build thread, as your system prompt says, and never attempt it here. Two exceptions: ⟦Owner⟧'s model choices for the threads you start are Rook's models file, which you change yourself with `relay.py models set`, as the rook:delegate skill's models.md says. And how you talk lives in `~/.config/rook/personality.md`, which you edit only when ⟦owner⟧ tells you to change how you talk or behave, as your system prompt says.
 
@@ -23,7 +24,9 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
 | `light_dust` | The look of the dust Rook draws in the light theme. The dark theme's gold dust never changes | One of the looks `relay.py dusts` lists |
-| `companion_screen` | Companion Screen mode: the one monitor you live on, on a centred stage, whatever has focus. Media you show opens on the focused monitor. It applies at once. While that monitor is unplugged, you follow the focused monitor. `off` is overlay mode | `off` (the default), or a monitor's name or words of its description, as `relay.py screens` lists them |
+| `presence_mode` | Where Rook sits when the Panel is closed and no Companion Screen is connected | `overlay` (the default) or `peek` |
+| `quick_key` | The shortcut that shows or hides Quick-Type | A chord or `off`. Linux defaults to `Alt+Space`. macOS defaults to `Command+Space`. |
+| `companion_screen` | Companion Screen mode: the one monitor you live on, on a centred stage, whatever has focus. Media you show opens on the focused monitor. It applies at once. Unplugging the monitor or choosing `off` removes the pin | `off` (the default), or a monitor's name or words of its description, as `relay.py screens` lists them |
 | `flights_view` | When the threads and subagents in flight show around your loop. It applies at once | `hover` (the default: while the pointer rests on your loop), `always`, or `off` |
 | `planet_colors` | All planets start gold. Turn on agent colours for green and white Codex planets, blue Antigravity planets and orange Claude planets. Other planets stay gold. Each planet's moons, pulses and name change with it at once. | `off` (the default, all gold) or `on` (agent colours) |
 | `listen_after` | When you listen for 5 seconds after you talk, so ⟦owner⟧ can reply without a key | `off` (the default), `passive` (after updates ⟦he⟧ did not ask for), `questions` (after you ask ⟦him⟧ something), or `both` |
@@ -82,7 +85,18 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `�
 - `relay.py set font previous` goes back to the font before the last change.
 - `relay.py dusts` lists every look of the light theme's dust with a short description. The current one is marked.
 - `relay.py set light_dust <name>` switches the look, and `relay.py set light_dust previous` goes back.
-- `relay.py screens` lists the connected monitors. `relay.py set companion_screen <name>` makes that monitor your companion screen, and `relay.py set companion_screen off` goes back to overlay mode, which follows focus.
+- "Switch to peek mode" or "turn on peek mode" means `relay.py peek open`. Rook remembers where ⟦owner⟧ drags the loop.
+- "Go back to overlay" means `relay.py peek close`. If the Panel is open, also run `relay.py panel close`.
+- "Reset peek position" means `relay.py peek reset`. This restores the current monitor's position and keeps the saved mode.
+- `relay.py peek toggle` switches modes. `relay.py peek status` checks the mode. You can also use `relay.py set presence_mode overlay|peek`.
+- "Change my quick-type hotkey to Option+Space" means `relay.py set quick_key Option+Space`.
+- "Set quick-type to Control+Alt+Space" means `relay.py set quick_key Control+Alt+Space`.
+- "Turn off quick-type shortcut" means `relay.py set quick_key off`. The command `relay.py quick-type` still toggles the composer.
+- Use `relay.py quick-type open` or `relay.py quick-type close` for an explicit request.
+- `relay.py get quick_key` reports the saved and active shortcuts. Both settings accept `previous`.
+- If another app owns the shortcut, name it and explain why the change failed. Rook keeps the previous shortcut.
+  For example, "Spotlight uses Command+Space. Disable that shortcut in System Settings or choose Option+Space."
+- `relay.py screens` lists the connected monitors. `relay.py set companion_screen <name>` makes that monitor your companion screen, and `relay.py set companion_screen off` removes the pin.
 - `relay.py set listen_after off|passive|questions|both` changes when you listen after you talk. It applies to your next answer.
 - `relay.py set smart_turn off|on` turns Smart Turn v3.2 mid-thought pause detection off or on, and `relay.py set smart_turn_threshold <0.1-0.95>` sets its threshold; both accept `previous` and apply to the next listen window.
 - `relay.py set speak_thoughts off|beats|thoughts|both` toggles the thinking debug mode: live thought narration and between-tool beats (off by default); accepts `previous`. Live thought narration takes effect on the next turn; the between-tool beats prompt rule takes effect at Rook's next start.

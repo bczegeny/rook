@@ -102,8 +102,6 @@ class Camera:
             gl.free.append((tex, sync, (bw, bh)))
         gl._build = build
         self.W, self.H = W, H
-        self.probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
-        self.sprites = {}
 
     def dust(self, sc, centre, k=1.0):
         cx, cy = centre
@@ -128,30 +126,8 @@ class Camera:
         return image
 
     def names(self, cr, sc, cx, cy, scale):
-        """The flights' names as the overlay's _append_flight_names lays them, in Cairo."""
-        fl = sc.flights
-        for text, x, top, alpha, t_r, anchor, grow, kind, cut, tint in fl.spots if fl is not None else ():
-            key = (text, scale, grow, kind, tint)
-            if key not in self.sprites:
-                self.sprites[key] = ov._flight_sprite(self.probe, text, scale, grow, kind, tint)
-            sprite, geo = self.sprites[key], fl.geometry(text, grow, kind)
-            sx, sy = fl.corner(geo, x, top, anchor)
-            px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
-            cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
-            tail, reveal = fl.tail(geo, sx, cut), 0.0 <= t_r < ov.REVEAL_SECONDS
-            if tail is not None and reveal:  # A cut name revealing: the reveal first, then its fade.
-                cr.push_group()
-                cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
-                cr.pop_group_to_source()
-            if tail is not None:  # A cut name, or a line too wide for the stage, fades out.
-                fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
-                fade.add_color_stop_rgba(0, 0, 0, 0, 1.0 if reveal else alpha)
-                fade.add_color_stop_rgba(1, 0, 0, 0, 0)
-                cr.mask(fade)
-            elif reveal:
-                cr.mask(ov._reveal_mask(geo[0], t_r, ov.FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
-            else:
-                cr.paint_with_alpha(alpha)
+        if sc.flights:
+            sc.flights.paint_names(cr, cx, cy, scale)
 
     def close(self):
         self.ctx.clear_current()

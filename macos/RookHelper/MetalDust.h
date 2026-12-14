@@ -31,6 +31,8 @@
 @interface MetalDust : NSView <WKScriptMessageHandlerWithReply>
 @property(nonatomic, weak) WKWebView *webView;
 @property(nonatomic, assign) NSUInteger frames;
+@property(nonatomic, assign) BOOL peek;
+- (void)applySurface:(NSArray *)surface;
 - (void)stop;
 @end
 
@@ -40,6 +42,7 @@
     CFTimeInterval _lastTick, _lastPush;
     NSMutableData *_layout;
     NSData *_sent;
+    NSArray *_surface;
     uint32_t _width, _height;
     float _scale, _top;
     BOOL _failed, _pending;
@@ -62,6 +65,7 @@
     if (_engine) rook_metal_engine_free(_engine);
     _engine = NULL;
     _sent = nil;
+    _surface = nil;
     _frames = 0;
 }
 
@@ -107,20 +111,62 @@
     return YES;
 }
 
-- (BOOL)configure:(NSDictionary *)config {
-    CGFloat w = [config[@"width"] doubleValue], h = [config[@"height"] doubleValue];
-    CGFloat scale = [config[@"scale"] doubleValue], top = [config[@"top"] doubleValue];
+- (void)setPeek:(BOOL)peek {
+    if (_peek == peek) return;
+    _peek = peek;
+    _surface = nil;
+    if (!peek && _engine) [self command:@{@"cmd": @"origin"}];
+}
+
+- (BOOL)place:(NSRect)rect scale:(CGFloat)scale top:(CGFloat)top {
+    CGFloat w = NSWidth(rect), h = NSHeight(rect);
+    // A Peek surface covers the two orbit lanes and form, even on a full-screen panel.
+    if (_peek && (w > 1480 || h > 960)) return NO;
+    if (!isfinite(rect.origin.x) || !isfinite(rect.origin.y)) return NO;
     if (!(w > 0 && w <= 8192 && h > 0 && h <= 8192 && scale > 0 && scale <= 4 &&
           top >= 0 && top <= h && round(w * scale) >= 1 && round(w * scale) <= 8192 &&
           round(h * scale) >= 1 && round(h * scale) <= 8192)) return NO;
-    NSRect bounds = self.superview.bounds;
-    CGFloat inset = [config[@"compact"] boolValue] ? 10 : 0;
-    self.frame = NSMakeRect(NSMidX(bounds) - w / 2, NSMaxY(bounds) - h - inset, w, h);
+    rect.origin.y = NSHeight(self.superview.bounds) - NSMaxY(rect);
+    if (!NSEqualRects(self.frame, rect)) self.frame = rect;
     DustLayer *layer = (DustLayer *)self.layer;
     _width = round(w * scale);
     _height = round(h * scale);
     _scale = scale;
     _top = top * scale;
+    layer.contentsScale = scale;
+    CGSize size = CGSizeMake(_width, _height);
+    if (!CGSizeEqualToSize(layer.drawableSize, size)) layer.drawableSize = size;
+    return YES;
+}
+
+- (void)applySurface:(NSArray *)surface {
+    if (![surface isKindOfClass:NSArray.class] || surface.count != 6) return;
+    for (id n in surface) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
+    NSRect rect = NSMakeRect([surface[0] doubleValue], [surface[1] doubleValue],
+                             [surface[2] doubleValue], [surface[3] doubleValue]);
+    if (![self place:rect scale:_scale ?: self.window.backingScaleFactor top:[surface[5] doubleValue]]) return;
+    _surface = surface;
+    if (_engine) {
+        // The surface engine converts this logical origin to physical pixels once.
+        [self command:@{@"cmd": @"origin", @"x": surface[4], @"y": surface[5]}];
+    }
+}
+
+- (BOOL)configure:(NSDictionary *)config {
+    CGFloat w = [config[@"width"] doubleValue], h = [config[@"height"] doubleValue];
+    CGFloat scale = [config[@"scale"] doubleValue], top = [config[@"top"] doubleValue];
+    if (!(scale > 0 && scale <= 4)) return NO;
+    if (_peek && _surface && !config[@"x"]) {
+        _scale = scale;
+        [self applySurface:_surface];
+    } else {
+        CGFloat x = NSMidX(self.superview.bounds) - w / 2, y = [config[@"compact"] boolValue] ? 10 : 0;
+        if (_peek && config[@"x"] && config[@"y"]) {
+            x = [config[@"x"] doubleValue];
+            y = [config[@"y"] doubleValue];
+        }
+        if (![self place:NSMakeRect(x, y, w, h) scale:scale top:top]) return NO;
+    }
     if (!_engine) {
         id manifest = config[@"manifest"];
         NSData *json = nil;
@@ -128,12 +174,11 @@
             json = [NSJSONSerialization dataWithJSONObject:manifest options:0 error:nil];
             if (!json) return NO;
         }
-        _engine = rook_metal_engine_new((__bridge void *)layer, json.bytes, json.length);
+        _engine = rook_metal_engine_new((__bridge void *)self.layer, json.bytes, json.length);
         if (!_engine) return NO;
         _layout = [NSMutableData dataWithLength:8192];
+        if (_surface) [self applySurface:_surface];
     }
-    layer.contentsScale = scale;
-    layer.drawableSize = CGSizeMake(_width, _height);
     if (![config[@"visible"] boolValue]) {
         [self pause];
     } else if (!_timer) {

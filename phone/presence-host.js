@@ -28,6 +28,8 @@
   let answer = "";
   let answerAt = 0;
   let panelOpen = false;
+  let quickOpen = false;
+  const panel = document.getElementById("answer-panel");
   const dock = document.getElementById("panel-dock");
   const history = document.getElementById("panel-history");
   const feed = document.getElementById("panel-feed");
@@ -54,6 +56,7 @@
   const labels = document.getElementById("diagram-labels");
   let media = null;
   let companion = false;
+  let peek = null, peekLayout = null;
   let diagram = null;
   let staged = null;
   let renders = Promise.resolve();
@@ -75,6 +78,56 @@
   let sendFormAt = null;
   let labelDrop = 0;
 
+  function placeBox(el, box) {
+    const { area } = peekLayout;
+    const above = !box.centered && box.side === "above";
+    const y = box.y - area.y + (above ? box.height : 0);
+    el.style.setProperty("--box-x", `${box.x - area.x}px`);
+    el.style.setProperty("--box-y", `${y}px`);
+    el.style.setProperty("--box-width", `${box.width}px`);
+    el.style.setProperty("--box-height", `${box.height}px`);
+    el.style.setProperty("--box-shift", above ? "-100%" : "0%");
+    el.style.setProperty("--box-room", `${(above ? y : area.h - y) - RookPeek.MARGIN}px`);
+  }
+
+  function placePanel() {
+    if (!peekLayout) return;
+    const { quick, quick_rest, answer } = peekLayout;
+    placeBox(panel, quickOpen ? (atRest() ? quick_rest : quick) : answer);
+  }
+
+  function park() {
+    const active = peek?.on && !docked && !companion;
+    if (!active && !peekLayout) return;
+    peekLayout = active ? RookPeek.layout(peek.cx, peek.cy, peek.area) : null;
+    const body = document.body;
+    body.classList.toggle("peek", !!peekLayout);
+    if (peekLayout) {
+      const { cx, cy, area, fy, stack_side, stop_side, surface, caption, guide, permission: card } = peekLayout;
+      body.style.setProperty("--rook-x", `${cx - area.x}px`);
+      body.style.setProperty("--rook-y", `${cy - area.y}px`);
+      body.style.setProperty("--form-dy", `${fy}px`);
+      body.dataset.stack = stack_side;
+      body.dataset.stop = stop_side;
+      placeBox(document.getElementById("dust"), surface);
+      placeBox(document.getElementById("caption"), caption);
+      placeBox(document.getElementById("read-more"), caption);
+      placeBox(banner, guide);
+      placeBox(permission, card);
+      placePanel();
+    }
+    presence?.setPeek?.(peekLayout);
+    flightHits = "";
+    if (flights && !presence?.stats?.metalV2) syncFlightHits(0);
+  }
+
+  function setPeek({ on, revision, cx, cy, area, monitor, monitorName }) {
+    if (revision < peek?.revision) return;
+    peek = { on, revision, cx, cy, area, monitor, monitorName };
+    park();
+    render();
+  }
+
   function postNative(payload) {
     try {
       const handler = window.webkit?.messageHandlers?.rookPanel ?? window.chrome?.webview;
@@ -91,7 +144,7 @@
   // The box grows with its text, as on Linux (overlay.py _answer_split): it keeps what it needs up to half the panel's
   // room, or all the room a short answer leaves, and only then scrolls. The answer scrolls in the rest.
   function fitCompose() {
-    const panel = document.getElementById("answer-panel");
+    if (quickOpen) return;
     const body = document.getElementById("answer-body");
     const compose = document.getElementById("answer-compose");
     const room = parseFloat(getComputedStyle(panel).maxBlockSize)
@@ -100,7 +153,7 @@
   }
 
   function reportHits() {
-    const shown = !docked && !document.getElementById("answer-panel").hidden;
+    const shown = !docked && !panel.hidden;
     if (shown) fitCompose();  // Before the panel's box is measured.
     const box = (el, grow = [0, 0, 0, 0]) => {
       const r = el.getBoundingClientRect();
@@ -118,11 +171,15 @@
       for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
     }
     // The panel keeps the pointer while it fades out; it gives up the keyboard (keys) at once on close.
-    if (shown) hits.push(box(document.getElementById("answer-panel")));
+    if (shown) hits.push(box(panel));
     else if (!docked && captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
     let minWidth = flightRoom.minWidth;
     let minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
-    let keys = panelOpen || (docked && document.activeElement === compose);
+    let keys = panelOpen || quickOpen || (docked && document.activeElement === compose);
+    if (quickOpen) {
+      minWidth = Math.max(minWidth, 552);
+      minHeight = Math.max(minHeight, panel.offsetTop + Math.min(262, compose.parentElement.scrollHeight) + 18);
+    }
     if (!permission.hidden && !shown) {
       hits.push(box(permission));
       keys ||= Boolean(permission.querySelector("input"));
@@ -141,6 +198,7 @@
       minHeight = Math.max(minHeight, 260);
     }
     let stage = null;
+    if (peekLayout) minWidth = minHeight = 0;
     if (docked || companion) {
       const transform = new DOMMatrix(getComputedStyle(form).transform);
       stage = [transform.e, transform.f, transform.a];
@@ -152,10 +210,14 @@
       minHeight = Math.max(minHeight, 860);
       keys = true;
     }
-    const key = JSON.stringify([shown, docked, keys, hits, minWidth, minHeight, stage, !!media]);
+    const s = peekLayout?.surface;
+    const surface = s ? [s.x - peekLayout.area.x, s.y - peekLayout.area.y,
+                         s.width, s.height, s.origin_x, s.origin_y] : null;
+    const key = JSON.stringify([shown, quickOpen, docked, keys, hits, minWidth, minHeight, stage, surface, !!media]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: shown, docked, keys, hits, minWidth, minHeight, stage, viewer: !!media });
+    postNative({ action: "panel_state", open: shown && !quickOpen, quick: quickOpen, docked, keys,
+                 hits, minWidth, minHeight, stage, surface, viewer: !!media });
   }
 
   function flightContext(now) {
@@ -164,8 +226,9 @@
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
     return { resting: moodAndKind(now)[0] === "resting", thinking: demo === "live" && state.rook === "thinking",
-             orrery: demo === "orrery",
-             drawable: (demo !== "live" || !state.dark) && !panelOpen && !diagram && !media, form, measure: measureName };
+             orrery: demo === "orrery", peek: peekLayout?.orbit,
+             drawable: (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
+             form, measure: measureName };
   }
 
   let nameContext;
@@ -207,7 +270,7 @@
     const now = performance.now() / 1000;
     const frame = flights.step(now, flightContext(now));
     if (!holdFrame && state.rook === "thinking" && flights.hold(now)) syncForm();
-    drawFlightLabels(frame.offsetY);
+    drawFlightLabels(frame.offsetY, peekLayout?.fy ?? frame.offsetY);
     syncFlightHits(frame.offsetY);
     return frame;
   }
@@ -230,8 +293,8 @@
       el.style.maxInlineSize = l.width ? `${l.width}px` : "";
       el.style.opacity = l.a.toFixed(3);
       // Keep the full line inside the panel even when the planet reaches the edge.
-      const x = `clamp(8px - 50vw, ${l.x.toFixed(1)}px - 50%, 50vw - 8px - 100%)`;
-      el.style.transform = `translate(${x}, ${(ANCHOR_TOP + drop + l.y).toFixed(1)}px)`;
+      const x = `clamp(8px - var(--flight-x), ${l.x.toFixed(1)}px - 50%, 100vw - var(--flight-x) - 8px - 100%)`;
+      el.style.transform = `translate(${x}, ${(drop + l.y).toFixed(1)}px)`;
     }
     const rounded = Math.round(toolDrop);  // The tool label stays under the form as it drops.
     if (rounded !== labelDrop) {
@@ -243,12 +306,13 @@
   // The planets' boxes in page px, on a 4 px grid, so a slow orbit reports them a few times a second, not each frame.
   function syncFlightHits(drop) {
     const q = (v) => Math.round(v / 4) * 4;
-    const cx = innerWidth / 2;
+    const cx = peekLayout ? peekLayout.cx - peekLayout.area.x : innerWidth / 2;
+    const cy = peekLayout ? peekLayout.cy - peekLayout.area.y : ANCHOR_TOP;
     const targets = flights.boxes();
-    const boxes = targets.map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(ANCHOR_TOP + drop + y - 4), q(w + 8), q(h + 8)]);
+    const boxes = targets.map(([id, x, y, w, h]) => [id, q(cx + x - 4), q(cy + drop + y - 4), q(w + 8), q(h + 8)]);
     const room = flights.room();
     const key = JSON.stringify([boxes, room.minWidth, Math.ceil(room.below), flights.hoverable()]);
-    const native = presence.stats.metalV2;
+    const native = presence?.stats?.metalV2;
     if (!native && key === flightHits) return;
     const layer = document.getElementById("planet-hits");
     while (layer.children.length < boxes.length) {
@@ -267,7 +331,7 @@
       hit.hidden = !b;
       if (!b) return;
       hit.dataset.id = b[0];
-      Object.assign(hit.style, { left: `${b[1] + (native ? cx : 0)}px`, top: `${b[2] + (native ? ANCHOR_TOP : 0)}px`,
+      Object.assign(hit.style, { left: `${b[1] + (native ? cx : 0)}px`, top: `${b[2] + (native ? cy : 0)}px`,
                                  width: `${b[3]}px`, height: `${b[4]}px` });
     });
     if (hoverPlanet && !boxes.some((b) => b[0] === hoverPlanet)) {
@@ -522,10 +586,31 @@
     reportHits();
   }
 
-  // The panel opens on the newest answer, fades in over 0.2 s as on Linux, and fades out before RookHelper shrinks
-  // the window back.
+  function toggleQuickType(action = "toggle") {
+    if (action === "close" || (action === "toggle" && quickOpen)) {
+      if (quickOpen) closeAnswer();
+      return;
+    }
+    if (media || !permission.hidden) return;
+    if (!docked && !panelOpen && !quickOpen) {
+      clearTimeout(closing);
+      quickOpen = true;
+      panel.classList.add("quick-mode");
+      panel.setAttribute("aria-label", "Type to Rook");
+      compose.style.maxBlockSize = "";
+      placePanel();
+      panel.hidden = false;
+      syncMetalFlights();
+      requestAnimationFrame(() => { if (quickOpen) panel.classList.add("shown"); });
+    }
+    compose.focus({ preventScroll: true });
+    reportHits();
+  }
+
+  // The panel opens on the newest answer and fades out before RookHelper shrinks the window.
   function openAnswer() {
     if (panelOpen) return;
+    if (quickOpen) closeAnswer();
     if (answers.length && answerAt !== answers.length - 1) {
       answer = answers.at(-1);
       answerAt = answers.length - 1;
@@ -534,7 +619,7 @@
     clearTimeout(closing);
     panelOpen = true;
     syncMetalFlights();
-    const panel = document.getElementById("answer-panel");
+    placePanel();
     panel.hidden = false;
     if (shownText !== answer) showAnswer();
     else document.getElementById("answer-body").scrollTop = 0;
@@ -546,13 +631,22 @@
   }
 
   function closeAnswer() {
+    if (quickOpen) {
+      quickOpen = false;
+      panel.hidden = true;
+      panel.classList.remove("quick-mode", "shown");
+      panel.setAttribute("aria-label", "Last answer");
+      compose.blur();
+      syncMetalFlights();
+      reportHits();
+      return;
+    }
     if (!panelOpen) return;
     postNative({ action: "answer_closed", answer, newest: answerAt >= answers.length - 1 });
     panelOpen = false;
     syncMetalFlights();
     document.getElementById("answer-compose").blur();
     reportHits();  // RookHelper stops taking keys now; the pointer and the frame wait for the fade.
-    const panel = document.getElementById("answer-panel");
     panel.classList.remove("shown");
     closing = setTimeout(() => {
       panel.hidden = true;
@@ -975,6 +1069,7 @@
     const card = o.card;
     permission.hidden = typeof card !== "string" || !card;
     if (permission.hidden) return;
+    if (quickOpen) closeAnswer();
     permission.dataset.card = card;
     document.getElementById("permission-title").textContent = `${o.who || "Rook"} · ${o.tool || "Tool"}`;
     cardCount(o.count);
@@ -1063,6 +1158,7 @@
       return;
     }
     closeMedia("replaced");
+    if (quickOpen) closeAnswer();
     const kind = show.kind === "video" ? "video" : ["animation", "gif"].includes(show.kind) ? "animation" : "image";
     const video = kind === "video";
     const element = node(video ? "video" : "img");
@@ -1222,6 +1318,8 @@
   }
 
   function render() {
+    document.body.classList.toggle("at-rest", atRest());
+    if (quickOpen) placePanel();
     drawLabel();
     banner.hidden = !guide || state.dark || state.rook === "hidden";
     stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
@@ -1249,6 +1347,7 @@
         companion = Boolean(command.companion_screen && command.companion_screen !== "off");
         sizeStage();
         document.body.classList.toggle("companion", companion);
+        park();
       }
       if ("show" in command) showMedia(command.show);
       if (command.render) queueRender(command.render);
@@ -1488,11 +1587,11 @@
     dock.style.setProperty("--dock-width", width + "px");
     dock.dataset.monitor = monitor;
     if (docked !== open) {
-      const panel = document.getElementById("answer-panel");
       const editor = compose.parentElement;
       closeAnswer();
       clearTimeout(closing);
       docked = open;
+      park();
       document.body.classList.toggle("docked", open);
       dock.hidden = !open;
       panel.hidden = !open;
@@ -1548,13 +1647,20 @@
       const dx = e.screenX - drag.screenX, dy = e.screenY - drag.screenY;
       if (!dragged && Math.hypot(dx, dy) < 6) return;
       dragged = true;
+      if (peekLayout) {
+        const offsetX = drag.clientX - (peekLayout.cx - peekLayout.area.x);
+        const offsetY = drag.clientY - (peekLayout.cy - peekLayout.area.y);
+        drag = null;
+        postNative({ action: "peek_drag_start", offsetX, offsetY });
+        return;
+      }
       drag = e;
       postNative({ action: "drag", dx, dy });
     });
     function endDrag(e) {
       if (drag?.pointerId !== e.pointerId) return;
       drag = null;
-      postNative({ action: "drag_end" });
+      if (!peekLayout) postNative({ action: "drag_end" });
     }
     hit.addEventListener("pointerup", endDrag);
     hit.addEventListener("pointercancel", endDrag);
@@ -1596,6 +1702,11 @@
     // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
     window.addEventListener("resize", () => {
       if (companion || docked) sizeStage();
+      else if (peekLayout) {
+        peek.area = { ...peek.area, w: innerWidth, h: innerHeight };
+        park();
+        syncMetalFlights();
+      }
       lastHits = "";
       reportHits();
     });
@@ -1604,6 +1715,15 @@
     compose.addEventListener("focus", reportHits);
     compose.addEventListener("blur", reportHits);
     compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.
+    new ResizeObserver(() => { if (quickOpen) reportHits(); }).observe(panel);
+    const fitQuick = new ResizeObserver(() => {
+      if (!quickOpen) return;
+      const pasted = document.getElementById("answer-pasted");
+      panel.style.setProperty("--quick-height", `${compose.offsetHeight + pasted.offsetHeight}px`);
+      reportHits();
+    });
+    fitQuick.observe(compose);
+    fitQuick.observe(document.getElementById("answer-pasted"));
     // A paste with text pastes the text, as a chat box does; one with images and no text attaches them.
     compose.addEventListener("paste", (e) => {
       const items = [...(e.clipboardData?.items || [])];
@@ -1640,7 +1760,7 @@
         e.preventDefault();
         return;
       }
-      if (!panelOpen && !(docked && e.target === compose)) return;
+      if (!panelOpen && !quickOpen && !(docked && e.target === compose)) return;
       const key = e.key.toLowerCase();
       if (e.target === compose) {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) sendTyped();
@@ -1676,6 +1796,7 @@
     }
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
+      if (peekLayout) presence.setPeek?.(peekLayout);
       // The native surface follows the reported stage transform. Measure its canvas before that transform.
       if (presence.stats?.metalV2) document.body.prepend(canvas);
       if (presence === RookPresence && flights) {
@@ -1692,6 +1813,8 @@
     clearHover,
     toggleAnswer,
     closeAnswer,
+    toggleQuickType,
+    setPeek,
     setPanelDock,
     stepHistory,
     sendTyped,
@@ -1707,6 +1830,8 @@
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,
         panelOpen,
+        quickOpen,
+        peek: peekLayout,
         docked,
         demo,
         frames: presence?.stats?.frames ?? 0,

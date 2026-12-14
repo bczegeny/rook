@@ -6,6 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Rook Presence</title>
 <link rel="stylesheet" href="/presence.css">
+<script src="/peek.js" defer></script>
 <script src="/presence.js" defer></script>
 <script src="/flights.js" defer></script>
 <script src="/themes/forge/presence.js" defer></script>
@@ -51,7 +52,7 @@
   <footer></footer>
 </section>
 <section id="answer-panel" hidden aria-label="Last answer">
-  <header class="term-head">
+  <header class="term-head" id="answer-head">
     <span class="title"><b>rook</b> · last answer</span>
     <button id="answer-prev" class="term" type="button" aria-label="Older answer">←</button>
     <span id="answer-count">0 / 0</span>

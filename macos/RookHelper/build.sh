@@ -23,8 +23,9 @@ if [ "${ROOK_PARTICLES_STATIC+x}" ]; then
   lib=$ROOK_PARTICLES_STATIC
 else
   lib="${XDG_DATA_HOME:-$HOME/.local/share}/rook/native/librook_particles.a"
-  if [ ! -f "$lib" ] || [ ! -r "$lib" ]; then
-    manifest="$here/../../scripts/particles/Cargo.toml"
+  manifest="$here/../../scripts/particles/Cargo.toml"
+  if [ ! -f "$lib" ] || [ ! -r "$lib" ] ||
+      [ -n "$(find "${manifest%/*}/src" -type f -newer "$lib" -print -quit)" ]; then
     if [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$PATH:$HOME/.cargo/bin"; fi
     if [ -f "$manifest" ] && command -v cargo >/dev/null 2>&1 &&
         cargo rustc --manifest-path "$manifest" --lib --locked --release -j 4 --crate-type staticlib; then
@@ -46,7 +47,7 @@ if [ -n "$lib" ]; then
 fi
 
 clang -O2 -fobjc-arc -Wall -Wextra -mmacosx-version-min=14.0 \
-  -framework Cocoa -framework WebKit -framework CoreGraphics \
+  -framework Cocoa -framework Carbon -framework WebKit -framework CoreGraphics \
   -framework AVFoundation -framework ApplicationServices -framework ScreenCaptureKit \
   "$here/main.m" "$@" -o "$macos_dir/RookHelper"
 

@@ -57,7 +57,7 @@ fn planet_return(s: Seed, particle: Particle, age: f32, entry: f32) -> Particle 
     let a = entry + (h - 0.5) * 0.9;
     let loop_xy = loop_point(a);
     let direction = loop_xy - p.a0.xy;
-    let bow = 0.22 * (0.8 + 0.4*f);
+    let bow = 0.22 * (0.8 + 0.4*f) * frame.orbit_fit.y;
     let xy = mix(p.a0.xy, loop_xy, travel) + 2.0*(1.0-travel)*travel*bow*vec2f(-direction.y, direction.x);
     let glow = p.a0.z * (1.0 + 0.35*sin(0.5*TAU*travel)) * (1.0-smoothstep(0.7, 1.0, travel));
     p.a0 = vec4f(xy, glow, p.a0.w*(1.0-travel));
@@ -88,7 +88,7 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
         }
         let u = bodies[SYSTEMS+parent_index].place.z;
         let t = select(
-            smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*parent.x/250.0),
+            smoothstep(0.0,0.2,frame.clock.y-0.6-0.2*(parent.x-frame.orbit_fit.x)/(250.0*frame.orbit_fit.z)),
             smoothstep(0.0,0.45,frame.clock.y-1.1*abs(u-0.5)),
             frame.crescent > 0.0
         );
@@ -129,10 +129,8 @@ var<workgroup> reach_bits: atomic<u32>;
 fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
     let seat = bodies[group.x].place.xy;
     let range = vec2u(bodies[SYSTEMS+group.x].place.xy);
-    let aspect = bodies[ORBIT].place.y / bodies[ORBIT].place.z;
-    let orbit_cy = frame.orbit_y+24.0;
-    let dy = seat.y-orbit_cy;
-    let t = vec2f(dy*aspect,-seat.x/aspect);
+    let delta = seat - orbit_center();
+    let t = orbit_tangent(delta, bodies[group.x].motion.z);
     let tangent = t/max(length(t),1e-20);
     var extent = 0.0;
     for (var i=range.x+lane; i<range.y; i+=64u) {
@@ -157,7 +155,7 @@ fn fold(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) la
         let turn = swirl(progress,tail);
         let r = 1.0-peel(turn.x,0.0);
         let fold_y = select(frame.rest_y,frame.form_y,frame.mode.y > 0.0);
-        let center = vec2f(0,orbit_cy-fold_y) + vec2f(seat.x,dy)*cos(turn.y) + t*sin(turn.y);
+        let center = orbit_center() - vec2f(0,fold_y) + delta*cos(turn.y) + t*sin(turn.y);
         p.a0 = vec4f(vec2f(0,fold_y)+r*center+width*offset,p.a0.z*light*(1.0-0.35*release*tail),p.a0.w);
         if p.a2.z<0.0 {p.a1.z*=width; p.a0.z*=1.0-smoothstep(0.0,0.32,k);}
         rows[i]=p;

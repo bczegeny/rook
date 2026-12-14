@@ -182,6 +182,8 @@ import panel_prs  # The Panel's pull requests and their checks, polled only whil
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import desk  # The companion_screen monitor match, shared with relay.py.
+import peek
+import settings
 import familiars  # The flights' bodies: each live thread a small body of Rook's own dust (FlightsState).
 import filament  # How a constellation looks: filament lines its grains build, light and carry home.
 import render as scenes  # The dust scene format; the overlay reads its label type and timings.
@@ -883,6 +885,38 @@ def _placement(display, game=False, pin=None, panel=None):
     lift = max(0, int(window_top + height * TOP_SHARE) - GRAIN_INSET - top)
     return (gdk_mon, left, 0, lift + top, height, REST_PAD + top, (game_left, window_top, scale) if wow else None,
             bounds)
+
+
+def _peek_frame(p):
+    """Reserve the two-line caption, guide, permission and Stop zones once, including a hung orbit."""
+    cx, mid = p["cx"], p["cy"] + p["fy"]
+    p["stop"] = peek.place_box(cx - 123.5 if p["stop_side"] == "left" else cx + 123.5,
+                               mid - 32, 0, p["area"], 75, 64, 0, "below")
+    p["guide_after"] = peek.place_box(cx, p["cy"], p["fy"], p["area"], 528, 80,
+                                      230 if p["stack_side"] == "below" else 208)
+    boxes = [p[k] for k in ("surface", "caption", "guide", "guide_after", "permission", "stop")]
+    x = math.floor(min(b["x"] for b in boxes))
+    y = math.floor(min(b["y"] for b in boxes))
+    return (x, y, math.ceil(max(b["x"] + b["width"] for b in boxes)) - x,
+            math.ceil(max(b["y"] + b["height"] for b in boxes)) - y)
+
+
+def _peek_monitors(display, monitors):
+    """Match GDK's logical output geometry to Hyprland's bar reservations and global pointer coordinates."""
+    outputs = {}
+    items = display.get_monitors()
+    for i in range(items.get_n_items()):
+        monitor = items.get_item(i)
+        name = monitor.get_connector()
+        m = next((m for m in monitors if m.get("name") == name), None)
+        if not m:
+            continue
+        geo = monitor.get_geometry()
+        l, t, r, b = m.get("reserved") or (0, 0, 0, 0)
+        area = dict(x=0, y=0, w=geo.width - l - r, h=geo.height - t - b)
+        if min(area["w"], area["h"]) > 0:
+            outputs[name] = (monitor, area, (m["x"] + l, m["y"] + t), (m["x"], m["y"]))
+    return outputs
 
 
 def _grain_stretch(spd, streak_k, streak):
@@ -2538,6 +2572,63 @@ def _no_layer_anim(why):
     return answer == "ok"
 
 
+_QUICK_MODS = {"Ctrl": ("CTRL", 4), "Alt": ("ALT", 8), "Shift": ("SHIFT", 1), "Meta": ("SUPER", 64)}
+_QUICK_SYMS = {**{key: key for key in (*"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", *(f"F{i}" for i in range(1, 21)),
+                                        "Return", "Tab", "BackSpace", "Escape")},
+               "Space": "SPACE", "-": "minus", "=": "equal", "[": "bracketleft", "]": "bracketright",
+               ";": "semicolon", "'": "apostrophe", ",": "comma", ".": "period", "/": "slash", "`": "grave"}
+
+
+def _quick_chord(raw):
+    chord = settings.parse_chord(raw)
+    if not chord or chord == "off":
+        return None
+    *mods, key = chord.split("+")
+    return [_QUICK_MODS[m][0] for m in mods], sum(_QUICK_MODS[m][1] for m in mods), _QUICK_SYMS[key]
+
+
+def _quick_bind(chord, instance, suppressed=False):
+    """Keep the old handle until Hyprland accepts the replacement. Only mapped key names enter Lua."""
+    handle = f"rook_quick_{instance}"
+    remove = f"if {handle} then {handle}:remove() {handle} = nil end"
+    if not chord:
+        return _hypr_socket("/eval " + remove, raw=True) == "ok", ""
+    mods, mask, key = _quick_chord(chord)
+    combo = "+".join([*mods, key])
+    event = f"rook-quick-{instance}"
+
+    def matches():
+        binds = _hypr_socket("j/binds")
+        if isinstance(binds, list):
+            return [b for b in binds if b.get("modmask") == mask and b.get("key", "").upper() == key.upper()]
+
+    occupied = matches()
+    if occupied is None:
+        return False, ""
+    owner = ""
+    if occupied:
+        if len(occupied) == 1 and occupied[0].get("description") == event:
+            return _quick_bind(None, instance) if suppressed else (True, "")
+        owner = occupied[0].get("description") or occupied[0].get("dispatcher", "")
+        if _hypr_socket("/eval assert(hl.bind and hl.dsp.event)", raw=True) != "ok":
+            return False, owner
+        # Lua unbind is case sensitive. Select the spelling from the allowlist, even for a compositor reply.
+        for symbol in {key, key.upper(), key.lower()}:
+            if any(b.get("key") == symbol for b in occupied):
+                _hypr_socket(f"/keyword unbind {' '.join(mods)},{symbol}", raw=True)
+        if matches() != []:
+            unbind = " ".join(f'hl.unbind("{"+".join([*mods, symbol])}")'
+                              for symbol in (key, key.upper(), key.lower()))
+            _hypr_socket("/eval " + unbind, raw=True)
+            if matches() != []:
+                return False, owner
+    if suppressed:
+        return _quick_bind(None, instance)
+    reply = _hypr_socket(f'/eval local b = assert(hl.bind("{combo}", hl.dsp.event("{event}"), '
+                         f'{{ description = "{event}" }})) {remove} {handle} = b', raw=True)
+    return reply == "ok", owner
+
+
 # Each Lua handle removes just its own binding, even when the owner bound the same button.
 ANSWER_UNBIND = ('/eval for _, b in pairs(rook_answer_clicks or {}) do b:remove() end rook_answer_clicks = nil')
 ANSWER_BIND = (ANSWER_UNBIND + ' local function press() local pos = hl.get_cursor_pos() '
@@ -2772,6 +2863,9 @@ def _term_css():
     .rook-term undershoot, .rook-term overshoot {{ background: none; }}
     .rook-term .compose {{ border-top: 1px solid rgba({amber}, 0.18); padding: {COMPOSE_PAD}px 0;
                            background-color: rgba(255, 255, 255, 0.04); }}
+    .rook-term.quick {{ border-color: rgba({amber}, 0.68); }}
+    .rook-term.quick .compose {{ background: transparent; border: none; padding: 13px 0; }}
+    .rook-term.quick textview {{ caret-color: {_hex(PALE_GOLD)}; }}
     .rook-term .chip {{ border: 1px solid rgba({amber}, 0.45); border-radius: 4px; padding: 2px; }}
     .rook-term .compose flowboxchild {{ padding: 0; }}
     """
@@ -5116,6 +5210,7 @@ class FlightsState:
         self.fan_k = 0.0  # How far a send on the main overlay holds the view (its names give way to the fan's).
         self._geometry = {}
         self._widths = {}  # Ink widths for the model's measures (see width).
+        self.orbit_fit = None
         self.rail_half = rail_half  # Half the docked rail's width when Rook lives in the rail; None on the desktop.
 
     # ---- the model ----
@@ -5123,6 +5218,9 @@ class FlightsState:
         """Where the flights draw about the working centre: about the resting loop, or about a send's presence. Hidden,
         they move at once. Shown, the orbit's centre rides the grains' own spring (Scene._move), at their mean pull: when
         the turn ends it rises with the loop's grains from their mean start, and folds into the loop as they go home."""
+        if self.orbit_fit:
+            self.y_anchor, self.y_vel = scene.rest_y_offset(), 0.0
+            return
         goal = scene.dispatch_y_offset() if fan else scene.rest_y_offset()
         if self.staged or self.rail_half is not None or self.y_anchor is None or not self.visible():
             # The companion stage and the Panel: always about the loop (docked, the working centre is the loop's).
@@ -5144,6 +5242,8 @@ class FlightsState:
             return familiars.COMPANION
         if self.rail_half:
             return familiars.PANEL.fitted(self.rail_half)
+        if self.orbit_fit:
+            return familiars.ORRERY if away else familiars.CRESCENT
         return familiars.ORRERY if away else (
             familiars.ALWAYS if self.view == "always" and not hovered else familiars.CRESCENT)
 
@@ -5154,6 +5254,7 @@ class FlightsState:
             self.flock = familiars.Familiars(
                 stage, measure=lambda name: self.width(_cased(name, "name"), grow * familiars.NAME_SIZE, "name")
                 if self.measured else 0.0, measure_label=lambda text: self.width(_cased(text, "label"), grow, "label"))
+            self.flock.orbit_fit = self.orbit_fit
         return self.flock
 
     def _rebuild(self, now, stage):
@@ -5316,7 +5417,7 @@ class FlightsState:
 
     def _away(self, scene):
         """Whether a send's presence on the main overlay works away from the resting loop (the orrery's room)."""
-        return not self.staged and abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0
+        return not self.staged and (self.orbit_fit is not None or abs(scene.dispatch_y_offset() - scene.rest_y_offset()) >= 1.0)
 
     @staticmethod
     def _fan_at_loop(scene, now):
@@ -5397,6 +5498,10 @@ class FlightsState:
     def step(self, scene, now, staged):
         dt = 0.0 if self.last is None else max(0.0, min(0.1, now - self.last))
         self.last = now
+        if scene.orbit_fit is not self.orbit_fit:
+            self.orbit_fit = self.flock.orbit_fit = scene.orbit_fit
+            for b in self.flock.bodies.values():
+                b.orbit_fit = self.orbit_fit
         if staged != self.staged:
             self.staged = staged
             self.hover_on, self.hover_until = False, -math.inf
@@ -5414,8 +5519,7 @@ class FlightsState:
         docked = self.rail_half is not None and scene.game_origin is None  # The Panel shows its orrery always.
         out = (staged or hovered or fan or docked or (self.view == "always" and scene.game_origin is None)
                ) and (scene.engine is not None or want is self.flock.stage)
-        # Only the GL dust frame draws flights: while Cairo draws the swarm (no GL, a flipbook pack, the reading surface,
-        # a flight home after a drag) they ease out and then cost nothing.
+        # Peek can also paint the fitted flight rows in Cairo.
         resting = scene.home and (scene.engine is not None or scene.form == "loop") and not scene.dispatch_active(now)
         # On the companion stage and in the Panel the orbit stays through Rook's turn as it is: only the centre changes,
         # so the planets never blink with a state, but gives way to a diagram or a card's frame. Elsewhere flights give
@@ -5423,6 +5527,8 @@ class FlightsState:
         give = scene._flights_can_draw() and (
             ((self.staged or docked) and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
+        if self.orbit_fit and not self.orbit_fit["open"]:
+            out = give = False
         if not self.flock.bodies and not (self.staged and self.flock.landed):
             out = give = False  # Nothing in flight (or landed, on the stage): nothing grows, the canvas keeps its size.
         if not give or fan or scene.flights_hidden:  # A send's orbit takes no pointer: its names have given way.
@@ -5509,7 +5615,7 @@ class FlightsState:
         flock, grow = self.flock, self.flock.stage.name_scale
         self.out = self.out_p = flock.open_k = layout["open"]
         self.give = self.give_p = float(self.out > 0)
-        self.y_anchor = layout["offset_y"]
+        self.y_anchor = scene.rest_y_offset() if self.orbit_fit else layout["offset_y"] + layout.get("orbit_y", 0.0)
         flock.closing = layout["closing"]
         self.spots, self.boxes = [], []
         self.native_hit = scene.engine.hit
@@ -5592,6 +5698,33 @@ class FlightsState:
             return x - ix - iw / 2, top - iy
         return (x - ix if anchor == "l" else x - ix - iw), top - iy - ih / 2
 
+    def paint_names(self, cr, cx, cy, scale):
+        """Paint the same loop-relative labels for Cairo and offscreen captures."""
+        if not hasattr(self, "_sprites") or len(self._sprites) > 128:
+            self._sprites = {}
+        for text, x, top, alpha, t_r, anchor, grow, kind, cut, tint in self.spots:
+            key = (text, scale, grow, kind, tint, _flight_font(), id(PALETTE))
+            if key not in self._sprites:
+                self._sprites[key] = _flight_sprite(cr, text, scale, grow, kind, tint)
+            sprite, geo = self._sprites[key], self.geometry(text, grow, kind)
+            sx, sy = self.corner(geo, x, top, anchor)
+            px, py = round((cx + sx) * scale) / scale, round((cy + sy) * scale) / scale
+            cr.set_source_surface(sprite, px, py)  # The sprite carries its own device scale.
+            tail, reveal = self.tail(geo, sx, cut), 0.0 <= t_r < REVEAL_SECONDS
+            if tail is not None and reveal:  # A cut name revealing: the reveal first, then its fade.
+                cr.push_group()
+                cr.mask(_reveal_mask(geo[0], t_r, FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
+                cr.pop_group_to_source()
+            if tail is not None:  # A cut name, or a line too wide for the stage, fades out.
+                fade = cairo.LinearGradient(cx + tail[0], 0, cx + tail[1], 0)
+                fade.add_color_stop_rgba(0, 0, 0, 0, 1.0 if reveal else alpha)
+                fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+                cr.mask(fade)
+            elif reveal:
+                cr.mask(_reveal_mask(geo[0], t_r, FLIGHT_NAME_ORIGIN[anchor], px, py, alpha))
+            else:
+                cr.paint_with_alpha(alpha)
+
     def name_spots(self, now):
         """This frame's names, the pointed body's detail line and the stage's landed lines, as the model places them,
         faded in once the view has nearly opened."""
@@ -5602,7 +5735,7 @@ class FlightsState:
             return self.spots
         flock, grow = self.flock, self.flock.stage.name_scale
         infold = familiars.infold_scale(flock)  # A newborn's name draws in with the orrery as it fades.
-        self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box else None
+        self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box and not self.orbit_fit else None
         small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
         names = flock.names(now)
         lines = [(n, "name", grow * familiars.NAME_SIZE, cut, _name_tint(fam))
@@ -5724,6 +5857,7 @@ class Scene:
         self.rest_dim, self.glare_mix = 0.0, 0.0  # How far REST_LOOK's rest and its quiet glare have eased in.
         self._rest_grains, self._rest_grains_key = [], None  # Each grain's rest light, made once a look (_rest_look).
         self.extra = 1.0
+        self.orbit_fit = None
         self.lift = FALLBACK_LIFT
         self.rest_pad = REST_PAD  # How far below the canvas top the resting loop's centre sits.
         self.all_idx = list(range(n))
@@ -5829,7 +5963,8 @@ class Scene:
     def _flights_can_draw(self):
         """Desktop sends keep their orbit through the open answer card, including while docked in the Panel."""
         desktop_send = self.dispatch is not None and not self.flights_staged and self.game_origin is None
-        return not self.dark and self.view is None and self.spring_gl and (not self.flights_panel or desktop_send)
+        return (not self.dark and self.view is None and (self.spring_gl or self.orbit_fit is not None)
+                and (not self.flights_panel or desktop_send))
 
     def dispatch_active(self, now=None):
         """True while a multi-thread dispatch fan is animating in the active thinking turn, or tearing down after it;
@@ -5890,7 +6025,7 @@ class Scene:
 
     def rest_y_offset(self):
         """Vertical offset (logical px) from working centre to the resting loop anchor (0 when lift <= 0)."""
-        return (self.rest_pad - self.lift - ORB / 2) if self.lift > 0 else 0.0
+        return (self.rest_pad - self.lift - ORB / 2) if self.lift > 0 or self.orbit_fit else 0.0
 
     def flights_y_offset(self):
         """Where the flights draw about the working centre: about the resting loop, or about a send's presence."""
@@ -6539,6 +6674,7 @@ class Scene:
                 and (msg["flights"] or self.flights)):
             if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
                 self.flights = FlightsState(self.flights_view, self.flights_staged, self.rail_half)
+                self.flights.orbit_fit = self.orbit_fit
             try:  # A fault turns flights off; the rest of this message still applies.
                 self.flights.apply(msg["flights"], now, self)
             except Exception as error:
@@ -6696,6 +6832,8 @@ class Scene:
         dt = min(0.1, max(0.0, now - self.last))
         self.last = now
         self.home = self.is_home(now, held)
+        if self.orbit_fit and engine and engine.layout and "orbit_fit" not in engine.layout.get("capabilities", ()):
+            engine = None  # An older library can still draw the Python model's fitted rows.
         self.engine = engine if engine and self.native_points() else None
         if self.flights is not None:
             self._step_flights(now)
@@ -8170,7 +8308,7 @@ class Scene:
         comes in with the label's reveal, its grains painted here in Cairo as the captions are, and fades out."""
         shown = self.guide_shown
         alpha = _ease_out(self.guide_alpha) * (1 - dim)
-        if shown is None or shown[2] != home or alpha <= 0.005:
+        if shown is None or alpha <= 0.005 or (home is not None and (self.orbit_fit or shown[2] != home)):
             return
         text, code, _ = shown
         scale = cr.get_target().get_device_scale()[0]
@@ -8278,7 +8416,7 @@ class Scene:
         """The spoken words. With the pointer over them they brighten a little and READ MORE shows beneath. align
         (True for the left of the column, False for its centre) overrides CAPTION_LEFT."""
         scale = cr.get_target().get_device_scale()[0]
-        left, top = (w - _caption_w()) / 2, 5 if docked else CAPTION_TOP
+        left, top = (w - _caption_w()) / 2, 5 if docked or self.orbit_fit else CAPTION_TOP
         want = CAPTION_LEFT if align is None else align
         shown = []
         for c in self.captions:
@@ -11742,7 +11880,7 @@ class _ParticleEngine:
                                     moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
-        opened = bool(fl and fl.native_open)
+        opened = bool(fl and fl.native_open and (not scene.orbit_fit or "orbit_fit" in self.layout.get("capabilities", ())))
         crescent = bool(fl and fl.flock and fl.flock.stage.base is familiars.CRESCENT)
         self.change("orrery", open=opened, crescent=crescent)
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
@@ -11772,7 +11910,7 @@ class _ParticleEngine:
         """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
         cx, cy = centre
         orbit = scene.flights and scene.flights.visible()
-        if self.wide:
+        if self.wide or orbit and scene.orbit_fit:
             return 0, 0, width, height
         if orbit:
             w, h, y = 768, 360, cy + scene.flights_y_offset()
@@ -11806,6 +11944,8 @@ class _ParticleEngine:
         form_y = scene.dispatch_y_offset() if scene.dispatch else 0.0
         self.change("form_y", value=form_y)
         self.change("orbit_y", value=scene.flights_y_offset())
+        if "orbit_fit" in self.layout.get("capabilities", ()) and (scene.orbit_fit or "orbit_fit" in self.sent):
+            self.change("orbit_fit", **(scene.orbit_fit or {}))
         viewport = "wide" if width >= WIDTH * scale else "compact"
         self.change("viewport", value="auto" if scene.flights_staged else viewport)
         self.flights(scene)
@@ -12689,12 +12829,18 @@ class Overlay(Gtk.Application):
     replay_on = False  # The debug_replay setting: a left click on the resting loop goes to Rook while it is on.
     _delivery_loading = False
     _media_preview = False
+    _peek = _peek_target = _peek_preview = None
+    _quick = _quick_game = False
+    _quick_key = None
+    _quick_request = None
 
     def __init__(self, demo=False, theme=None, wow=False, pack=None):
         super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.demo = demo
         self.theme = theme  # "light" or "dark" from --theme; None follows the desktop.
         self.wow = wow  # WoW mode: show in the game too, placed and drawn as WoWFriend's overlay was.
+        self._instance = os.urandom(8).hex()
+        self._peek_revision, self._peek_gen = -1, 0
         self._initial_pack = pack
         self._followed = "dark"  # The theme from --theme or the desktop; WoW mode draws the game in the dark look.
         self._interface = None
@@ -12979,6 +13125,7 @@ class Overlay(Gtk.Application):
         lower.set_measure_overlay(stack, True)
         column.append(lower)
         self.lower, self._stage_box = lower, None
+        self._card_stack = stack
 
         win.set_child(column)
         win.connect("map", lambda *_: setattr(self, "_region_key", None))
@@ -12988,10 +13135,194 @@ class Overlay(Gtk.Application):
             win.connect("unmap", lambda *_: self._surface_down("the window was taken off the screen"))
         self.win = win
 
+    def _set_peek(self, msg):
+        if msg["revision"] < self._peek_revision:
+            return
+        self._peek_revision = msg["revision"]
+        if not msg["on"] and not self._peek:
+            self._peek_target = None
+            self._peek_applied(msg["monitor"], msg["rx"], msg["ry"])
+            return
+        if self._focus_move is not None:
+            GLib.source_remove(self._focus_move)
+            self._focus_move = None
+        self._carry_cancel()
+        self.flight = self.return_at = self.home_xy = None
+        self._peek_target = (msg["monitor"], msg["rx"], msg["ry"]) if msg["on"] else None
+        self._peek_ack = False
+        self._place("the Peek setting changed")
+        if not self._peek_ack:
+            self._peek_applied(msg["monitor"], msg["rx"], msg["ry"])
+
+    def _peek_applied(self, name, rx, ry):
+        if self._peek:
+            name, (rx, ry) = self.monitor.get_connector(), self._peek["spot"]
+        self._peek_ack = True
+        self._emit(dict(event="peek_applied", revision=self._peek_revision, on=bool(self._peek),
+                        monitor=name, rx=rx, ry=ry))
+
+    def _restore_peek(self, monitors):
+        if self.carry is not None or not monitors:
+            return
+        outputs = _peek_monitors(self.win.get_display(), monitors)
+        if not outputs:
+            return
+        name, rx, ry = self._peek_target
+        current = self.monitor.get_connector() if self.monitor is not None and self.monitor.is_valid() else None
+        if name not in outputs:
+            fallback = next((m["name"] for m in monitors if m.get("focused") and m["name"] in outputs), next(iter(outputs)))
+            chosen = current if current in outputs else fallback
+            if not name:
+                self._peek_target = (chosen, rx, ry)
+            name = chosen
+        monitor, area, _, _ = outputs[name]
+        point = peek.from_spot(rx, ry, area)
+        if (self._peek and monitor == self.monitor and self._peek["area"] == area
+                and point == (self._peek["cx"], self._peek["cy"]) and self.home_xy == (self.left, self.top)):
+            return
+        self._park(monitor, peek.layout(*point, area))
+        self._peek_applied(name, rx, ry)
+
+    def _park(self, monitor, p):
+        self._use_stage(None)
+        self._cancel_game_leave()
+        if self.in_game:
+            self.in_game = False
+            self._set_theme(self._theme_now())
+        self.scene.game_origin = None
+        self._peek = p
+        self.scene.orbit_fit = p["orbit"]
+        if self.scene.flights is not None:
+            self.scene.flights.clear_hover()
+        self.bounds = (0, 0, p["area"]["w"], p["area"]["h"])
+        self.scene.monitor_width = self.bounds[2]
+        self.left, self.top, w, h = _peek_frame(p)
+        self.home_xy = self.left, self.top
+        self._centred, self._widen_to = False, None
+        self._win_width, self._dispatch_cx = w, p["cx"] - self.left
+        self.scene.rest_pad = p["cy"] - self.top
+        self.scene.lift = self.scene.rest_pad + p["fy"] - ORB / 2
+        self._peek_widgets(p)
+        self.column.set_size_request(w, h)
+        self.area.set_content_width(w)
+        self.area.set_content_height(h)
+        self.win.set_default_size(w, h)
+        if monitor != self.monitor:
+            LayerShell.set_monitor(self.win, monitor)
+        self.monitor = monitor
+        for edge, margin in ((LayerShell.Edge.TOP, self.top), (LayerShell.Edge.LEFT, self.left)):
+            LayerShell.set_anchor(self.win, edge, True)
+            LayerShell.set_margin(self.win, edge, margin)
+        if self.answer_open:
+            self.panel_pos = None
+            self._place_answer()
+        self._region_key = self._labels = self._caption_key = None
+        self._apply_state()
+        self._stage_context()
+
+    def _peek_widgets(self, p):
+        """The upper and lower stacks share the real caption and controls. Neither resizes the dust canvas."""
+        global CAPTION_COLUMN
+        if p is None:
+            self._peek_box.remove_overlay(self.lower)
+            self.lower.set_visible(True)
+            self.lower.set_can_target(True)
+            self._peek_box.remove_overlay(self._peek_card)
+            self._peek_card.get_child().set_child(None)
+            self._card_stack.append(self.card)
+            self._peek_stack.set_child(None)
+            self._peek_box.set_child(None)
+            self.column.remove(self._peek_box)
+            self.column.append(self.area)
+            self.lower.set_child(self.caption_area)
+            self.column.append(self.lower)
+            self.lower.set_halign(Gtk.Align.CENTER)
+            self.lower.set_valign(Gtk.Align.FILL)
+            self.lower.set_margin_start(0)
+            self.lower.set_margin_top(0)
+            self._peek_box = self._peek_card = self._peek_stack = self._peek_guide = self.upper = None
+            self.caption_area.set_content_width(WIDTH)
+            self.caption_area.set_content_height(CAPTION_H)
+            self._caption_h = CAPTION_H
+            self._rail_sync_layout()
+            return
+        if getattr(self, "_peek_box", None) is None:
+            self.column.remove(self.area)
+            self.column.remove(self.lower)
+            self._peek_box = Gtk.Overlay(child=self.area)
+            self.column.append(self._peek_box)
+            self.upper = Gtk.Overlay()
+            self._peek_stack = self.lower
+            self._card_stack.remove(self.card)
+            self.card.set_margin_start(0)
+            self.card.set_margin_end(0)
+            self._peek_card = Gtk.ScrolledWindow(child=self.card, propagate_natural_height=True,
+                                                 halign=Gtk.Align.START, valign=Gtk.Align.START)
+            self._peek_card.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            self._peek_guide = Gtk.DrawingArea(halign=Gtk.Align.START, valign=Gtk.Align.START, can_target=False)
+            self._peek_guide.set_draw_func(lambda _a, cr, w, _h: self.scene.draw_guide(
+                cr, w / 2, 4, None, max(self._caption_dim(), self.scene.caption_hint_mix)))
+            for widget in (self.upper, self.lower, self._peek_guide, self._peek_card):
+                self._peek_box.add_overlay(widget)
+        stack = self.upper if p["stack_side"] == "above" else self.lower
+        if stack is not self._peek_stack:
+            self._peek_stack.set_child(None)
+            stack.set_child(self.caption_area)
+            self._peek_stack = stack
+        for widget in (self.upper, self.lower):
+            widget.set_visible(widget is stack)
+        stack.set_halign(Gtk.Align.START)
+        stack.set_valign(Gtk.Align.START)
+        box = p["caption"]
+        stack.set_margin_start(round(box["x"] - self.left))
+        stack.set_margin_top(round(box["y"] - self.top))
+        self.caption_area.set_content_width(int(box["width"]))
+        self.caption_area.set_content_height(int(box["height"]))
+        column = min(CAPTION_W, int(box["width"]))
+        if CAPTION_COLUMN != column:
+            CAPTION_COLUMN = column
+            self.scene.refont()
+
+    def _peek_card_place(self):
+        view = self._peek_card
+        view.set_visible(self.card.get_visible())
+        if not view.get_visible():
+            return
+        p = self._peek
+        stop = self._hover_card()
+        b = p["stop" if stop else "permission"]
+        w, cap = int(b["width"]), int(b["height"])
+        h = min(cap, self.card.measure(Gtk.Orientation.VERTICAL, w)[1])
+        y = b["y"] + ((cap - h) / 2 if stop else cap - h if b["side"] == "above" and not b["centered"] else 0)
+        view.set_max_content_height(cap)
+        view.set_size_request(w, h)
+        view.set_margin_start(round(b["x"] - self.left))
+        view.set_margin_top(round(y - self.top))
+
+    def _leave_peek(self):
+        self._peek = self.scene.orbit_fit = None
+        if self._peek_target:
+            self._peek_applied(*self._peek_target)
+        self._peek_widgets(None)
+        self._dispatch_cx = self.home_xy = None
+        self._win_width = WIDTH
+        self.column.set_size_request(WIDTH, -1)
+        self.area.set_content_width(ORB_W)
+        self.area.set_content_height(round(self.scene.lift + ORB_H))
+        self.win.set_default_size(WIDTH, -1)
+
     def _place(self, why="Rook was placed"):
         """Follow the focused monitor, or in WoW mode the focused game window: its centre, and the resting and
         working heights. While the owner has Rook dragged aside, Rook first flies home and is placed when it lands.
         A move to another monitor is logged with why, so the journal shows every follow."""
+        if self._peek_target and not self.rail_open and not self._pinned():
+            if self._rail_glide is not None:
+                self._rail_glide = None
+                self._rail_push((0.0, 0.0))
+            self._restore_peek(_hypr_socket("j/monitors"))
+            return
+        if self._peek:
+            self._leave_peek()
         self._widen_to = None  # A wider window's margin, worked out from the old place, must not land after this.
         if getattr(self, "_rail_glide", None) is not None:
             return  # Rook glides into or out of the rail, and is placed when it lands.
@@ -13139,6 +13470,9 @@ class Overlay(Gtk.Application):
         if monitor is None:
             return False
         self._snap_preview(None)
+        if getattr(self, "_peek", None):
+            self._carry_cancel()
+            self._leave_peek()
         if side in ("left", "right"):
             self.rail_side = side
         self.rail_width, self._rail_monitor = _rail_width(width, monitor.get_geometry().width), monitor
@@ -13202,7 +13536,7 @@ class Overlay(Gtk.Application):
         """Glide Rook's window from where it is to spot, (monitor, left, top, lift, rest pad), on _rail_path's arc over
         seconds with its grains streaming behind (_rail_push), then place it as usual. With no spot, no place yet, the
         companion stage, or a hidden window, place it now."""
-        if spot is None or self.left is None or self.companion_stage is not None or not self.win.get_visible():
+        if getattr(self, "_peek_target", None) or spot is None or self.left is None or self.companion_stage is not None or not self.win.get_visible():
             if getattr(self, "_rail_glide_id", 0):
                 GLib.source_remove(self._rail_glide_id)
                 self._rail_glide_id = 0
@@ -14281,6 +14615,13 @@ class Overlay(Gtk.Application):
         # While the reading surface draws or the viewer has faded the main swarm out, draw nothing here.
         if not (self.reader_box is not None and self.reader_ready) and self.scene.swarm_vis > 0.002:
             centre = (self._canvas_cx(w), self.scene.lift + ORB / 2)
+            if self._peek and (fl := self.scene.flights) and fl.visible() and not self.scene.engine:
+                cx, cy = centre[0], self.scene.rest_pad
+                try:
+                    _paint_reveal_rows(cr, fl.gl_rows(now, 0), cx, cy)
+                    fl.paint_names(cr, cx, cy, cr.get_target().get_device_scale()[0])
+                except Exception as error:
+                    self.scene.flights_fault("draw", error)
             self._drawn = (w, centre[0])
             try:
                 self.scene.draw_swarm(cr, w, now, self.scene.lift, centre=centre)
@@ -14416,6 +14757,8 @@ class Overlay(Gtk.Application):
                 self._emit({"event": "show_error", "path": path,
                             "error": "Rook cannot place the viewer: Hyprland named no monitor."})
             return
+        if getattr(self, "_quick", False):
+            self._close_answer(at_once=True)
         self._jump_home()
         self.flight = self.return_at = None
         if place is not None:
@@ -14861,6 +15204,8 @@ class Overlay(Gtk.Application):
         self._dust_gl = False
 
     def do_shutdown(self):
+        if self._quick_key:
+            _quick_bind(None, self._instance)
         if self.answer_open:
             _answer_clicks(self, False)
         self._disable_gl()
@@ -15202,6 +15547,10 @@ class Overlay(Gtk.Application):
         except OSError:
             chunk = b""
         if not chunk:
+            if self._quick_key:
+                _quick_bind(None, self._instance)
+            if self._quick:
+                self._close_answer(at_once=True)
             if self.answer_open:
                 _answer_clicks(self, False)
             self._focus_sock.close()
@@ -15223,8 +15572,13 @@ class Overlay(Gtk.Application):
                 self._follow(name, "Hyprland reported focus there")
             elif line.startswith(b"configreloaded>>"):
                 _no_layer_anim("Hyprland reloaded its config")
+                if self._quick_key:
+                    self._arm_quick(self._quick_key, self._quick_request)
                 if self.answer_open:
                     _answer_clicks(self, True)
+            elif self._quick_key and line == f"custom>>rook-quick-{self._instance}".encode():
+                if not self._quick_game:
+                    self._emit({"event": "quick_key"})
             elif self.answer_open and line.startswith(b"custom>>rook-click "):
                 try:
                     x, y = map(float, line.split()[1:])
@@ -15254,12 +15608,14 @@ class Overlay(Gtk.Application):
         origin = mon["x"] + rl, mon["y"] + rt
         left = self.left - (self.win.get_width() - WIDTH) // 2 if self._centred else self.left
         frame = (*self._answer_xy, self.answer_win.get_width(), self.answer_win.get_height())
-        if _outside_answer(x, y, self.rail_open, origin, frame, (left, self.top), self._input_rects()):
+        if _outside_answer(x, y, self.rail_open, origin, frame, (left, self.top), [] if self._quick else self._input_rects()):
             self._close_answer()
 
     def _follow(self, name, why):
         """Focus is on the monitor called name. Rook waits for focus to settle there, FOLLOW_REST_MS at rest and
         FOLLOW_SETTLE_MS during a turn (see _follow_focus)."""
+        if self._peek:
+            return
         self._focus_name, self._focus_why = name, why
         if self._focus_move is not None:
             GLib.source_remove(self._focus_move)
@@ -15272,6 +15628,12 @@ class Overlay(Gtk.Application):
         monitors = _hypr_socket("j/monitors")
         # While the companion screen is connected Rook belongs there, so this also brings Rook back when it is plugged in.
         pin = desk.companion_screen_monitor(monitors, self.companion_screen)
+        if self._peek_target and not pin and not self.rail_open:
+            self._restore_peek(monitors)
+            return True
+        if self._peek and pin:
+            self._place("the companion screen is connected")
+            return True
         if not pin and self._rail_pinned():
             return True  # Rook is docked in the rail: focus on another monitor never pulls it away.
         name = pin["name"] if pin else next((m.get("name") for m in monitors if m.get("focused")), None) \
@@ -15551,6 +15913,8 @@ class Overlay(Gtk.Application):
         stays put while the viewer or the answer panel is open, while it is dragged aside or flying home, and while the
         game has focus; it is placed when the turn ends, as before."""
         self._focus_move = None
+        if self._peek:
+            return False
         now = time.monotonic()
         old = self.monitor.get_connector() if self.monitor is not None else None
         if self._focus_name == old:
@@ -15584,6 +15948,12 @@ class Overlay(Gtk.Application):
         moves with it (see _place). In a turn, Rook follows the game back into its window when it takes focus, and
         leaves the game window for the focused monitor when the game loses focus.
         Without WoW mode, game focus changes nothing."""
+        if game != self._quick_game:
+            self._quick_game = game
+            if game and self._quick:
+                self._close_answer(at_once=True)
+            if self._quick_key:
+                self._arm_quick(self._quick_key, self._quick_request)
         if not self.wow:
             return
         if (not game and self.game_focused and self._rail_pinned() and self.rail_win.is_active()):
@@ -15667,7 +16037,31 @@ class Overlay(Gtk.Application):
                     print(f"overlay ignored bad stdin message ({type(exc).__name__}: {exc})", file=sys.stderr, flush=True)
         return True
 
+    def _arm_quick(self, key, request_id):
+        chord = settings.parse_chord(key) if key is not None else "off"
+        target = None if chord == "off" else chord
+        owner = ""
+        if chord is None:
+            reason = "Invalid shortcut"
+        elif target and self._focus_sock is None:
+            reason = "Hyprland events are unavailable"
+        else:
+            ok, owner = (_quick_bind(target, self._instance, self._quick_game)
+                         if target or self._quick_key else (True, ""))
+            if ok:
+                self._quick_key, self._quick_request = target, request_id
+                self._emit(dict(event="quick_key_armed", request_id=request_id, key=target))
+                return
+            reason = "Hyprland refused the shortcut"
+        self._emit(dict(event="quick_key_refused", request_id=request_id, key=key, reason=reason, owner=owner))
+
     def handle(self, msg):
+        if msg.get("event") == "quick_key":
+            return self._arm_quick(msg["key"], msg["request_id"])
+        if msg.get("event") == "quick_type":
+            return self._quick_type(msg["action"])
+        if msg.get("event") == "peek":
+            return self._set_peek(msg)
         if isinstance(msg.get("dark"), bool):
             self.dark = msg["dark"]
             self.scene.dark = msg["dark"]
@@ -15728,6 +16122,8 @@ class Overlay(Gtk.Application):
                 if details.strip() and self.scene.state != "speaking" and not self.details_replayed:
                     self._set_answer(details)  # One being spoken joins when it ends.
         if msg.get("state") == "permission":
+            if getattr(self, "_quick", False):
+                self._close_answer(at_once=True)
             self._open_card(msg)
         elif "count" in msg and self.face is not None:  # The queue behind the card grew.
             self.face.count(msg["count"])
@@ -15931,6 +16327,8 @@ class Overlay(Gtk.Application):
             getattr(self.card_body, f"set_margin_{side}")(px if devs else 14)
         home = self.scene.is_home(time.monotonic(), self._held())
         self.card.set_visible(not home and (s in ("permission", "error") or self._hover_card()))
+        if getattr(self, "_peek", None):
+            self._peek_card_place()
         if getattr(self, "companion_stage", None) is not None and self._stage_box is not None:
             self._place_card(self.companion_stage)  # The Stop card at Rook's right, any other card in the panel.
         keyboard = LayerShell.KeyboardMode.ON_DEMAND if s == "permission" and self.answer_fields else LayerShell.KeyboardMode.NONE
@@ -16034,13 +16432,73 @@ class Overlay(Gtk.Application):
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
                                            Gtk.CallbackAction.new(lambda *_: self._close_answer() or True)))
         win.add_controller(keys)
+        self.answer_header = header
         self.answer_win, self.answer_frame, self.answer_scroll, self.answer_view = win, frame, scroll, view
         self.compose, self.compose_box, self.compose_area = compose, compose_box, compose_area
         self._show_history()
 
+    def _quick_type(self, action):
+        if action == "close" or action == "toggle" and self._quick:
+            if self._quick:
+                self._close_answer(at_once=True)
+            return
+        if (action not in ("open", "toggle") or self._quick_game or self.scene.state == "permission"
+                or self._vs().view is not None):
+            return
+        if self.rail_open or self.answer_open:
+            win = self.rail_win if self.rail_open else self.answer_win
+            # Transfer focus to the existing editor, then let the next click leave its surface.
+            if not self._quick and not win.is_active():
+                def entered(window, _prop):
+                    if window.is_active():
+                        window.disconnect(handler)
+                        LayerShell.set_keyboard_mode(window, LayerShell.KeyboardMode.ON_DEMAND)
+                handler = win.connect("notify::is-active", entered)
+                LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+            win.set_focus(self.compose)
+            self.compose.grab_focus()
+            return
+        if self._stage_panel:
+            self._stage_hide()
+        self._quick = self.answer_open = True
+        self._quick_height = self._quick_goal = None
+        self.panel_pos = None
+        self.answer_header.set_visible(False)
+        self.answer_scroll.set_visible(False)
+        self.answer_frame.add_css_class("quick")
+        self._place_answer()
+        self._answer_keyboard()
+        self.answer_win.set_focus(self.compose)
+        self.answer_mix = 1.0
+        self.answer_win.set_opacity(1.0)
+        self.answer_win.set_visible(True)
+        _answer_clicks(self, True)
+
+    def _quick_rect(self, bounds, height):
+        p = self._peek
+        if not p:
+            bx, by, bw, bh = bounds
+            cx, cy = self._centre() if self.left is not None else (bx + bw / 2, by + self.scene.lift + ORB / 2)
+            area = dict(x=bx, y=by, w=bw, h=bh)
+            loop_y = (self.top or 0) + self.scene.rest_pad
+            p = dict(cx=cx, cy=loop_y, fy=cy - loop_y, area=area,
+                     stack_side=peek.stack_side(cx, loop_y, cy - loop_y, area))
+        rest = self.scene.is_home(time.monotonic(), self._held())
+        side = p["stack_side"]
+        gap = 48 if rest else 118 if side == "below" else 96
+        fy = 0 if rest else p["fy"]
+        room = peek.rooms(p["cx"], p["cy"] + fy, p["area"])["D" if side == "below" else "U"]
+        cap = min(240, max(48, int(room - gap)), int(bounds[3] - 2 * peek.MARGIN))
+        if self._peek and height == 48:
+            return p["quick_rest" if rest else "quick"], cap
+        return peek.place_box(p["cx"], p["cy"], fy, p["area"], 520, min(cap, height), gap, side), cap
+
     def _compose_key(self, _keys, keyval, _code, state):
         """Enter sends and clears the draft. The floating card closes, while the Panel keeps typing focus.
         Shift+Enter inserts a line. Whitespace or an empty reply sends nothing."""
+        if keyval == Gdk.KEY_Escape and getattr(self, "_quick", False):
+            self._close_answer(at_once=True)
+            return True
         if keyval not in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter) or state & Gdk.ModifierType.SHIFT_MASK:
             return False
         # ponytail: Enter during an input method's preedit sends too; ask GTK for the preedit if that bites.
@@ -16307,7 +16765,18 @@ class Overlay(Gtk.Application):
         centre = bounds[0] + bounds[2] / 2
         stage = self.companion_stage
 
+        quick = getattr(self, "_quick", False)
+        parked = getattr(self, "_peek", None)
+
         def rect(natural=None, moved=None):
+            if quick:
+                b, cap = self._quick_rect(bounds, natural or 48)
+                return round(b["x"]), round(b["y"]), int(b["width"]), round(b["height"]), cap
+            if parked and moved is None:
+                cap = int(parked["answer"]["height"])
+                b = peek.place_box(parked["cx"], parked["cy"], parked["fy"], parked["area"],
+                                   parked["answer"]["width"], min(cap, natural or cap), 134)
+                return round(b["x"]), round(b["y"]), int(b["width"]), round(b["height"]), cap
             if stage is None:
                 return _panel_rect(bounds, centre, 0, moved, natural)
             # On the companion stage it sits in the panel, never over the presence (stage px from the stage's corner).
@@ -16316,11 +16785,16 @@ class Overlay(Gtk.Application):
             return x + self.left, y + self.top, w, h, cap
         _, _, w, _, cap = rect(None, self.panel_pos)
         text = max(self.compose.measure(Gtk.Orientation.VERTICAL, w)[1], COMPOSE_MIN_H)
-        extra = 2 * COMPOSE_PAD
+        extra = 26 if quick else 2 * COMPOSE_PAD
         if self.paste_row.get_visible():  # The pasted images' row, over the text.
             extra += self.paste_row.measure(Gtk.Orientation.VERTICAL, w - 2 * TERM_PAD_X)[1] + 6
         key = (self.answer, w)
-        if self._answer_size is None or self._answer_size[0] != key:
+        if quick:
+            self._quick_goal = max(20, min(text, cap - 2 - extra))
+            if self._quick_height is None:
+                self._quick_height = self._quick_goal
+            box = round(self._quick_height)
+        elif self._answer_size is None or self._answer_size[0] != key:
             page = Page(self.answer)
             page.lay_out(self.answer_view.get_pango_context(), w - 2)
             self._answer_size = (key, page.height)
@@ -16331,20 +16805,24 @@ class Overlay(Gtk.Application):
         elif (self._answer_shown == self.answer and abs(self.answer_scroll.get_width() - (w - 2)) <= 2
               and (adj := self.answer_scroll.get_vadjustment()).get_upper() > adj.get_page_size() + 0.5):
             self._answer_size = (key, max(self._answer_size[1], adj.get_upper()))
-        content, box = _answer_split(self._answer_size[1], text, cap - TERM_HEAD_H - 2 - extra)
+        if not quick:
+            content, box = _answer_split(self._answer_size[1], text, cap - TERM_HEAD_H - 2 - extra)
         if box != self.compose_box.get_max_content_height():
             self.compose_box.set_min_content_height(-1)
             self.compose_box.set_max_content_height(box)
             self.compose_box.set_min_content_height(box)
         # A box that can scroll is never shorter than its scroll bar: it scrolls only when its text does not fit.
-        self.compose_box.set_policy(Gtk.PolicyType.NEVER,
-                                    Gtk.PolicyType.NEVER if text <= box else Gtk.PolicyType.AUTOMATIC)
+        fit_policy = Gtk.PolicyType.EXTERNAL if quick else Gtk.PolicyType.NEVER
+        self.compose_box.set_policy(Gtk.PolicyType.NEVER, fit_policy if text <= box else Gtk.PolicyType.AUTOMATIC)
         if text <= box:  # All of the text fits: the line the view scrolled to while the box was short comes back.
             self.compose_box.get_vadjustment().set_value(0)
-        x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content + box + extra, self.panel_pos)
-        self.answer_scroll.set_min_content_height(-1)  # GTK wants min <= max at every step.
-        self.answer_scroll.set_max_content_height(content)
-        self.answer_scroll.set_min_content_height(content)
+        if quick:
+            x, y, w, h, cap = rect(2 + box + extra)
+        else:
+            x, y, w, h, cap = rect(TERM_HEAD_H + 2 + content + box + extra, self.panel_pos)
+            self.answer_scroll.set_min_content_height(-1)  # GTK wants min <= max at every step.
+            self.answer_scroll.set_max_content_height(content)
+            self.answer_scroll.set_min_content_height(content)
         self.answer_frame.set_size_request(w, h)
         self.answer_win.set_default_size(w, h)
         if self.monitor is not None:
@@ -16356,6 +16834,8 @@ class Overlay(Gtk.Application):
     def _answer_keyboard(self):
         """The panel takes keyboard focus only when clicked, to copy with the keyboard, and never in the game."""
         mode = LayerShell.KeyboardMode.NONE if self.wow and self.in_game else LayerShell.KeyboardMode.ON_DEMAND
+        if getattr(self, "_quick", False):
+            mode = LayerShell.KeyboardMode.EXCLUSIVE
         if LayerShell.get_keyboard_mode(self.answer_win) != mode:
             LayerShell.set_keyboard_mode(self.answer_win, mode)
 
@@ -16386,7 +16866,8 @@ class Overlay(Gtk.Application):
         at = self.answer_at - (0 if same else len(self.answers) - len(kept))  # Where the shown answer is now.
         self.answers = kept + [text]
         same = same and at == len(kept)  # The panel shows the newest slot, which grew.
-        reading = self.answer_open or self._stage_panel or getattr(self, "rail_answer_expanded", False)
+        reading = (self.answer_open and not getattr(self, "_quick", False)
+                   or self._stage_panel or getattr(self, "rail_answer_expanded", False))
         if reading and not same and 0 <= at < len(kept):
             self.answer_at = at
             self._show_history()
@@ -16397,7 +16878,7 @@ class Overlay(Gtk.Application):
         self._show_history()
         if self._stage_panel:
             self.stage.send(self._stage_panel_message())
-        if self.answer_open or getattr(self, "rail_answer_expanded", False):
+        if reading:
             self._show_answer(keep_scroll=same)
 
     def _open_answer(self):
@@ -16432,7 +16913,8 @@ class Overlay(Gtk.Application):
 
     def _close_answer(self, at_once=False):
         """Close the floating answer or the stage panel and return the keyboard."""
-        if self.answer_open or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
+        quick = getattr(self, "_quick", False)
+        if (self.answer_open and not quick) or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
             self._emit({"event": "answer_closed", "answer": self.answer,
                         "newest": self.answer_at >= len(self.answers) - 1})
         if self._stage_panel:
@@ -16441,7 +16923,14 @@ class Overlay(Gtk.Application):
             _answer_clicks(self, False)
             LayerShell.set_keyboard_mode(self.answer_win, LayerShell.KeyboardMode.NONE)
         self.answer_open = False
-        if at_once:
+        if quick:
+            self._quick = False
+            self.answer_win.set_visible(False)
+            self.answer_header.set_visible(True)
+            self.answer_scroll.set_visible(True)
+            self.answer_frame.remove_css_class("quick")
+            self.answer_mix = 0.0
+        elif at_once:
             self.answer_mix = 0.0
             self.answer_win.set_visible(False)
         self._region_key = None
@@ -16476,7 +16965,7 @@ class Overlay(Gtk.Application):
 
     # ---- dragging Rook aside ----
     def _away(self):
-        if self.home_xy is None:
+        if getattr(self, "_peek", None) or self.home_xy is None:
             return False
         # Account for temporary horizontal expansion during a dispatch fan so the presence never reads as dragged away.
         cx = float(self._dispatch_cx) if self._dispatch_cx is not None else WIDTH / 2.0  # The presence's x in the window.
@@ -16484,7 +16973,7 @@ class Overlay(Gtk.Application):
         return (base_left, self.top) != self.home_xy
 
     def _snap_target(self, point):
-        if (not point or self.rail_open or self.companion_stage is not None or self._rail_glide
+        if (self._peek or not point or self.rail_open or self.companion_stage is not None or self._rail_glide
                 or self.monitor is None or not self.monitor.is_valid()):
             return None
         return _snap_edge(point, self.monitor.get_geometry(), self._snap_side)
@@ -16514,8 +17003,79 @@ class Overlay(Gtk.Application):
         win.set_child(area)
         win.set_visible(True)
 
+    def _preview_park(self, monitor=None, p=None):
+        if self._peek_preview and self._peek_preview[0] != monitor:
+            self._peek_preview[1].destroy()
+            self._peek_preview = None
+        if monitor is None:
+            return
+        if not self._peek_preview:
+            win = Gtk.Window(application=self, css_classes=["rook"])
+            LayerShell.init_for_window(win)
+            LayerShell.set_namespace(win, "rook-snap")
+            LayerShell.set_monitor(win, monitor)
+            LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+            LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
+            LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
+            LayerShell.set_anchor(win, LayerShell.Edge.LEFT, True)
+            win.connect("map", lambda w: w.get_surface().set_input_region(cairo.Region()))
+
+            def loop(_area, cr, w, h):
+                cr.translate(w / 2, h / 2)
+                cr.set_source_rgba(*PALE_GOLD, 0.9)
+                cr.set_line_width(3)
+                for i in range(129):
+                    a = math.tau * i / 128
+                    cr.line_to(54 * math.sin(a), 19 * math.sin(2 * a))
+                cr.stroke()
+            area = Gtk.DrawingArea(content_width=120, content_height=48)
+            area.set_draw_func(loop)
+            win.set_child(area)
+            self._peek_preview = monitor, win
+        win = self._peek_preview[1]
+        LayerShell.set_margin(win, LayerShell.Edge.LEFT, round(p["cx"] - 60))
+        LayerShell.set_margin(win, LayerShell.Edge.TOP, round(p["cy"] - 24))
+        win.set_visible(True)
+
+    def _drag_park(self, point, release=False):
+        # The layer stays on the source output until GTK has finished the gesture.
+        if point and self._peek_grab:
+            for monitor, area, (ox, oy), (x, y) in self._peek_outputs.values():
+                if not monitor.is_valid():
+                    continue
+                geo = monitor.get_geometry()
+                if not (x <= point["x"] < x + geo.width and y <= point["y"] < y + geo.height):
+                    continue
+                gx, gy = self._peek_grab
+                self._peek_drop = monitor, peek.layout(point["x"] - gx - ox, point["y"] - gy - oy, area)
+                break
+        monitor, p = self._peek_drop
+        if release:
+            self._preview_park()
+            if not self._peek_grab or not monitor.is_valid():
+                self._place("the drag lost its monitor or pointer")
+                return
+            self._park(monitor, p)
+            name = monitor.get_connector()
+            rx, ry = p["spot"]
+            self._peek_target = name, rx, ry
+            self._peek_gen += 1
+            self._emit(dict(event="peek_parked", revision=self._peek_revision, session=self._instance,
+                            gen=self._peek_gen, monitor=name, monitor_name=monitor.get_description() or name, rx=rx, ry=ry))
+        elif monitor != self.monitor:
+            self._preview_park(monitor, p)
+        else:
+            self._preview_park()
+            self._move_window(round(p["cx"] - self._dispatch_cx), round(p["cy"] - self.scene.rest_pad))
+
     def _carry_cancel(self, *_):
         self._snap_preview(None)
+        if self._peek:
+            self._preview_park()
+            if self.carry and self.carry[3]:
+                self._move_window(*self.home_xy)
+            self.carry = self.return_at = None
+            return
         if self.carry is not None and self.carry[3]:
             self.return_at = time.monotonic()
         self.carry = None
@@ -16528,6 +17088,13 @@ class Overlay(Gtk.Application):
             self.carry = None  # A press on a flight's body moves nothing: only the loop carries Rook.
             return
         self.carry = [_hypr_socket("j/cursorpos"), (self.left, self.top), (x, y), False]
+        if getattr(self, "_peek", None):
+            self._peek_outputs = _peek_monitors(self.win.get_display(), _hypr_socket("j/monitors") or [])
+            self._peek_drop = self.monitor, self._peek
+            self._peek_grab = None
+            if self.carry[0] and (source := self._peek_outputs.get(self.monitor.get_connector())):
+                ox, oy = source[2]
+                self._peek_grab = self.carry[0]["x"] - ox - self._peek["cx"], self.carry[0]["y"] - oy - self._peek["cy"]
 
     def _carry_update(self, _gesture, dx, dy):
         """Move Rook with the pointer once it has moved DRAG_START pixels. A new drag cancels the wait or the flight
@@ -16550,6 +17117,9 @@ class Overlay(Gtk.Application):
         if self.left is None or getattr(self, "companion_stage", None) is not None:
             return  # The companion stage stays where its monitor has it.
         now = _hypr_socket("j/cursorpos") if start else None
+        if getattr(self, "_peek", None):
+            self._drag_park(now)
+            return
         if start:
             self._snap_preview(self._snap_target(now))
         if now:
@@ -16578,6 +17148,9 @@ class Overlay(Gtk.Application):
             return
         _, _, (x, y), moving = self.carry
         self.carry = None
+        if moving and getattr(self, "_peek", None):
+            self._drag_park(_hypr_socket("j/cursorpos"), release=True)
+            return
         if moving and getattr(self, "_snap_side", None):
             side = self._snap_side
             release = self._snap_target(_hypr_socket("j/cursorpos"))
@@ -16625,6 +17198,8 @@ class Overlay(Gtk.Application):
         kept where they are on screen, so the swarm's own springs fly them home. The surface closes once every
         grain is back inside the window, and Rook is placed again. An open answer panel keeps Rook aside at rest, and
         a gear-card reading keeps it aside until it ends, since the reading and the flight share the reading surface."""
+        if getattr(self, "_peek", None):
+            return
         if (self.return_at is not None and now >= self.return_at and self.carry is None
                 and not (self.answer_open and self.scene.home) and self.scene.reading is None):
             self.return_at = None
@@ -16691,6 +17266,10 @@ class Overlay(Gtk.Application):
 
     def _step_answer(self, dt):
         """Ease the panel open or closed, following the overlay's own fade. Nothing to do while it is closed."""
+        if self._quick and self._quick_goal != self._quick_height:
+            delta = self._quick_goal - self._quick_height
+            self._quick_height = self._quick_goal if abs(delta) < 1 else self._quick_height + delta * _glide(dt, 0.045)
+            self._place_answer()
         goal = 1.0 if self.answer_open else 0.0
         if self.answer_mix != goal:
             self.answer_mix = min(1.0, max(0.0, self.answer_mix + (dt if self.answer_open else -dt) / PANEL_OPEN_SECONDS))
@@ -16699,12 +17278,12 @@ class Overlay(Gtk.Application):
             if self.scene.captions:
                 self.caption_area.queue_draw()
         if self.answer_win.get_visible():
-            self.answer_win.set_opacity(_ease_out(self.answer_mix) * self.opacity)
+            self.answer_win.set_opacity(1.0 if self._quick else _ease_out(self.answer_mix) * self.opacity)
 
     def _should_show(self, now):
         """Rook shows everywhere, at rest and in a turn, except at rest while dark. The media viewer shows while dark
         too: the owner asked for it."""
-        return not (self.dark and self._vs().view is None and self.scene.is_home(now, self._held()))
+        return getattr(self, "_quick", False) or not (self.dark and self._vs().view is None and self.scene.is_home(now, self._held()))
 
     def _show_permission(self, questions):
         while child := self.permission_fields.get_first_child():
@@ -16886,10 +17465,12 @@ class Overlay(Gtk.Application):
         home = self.scene.is_home(now, self._held())
         if home != self._home_was:
             self._home_was = home
+            if self._quick:
+                self._place_answer()
             if home:
                 # A turn has ended: follow the focused monitor if it changed during the turn.
                 self._place("a turn ended")
-            elif self.carry is None and self._away():
+            elif not self._peek and self.carry is None and self._away():
                 # A new turn sends a dragged Rook home first, so the turn shows where it always does.
                 self.return_at = now
             self._apply_state()
@@ -16922,7 +17503,7 @@ class Overlay(Gtk.Application):
         self.scene.flights_hidden = not show
         stage = self.companion_stage
         # The answer card holds the hover view open at rest. Desktop sends keep their own orbit over the card.
-        holds = (stage is None and not self.in_game and self.scene.home
+        holds = (stage is None and not self._quick and not self.in_game and self.scene.home
                  and self.scene.form == "loop" and not self.scene.dispatch_active(now))
         self.scene.flights_card = self.answer_open and holds
         self.scene.flights_panel = ((self.answer_open or self.answer_mix > 0) and not holds or self._stage_panel
@@ -16970,7 +17551,7 @@ class Overlay(Gtk.Application):
         self.caption_area.set_opacity(vis)
         guide = self.scene.guide_shown
         caption_h = CAPTION_H + GUIDE_ROOM if guide and guide[1] and not guide[2] else CAPTION_H  # A code in a turn.
-        if self._caption_h != caption_h:
+        if not self._peek and self._caption_h != caption_h:
             self._caption_h = caption_h
             self.caption_area.set_content_height(caption_h)
         self._step_home(now)
@@ -17002,7 +17583,7 @@ class Overlay(Gtk.Application):
             self._text_key = "hidden" if self.scene.swarm_vis <= 0.002 else None
             self.area.queue_draw()
         caption_key = None if self.scene.swarm_vis <= 0.002 else self.scene.caption_key(WIDTH, now, self._caption_dim())
-        if self.scene.guide_shown and not self.scene.guide_shown[2] and self.scene.swarm_vis > 0.002:
+        if self.scene.guide_shown and (self._peek or not self.scene.guide_shown[2]) and self.scene.swarm_vis > 0.002:
             caption_key = (caption_key, self.scene.guide_key(self._caption_dim()))
         if caption_key is not None:
             caption_key = (caption_key, self._monitor_scale())
@@ -17017,6 +17598,15 @@ class Overlay(Gtk.Application):
                 self.rail_speech.queue_draw()
             if not docked or moved:
                 self.caption_area.queue_draw()
+            if self._peek:
+                box = self._peek["guide_after" if self.scene.captions else "guide"]
+                self._peek_guide.set_content_width(int(box["width"]))
+                self._peek_guide.set_content_height(int(box["height"]))
+                self._peek_guide.set_margin_start(round(box["x"] - self.home_xy[0]))
+                self._peek_guide.set_margin_top(round(box["y"] - self.home_xy[1]))
+                self._peek_guide.set_visible(bool(guide and self.scene.swarm_vis > 0.002))
+                self._peek_guide.queue_draw()
+                self._peek_stack.set_can_target(bool(self.scene.captions))
         self._caption_drawn = bool(self.scene.captions)
         if self._devs_card() and self.card.get_visible():
             # The Devs card redraws every tick while it arrives, then only its frame, CARD_REST_FPS times a second.
@@ -17062,6 +17652,10 @@ class Overlay(Gtk.Application):
 
     def _size_canvas(self, now):
         """A scene or active dispatch fan gets the width it needs without ever shifting the presence on screen."""
+        if getattr(self, "_peek", None):
+            if self.scene.dispatch_active(now):
+                self.scene.dispatch.layout_for_canvas(self._dispatch_cx, self._win_width, self.scene.monitor_width)
+            return
         if getattr(self, "companion_stage", None) is not None:
             return  # The window covers the companion stage, which has room for all of it (see _use_stage).
         if self.carry is not None or self.flight is not None or getattr(self, "_rail_glide", None) is not None:
@@ -17240,7 +17834,7 @@ class Overlay(Gtk.Application):
                 for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
                     # Each body the pointer may rest on, only while the flights' view is open.
                     rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
-        if self.card.get_visible() and (card := origin(self.card)):
+        if self.card.get_visible() and (card := origin(self._peek_card if getattr(self, "_peek", None) else self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
         if (stage is None and not self._rail_pinned() and scene.captions and scene.caption_box
@@ -18392,6 +18986,30 @@ def _check_placement():
     in scratch folders. Opens no window and never touches the real compositor.
     """
     import tempfile
+
+    assert _quick_chord("Alt+Space") == (["ALT"], 8, "SPACE")
+    assert _quick_chord("Super+Ctrl+Shift+F20") == (["CTRL", "SHIFT", "SUPER"], 69, "F20")
+    for key, sym in zip("-=[];',./`", "minus equal bracketleft bracketright semicolon apostrophe comma period slash grave".split()):
+        assert _quick_chord("Alt+" + key) == (["ALT"], 8, sym)
+    assert not _quick_chord('Alt+");hl.exit()') and not _quick_chord("off")
+    assert all(_quick_chord("Ctrl+" + key) for key in settings.QUICK_KEYS)
+    from unittest.mock import Mock, patch
+    conflict = dict(modmask=8, key="SPACE", description="Toggle dictation")
+    socket_call = Mock(side_effect=[[conflict], "ok", "ok", [], "ok"])
+    with patch.dict(globals(), _hypr_socket=socket_call):
+        assert _quick_bind("Alt+Space", "test") == (True, "Toggle dictation")
+        requests = [call.args[0] for call in socket_call.call_args_list]
+        assert requests[2] == "/keyword unbind ALT,SPACE" and 'hl.bind("ALT+SPACE"' in requests[-1]
+        assert "non_consuming" not in requests[-1] and "rook_quick_test" in requests[-1]
+    for x, y in ((0, 0), (1920, 1080)):
+        p = peek.layout(x, y, dict(x=0, y=0, w=1920, h=1080))
+        left, top, w, h = _peek_frame(p)
+        assert 0 <= left < left + w <= 1920 and 0 <= top < top + h <= 1080
+        assert p["stack_side"] == ("above" if y else "below")
+        assert abs(p["cx"] - left - w / 2) > 100
+        for box in (p["surface"], p["caption"], p["permission"], p["stop"]):
+            assert left <= box["x"] and box["x"] + box["width"] <= left + w
+            assert top <= box["y"] and box["y"] + box["height"] <= top + h
 
     # A monitor left of the primary, with space reserved above the overlay.
     regions = ((-1920, 32), (100, 80, 500, 300), (800, 20), [(5, 9, 30, 40)])
@@ -20186,6 +20804,13 @@ def _check_answer_while_busy():
                            _show_answer=lambda keep_scroll=False: shows.append(keep_scroll), _emit=closed.append)
         return ov
 
+    ov = stand_in(width=600)
+    ov.scene.home, ov.scene.rest_pad = True, 44
+    ov._centred, ov._dispatch_cx, ov.column = False, 88, ov.area
+    ov.scene.flights = types.SimpleNamespace(boxes=[("oak/t1", 300, 102, 36, 36)])
+    loop, planet = ov._input_rects()
+    assert loop[:2] == (88 - LOOP_HIT[0] / 2, 44 - LOOP_HIT[1] / 2) and planet == (388, 146, 36, 36)
+
     def click(ov):
         """A click at the middle of the first rect where the window takes the pointer, and every inner corner hits.
         Rest, as the scene's step would find it: no turn, and no captions in these stand-ins."""
@@ -20425,6 +21050,29 @@ def _check_answer_while_busy():
         assert Overlay._compose_key(ov, None, Gdk.KEY_Return, 0, 0) and ov.answer_open, "an empty Enter closed the card"
         ov._close_answer()
         assert not ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, modes
+        ov.rail_open = ov._quick_game = ov._quick = False
+        ov._vs = lambda: ov.scene
+        ov.answer_header = ov.answer_scroll = types.SimpleNamespace(set_visible=lambda _v: None)
+        ov.answer_frame = types.SimpleNamespace(add_css_class=lambda _c: None, remove_css_class=lambda _c: None)
+        ov.compose.grab_focus = lambda: focused.append(ov.compose)
+        ov.answer_win.is_active = lambda: True
+        buffer.set_text("Unsent")
+        ov.scene.state = "permission"
+        Overlay._quick_type(ov, "toggle")
+        assert not ov.answer_open
+        ov.scene.state, ov.scene.view = "ready", object()
+        Overlay._quick_type(ov, "open")
+        assert not ov.answer_open
+        ov.scene.view = None
+        Overlay._quick_type(ov, "toggle")
+        assert ov._quick and modes[-1] == LayerShell.KeyboardMode.EXCLUSIVE
+        Overlay._quick_type(ov, "toggle")
+        assert not ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE and buffer.props.text == "Unsent"
+        ov._open_answer()
+        focused.clear()
+        Overlay._quick_type(ov, "toggle")
+        assert not ov._quick and ov.answer_open and focused[-1] is ov.compose and buffer.props.text == "Unsent"
+        ov._close_answer()
         ov.wow = ov.in_game = True
         ov._open_answer()
         assert ov.answer_open and modes[-1] == LayerShell.KeyboardMode.NONE, "the box took the keyboard in the game"

@@ -63,16 +63,18 @@ impl SurfaceEngine {
             }
             _ => return false,
         };
+        let [cx, cy] = self
+            .handle
+            .origin
+            .map(|[x, y]| [x * scale, y * scale])
+            .unwrap_or([width as f32 * 0.5, top]);
         if let Some(texture) = texture {
             let view = texture.texture.create_view(&Default::default());
-            if !self
-                .handle
-                .tick(dt, Some(&view), scale, width as f32 * 0.5, top)
-            {
+            if !self.handle.tick(dt, Some(&view), scale, cx, cy) {
                 return false;
             }
             self.handle.gpu.queue.present(texture);
-        } else if !self.handle.tick(dt, None, scale, width as f32 * 0.5, top) {
+        } else if !self.handle.tick(dt, None, scale, cx, cy) {
             return false;
         }
         !self.failed.load(Ordering::Acquire)

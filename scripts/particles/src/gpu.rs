@@ -132,7 +132,10 @@ impl Engine {
             cast_slice(&initial),
             BufferUsages::STORAGE | BufferUsages::COPY_SRC,
         );
-        let uniforms = storage(&[0; 176], BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let uniforms = storage(
+            &[0; FRAME_BYTES],
+            BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        );
         let bodies = storage(
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -548,6 +551,7 @@ impl Engine {
                 cast_slice(&[p.extra]),
             );
         }
+        let fit = self.time.orbit.fit();
         let frame = [
             [
                 width as f32,
@@ -596,7 +600,13 @@ impl Engine {
                     2.
                 },
             ],
-            [self.rest_y, self.loop_scale, p.form_y, self.time.orbit.y],
+            [
+                self.rest_y,
+                self.loop_scale,
+                p.form_y,
+                self.time.orbit.y + fit.y as f32,
+            ],
+            [fit.x as f32, fit.sign() as f32, fit.scale as f32, 0.],
         ];
         self.last_rest_y = self.rest_y;
         self.queue

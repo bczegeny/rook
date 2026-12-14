@@ -35,20 +35,24 @@ relay.py why THREAD|WORK|--turn ID|--text WORDS
                             request: when it came in, what held it and why, the turn that told it, and whether the
                             answer was heard. It only reads.
 relay.py get [KEY]          Print Rook's settings and where each value comes from.
+relay.py peek [open|close|toggle|status|reset]
+                            Change Peek Mode, check the saved mode or reset the current monitor's position.
+relay.py quick-type [toggle|open|close]
+                            Show or hide Quick-Type. Bind this command to a compositor shortcut.
 relay.py voices             List the voices Rook can speak with.
 relay.py fonts              List the fonts Rook can show its text in.
 relay.py dusts              List the looks of the dust that Rook's light theme draws.
 relay.py themes             List the presence theme packs installed under themes/ and ~/.config/rook/themes/.
 relay.py screens            List the connected monitors, for Companion Screen mode. "set companion_screen DP-2" makes
                             that monitor Rook's companion screen: Rook lives on a centred stage there alone, and media
-                            opens on the focused monitor. Name it or use words of its description; "off" is overlay
-                            mode, which follows focus.
+                            opens on the focused monitor. Name it or use words of its description. "off" removes the pin.
 relay.py forge <new|bake|list> ...
                             Create, bake, or list Rook's own shader icons and theme packs in ~/.config/rook/themes/.
 relay.py set KEY VALUE [--say TEXT]
                             Change one setting and apply it in the running Rook. VALUE may be "previous".
                             call_hold on holds messages during calls. voice_muted on silences Rook's voice.
                             Both take on, off or previous.
+                            presence_mode takes overlay or peek. quick_key takes a chord such as Alt+Space or off.
                             With --say, Rook speaks TEXT as part of the change: a new voice says it, and a
                             new font shows it as a caption. agent, agent_model, and agent_effort only save:
                             they take effect at Rook's next start.
@@ -506,6 +510,15 @@ def companion_screen_said(value):
                   "is. " + (f"Connected monitors: {listed}." if listed else missing))
 
 
+def save_presence_setting(key, value):
+    # Read again after the desktop replies so an unrelated change survives the wait.
+    saved, previous = read_settings(strict=True)
+    old = (settings.quick_key_in_force if key == "quick_key" else settings.presence_mode_in_force)(saved)[0]
+    if old != value:
+        previous[key] = old
+    write_settings({**saved, key: value}, previous, updated={key})
+
+
 def settings_command(argv):
     command, args = argv[0], argv[1:]
     if command == "screens":
@@ -645,6 +658,9 @@ def settings_command(argv):
         )
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
+        if not running or not running.get("ok"):
+            values["presence_mode"] = dict(zip(("value", "source"), settings.presence_mode_in_force(saved_file)))
+            values["quick_key"] = dict(zip(("value", "source"), settings.quick_key_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
         values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
         values["planet_colors"] = dict(zip(("value", "source"), settings.planet_colors_in_force(saved_file)))
@@ -666,7 +682,10 @@ def settings_command(argv):
                 utter(f"{key}: {tid} ({'settings file' if tid else 'not set'})")
                 continue
             value = values.get(key) or {"value": None, "source": "this Rook does not know it yet; it needs a restart"}
-            if key in POINT_SETTINGS:
+            if key == "quick_key" and value["value"]:
+                armed = settings.chord_words(value.get("armed") or "off")
+                utter(f"quick_key: {settings.chord_words(value['value'])} ({value['source']}). Armed: {armed}.")
+            elif key in POINT_SETTINGS:
                 label, _, hint = POINT_SETTINGS[key]
                 if value["value"] is None:
                     utter(f"{label}: None ({value['source']})")
@@ -702,6 +721,30 @@ def settings_command(argv):
                                   updated_build_threads=updated_build_threads)
         except (OSError, ValueError) as exc:
             leave(f"Could not write {CONFIG}: {str(exc).rstrip('.')}.")
+
+    if key in ("presence_mode", "quick_key"):
+        if value.lower() == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if key == "presence_mode":
+            if value.lower() not in settings.PRESENCE_MODES:
+                leave("presence_mode must be overlay or peek.")
+            return peek_command(["open" if value.lower() == "peek" else "close"])
+        if not (chord := settings.parse_chord(value)):
+            leave("quick_key needs a shortcut such as Alt+Space, or off.")
+        answer = ask_rook("quick_key", json.dumps({"key": chord}), wait=5)
+        if answer is None:
+            try:
+                save_presence_setting(key, chord)
+            except (OSError, ValueError) as exc:
+                leave(f"Rook could not save the Quick-Type shortcut. {exc}")
+            utter(f"Saved quick_key = {settings.chord_words(chord)}. Rook is not running. Armed: off.")
+        elif not answer.get("ok"):
+            leave(answer["error"])
+        else:
+            utter(f"Saved quick_key = {settings.chord_words(chord)}. Armed: {settings.chord_words(answer.get('armed') or 'off')}.")
+        return
 
     if key in ("medium_voice_url", *cloud_config_keys, "github_user") or is_build_thread_key:
         if key in cloud_config_keys:
@@ -1244,7 +1287,10 @@ def settings_command(argv):
         return
     if key == "companion_screen":
         if applied.get("companion_screen") == "off":
-            utter(f"Rook is back in overlay mode and follows the focused monitor.{left_note}")
+            if settings.presence_mode_in_force(saved)[0] == "peek":
+                utter(f"Rook is back in Peek Mode.{left_note}")
+            else:
+                utter(f"Rook is back in overlay mode and follows the focused monitor.{left_note}")
         elif screen:
             utter(f"Rook now lives on {screen.get('name')} ({screen.get('description') or 'no description'}) as "
                   f"your companion screen, whatever has focus. Media opens on the focused monitor.{left_note}")
@@ -4240,6 +4286,46 @@ def reload_overlay_command(argv):
         restore_stop_signals(prior_signals)
 
 
+def peek_command(argv):
+    action = argv[0] if argv else "status"
+    if len(argv) > 1 or action not in ("open", "close", "toggle", "status", "reset"):
+        leave("Usage: relay.py peek [open|close|toggle|status|reset]")
+    reply = ask_rook("peek", json.dumps({"action": action}), wait=5)
+    if reply is None:
+        try:
+            mode = settings.presence_mode_in_force(read_settings(strict=True)[0])[0]
+            if action == "reset":
+                result = subprocess.run([sys.executable, str(SCRIPT.with_name("rook.py")), "--reset-peek"],
+                                        text=True, capture_output=True)
+                if result.returncode:
+                    leave(result.stderr.strip() or "Rook could not reset the Peek position.")
+            elif action != "status":
+                mode = "peek" if action == "open" or (action == "toggle" and mode == "overlay") else "overlay"
+                save_presence_setting("presence_mode", mode)
+        except (OSError, ValueError) as exc:
+            leave(f"Rook could not read or save Peek Mode. {exc}")
+        utter(f"Saved presence_mode = {mode}. Rook is not running." if action not in ("reset", "status") else
+              f"Rook is not running. The saved mode is {mode}.")
+    elif not reply.get("ok"):
+        leave(reply["error"])
+    else:
+        where = f" on {reply['monitor']}" if reply.get("monitor") else ""
+        utter(f"The base mode is {reply['mode']}. The Peek position{where} is {reply['spot']}.")
+    if action == "reset":
+        utter("Rook reset the Peek position.")
+
+
+def quick_type_command(argv):
+    action = argv[0] if argv else "toggle"
+    if len(argv) > 1 or action not in ("toggle", "open", "close"):
+        leave("Usage: relay.py quick-type [toggle|open|close]")
+    reply = ask_rook("quick_type", json.dumps({"action": action}), wait=5)
+    if reply is None:
+        leave("Start Rook before using Quick-Type.")
+    if not reply.get("ok"):
+        leave(reply["error"])
+
+
 def rail_command(argv):
     """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on the right edge,
     preview a form in it, or say how it stands."""
@@ -4652,6 +4738,10 @@ def main():
         return
     if sys.argv[1:] == ["refresh"]:
         return refresh_command()
+    if len(sys.argv) >= 2 and sys.argv[1] == "peek":
+        return peek_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "quick-type":
+        return quick_type_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("panel", "rail"):
         return rail_command(sys.argv[2:])
     if len(sys.argv) >= 3 and sys.argv[1:3] == ["reload", "overlay"]:

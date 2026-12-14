@@ -1,5 +1,6 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
+#import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -598,6 +599,11 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, strong) MetalDust *dust;
 #endif
 @property (nonatomic, strong) EventTapHost *eventTap;
+@property (nonatomic, assign) EventHandlerRef quickHandler;
+@property (nonatomic, assign) EventHotKeyRef quickHotKey;
+@property (nonatomic, assign) UInt32 quickId, quickCode, quickMods;
+@property (nonatomic, copy) NSString *quickChord;
+@property (nonatomic, assign) BOOL quickHeld, quickOpen;
 @property (nonatomic, assign) BOOL finishedLoad;
 @property (nonatomic, copy) NSString *allowedScheme;
 @property (nonatomic, copy) NSString *allowedHost;
@@ -612,6 +618,15 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, assign) BOOL dockOpen;
 @property (nonatomic, strong) NSNumber *dockDisplay;
 @property (nonatomic, copy) NSDictionary *dockCommand;
+@property (nonatomic, assign) BOOL peekOn;
+@property (nonatomic, strong) NSNumber *peekRevision;
+@property (nonatomic, copy) NSString *peekDesiredMonitor, *peekCurrentMonitor, *peekSessionId, *companionScreen;
+@property (nonatomic, strong) NSScreen *companionDisplay;
+@property (nonatomic, assign) CGFloat peekRx, peekRy;
+@property (nonatomic, assign) NSUInteger peekDragGen;
+@property (nonatomic, strong) NSTimer *peekDragTimer;
+@property (nonatomic, strong) id localMouseUp, globalMouseUp;
+@property (nonatomic, assign) NSPoint peekGrab;
 @property (nonatomic, copy) NSArray<NSValue *> *hitRects;  // Where the page takes the pointer, in page points.
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
@@ -620,6 +635,7 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, assign) CGFloat minHeight;
 // Held while Rook runs, so App Nap never slows the page's frames while another app is in front. The Mac may still sleep.
 @property (nonatomic, strong) id<NSObject> activityToken;
+- (void)toggleQuickType:(NSString *)action;
 @end
 
 static BOOL isLoopbackURL(NSURL *url) {
@@ -630,11 +646,177 @@ static BOOL isLoopbackURL(NSURL *url) {
     return [host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"];
 }
 
+static NSNumber *quickCodeForKey(NSString *key) {
+    NSDictionary *fixed = @{@"Space": @(kVK_Space), @"Return": @(kVK_Return), @"Tab": @(kVK_Tab),
+                            @"BackSpace": @(kVK_Delete), @"Escape": @(kVK_Escape)};
+    if (fixed[key]) return fixed[key];
+    static const UInt16 functions[] = {
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20
+    };
+    for (NSUInteger i = 0; i < sizeof(functions) / sizeof(*functions); i++) {
+        if ([key isEqualToString:[NSString stringWithFormat:@"F%lu", i + 1]]) return @(functions[i]);
+    }
+    NSString *printable = @"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=[];',./`";
+    static const UInt16 ansi[] = {
+        kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+        kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+        kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+        kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z,
+        kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5, kVK_ANSI_6,
+        kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_Minus, kVK_ANSI_Equal, kVK_ANSI_LeftBracket,
+        kVK_ANSI_RightBracket, kVK_ANSI_Semicolon, kVK_ANSI_Quote, kVK_ANSI_Comma, kVK_ANSI_Period,
+        kVK_ANSI_Slash, kVK_ANSI_Grave
+    };
+    NSRange slot = [printable rangeOfString:key options:NSLiteralSearch];
+    if (key.length != 1 || slot.location == NSNotFound) return nil;
+    // Resolve the unmodified key on this layout. Some input methods expose no Latin characters.
+    UInt16 code = ansi[slot.location];
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    CFDataRef data = source ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    if (data) {
+        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+        for (UInt16 vk = 0; vk <= kVK_ANSI_Grave; vk++) {
+            UniChar ch;
+            UniCharCount count = 0;
+            UInt32 dead = 0;
+            if (UCKeyTranslate(layout, vk, kUCKeyActionDisplay, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask,
+                               &dead, 1, &count, &ch) == noErr && count == 1 &&
+                [[NSString stringWithCharacters:&ch length:1].uppercaseString isEqualToString:key]) {
+                code = vk;
+                break;
+            }
+        }
+    }
+    if (source) CFRelease(source);
+    return @(code);
+}
+
+static NSString *symbolicOwner(UInt32 code, UInt32 mods) {
+    CFArrayRef keys = NULL;
+    if (CopySymbolicHotKeys(&keys) != noErr) return nil;
+    for (NSDictionary *entry in CFBridgingRelease(keys)) {
+        if ([entry[(__bridge NSString *)kHISymbolicHotKeyEnabled] boolValue] &&
+            [entry[(__bridge NSString *)kHISymbolicHotKeyCode] isEqual:@(code)] &&
+            [entry[(__bridge NSString *)kHISymbolicHotKeyModifiers] isEqual:@(mods)]) {
+            // Carbon reports the enabled chord without the name of its system action.
+            return code == kVK_Space && mods == cmdKey ? @"Spotlight" : @"macOS";
+        }
+    }
+    return nil;
+}
+
+static OSStatus quickKeyEvent(EventHandlerCallRef next, EventRef event, void *context) {
+    (void)next;
+    AppDelegate *app = (__bridge AppDelegate *)context;
+    EventHotKeyID hotKey;
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(hotKey), NULL,
+                          &hotKey) != noErr || hotKey.signature != 'Rook' || hotKey.id != app.quickId ||
+        !app.quickHotKey) return eventNotHandledErr;
+    if (GetEventKind(event) == kEventHotKeyReleased) {
+        app.quickHeld = NO;
+    } else if (!app.quickHeld) {
+        app.quickHeld = YES;
+        [app toggleQuickType:@"toggle"];
+        // Carbon can consume the key down before the talk tap sees the Option chord.
+        for (TalkKeyMachine *machine in app.eventTap.machines) {
+            for (NSDictionary *item in [machine chord:NSProcessInfo.processInfo.systemUptime]) emitJSON(item);
+        }
+        emitJSON(@{@"event": @"quick_key"});
+    }
+    return noErr;
+}
+
+static NSString *monitorId(NSScreen *screen) {
+    return [screen.deviceDescription[@"NSScreenNumber"] stringValue] ?: screen.localizedName ?: @"";
+}
+
+static NSScreen *screenNamed(NSString *name) {
+    if (!name.length) return nil;
+    for (NSScreen *screen in NSScreen.screens) if ([monitorId(screen) isEqualToString:name]) return screen;
+    for (NSScreen *screen in NSScreen.screens) if ([screen.localizedName isEqualToString:name]) return screen;
+    return nil;
+}
+
+// Match park_clamp in peek.py. The loop needs 88 by 32 points on either side plus the 12-point margin.
+static NSPoint parkPoint(NSPoint point, NSRect area) {
+    CGFloat padX = MIN(100, NSWidth(area) / 2), padY = MIN(44, NSHeight(area) / 2);
+    return NSMakePoint(MAX(padX, MIN(point.x, NSWidth(area) - padX)),
+                       MAX(padY, MIN(point.y, NSHeight(area) - padY)));
+}
+
 @implementation AppDelegate
+
+- (void)toggleQuickType:(NSString *)action {
+    [self.webView callAsyncJavaScript:@"window.rookPresenceHost?.toggleQuickType(action)"
+                            arguments:@{@"action": action} inFrame:nil inContentWorld:WKContentWorld.pageWorld
+                    completionHandler:nil];
+}
+
+- (void)armQuickKey:(NSString *)chord request:(id)request {
+    NSString *owner = nil, *reason = nil;
+    if (!chord || [chord isEqualToString:@"off"]) {
+        if (self.quickHotKey) UnregisterEventHotKey(self.quickHotKey);
+        self.quickHotKey = NULL;
+        self.quickHeld = NO;
+        chord = nil;
+    } else {
+        NSArray<NSString *> *parts = [chord componentsSeparatedByString:@"+"];
+        NSNumber *code = quickCodeForKey(parts.lastObject);
+        NSDictionary *flags = @{@"Ctrl": @(controlKey), @"Alt": @(optionKey), @"Shift": @(shiftKey), @"Meta": @(cmdKey)};
+        UInt32 mods = 0;
+        for (NSUInteger i = 0; i + 1 < parts.count; i++) {
+            UInt32 flag = [flags[parts[i]] unsignedIntValue];
+            if (!flag || (mods & flag)) code = nil;
+            mods |= flag;
+        }
+        if (!code || !mods || mods == shiftKey || parts.count > 4) {
+            reason = @"Rook cannot use this shortcut. Choose a different key combination.";
+        } else if (!self.quickHotKey || self.quickCode != code.unsignedIntValue || self.quickMods != mods) {
+            owner = symbolicOwner(code.unsignedIntValue, mods);
+            EventHotKeyID hotKey = {'Rook', self.quickId + 1};
+            EventHotKeyRef replacement = NULL;
+            OSStatus status = self.quickHandler ? RegisterEventHotKey(code.unsignedIntValue, mods, hotKey,
+                GetApplicationEventTarget(), kEventHotKeyExclusive, &replacement) : eventNotHandledErr;
+            if (status == noErr) {
+                if (self.quickHotKey) UnregisterEventHotKey(self.quickHotKey);
+                self.quickHotKey = replacement;
+                self.quickId = hotKey.id;
+                self.quickCode = code.unsignedIntValue;
+                self.quickMods = mods;
+                self.quickHeld = NO;
+            } else if ([owner isEqualToString:@"Spotlight"]) {
+                reason = @"Spotlight uses Command+Space. Disable its shortcut in System Settings or choose another shortcut.";
+            } else if (owner) {
+                reason = @"macOS uses this shortcut. Change it in System Settings or choose another shortcut.";
+            } else if (status == eventHotKeyExistsErr) {
+                owner = @"another app";
+                reason = @"Another app uses this shortcut. Choose another shortcut or change the other app's shortcut.";
+            } else {
+                reason = @"macOS could not register this shortcut. Choose a different key combination.";
+            }
+        }
+    }
+    if (!reason) self.quickChord = chord;
+    if (!request) return;
+    if (reason) emitJSON(@{@"event": @"quick_key_refused", @"request_id": request, @"key": chord,
+                           @"reason": reason, @"owner": owner ?: @"macOS"});
+    else emitJSON(@{@"event": @"quick_key_armed", @"request_id": request, @"key": chord ?: NSNull.null});
+}
+
+- (void)keyboardLayoutChanged:(NSNotification *)notification {
+    (void)notification;
+    if (self.quickChord) [self armQuickKey:self.quickChord request:nil];
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    self.peekSessionId = NSUUID.UUID.UUIDString;
+    EventTypeSpec events[] = {{kEventClassKeyboard, kEventHotKeyPressed}, {kEventClassKeyboard, kEventHotKeyReleased}};
+    InstallApplicationEventHandler(quickKeyEvent, 2, events, (__bridge void *)self, &_quickHandler);
+    [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardLayoutChanged:)
+        name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil];
     self.activityToken = [[NSProcessInfo processInfo]
         beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                           reason:@"Keep Rook presence rendering at display refresh rate"];
@@ -751,6 +933,9 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [NSDistributedNotificationCenter.defaultCenter removeObserver:self];
+    if (self.quickHotKey) UnregisterEventHotKey(self.quickHotKey);
+    if (self.quickHandler) RemoveEventHandler(self.quickHandler);
     [self watchOutsideClicks:NO];
     [self cancelMotion];
 #ifdef ROOK_METAL
@@ -805,7 +990,20 @@ static BOOL isLoopbackURL(NSURL *url) {
     return NSMakeRect(x, y, w, h);
 }
 
+- (BOOL)peekVisible {
+    return self.peekOn && !self.dockOpen && !self.companionDisplay;
+}
+
+- (void)stopPeekDrag {
+    [self.peekDragTimer invalidate];
+    self.peekDragTimer = nil;
+    if (self.localMouseUp) [NSEvent removeMonitor:self.localMouseUp];
+    if (self.globalMouseUp) [NSEvent removeMonitor:self.globalMouseUp];
+    self.localMouseUp = self.globalMouseUp = nil;
+}
+
 - (void)cancelMotion {
+    [self stopPeekDrag];
     [self.followTimer invalidate];
     self.followTimer = nil;
     [self.returnTimer invalidate];
@@ -814,6 +1012,87 @@ static BOOL isLoopbackURL(NSURL *url) {
     self.motionTimer = nil;
     self.dragging = NO;
     self.dragOffset = NSZeroPoint;
+}
+
+- (void)showPeekOn:(NSScreen *)screen point:(NSPoint)point {
+    NSRect area = screen.visibleFrame;
+#ifdef ROOK_METAL
+    self.dust.peek = YES;
+#endif
+    if (!NSEqualRects(self.panel.frame, area)) [self.panel setFrame:area display:YES];
+    self.peekCurrentMonitor = monitorId(screen);
+    NSDictionary *state = @{@"on": @YES, @"revision": self.peekRevision, @"cx": @(point.x), @"cy": @(point.y),
+        @"area": @{@"x": @0, @"y": @0, @"w": @(NSWidth(area)), @"h": @(NSHeight(area))},
+        @"monitor": self.peekCurrentMonitor, @"monitorName": screen.localizedName ?: self.peekCurrentMonitor};
+    [self.webView callAsyncJavaScript:@"window.rookPresenceHost?.setPeek(state)" arguments:@{@"state": state}
+                              inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+}
+
+- (void)applyPeek {
+    NSScreen *screen = screenNamed(self.peekDesiredMonitor) ?: screenNamed(self.peekCurrentMonitor) ?: NSScreen.mainScreen;
+    if (!screen || NSIsEmptyRect(screen.visibleFrame)) return;
+    NSRect area = screen.visibleFrame;
+    NSPoint center = parkPoint(NSMakePoint(self.peekRx * NSWidth(area), self.peekRy * NSHeight(area)), area);
+    if (self.peekVisible) {
+        [self cancelMotion];
+        [self showPeekOn:screen point:center];
+    } else {
+#ifdef ROOK_METAL
+        self.dust.peek = NO;
+#endif
+        [self.webView callAsyncJavaScript:@"window.rookPresenceHost?.setPeek({on:false, revision})"
+                                arguments:@{@"revision": self.peekRevision} inFrame:nil
+                           inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+        if (!self.dockOpen && !self.companionDisplay) {
+            NSScreen *home = self.panel.screen ?: NSScreen.mainScreen;
+            [self.panel setFrame:[self panelFrameOn:home] display:YES];
+        }
+    }
+    emitJSON(@{@"event": @"peek_applied", @"revision": self.peekRevision, @"on": @(self.peekVisible),
+               @"monitor": monitorId(screen), @"rx": @(center.x / NSWidth(area)), @"ry": @(center.y / NSHeight(area))});
+}
+
+- (void)trackPeekDrag:(BOOL)released {
+    if (!self.peekDragTimer) return;
+    NSPoint mouse = NSEvent.mouseLocation;
+    NSScreen *screen = self.panel.screen;
+    for (NSScreen *candidate in NSScreen.screens) {
+        if (NSPointInRect(mouse, candidate.frame)) { screen = candidate; break; }
+    }
+    NSRect area = screen.visibleFrame;
+    if (NSIsEmptyRect(area)) { [self stopPeekDrag]; return; }
+    NSPoint point = parkPoint(NSMakePoint(mouse.x - NSMinX(area) - self.peekGrab.x,
+                                         NSMaxY(area) - mouse.y - self.peekGrab.y), area);
+    [self showPeekOn:screen point:point];
+    if (!released && (NSEvent.pressedMouseButtons & 1)) return;
+    [self stopPeekDrag];
+    self.peekDesiredMonitor = self.peekCurrentMonitor;
+    self.peekRx = point.x / NSWidth(area);
+    self.peekRy = point.y / NSHeight(area);
+    self.peekDragGen++;
+    emitJSON(@{@"event": @"peek_parked", @"revision": self.peekRevision, @"session": self.peekSessionId,
+               @"gen": @(self.peekDragGen), @"monitor": self.peekDesiredMonitor,
+               @"monitor_name": screen.localizedName ?: self.peekDesiredMonitor, @"rx": @(self.peekRx), @"ry": @(self.peekRy)});
+}
+
+- (void)startPeekDrag:(NSPoint)offset {
+    [self cancelMotion];
+    self.peekGrab = offset;
+    __weak typeof(self) weakSelf = self;
+    self.localMouseUp = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp handler:^NSEvent *(NSEvent *event) {
+        [weakSelf trackPeekDrag:YES];
+        return event;
+    }];
+    self.globalMouseUp = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseUp handler:^(NSEvent *event) {
+        (void)event;
+        [weakSelf trackPeekDrag:YES];
+    }];
+    self.peekDragTimer = [NSTimer timerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
+        (void)timer;
+        [weakSelf trackPeekDrag:NO];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.peekDragTimer forMode:NSRunLoopCommonModes];
+    [self trackPeekDrag:NO];
 }
 
 - (void)moveOn:(NSScreen *)screen to:(NSRect)target seconds:(double)seconds {
@@ -849,13 +1128,15 @@ static BOOL isLoopbackURL(NSURL *url) {
     self.dockCommand = command;
     self.dockOpen = [command[@"open"] boolValue] && screen != nil;
     self.dockDisplay = self.dockOpen ? screen.deviceDescription[@"NSScreenNumber"] : nil;
-    [self watchOutsideClicks:self.panelOpen && !self.dockOpen];
+    [self watchOutsideClicks:(self.panelOpen || self.quickOpen) && !self.dockOpen];
     NSRect area = screen.visibleFrame;
     NSInteger requested = [command[@"width"] isKindOfClass:NSNumber.class] ? [command[@"width"] integerValue] : 360;
     NSInteger width = MAX(1, MIN(MAX(280, MIN(480, requested)), (NSInteger)(NSWidth(area) * 0.30)));
     NSRect target = self.dockOpen ? NSMakeRect(NSMaxX(area) - width, NSMinY(area), width, NSHeight(area))
                                   : [self panelFrameOn:screen];
-    [self moveOn:screen to:target seconds:seconds];
+    if (self.peekOn) [self applyPeek];
+    if (!self.dockOpen && self.companionDisplay) [self.panel setFrame:self.companionDisplay.visibleFrame display:YES];
+    else if (!self.peekVisible) [self moveOn:screen to:target seconds:seconds];
     NSDictionary *state = @{@"event": @"panel_applied", @"revision": command[@"revision"], @"open": @(self.dockOpen),
                             @"width": @(width), @"monitor": screen.localizedName ?: @"", @"demo": command[@"demo"]};
     NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
@@ -865,9 +1146,37 @@ static BOOL isLoopbackURL(NSURL *url) {
     emitJSON(state);
 }
 
+- (void)refreshCompanion:(BOOL)notifyPage {
+    NSScreen *screen = screenNamed(self.companionScreen);
+    if (!screen && self.companionScreen.length) {
+        for (NSScreen *candidate in NSScreen.screens) {
+            if ([candidate.localizedName localizedCaseInsensitiveContainsString:self.companionScreen]) {
+                screen = candidate;
+                break;
+            }
+        }
+    }
+    BOOL changed = (screen != nil) != (self.companionDisplay != nil);
+    self.companionDisplay = screen;
+    if (changed && notifyPage) {
+        [self.webView callAsyncJavaScript:@"window.rookPresenceHost?.apply('overlay', {overlay:{companion_screen:name}})"
+            arguments:@{@"name": screen ? self.companionScreen : NSNull.null} inFrame:nil
+            inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
+    }
+    if (self.dockOpen) return;
+    if (screen) {
+        [self cancelMotion];
+        [self.panel setFrame:screen.visibleFrame display:YES];
+    }
+    if (self.peekOn) [self applyPeek];
+    else if (changed && !screen) [self.panel setFrame:[self panelFrameOn:self.panel.screen ?: NSScreen.mainScreen] display:YES];
+}
+
 - (void)screensChanged:(NSNotification *)notification {
     (void)notification;
+    [self refreshCompanion:YES];
     if (!self.dockOpen) {
+        if (self.peekOn || self.companionDisplay) return;
         BOOL onLiveScreen = self.panel.screen && [NSScreen.screens containsObject:self.panel.screen];
         if (!onLiveScreen || self.dragging || self.returnTimer || self.motionTimer) {
             [self cancelMotion];
@@ -969,8 +1278,9 @@ static BOOL isLoopbackURL(NSURL *url) {
             self.panelOpen = nextOpen;
             resize = YES;
         }
-        [self watchOutsideClicks:self.panelOpen && !self.dockOpen && ![body[@"docked"] isEqual:@YES]];
-        if (resize && self.panel && !self.dockOpen && !self.motionTimer) {
+        self.quickOpen = [body[@"quick"] isEqual:@YES];
+        [self watchOutsideClicks:(self.panelOpen || self.quickOpen) && !self.dockOpen && ![body[@"docked"] isEqual:@YES]];
+        if (resize && self.panel && !self.dockOpen && !self.peekOn && !self.companionDisplay && !self.motionTimer) {
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
             NSRect next = [self panelFrameOn:scr];
             if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
@@ -985,7 +1295,10 @@ static BOOL isLoopbackURL(NSURL *url) {
         }
 #ifdef ROOK_METAL
         NSArray *stage = body[@"stage"];
-        if (self.dust && [stage isKindOfClass:NSArray.class] && stage.count == 3) {
+        if (self.dust && self.peekVisible) {
+            [self.dust.layer setAffineTransform:CGAffineTransformIdentity];
+            [self.dust applySurface:body[@"surface"] ?: stage];
+        } else if (self.dust && [stage isKindOfClass:NSArray.class] && stage.count == 3) {
             for (id n in stage) if (![n isKindOfClass:NSNumber.class] || !isfinite([n doubleValue])) return;
             CGFloat zoom = MIN(4, MAX(0.1, [stage[2] doubleValue]));
             CGFloat anchor = NSHeight(self.dust.superview.bounds) - 110 - NSMidY(self.dust.frame);
@@ -996,7 +1309,13 @@ static BOOL isLoopbackURL(NSURL *url) {
         }
 #endif
         [self updateMouseHitTest];
-    } else if ([action isEqualToString:@"drag"] && !self.dockOpen) {
+    } else if ([action isEqualToString:@"peek_drag_start"] && self.peekVisible) {
+        if (![body[@"offsetX"] isKindOfClass:NSNumber.class] || ![body[@"offsetY"] isKindOfClass:NSNumber.class]) return;
+        NSPoint offset = NSMakePoint([body[@"offsetX"] doubleValue], [body[@"offsetY"] doubleValue]);
+        if (isfinite(offset.x) && isfinite(offset.y)) [self startPeekDrag:offset];
+    } else if ([action isEqualToString:@"peek_drag_end"]) {
+        [self trackPeekDrag:YES];
+    } else if ([action isEqualToString:@"drag"] && !self.dockOpen && !self.peekOn && !self.companionDisplay) {
         if (![body[@"dx"] isKindOfClass:NSNumber.class] || ![body[@"dy"] isKindOfClass:NSNumber.class]) return;
         double dx = [body[@"dx"] doubleValue], dy = [body[@"dy"] doubleValue];
         if (!isfinite(dx) || !isfinite(dy)) return;
@@ -1089,7 +1408,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 // Focus is on the active screen. If that is another screen, the panel moves there once focus has stayed there
 // kFollowSettle in a turn or kFollowRest at rest, so a quick pass never moves it. With one screen nothing happens.
 - (void)followActiveScreen {
-    if (self.dockOpen || self.dragging || self.returnTimer || self.motionTimer) return;
+    if (self.peekOn || self.companionDisplay || self.dockOpen || self.dragging || self.returnTimer || self.motionTimer) return;
     NSScreen *target = NSScreen.screens.count > 1 ? [self activeScreen] : nil;
     if (!target) return;
     if (NSEqualRects(target.frame, self.panel.screen.frame)) {  // Back on the panel's screen: a pending move ends.
@@ -1222,6 +1541,35 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 // Kinds the helper handles itself, on the main queue. Return NO to send the line to the page.
 - (BOOL)handleNativeKind:(NSString *)kind message:(NSDictionary *)message {
+    if ([kind isEqualToString:@"quick_key"]) {
+        id request = message[@"request_id"], key = message[@"key"];
+        if (([request isKindOfClass:NSString.class] || ([request isKindOfClass:NSNumber.class] && !isJSONBool(request)))
+            && (key == NSNull.null || [key isKindOfClass:NSString.class])) {
+            [self armQuickKey:key == NSNull.null ? nil : key request:request];
+        }
+        return YES;
+    }
+    if ([kind isEqualToString:@"quick_type"]) {
+        NSString *action = message[@"action"];
+        if ([@[@"toggle", @"open", @"close"] containsObject:action]) [self toggleQuickType:action];
+        return YES;
+    }
+    if ([kind isEqualToString:@"peek"]) {
+        NSNumber *revision = message[@"revision"], *rx = message[@"rx"], *ry = message[@"ry"];
+        if (![revision isKindOfClass:NSNumber.class] || isJSONBool(revision) || revision.doubleValue < 0
+            || revision.doubleValue != floor(revision.doubleValue) || [revision compare:self.peekRevision ?: @0] == NSOrderedAscending
+            || !isJSONBool(message[@"on"]) || ![message[@"monitor"] isKindOfClass:NSString.class]
+            || ![rx isKindOfClass:NSNumber.class] || ![ry isKindOfClass:NSNumber.class] || isJSONBool(rx) || isJSONBool(ry)
+            || !isfinite(rx.doubleValue) || !isfinite(ry.doubleValue)) return YES;
+        [self stopPeekDrag];
+        self.peekOn = [message[@"on"] boolValue];
+        self.peekRevision = revision;
+        self.peekDesiredMonitor = message[@"monitor"];
+        self.peekRx = rx.doubleValue;
+        self.peekRy = ry.doubleValue;
+        [self applyPeek];
+        return YES;
+    }
     if ([kind isEqualToString:@"panel"]) {
         NSNumber *revision = message[@"revision"];
         if (![revision isKindOfClass:NSNumber.class] || isJSONBool(revision) || revision.doubleValue < 0
@@ -1238,6 +1586,11 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     }
     if ([kind isEqualToString:@"overlay"]) {  // Rook's state tells a turn from rest. The page reads the line too.
         NSDictionary *overlay = [message[@"overlay"] isKindOfClass:[NSDictionary class]] ? message[@"overlay"] : nil;
+        if (overlay[@"companion_screen"]) {
+            id name = overlay[@"companion_screen"];
+            self.companionScreen = [name isKindOfClass:NSString.class] && ![name isEqual:@"off"] ? name : nil;
+            [self refreshCompanion:NO];
+        }
         NSString *state = [overlay[@"state"] isKindOfClass:[NSString class]] ? overlay[@"state"] : nil;
         if (state) {  // At rest as Linux's is_home: no turn shows, or a quiet one that stays at rest.
             self.atRest = [@[@"ready", @"hidden", @"result", @"error"] containsObject:state]
@@ -1269,8 +1622,17 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     AppDelegate *strongSelf = weakSelf;
                     if (!strongSelf || [strongSelf handleNativeKind:kind message:dict]) return;
+                    NSDictionary *payload = dict;
+                    if ([kind isEqual:@"overlay"] && [dict[@"overlay"] isKindOfClass:NSDictionary.class]
+                        && dict[@"overlay"][@"companion_screen"] && !strongSelf.companionDisplay) {
+                        NSMutableDictionary *copy = dict.mutableCopy;
+                        NSMutableDictionary *overlay = [dict[@"overlay"] mutableCopy];
+                        overlay[@"companion_screen"] = NSNull.null;
+                        copy[@"overlay"] = overlay;
+                        payload = copy;
+                    }
                     NSData *kindData = [NSJSONSerialization dataWithJSONObject:@[kind] options:0 error:nil];
-                    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+                    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
                     if (!kindData || !jsonData) return;
                     NSString *kindArr = [[NSString alloc] initWithData:kindData encoding:NSUTF8StringEncoding];
                     NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];

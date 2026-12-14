@@ -654,6 +654,9 @@ def check_presence(phone, scratch):
           oldAllow.click();
         """)
         assert phone.js("panel().keys && el('permission').querySelector('.allow').disabled")
+        phone.js("el('permission').querySelector('input').focus(); rookPresenceHost.toggleQuickType()")
+        assert phone.js("""!panel().quick && hit('permission') && el('permission').offsetHeight > 0 &&
+            document.activeElement === el('permission').querySelector('input')""")
         phone.js("""
           el("permission-body").querySelector("button").click();
           overlay({count:3});
@@ -776,6 +779,8 @@ def check_presence(phone, scratch):
         phone.js(f"overlay({{state:'ready', show:{{media_id:'{key}', kind:'{kind}', title:'<b>Test</b>'}}}})")
         phone.wait("events.some(e => e.action === 'shown' && e.width === 1 && e.kind === 'animation')")
         assert phone.js("hit('viewer') && panel().keys && el('viewer-title').textContent === '<b>Test</b>'")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("!panel().quick && el('answer-panel').hidden && hit('viewer')")
         phone.js("el('viewer-open').click(); el('viewer-content').firstChild.click()")
         assert phone.js("events.filter(e => ['open_media','closed'].includes(e.action))") == [
             {"action": "open_media", "media_id": key}, {"action": "closed", "media_id": key, "why": "click"}]
@@ -818,6 +823,8 @@ def check_presence(phone, scratch):
         phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER'")
         phone.js("rookPresenceHost.toggleAnswer()")
         phone.wait("rookPresenceHost.info().panelOpen && el('label').firstElementChild.textContent === ''")
+        phone.js("el('answer-body').focus(); rookPresenceHost.toggleQuickType()")
+        assert phone.js("panel().open && !panel().quick && document.activeElement === el('answer-compose')")
         # Popup controls (prev, next, copy, close) respond immediately while open.
         phone.js("events.length = 0; el('answer-prev').click(); el('answer-next').click(); el('answer-copy').click(); el('answer-close').click()")
         phone.wait("!rookPresenceHost.info().panelOpen")
@@ -862,6 +869,8 @@ def check_presence(phone, scratch):
         """)
         phone.wait("el('panel-pending').textContent === '1 waiting'")
         assert phone.js("panel().docked && !panel().open && !panel().keys && hit('panel-dock')")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("panel().docked && !panel().quick && panel().keys && document.activeElement === el('answer-compose')")
         assert phone.js("""el('panel-send').getBoundingClientRect().top > innerHeight - 60 &&
             document.elementFromPoint(180, 110) === el('swarm-hit')""")
         assert not phone.js("el('panel-recent').querySelector('b')")
@@ -894,11 +903,91 @@ def check_presence(phone, scratch):
         assert phone.js("lastForm().state === 'listening' && events.at(-1).action === 'panel_close'")
         phone.js("dockPanel(4, false); dockPanel(3, true)")
         assert phone.js("!panel().open && !panel().docked && !panel().keys && editor.value === 'Keep this draft'")
+        phone.js("rookPresenceHost.toggleQuickType('open')")
+        assert phone.js("""panel().quick && panel().keys && hit('answer-panel') && editor === document.activeElement &&
+            !el('answer-head').offsetHeight && !el('answer-body').offsetHeight""")
+        phone.js("rookPresenceHost.toggleQuickType()")
+        assert phone.js("""!panel().quick && !panel().keys && el('answer-panel').hidden &&
+            editor.value === 'Keep this draft' && !el('answer-pasted').hidden""")
         phone.js("dockPanel(5, true, 'think'); el('panel-send').click()")
         phone.wait("events.some(e => e.action === 'typed' && e.text === 'Keep this draft' && e.images.length === 1)")
         assert phone.js("panel().docked && !panel().open && lastForm().state === 'thinking'")
         phone.js("dockPanel(6, false)")
         assert phone.js("lastForm().state === 'listening' && !panel().docked")
+
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=3840, height=2160, deviceScaleFactor=1, mobile=False)
+        phone.js("""
+          const host = rookPresenceHost, area = {x:-3840, y:80, w:innerWidth, h:innerHeight};
+          const park = (x, y) => host.setPeek({on:true, revision:1, cx:x+area.x, cy:y+area.y, area});
+          const rect = id => el(id).getBoundingClientRect();
+          const inside = id => {
+            const r = rect(id);
+            return r.width && r.height && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+          };
+          overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
+          commands.length = 0;
+          park(100,44); layout();
+        """)
+        assert phone.js("""host.info().metalV2 && !commands.some(c => ["origin","orbit_fit"].includes(c.cmd) ||
+            c.cmd === "orrery" && c.open)""")
+        phone.js("""
+          const capable = () => RookPresence._onMetalLayout({capabilities:["orbit_fit"], form:"loop", open:1,
+            closing:false, offset_y:host.info().peek.fy, planets:[{id:"f",index:0,x:130,y:106,radius:12}]});
+          capable();
+        """)
+        assert phone.js("commands.some(c => c.cmd === 'orrery' && c.open && c.crescent)")
+        assert phone.js("""Math.abs(document.querySelector('.planet-hit').getBoundingClientRect().x + 1.95*12 - 230) < 1 &&
+            el('label').style.translate.includes('56px')""")
+        pointer("mousePressed", 103, 46)
+        pointer("mouseMoved", 107, 47)
+        pointer("mouseMoved", 112, 48)
+        pointer("mouseMoved", 114, 50)
+        pointer("mouseReleased", 114, 50)
+        assert phone.js("events.filter(e => e.action.includes('drag'))") == [
+            {"action": "peek_drag_start", "offsetX": 3, "offsetY": 2}]
+        assert not phone.js("panel().open")
+        phone.js("""
+          overlay({state:"speaking", guide:{text:"Test guide"}});
+          host.apply("caption", {caption:"The caption stays on screen.", seconds:10});
+        """)
+        for x in (100, 3740):
+            for y in (44, 2116):
+                phone.js(f"park({x},{y})")
+                phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+                assert phone.js("""(() => {
+                  const p = host.info().peek, s = p.surface, d = rect('dust');
+                  const origin = commands.findLast(c => c.cmd === "origin");
+                  const fit = commands.findLast(c => c.cmd === "orbit_fit");
+                  return d.width === s.width && d.height === s.height && d.width < 740 && d.height < 600 &&
+                    d.left + origin.x === p.cx-area.x && d.top + origin.y === p.cy-area.y &&
+                    panel().surface.every((v,i) => v === [d.left,d.top,d.width,d.height,origin.x,origin.y][i]) &&
+                    fit.ox === p.orbit.ox && fit.oy === p.orbit.oy && host.info().flights.drop === 0;
+                })()""")
+                assert phone.js("['dust','guide','caption','stop'].every(inside)")
+                assert phone.js("host.info().peek.stack_side") == ("above" if y > 1080 else "below")
+                assert phone.js("host.info().peek.stop_side") == ("left" if x > 1920 else "right")
+                assert phone.js("rect('caption').bottom < rect('stop').top") == (y > 1080)
+                assert phone.js("rect('stop').left < rect('swarm-hit').left") == (x > 1920)
+                phone.js("host.toggleQuickType('open')")
+                assert phone.js("inside('answer-panel') && rect('answer-panel').width === 520 && panel().quick")
+                phone.js("overlay({state:'permission', card:'peek', details:'Long request. '.repeat(500)})")
+                assert phone.js("!panel().quick && inside('permission') && hit('permission')")
+                phone.js("overlay({state:'speaking'}); host.toggleAnswer()")
+                assert phone.js("inside('answer-panel') && panel().open")
+                phone.js("host.closeAnswer()")
+        phone.js("""host.toggleQuickType(); editor.value = "First line\\nSecond line";
+          editor.dispatchEvent(new Event("input"))""")
+        phone.wait("rect('answer-panel').height > 60 && hit('answer-panel')")
+        phone.js("""editor.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape", bubbles:true}))""")
+        assert phone.js("!panel().quick && editor.value.includes('Second line')")
+        phone.js("""host.toggleQuickType(); editor.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", bubbles:true}))""")
+        phone.wait("!panel().quick && events.some(e => e.action === 'typed' && e.text.includes('Second line'))")
+        phone.js("""overlay({state:"thinking",send:[{id:"peek-send",name:"Build",flight:"f"}]}); capable()""")
+        assert phone.js("""commands.findLast(c => c.cmd === 'orrery').open &&
+            !commands.findLast(c => c.cmd === 'orrery').crescent && host.info().flights.drop === 0 &&
+            commands.findLast(c => c.cmd === 'offset_y').value === host.info().peek.fy""")
+        phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
+        assert phone.js("!host.info().peek && rect('dust').width === 740")
         assert not phone.js("errors"), phone.js("errors")
     finally:
         shutdown()

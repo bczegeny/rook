@@ -240,6 +240,26 @@ def check_settings():
             return run_relay(args, env)
 
         settings_path.write_text("{}")
+        modes = run_cli("get", "presence_mode", "quick_key").stdout
+        assert "presence_mode: overlay (default)" in modes
+        assert f"quick_key: {settings.chord_words(settings.DEFAULT_QUICK_KEY)} (default)" in modes
+        assert "Saved presence_mode = peek." in run_cli("set", "presence_mode", "Peek").stdout
+        assert "presence_mode: peek (settings file)" in run_cli("get", "presence_mode").stdout
+        assert "Saved presence_mode = overlay." in run_cli("set", "presence_mode", "previous").stdout
+        assert "Saved quick_key" in run_cli("set", "quick_key", "Control+Option+Space").stdout
+        assert f"quick_key: {settings.chord_words('Ctrl+Alt+Space')} (settings file)" in run_cli("get", "quick_key").stdout
+        assert run_cli("set", "quick_key", "previous").returncode == 0
+        assert json.loads(settings_path.read_text())["quick_key"] == settings.DEFAULT_QUICK_KEY
+        assert run_cli("set", "quick_key", "off").returncode == 0
+        before = settings_path.read_bytes()
+        assert run_cli("set", "quick_key", "Space").returncode and run_cli("set", "presence_mode", "panel").returncode
+        assert settings_path.read_bytes() == before
+        assert "Saved presence_mode = peek." in run_cli("peek", "open").stdout
+        assert "saved mode is peek" in run_cli("peek", "status").stdout
+        assert run_cli("peek", "reset").returncode == 0
+        assert json.loads((base / "state/rook/peek.json").read_text())["spots"][""] == [0.5, 0.14]
+        assert "Saved presence_mode = overlay." in run_cli("peek", "close").stdout
+        assert "Start Rook" in run_cli("quick-type").stderr
         defaults = run_cli("get", "speed", "voice_muted", "call_hold").stdout
         assert "speed: 70 of 100 (higher is faster, default) [-0.2]" in defaults, defaults
         switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"))
@@ -694,6 +714,12 @@ def check_settings():
                                 for k, d in (("voice_engine", "small"), ("voice_medium", "jarvis-poe"))}
                                if "engine" in refuse or "engine_ok" in refuse else {}),
                         }}
+                    elif cmd == "quick_key":
+                        resp = {"ok": False, "error": "Spotlight owns Command+Space."}
+                    elif cmd == "quick_type":
+                        resp = {"ok": True}
+                    elif cmd == "peek":
+                        resp = {"ok": True, "mode": "peek", "on": True, "monitor": "DP-1", "spot": [0.5, 0.14]}
                     elif cmd == "audition" and "phone" in refuse:
                         resp = {"ok": False, "refused": "phone", "error": "This turn came from a phone."}
                     elif cmd == "audition":  # refuse may make the second line fail or stop.
@@ -725,6 +751,12 @@ def check_settings():
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
+            before = settings_path.read_bytes()
+            assert "Spotlight" in run_cli("set", "quick_key", "Command+Space").stderr
+            assert asked[-1] == ("quick_key", json.dumps({"key": "Meta+Space"})) and settings_path.read_bytes() == before
+            assert run_cli("quick-type").returncode == 0 and asked[-1] == ("quick_type", json.dumps({"action": "toggle"}))
+            assert "DP-1" in run_cli("set", "presence_mode", "peek").stdout
+            assert asked[-1] == ("peek", json.dumps({"action": "open"}))
             for key, old, new in switches:
                 assert f"{key} is now {new}." in run_cli("set", key, new).stdout
                 assert f"{key}: {new} (live)" in run_cli("get", key).stdout

@@ -15,6 +15,8 @@ pub(crate) struct EngineHandle {
     pub gpu: Engine,
     fraction: f64,
     offset: f32,
+    // JSON commands use logical pixels. Native tick arguments use physical pixels.
+    pub(crate) origin: Option<[f32; 2]>,
     wide: Option<bool>,
     turns: HashMap<String, usize>,
     mapped: Option<(String, usize)>,
@@ -49,6 +51,7 @@ impl EngineHandle {
             gpu,
             fraction: 0.,
             offset: 0.,
+            origin: None,
             wide: None,
             turns: HashMap::new(),
             mapped: None,
@@ -155,6 +158,13 @@ impl EngineHandle {
             "loop_scale" => g.loop_scale = value.number().or(cmd[key].number())?.clamp(0.1, 2.),
             "form_y" => g.form_y = value.number().or(cmd[key].number())?,
             "orbit_y" => g.time.orbit.y = value.number().or(cmd[key].number())?,
+            "orbit_fit" => g.time.orbit.set_fit(&cmd)?,
+            "origin" => {
+                self.origin = match (&cmd["x"], &cmd["y"]) {
+                    (Json::Null, Json::Null) => None,
+                    (x, y) => Some([x.number()?, y.number()?]),
+                };
+            }
             "offset_y" => self.offset = value.number().or(cmd[key].number())?,
             "viewport" => {
                 self.wide = match name()? {
@@ -223,14 +233,19 @@ impl EngineHandle {
         let p = &g.presence;
         let wide = self.wide.unwrap_or(self.visible() || p.wide());
         let hover = t.hover.map_or(-1, |n| n as i32);
+        let fit = t.orbit.fit();
         let mut out = format!(
-            r#"{{"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit"],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),
             t.open(),
             t.closing,
-            self.offset + t.orbit.y
+            self.offset,
+            fit.x,
+            f64::from(t.orbit.y) + fit.y,
+            fit.scale,
+            fit.flip
         );
         if self.visible() {
             let fold_y = if p.name == "loop" { g.rest_y } else { p.form_y };

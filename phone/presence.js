@@ -36,6 +36,7 @@ const RookPresence = (() => {
   let ctx = null;
   let dust = null;  // The WebGL renderer, or null on the 2D canvas.
   let metal = null, metalForm = "loop", compact = false, lastConfig = null, onLayout = null;
+  let peek = null;
   let observer;
   let width = 0;
   let height = 0;
@@ -65,7 +66,7 @@ const RookPresence = (() => {
   const WAVE_SECONDS = 1.1;
   const WAVE_WIDTH = 0.7;
   const WAVE_MAX = 6;
-  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false };  // gl: the Devs look draws, not the 2D fallback.
+  const stats = { frames: 0, running: false, gl: false, metal: false, metalV2: false, orbitFit: false };
 
   function decode(b64, k) {
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
@@ -104,7 +105,7 @@ const RookPresence = (() => {
     if (!metal) return startCanvas();
     stats.metal = stats.metalV2 = true;
     stats.running = !document.hidden;
-    compact = anchorTop === 110;
+    compact = !peek && anchorTop === 110;
     observer.observe(canvas);
     lightMode.addEventListener("change", sendTheme);
     fit(options.manifest);
@@ -152,7 +153,9 @@ const RookPresence = (() => {
     height = box.height;
     if (metal) {
       const config = { cmd: "configure", width: compact ? 256 : width, height: compact ? 200 : height,
-                       scale: dpr, top: compact ? 100 : anchorTop ?? height / 2, compact, visible: stats.running };
+                       scale: dpr, top: compact ? 100 : peek?.surface.origin_y ?? anchorTop ?? height / 2,
+                       compact, visible: stats.running };
+      if (peek) Object.assign(config, { x: box.left, y: box.top });
       const key = JSON.stringify(config);
       if (key === lastConfig) return;
       lastConfig = key;
@@ -160,8 +163,8 @@ const RookPresence = (() => {
       sendCommand(config);
       return;
     }
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
+    if (canvas.width !== Math.round(width * dpr)) canvas.width = Math.round(width * dpr);
+    if (canvas.height !== Math.round(height * dpr)) canvas.height = Math.round(height * dpr);
     scale = dpr;
     if (data) draw();
   }
@@ -586,10 +589,36 @@ const RookPresence = (() => {
     sendCommand({ cmd: "state", state });
   }
 
+  function sendPeekGeometry() {
+    if (!stats.orbitFit) return;
+    const surface = peek?.surface;
+    sendCommand({ cmd: "orbit_y", value: -(peek?.fy ?? 0) });
+    sendCommand(surface ? { cmd: "origin", x: surface.origin_x, y: surface.origin_y } : { cmd: "origin" });
+    sendCommand({ cmd: "orbit_fit", ...peek?.orbit });
+  }
+
+  function setPeek(layout) {
+    peek = layout;
+    if (!data) return;
+    if (peek) compact = false;
+    fit();
+    if (!metal) return;
+    // offset_y follows the working form. Cancel it for the parked loop and both orbit lanes.
+    const dy = peek?.fy ?? 0;
+    sendCommand({ cmd: "offset_y", value: dy });
+    sendCommand({ cmd: "rest_y", value: -dy });
+    sendPeekGeometry();
+  }
+
   function onMetalLayout(layout) {
     if (!metal) return;
     metalForm = layout.form;
-    const small = anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
+    const supported = layout.capabilities?.includes("orbit_fit") ?? false;
+    if (supported !== stats.orbitFit) {
+      stats.orbitFit = supported;
+      if (peek) sendPeekGeometry();
+    }
+    const small = !peek && anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
     if (compact !== small) {
       compact = small;
       fit();
@@ -604,10 +633,12 @@ const RookPresence = (() => {
   let extra = { rows: null, hues: null, count: 0, offsetY: 0 };
   function draw(idx = view.form === "loop" && view.extra < 0.01 ? restIdx : allIdx) {
     // The form's centre on the canvas, in CSS px from its top, dropped by the layer's offset.
-    const top = (anchorTop ?? height / 2) + extra.offsetY;
+    const left = peek?.surface.origin_x ?? width / 2;
+    const top = peek ? peek.surface.origin_y : (anchorTop ?? height / 2) + extra.offsetY;
+    const formY = peek ? (view.form === "loop" ? -REST_Y : peek.fy) : 0;
     if (dust) {
       if (data) {
-        Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, top,
+        Object.assign(drawn, { N, x, y, vx, vy, depth, zn, g, idx, width, height, scale, t: view.clock, left, top, formY,
                                intensity: view.intensity * (1 - 0.55 * view.dim), share: view.share, err: view.err,
                                strands: helixStrands(view.clock), extra: extra.rows, extraHues: extra.hues,
                                extraN: extra.count, light: lightMode.matches });
@@ -619,7 +650,7 @@ const RookPresence = (() => {
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(scale, 0, 0, scale, width / 2 * scale, top * scale);
+    ctx.setTransform(scale, 0, 0, scale, left * scale, (top + formY) * scale);
     ctx.globalCompositeOperation = "lighter";
     for (const b of buckets) b.length = 0;
     const sparks = [];
@@ -665,6 +696,7 @@ const RookPresence = (() => {
       return (h.bridge_lin || [0, 0, 0]).map((v) => v / top);
     })];
     const light = lightMode.matches, colors = planetDust[Number(light)];
+    if (formY) ctx.translate(0, -formY);
     for (let j = 0; j < extra.count; j++) {
       const k = j * 6;
       const a = Math.min(1, extra.rows[k + 2] * view.intensity * 0.8);
@@ -807,7 +839,7 @@ const RookPresence = (() => {
     return view.reduce || !data ? view.form : chooseForm(view.clock);
   }
 
-  return { load, set, setLevel, setSpeech, setZoom, setLayer, form, stats, wake, halt,
+  return { load, set, setLevel, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
            sendCommand, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();
@@ -1187,7 +1219,7 @@ void main() {
     for (const i of s.idx) {
       const k = i * 6;
       rows[k] = s.x[i];
-      rows[k + 1] = s.y[i];
+      rows[k + 1] = s.y[i] + s.formY;
       rows[k + 2] = s.depth[i];
       rows[k + 3] = s.zn[i];
       rows[k + 4] = s.vx[i];
@@ -1200,7 +1232,7 @@ void main() {
     gl.bufferData(gl.ARRAY_BUFFER, tints, gl.STREAM_DRAW, 0, s.N + extraN);
 
     // The grains, added in light.
-    const origin = [W / 2, s.top * s.scale];
+    const origin = [s.left * s.scale, s.top * s.scale];
     target(tex[0], W, H);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -1289,7 +1321,7 @@ void main() {
         const col = [(e1 + er * s.err) * en, ((0.66 + 0.14 * zn) * e1 + eg * s.err) * en,
                      ((0.14 + 0.12 * Math.max(0, zn)) * e1 + eb * s.err) * en];
         const px = origin[0] + sx * s.scale;
-        const py = origin[1] + sy * s.scale;
+        const py = origin[1] + (sy + s.formY) * s.scale;
         verts.set([px - nx * hw, py - ny * hw, -1, ...col, px + nx * hw, py + ny * hw, 1, ...col], k * 12);
       });
       gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STREAM_DRAW);

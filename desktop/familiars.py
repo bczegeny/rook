@@ -26,6 +26,8 @@ import re
 import types
 import zlib
 
+import peek
+
 TAU = 2.0 * math.pi
 sin, cos, exp, sqrt = math.sin, math.cos, math.exp, math.sqrt
 POOL = 1800  # Every flights grain on screen, all threads and subagents together, stays inside these slots.
@@ -1342,6 +1344,7 @@ class Body:
         self.slot = self.grains = None
         self.rails = None  # The rails its grains were built for (see rails()): a change crossfades to the new set.
         self.last = None
+        self.orbit_fit = None
         self.seed = seed
         self.shrink, self.spread = 1.0, 1.0  # Its size and its orbit's width for the number of threads on screen.
         self.old = None  # (slot, grains, since): the grain set it crossfades out of after a new budget.
@@ -1427,6 +1430,10 @@ class Body:
         st = self.stage
         x, y, z = self.home(now)
         size = self.size(z) * (1.0 + HOVER_LIFT * getattr(self, "lift_k", 0.0))
+        if self.orbit_fit:
+            crescent = st.base is CRESCENT
+            x, y = peek.seat(x, y, z, size, self.orbit_fit, crescent)
+            return x, y, z, size * self.orbit_fit["crescent_scale" if crescent else "scale"]
         if st.panel:
             # Keep the centre on the trace. A new world can join a wide orbit before its size catches up.
             hw, _, bottom = st.box
@@ -1464,7 +1471,7 @@ class Body:
             x0 = x - half
         else:
             x0 = max(lo, min(hi - 2.0 * half, x - half))
-        if self.stage.box is not None:
+        if self.stage.box is not None and not self.orbit_fit:
             edge = self.stage.box[0] - 24.0
             x0 = max(-edge, min(edge - 2.0 * half, x0))
         return x0, x0 + 2.0 * half
@@ -1509,6 +1516,7 @@ class Familiars:
         landed and detail lines); gid0 is the instance number the dust shader gives the pool's first slot (0 when
         flights rows come first among the extra rows)."""
         self.stage, self.loop_y = stage, loop_y
+        self.orbit_fit = None
         self.measure = measure or (lambda name: 10.0 * len(name) * stage.name_scale * NAME_SIZE)
         self.measure_label = measure_label or (lambda text: 0.82 * self.measure(text))
         # The shader makes about one grain in eight a sparkle by its instance number; planets keep them, as the loop
@@ -1558,6 +1566,7 @@ class Familiars:
         if seat is None:
             seat = self._nearest_seat(origin) if origin is not None else random.Random(seed).uniform(0, TAU)
         b = Body(tid, name, family, at, origin, seat, self.stage, seed)
+        b.orbit_fit = self.orbit_fit
         b.spread = self.trace_spread  # It joins on the orbit's line as drawn now, and eases with it from there.
         b.shrink = next((o.shrink for o in self.bodies.values() if o.finish_at is None), 1.0)  # At the others' size.
         b.name_half = self.measure(name) / 2.0
@@ -2110,6 +2119,12 @@ class Familiars:
         for b in live:
             b.room_w = min(st.name_room, max(NAME_FLOOR, narrowest.get(b, st.name_room)))
 
+    def _lane(self):
+        prefix = "crescent_" if self.stage.base is CRESCENT else ""
+        mid = self.orbit_fit[prefix + "ox"]
+        half = peek.EDGE * self.orbit_fit[prefix + "scale"]
+        return mid - half, mid + half
+
     def _stretches(self, at, seated=False, names=True):
         """Where each body's name may draw, (left, right), with the bodies at at ({body: (x, y, size)}): 24 px inside
         the stage's edge. A neighbour whose name shares the row splits the gap, keeping NAME_SPACE between their inks:
@@ -2125,7 +2140,7 @@ class Familiars:
         lx, ly = LOOP_BOX
         out = {}
         for b, (x, y, size) in at.items():
-            lo, hi = -edge, edge
+            lo, hi = self._lane() if self.orbit_fit else (-edge, edge)
             top = y + extent(b.plan)[2] * size + NAME_GAP
             if not st.rings and top - 8.0 < self.loop_y + ly and self.loop_y - ly < top + 14.0 * ns + 8.0:
                 lo, hi = (max(lo, lx + 8.0), hi) if x >= 0.0 else (lo, min(hi, -lx - 8.0))  # Its row crosses the loop.
@@ -2176,7 +2191,8 @@ class Familiars:
         for p, q in pairs:  # Still meeting: the left one is cut short of the right one.
             out[p][1] = max(0.0, min(out[p][1], out[q][0] - space - out[p][0]))
         edge = st.box[0] - 24.0 if st.box is not None else 1e9  # A stretch closed past the edge: kept inside it.
-        return {b: (max(-edge, min(edge - w, x0)), max(-edge, min(edge - w, x0)) + w) for b, (x0, w) in out.items()}
+        left, right = self._lane() if self.orbit_fit else (-edge, edge)
+        return {b: (max(left, min(right - w, x0)), max(left, min(right - w, x0)) + w) for b, (x0, w) in out.items()}
 
     def _shown(self, name, full, wide):
         """(shown text, cut width): the whole name if it fits wide; else the whole words that fit, less any small
@@ -2336,6 +2352,10 @@ class Familiars:
         b.last = (x, y, z, size, pts)
         chunks.append((b.slot, pts))
         b.low = extent(b.plan)[2] * size  # Its name starts under its system: its moonlets never cross it.
+        if self.orbit_fit:
+            b.low = SYSTEM_TALL * size
+            if self.stage.base is CRESCENT and self.orbit_fit["crescent_flip"]:
+                b.low = -b.low - 2 * NAME_GAP - 22
         for yg in b.young:
             if yg.slot is not None:
                 chunks.append((yg.slot, self._young_rows(b, yg, now, x, y, size, light * breath ** SCREEN_GAMMA,
@@ -2384,6 +2404,8 @@ class Familiars:
         if not st.rings:
             th = TAU * i / n + ph
             x, y, z = st.at(th, spread)
+            if self.orbit_fit:
+                x, y = peek.seat(x, y, z, 0, self.orbit_fit, st.base is CRESCENT)
             return x, y - ly, z, whole(st, th)
         k = len(st.rings)
         per = n // k
@@ -2833,6 +2855,16 @@ class Familiars:
         young = sum(1 for yg in b.young if yg.gone is None)
         meta = [w for w in (model_label(b.model), _duration(now - b.since),  # The model line.
                             f"{young} subagent{'' if young == 1 else 's'}" if young else None) if w]
+        if self.orbit_fit:
+            left, right = self._lane()
+            text = " · ".join(meta + ([b.doing] if b.doing else []))
+            text, _ = self._shown(text, self.measure_label(text), min(DETAIL_WIDE, right - left))
+            half = self.measure_label(text) / 2
+            if not text or half * 2 > right - left:
+                return []
+            x = max(left + half, min(right - half, x))
+            top = y + b.low + NAME_GAP + (-18 if st.base is CRESCENT and self.orbit_fit["crescent_flip"] else 22)
+            return [(text, x, top, self.hover_a, 9.0, "c")]
         lx, ly = LOOP_BOX
         others = [(-lx - 16.0, self.loop_y - ly - 16.0, lx + 16.0, self.loop_y + ly + 16.0)]  # The loop, and 16 px.
         if st.hint:

@@ -275,7 +275,8 @@ fn anchored_orrery() {
         let mut pixels = vec![0; 740 * 640 * 4];
         assert!(h.pixels(DT, 740, 640, 1., 370., 480., &mut pixels));
         let layout = Json::parse(h.layout().as_bytes()).unwrap();
-        assert_eq!(layout["offset_y"].number(), Some(anchor));
+        assert_eq!(layout["offset_y"].number(), Some(0.));
+        assert_eq!(layout["orbit_y"].number(), Some(anchor));
         let p = &layout["planets"].list().unwrap()[0];
         let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
         assert!((y - anchor - 24.).abs() <= 66.);
@@ -397,6 +398,91 @@ fn shared_swirl_return() {
 }
 
 #[test]
+fn peek_seats_match_desktop() {
+    let vectors = Json::parse(include_bytes!("../../../desktop/peek_vectors.json")).unwrap();
+    let mut orbit = crate::Orbit::new(vec![]);
+    let number = |v: &Json| match v {
+        Json::Num(n) => *n,
+        _ => panic!("expected a number"),
+    };
+    let mut regimes = std::collections::BTreeSet::new();
+    for v in vectors.list().unwrap() {
+        let fit = &v["expected"]["orbit"];
+        if fit["open"].flag() != Some(true) {
+            continue;
+        }
+        orbit.set_fit(fit).unwrap();
+        for sample in v["seats"].list().unwrap() {
+            let crescent = sample["crescent"].flag().unwrap();
+            orbit.set_crescent(crescent);
+            let [x, y, d, r] = sample["args"].list().unwrap() else {
+                panic!()
+            };
+            let (x, y) = orbit
+                .fit()
+                .seat(number(x), number(y), number(d), number(r), crescent);
+            let xy = sample["xy"].list().unwrap();
+            assert_eq!([x, y], [number(&xy[0]), number(&xy[1])], "{sample:?}");
+            regimes.insert(fit["regime"].text().unwrap());
+        }
+    }
+    assert_eq!(regimes, ["center", "shift", "below", "above"].into());
+}
+
+#[test]
+fn peek_render_and_hit() {
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    let command = br#"{"cmd":"orbit_fit","ox":188.8,"oy":-201.6,"scale":0.8,
+        "crescent_ox":188.8,"crescent_oy":-76.8,"crescent_scale":0.8,"crescent_flip":true}"#;
+    h.command(command).unwrap();
+    h.command(roster(1).as_bytes()).unwrap();
+    h.command(br#"{"cmd":"offset_y","value":-78}"#).unwrap();
+    h.command(br#"{"cmd":"rest_y","value":78}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":78}"#).unwrap();
+    h.command(br#"{"cmd":"origin","x":88,"y":296}"#).unwrap();
+    assert_eq!(h.origin, Some([88., 296.]));
+    assert!(h.command(br#"{"cmd":"orbit_fit","scale":0}"#).is_none());
+    let mut pixels = vec![0; 554 * 328 * 4];
+    for crescent in [false, true] {
+        h.gpu.time.orbit.set_crescent(crescent);
+        h.gpu.time.progress = 1.;
+        assert!(h.pixels(0., 554, 328, 1., 88., 296., &mut pixels));
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(layout["offset_y"].number(), Some(-78.));
+        assert_eq!(layout["orbit_x"].number(), Some(188.8));
+        assert_eq!(
+            layout["orbit_y"].number(),
+            Some(if crescent { 1.2 } else { -123.6 })
+        );
+        assert_eq!(layout["orbit_scale"].number(), Some(0.8));
+        assert_eq!(layout["orbit_flip"].flag(), Some(crescent));
+        let p = &layout["planets"].list().unwrap()[0];
+        let (x, y) = (p["x"].number().unwrap(), p["y"].number().unwrap());
+        assert_eq!(x, 188.8);
+        assert_eq!(y, if crescent { -142.4 } else { -129.6 });
+        assert_eq!(p["radius"].number(), Some(13.92));
+        assert_eq!(p["label_top"].number().unwrap() < y, crescent);
+        assert_eq!(h.hit(x, y), 0);
+        assert_eq!(h.hit(x + 28., y), -1);
+        assert_eq!(h.hit(0., y), -1);
+        let pixel = (296. + y).round() as usize * 554 + (88. + x).round() as usize;
+        assert!(pixels[pixel * 4 + 3] > 0);
+        let bodies = h.gpu.time.orbit.bodies();
+        assert!((bodies[crate::orbit::PLANETS][2] - 0.22 * 13.92).abs() < 1e-5);
+        // The first trace grain and this planet both start at angle zero.
+        let data = read(&h.gpu, &h.gpu.rows);
+        let trace = bytemuck::cast_slice::<_, [f32; 12]>(&data)[640];
+        assert!((trace[0] - x).abs() < 0.001 && (trace[1] - 78. - y).abs() < 0.001);
+    }
+    h.command(br#"{"cmd":"orbit_fit","scale":1,"crescent_scale":1}"#)
+        .unwrap();
+    assert_eq!(h.hit(0., 106.), 0);
+    assert_eq!(h.gpu.time.orbit.bodies()[0][1], 78. + 106.);
+    h.command(br#"{"cmd":"orbit_fit"}"#).unwrap();
+    assert_eq!(h.gpu.time.orbit.bodies()[0][1], 78. + 82.);
+}
+
+#[test]
 fn offscreen_abi() {
     unsafe {
         let h = rook_engine_new(ptr::null(), 0);
@@ -436,6 +522,10 @@ fn offscreen_abi() {
         assert!(!command(&roster(17)));
         assert!(!command(r#"{"cmd":"bang","index":0}"#));
         let (layout, gold) = frame(DT, 767);
+        assert_eq!(
+            layout["capabilities"].list().unwrap()[0].text(),
+            Some("orbit_fit")
+        );
         assert_eq!(layout["form"].text(), Some("loop"));
         assert!(gold[2] > gold[0]);
         assert!(command(
