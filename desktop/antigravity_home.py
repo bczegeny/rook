@@ -443,10 +443,45 @@ def commands(command):
     return found
 
 
-SAFE_TEMP_PATH = re.compile(r"^/(?:var/)?tmp/[A-Za-z0-9._/*?+-]+$")
+SAFE_TEMP_PATH = re.compile(r"^/(?:var/)?tmp/[A-Za-z0-9._/*?+-]+\Z")
 # Only read-only inspection and rm/rmdir may share a compound command with the /tmp cleanup exemption,
 # preventing same-command TOCTOU such as `ln -s ~/.local/share/rook /tmp/rook-x && rm -rf /tmp/rook-x/*` or `shopt`.
 SAFE_TEMP_COMPANIONS = frozenset({"rm", "rmdir", "du", "ls", "stat", "echo", "printf", "true", "wc", "sort", "head", "tail"})
+SAFE_TEMP_SEPS = frozenset({";", "&&", "||", "|"})
+
+
+def _is_safe_temp_cleanup_command(command):
+    """Fail-closed parser for the /tmp cleanup exemption. Unlike commands(), never strips wrappers, shells,
+    or assignments, and rejects substitution, grouping, redirection, comments, newlines, escapes, and backgrounding."""
+    if desk.IS_WINDOWS or not isinstance(command, str) or not command.strip():
+        return False
+    if any(ch in command for ch in "$`(){}<>#\n\r\x00\\"):
+        return False
+    lex = shlex.shlex(command, posix=True, punctuation_chars=";|&")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    segments, current = [], []
+    for tok in tokens:
+        if tok in SAFE_TEMP_SEPS:
+            if not current:
+                return False
+            segments.append(current)
+            current = []
+        elif any(ch in tok for ch in ";|&"):
+            return False
+        else:
+            current.append(tok)
+    if not current:
+        return False
+    segments.append(current)
+    return all("=" not in seg[0] and not seg[0].startswith("-") and program_name(seg[0]) in SAFE_TEMP_COMPANIONS
+               for seg in segments)
 
 
 def _protected_delete_roots():
@@ -521,7 +556,7 @@ def stops_rook(command):
     """Whether a command stops or restarts Rook through systemctl, launchctl, kill or relay's module, or merges a pull request
     through GitHub's API. Judged on program words, never on quoted text."""
     cmds = commands(command)
-    temp_cleanup_ok = bool(cmds) and all(n in SAFE_TEMP_COMPANIONS for n, _ in cmds)
+    temp_cleanup_ok = _is_safe_temp_cleanup_command(command)
     has_unsafe_run = any(re.search(r"[\\/]run(?:once)?\b", word, re.I)
                          and not (temp_cleanup_ok and _is_safe_temp_path(word)) for word in words_of(command))
     for name, args in cmds:
@@ -991,26 +1026,37 @@ def check():
     ):
         assert not denied_command(command), command
     for command in (
-        "rm -rf /tmp/rook-parity-1/../../home/topmass/.local/share/rook",
+        "rm -rf /tmp/rook-parity-1/../../home/owner/.local/share/rook",
         "rm -rf /tmp/rook-parity-*/../etc",
-        "rm -r -- /tmp/rook-parity-1 /home/topmass/.local/share/rook/live",
+        "rm -r -- /tmp/rook-parity-1 /home/owner/.local/share/rook/live",
         "rm -rf ~/.local/share/rook",
         "rm -rf ~/.local/state/rook",
         "rm -rf ~/.config/rook",
         "rm -rf $HOME/rook",
         "rm -rf /run/user/1000/rook.sock",
-        "rmdir /home/topmass/.local/share/rook",
+        "rmdir /home/owner/.local/share/rook",
         # Brace expansion, char-class/extglob/globstar, NUL, same-command symlink TOCTOU, and Run key cd+rm stay denied.
-        "rm -rf /tmp/{rook-x,..}/home/matthew/.local/share/rook",
+        "rm -rf /tmp/{rook-x,..}/home/owner/.local/share/rook",
         "rm -rf /tmp/rook-[^z]ink",
         "shopt -s extglob && rm -rf /tmp/rook-@(link)",
         "rm -rf /tmp/rook-dir/**/live",
         "rm -rf /tmp/rook-dir/*/live",
         "rm -rf /tmp/rook\x00foo",
-        "ln -s /home/matthew/.local/share/rook /tmp/rook-fresh && rm -rf /tmp/rook-fresh/live",
+        "ln -s /home/owner/.local/share/rook /tmp/rook-fresh && rm -rf /tmp/rook-fresh/live",
         r"cd HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ; Remove-Item foo",
+        # R2 security repros: substitution, process sub, merged punctuation, stripped wrappers/assignments, multiline #.
+        'echo "$(ln -s /home/owner/.local/share/rook /tmp/rook-x)" && rm -rf /tmp/rook-x/live',
+        "true `ln -s /home/owner/.local/share/rook /tmp/rook-x` && rm -rf /tmp/rook-x/live",
+        "true <(ln -s /home/owner/.local/share/rook /tmp/rook-x) && rm -rf /tmp/rook-x/live",
+        "echo ok&&(ln -s /home/owner/.local/share/rook /tmp/rook-x) && rm -rf /tmp/rook-x/live",
+        "echo ok|&ln -s /home/owner/.local/share/rook /tmp/rook-x && rm -rf /tmp/rook-x/live",
+        'echo "ln -s /home/owner/.local/share/rook /tmp/rook-x" | bash && rm -rf /tmp/rook-x/live',
+        "ls -d /home/owner/.local/share/rook | xargs rm -rf /tmp/rook-x",
+        "PATH=/tmp/evil rm -rf /tmp/rook-x",
+        "rm -rf /tmp/rook-x # comment\nrm -rf /home/owner/.local/share/rook",
     ):
         assert denied_command(command), command
+    assert not _is_safe_temp_path("/tmp/rook-x\n")
     with tempfile.TemporaryDirectory(prefix="rook-guard-", dir="/tmp") as tmp_dir:
         link = Path(tmp_dir) / "rook-link"
         link.symlink_to(ROOT)
