@@ -17057,7 +17057,7 @@ class Overlay(Gtk.Application):
 
     def _held(self):
         """Hovering keeps an error open."""
-        return self.hovered and self.scene.state == "error"
+        return self.hovered and not getattr(self.scene, "home", False) and self.scene.state == "error"
 
     # ---- the written answer ----
     def _build_answer(self):
@@ -18049,12 +18049,12 @@ class Overlay(Gtk.Application):
             self._snap_preview(None)
         if self.rail_open:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.ON_DEMAND)
-        elif getattr(self, "rail_win", None) is not None:
-            LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
-            if surface := getattr(self.rail_win, "get_surface", lambda: None)():
+        elif (rw := getattr(self, "rail_win", None)) is not None and getattr(rw, "get_visible", lambda: False)():
+            LayerShell.set_keyboard_mode(rw, LayerShell.KeyboardMode.NONE)
+            if surface := getattr(rw, "get_surface", lambda: None)():
                 surface.set_input_region(cairo.Region())
-            if not getattr(self, "_rail_fade_id", 0) and hasattr(self.rail_win, "set_visible"):
-                self.rail_win.set_visible(False)
+            if not getattr(self, "_rail_fade_id", 0) and hasattr(rw, "set_visible"):
+                rw.set_visible(False)
 
     def _carry_cancel(self, *_):
         c = self.carry
@@ -22272,6 +22272,11 @@ def _check_answer_while_busy():
     ov_stop.scene.quiet = True
     Overlay._place_stop(ov_stop, home=False)
     assert not stop_state["vis"], stop_state
+    # Hovering a dismissed error at rest (scene.home == True) must not hold/reopen the error card.
+    ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.quiet = True, "error", False
+    assert not Overlay._held(ov_stop)
+    ov_stop.scene.home = False
+    assert Overlay._held(ov_stop)
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.
