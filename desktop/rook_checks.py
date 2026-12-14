@@ -19670,6 +19670,19 @@ def check_desktop():
         assert sent[-2]["event"] == "peek" and sent[-2]["revision"] == 10
         assert sent[-1]["event"] == "mode_result" and sent[-1]["revision"] == 10 and not sent[-1]["accepted"]
         assert sent[-1]["snapshot"]["companion_connected"] and sent[-1]["snapshot"]["base"] == "peek"
+        # Companion connecting while Panel is open closes core Panel state and emits a closed panel control.
+        hypr.replies["monitors"] = []
+        c.panel_event({"event": "companion_changed", "connected": False})
+        assert (await c.panel_request({"action": "open", "side": "left"}))["open"] and c.panel_open
+        docked.clear()
+        hypr.replies["monitors"] = [{"name": "DP-1"}]
+        c.panel_event({"event": "companion_changed", "connected": True})
+        assert not c.panel_open and docked == [False]
+        assert sent[-2]["event"] == "peek" and sent[-1]["event"] == "panel" and not sent[-1]["open"]
+        assert sent[-1]["revision"] == c.mode_revision and sent[-1]["demo"] == "live"
+        rejected = drop(9, "overlay", "panel", False)
+        assert not rejected["panel"] and rejected["companion_connected"] and rejected["mode"] != "panel"
+        hypr.replies["monitors"] = []
         rook_settings.CONFIG.unlink()
         PEEK_STATE.unlink()
 

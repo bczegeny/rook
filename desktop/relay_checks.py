@@ -1572,7 +1572,7 @@ esac
         for helper, side, monitor in ((True, "left", "42"), (False, "right", "DP-1")):
             with patch.object(desk, "uses_helper", return_value=helper):
                 ask.return_value = {"ok": True, "open": True, "width": 320, "side": side,
-                                    "monitor": monitor, "monitor_name": "Desk"}
+                                    "monitor": monitor, "monitor_name": "Desk", "demo": "live"}
                 with contextlib.redirect_stdout(io.StringIO()) as out:
                     rail_command(["open", "--side", side, "--width", "320"])
                     ask.assert_called_with("panel", json.dumps({"action": "open", "width": 320, "side": side}), wait=5)

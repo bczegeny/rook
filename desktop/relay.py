@@ -4389,7 +4389,7 @@ def rail_command(argv):
         where += f" ({reply['monitor_name']})"
     if reply.get("side"):
         where += f", {reply['side']} side"
-    demo = f", previewing {reply['demo']}" if reply.get("demo") else ""
+    demo = f", previewing {reply['demo']}" if reply.get("demo") and reply["demo"] != "live" else ""
     print(f"The panel is open, {reply.get('width')} px wide{where}{demo}.")
 
 

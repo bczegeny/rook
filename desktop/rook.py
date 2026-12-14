@@ -12824,6 +12824,13 @@ class Companion:
         self.peek_visible = None
         surface = self.mode_surface()
         self.mode_out(surface, self.peek_control())
+        if connected and self.panel_open:
+            self.panel_demo = "live"
+            self.panel_docked(False)
+            if not self.panel_pending:
+                self.mode_out(surface, {"event": "panel", "revision": self.mode_revision, "open": False,
+                                        "width": self.panel_width, "demo": "live", "side": self.panel_side,
+                                        "monitor": self.panel_monitor})
         if self.panel_pending:
             self.panel_pending["revision"] = self.mode_revision
             self.mode_out(surface, self.panel_pending)
@@ -12931,7 +12938,7 @@ class Companion:
         if self.mode_session:
             self.accepted_gen = gen
         self.peek_current = self.peek_monitor = monitor
-        self.peek_monitor_name = ""
+        self.peek_monitor_name = message["monitor_name"] if isinstance(message.get("monitor_name"), str) else ""
         self.peek_spots = spots
 
     async def write_control(self, surface, message):
@@ -13062,8 +13069,8 @@ class Companion:
         if action not in ("open", "close", "toggle", "status", "demo"):
             return {"ok": False, "error": "The panel takes open, close, toggle, demo or status."}
         requested = message.get("width")
-        if "side" in message and message["side"] not in ("left", "right"):
-            return {"ok": False, "error": "The panel side must be left or right."}
+        if "side" in message and (action != "open" or message["side"] not in ("left", "right")):
+            return {"ok": False, "error": "The panel side takes left or right with open."}
         if requested is not None and type(requested) is not int:
             return {"ok": False, "error": "The panel width must be a whole number of pixels."}
         if action == "demo" and message.get("mode") not in ("live", "rest", "listen", "think", "speak", "orrery"):
@@ -13095,9 +13102,11 @@ class Companion:
                         "monitor": self.panel_monitor, "monitor_name": self.panel_monitor_name,
                         "side": self.panel_side, "demo": self.panel_demo}
         except TimeoutError:
-            return {"ok": False, "error": "The desktop helper did not confirm the panel change in time."}
+            who = "The desktop helper" if _desk.uses_helper() else "The overlay"
+            return {"ok": False, "error": f"{who} did not confirm the panel change in time."}
         except (OSError, RuntimeError):
-            return {"ok": False, "error": "The desktop helper is unavailable."}
+            who = "The desktop helper" if _desk.uses_helper() else "The overlay"
+            return {"ok": False, "error": f"{who} is unavailable."}
 
     def panel_applied(self, event):
         if (type(event.get("revision")) is not int or event["revision"] != self.mode_revision
