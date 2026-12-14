@@ -515,7 +515,7 @@ impl Engine {
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
                 p.extra,
                 self.count as f32,
-                (wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 0.6)
+                (wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1.)
                     as u8 as f32,
             ]);
             for &(target, tick) in &self.throws {
@@ -538,7 +538,7 @@ impl Engine {
             }
             self.queue
                 .write_buffer(&self.bodies, 0, cast_slice(&bodies));
-            if wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 0.6 {
+            if wave || !self.time.orbit.crescent && !self.time.closing && self.time.open() < 1. {
                 count += WAVE;
             }
         } else {
