@@ -3147,10 +3147,14 @@ class Companion:
     restart_cancelled = ()  # Recently cancelled waiter ids, so a waiting caller sees cancellation on its next poll.
     renders = ()  # id: (speech worker, future, path) for render_speech(); dict in __init__.
     asr_lock = None  # PriorityLock in __init__; serialises live recogniser use across desk and phone.
-    panel_revision = 0
+    mode_revision = 0
+    mode_session = None
+    companion_actual = False
     panel_open = False
     panel_width = 360
     panel_monitor = ""
+    panel_monitor_name = ""
+    panel_side = "right"
     panel_demo = "live"
     panel_pending = panel_waiter = None
     peek_waiter = quick_key_waiter = quick_key_pending = quick_key_armed = None
@@ -3486,7 +3490,6 @@ class Companion:
             SKILLS.mkdir(mode=0o700, parents=True, exist_ok=True)
         except OSError as exc:
             print(f"Could not create Rook skills folder: {exc}", file=sys.stderr)
-        self.panel_lock = asyncio.Lock()
         self.panel_media = {}  # Only the native panel sees the opaque media id. The path stays here.
         self.show_waiters = {}  # path: future for the overlay's answer to a show.
         self.render_waiters = {}  # request id: future for the overlay's answer to a render request.
@@ -7399,6 +7402,8 @@ class Companion:
         was_pinned = getattr(self, "companion_screen_on", False)
         companion_screen = relay.companion_screen_in_force(saved)[0]
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
+        if not _desk.uses_helper() and (was_pinned or self.companion_screen_on):
+            self.companion_changed(self.companion_connected(saved))
         was, self.debug_replay_on = self.debug_replay_on, relay.settings.debug_replay_in_force(saved)[0] == "on"
         if not self.debug_replay_on:
             self.wake_tape, self.wake_tapes, self.wake_pin = None, (), None
@@ -9484,16 +9489,33 @@ class Companion:
             if message["event"] != "shown":
                 self.release_panel_media(media_id)
         match message.get("event"):
+            case "mode_session" | "ready":
+                session_id = message.get("session")
+                if isinstance(session_id, str) and session_id and self.mode_session is None:
+                    self.mode_session, self.accepted_gen = session_id, 0
+                if session_id == self.mode_session:
+                    self.companion_changed(message.get("companion_connected"))
+            case "companion_changed":
+                if message.get("session", self.mode_session) == self.mode_session:
+                    self.companion_changed(message.get("connected"))
+            case "mode_commit":
+                self.mode_commit(message)
+            case "panel_applied":
+                self.panel_applied(message)
+            case "panel_request" | "panel_close":
+                # The reader must remain free to take panel_applied.
+                self.loop.create_task(self.renderer_panel_request(message, self.mode_surface()))
             case "peek_parked":
                 self.peek_parked(message)
             case "peek_applied":
-                if type(message.get("revision")) is int and message["revision"] == self.peek_revision:
+                if type(message.get("revision")) is int and message["revision"] == self.mode_revision:
                     if isinstance(message.get("monitor"), str):
                         self.peek_current = message["monitor"]
                     if isinstance(message.get("on"), bool):
                         self.peek_visible = message["on"]
                     if self.peek_waiter:
                         self.peek_waiter.set()
+                    self.companion_changed(message.get("companion_connected"))
             case "quick_key_armed" | "quick_key_refused" as kind:
                 pending = self.quick_key_pending
                 if pending and message.get("request_id") == pending["request_id"]:
@@ -9556,6 +9578,7 @@ class Companion:
             # process of Rook at once, so a moment's wait lets a stop under way show first. A reload that
             # relay.py asked for does not count as a death.
             self.quick_key_armed = None
+            self.panel_disconnected()
             reload, self.overlay_reload = self.overlay_reload, None
             if not reload and not self.exit.is_set():
                 await asyncio.sleep(1)
@@ -12760,33 +12783,136 @@ class Companion:
         )
 
     def init_peek(self):
-        self.peek_lock, self.quick_key_lock = asyncio.Lock(), asyncio.Lock()
+        self.mode_lock, self.quick_key_lock = asyncio.Lock(), asyncio.Lock()
         try:
-            self.peek_revision, self.peek_monitor, self.peek_spots = read_peek()
+            self.mode_revision, self.peek_monitor, self.peek_spots = read_peek()
         except OSError as exc:
             self.log("peek_read_failed", error=str(exc))
-            self.peek_revision, self.peek_monitor, self.peek_spots = 0, "", {}
+            self.mode_revision, self.peek_monitor, self.peek_spots = 0, "", {}
+        self.mode_session, self.accepted_gen = None, 0
+        self.overlay_monitor = self.overlay_monitor_name = self.peek_monitor_name = ""
         self.peek_current, self.peek_visible = "", None
         self.peek_session, self.peek_gen, self.peek_retired = None, -1, set()
+
+    def mode_surface(self):
+        return getattr(self, "mac_helper", None) if _desk.uses_helper() else self.overlay
+
+    def mode_out(self, surface, message):
+        # Enqueue the result before the reader can process another drag or control.
+        if surface and surface.returncode is None and surface.stdin:
+            try:
+                send(surface, message)
+            except (OSError, RuntimeError) as exc:
+                self.log("mode_send_failed", error=str(exc))
+
+    def companion_connected(self, saved):
+        if _desk.IS_MAC:
+            return self.companion_actual
+        screen = relay.companion_screen_in_force(saved)[0]
+        if screen == "off":
+            return False
+        monitors = _desk.hyprland_json("monitors")
+        if monitors is None:
+            return self.companion_actual
+        return bool(_desk.companion_screen_monitor(monitors, screen))
+
+    def companion_changed(self, connected):
+        if type(connected) is not bool or connected == self.companion_actual:
+            return
+        self.companion_actual = connected
+        self.mode_revision += 1
+        self.peek_visible = None
+        surface = self.mode_surface()
+        self.mode_out(surface, self.peek_control())
+        if self.panel_pending:
+            self.panel_pending["revision"] = self.mode_revision
+            self.mode_out(surface, self.panel_pending)
+
+    def save_peek(self, monitor, spots):
+        write_peek(self.mode_revision + 1, monitor, spots)
+        # The spot is durable even if settings.json fails. Only a successful commit advances the live revision.
+        if monitor != self.peek_monitor:
+            self.peek_monitor_name = ""
+        self.peek_monitor, self.peek_spots = monitor, spots
+
+    def mode_snapshot(self):
+        peek = self.peek_control()
+        base = "peek" if peek["on"] else "overlay"
+        monitor = peek["monitor"] if peek["on"] else self.overlay_monitor
+        name = (self.peek_monitor_name or monitor) if peek["on"] else self.overlay_monitor_name
+        return {"mode": "panel" if self.panel_open else base, "base": base, "panel": self.panel_open,
+                "side": self.panel_side, "width": self.panel_width, "demo": self.panel_demo,
+                "monitor": self.panel_monitor if self.panel_open else monitor,
+                "monitor_name": self.panel_monitor_name if self.panel_open else name,
+                "rx": peek["rx"], "ry": peek["ry"], "peek": peek, "companion_connected": self.companion_actual}
+
+    def mode_commit(self, message):
+        try:
+            accepted = self.apply_mode_commit(message)
+        except (OSError, ValueError) as exc:
+            self.log("mode_save_failed", error=str(exc))
+            accepted = False
+        self.mode_out(self.mode_surface(), {"event": "mode_result", "session": message.get("session"),
+                                           "revision": self.mode_revision, "gen": message.get("gen"),
+                                           "accepted": accepted, "snapshot": self.mode_snapshot()})
+
+    def apply_mode_commit(self, message):
+        # No await between validation, persistence and the Panel transition. The reader owns this step.
+        session_id, revision, gen = message.get("session"), message.get("revision"), message.get("gen")
+        mode, monitor, side = message.get("mode"), message.get("monitor"), message.get("side")
+        name = message.get("monitor_name", monitor)
+        spot = [message.get("rx"), message.get("ry")]
+        modes = ("overlay", "peek", "panel")
+        if (not self.mode_session or session_id != self.mode_session
+                or type(revision) is not int or revision != self.mode_revision
+                or type(gen) is not int or gen <= self.accepted_gen
+                or self.panel_pending or (self.peek_waiter and not self.peek_waiter.is_set())
+                or message.get("origin") not in modes or mode not in modes
+                or not isinstance(monitor, str) or not monitor or not isinstance(name, str)
+                or (mode == "panel" and side not in ("left", "right"))
+                or (mode == "peek" and not valid_spot(spot))):
+            return False
+        saved = relay.read_settings(strict=True)[0]
+        self.companion_changed(self.companion_connected(saved))
+        if self.companion_actual or revision != self.mode_revision:
+            return False
+        if mode == "panel":
+            self.panel_monitor, self.panel_monitor_name, self.panel_side = monitor, name, side
+        else:
+            if mode == "peek":
+                self.save_peek(monitor, {**self.peek_spots, monitor: list(map(float, spot))})
+                self.peek_monitor_name = name
+            relay.save_presence_setting("presence_mode", mode)
+            if mode == "overlay":
+                self.overlay_monitor, self.overlay_monitor_name = monitor, name
+            else:
+                self.peek_current = monitor
+            self.panel_demo = "live"
+        self.mode_revision += 1
+        self.accepted_gen = gen
+        self.peek_visible = mode == "peek"
+        if self.panel_open != (mode == "panel"):
+            self.panel_docked(mode == "panel")
+        return True
 
     def peek_control(self):
         # Send the base preference even while docked. The renderer knows when the pinned screen disconnects.
         mode = settings.presence_mode_in_force(relay.read_settings()[0])[0]
         rx, ry = self.peek_spots.get(self.peek_monitor, PEEK_HOME)
-        return {"event": "peek", "revision": self.peek_revision, "on": mode == "peek",
+        return {"event": "peek", "revision": self.mode_revision, "on": mode == "peek",
                 "monitor": self.peek_monitor, "rx": rx, "ry": ry}
 
     def peek_active(self, mode, saved):
         if mode != "peek" or self.panel_open or self.peek_visible is False:
             return False
-        screen = relay.companion_screen_in_force(saved)[0]
-        return screen == "off" or not _desk.companion_screen_monitor(_desk.hyprland_json("monitors"), screen)
+        return not self.companion_connected(saved)
 
     def peek_parked(self, message):
         revision, session_id, gen = message.get("revision"), message.get("session"), message.get("gen")
         monitor, spot = message.get("monitor"), [message.get("rx"), message.get("ry")]
-        if (type(revision) is not int or revision != self.peek_revision or not isinstance(session_id, str)
+        if (type(revision) is not int or revision != self.mode_revision or not isinstance(session_id, str)
                 or not session_id or session_id in self.peek_retired or type(gen) is not int or gen < 0
+                or (self.mode_session and (session_id != self.mode_session or gen <= self.accepted_gen))
                 or (session_id == self.peek_session and gen <= self.peek_gen)
                 or not isinstance(monitor, str) or not monitor or not valid_spot(spot)):
             return
@@ -12802,7 +12928,10 @@ class Companion:
         if self.peek_session and session_id != self.peek_session:
             self.peek_retired.add(self.peek_session)
         self.peek_session, self.peek_gen = session_id, gen
+        if self.mode_session:
+            self.accepted_gen = gen
         self.peek_current = self.peek_monitor = monitor
+        self.peek_monitor_name = ""
         self.peek_spots = spots
 
     async def write_control(self, surface, message):
@@ -12838,7 +12967,7 @@ class Companion:
         if action not in ("open", "close", "toggle", "reset", "status"):
             return {"ok": False, "error": "Peek Mode takes open, close, toggle, reset or status."}
         try:
-            async with asyncio.timeout(4), self.peek_lock:
+            async with asyncio.timeout(4), self.mode_lock:
                 saved = relay.read_settings(strict=True)[0]
                 mode = settings.presence_mode_in_force(saved)[0]
                 if action != "status":
@@ -12848,10 +12977,11 @@ class Companion:
                         spots = {**spots, monitor: PEEK_HOME}
                     else:
                         mode = "peek" if action == "open" or (action == "toggle" and mode == "overlay") else "overlay"
+                    self.save_peek(monitor, spots)
+                    if action != "reset":
                         relay.save_presence_setting("presence_mode", mode)
-                    write_peek(self.peek_revision + 1, monitor, spots)
-                    self.peek_revision += 1
-                    self.peek_monitor, self.peek_spots, self.peek_visible = monitor, spots, None
+                    self.mode_revision += 1
+                    self.peek_visible = None
                     if surface := self.flights_surface():
                         self.peek_waiter = asyncio.Event()
                         try:
@@ -12914,22 +13044,32 @@ class Companion:
             return {"ok": False, "error": f"Rook could not change the Quick-Type shortcut. {exc}"}
 
     async def write_panel(self):
-        """Control messages must reach the helper even when it skips animation frames."""
-        control = self.panel_pending or {"event": "panel", "revision": self.panel_revision,
-                                         "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo}
-        await self.write_control(getattr(self, "mac_helper", None), control)
+        control = self.panel_pending or {"event": "panel", "revision": self.mode_revision,
+                                         "open": self.panel_open, "width": self.panel_width, "demo": self.panel_demo,
+                                         "side": self.panel_side, "monitor": self.panel_monitor}
+        await self.write_control(self.mode_surface(), control)
+
+    async def renderer_panel_request(self, message, surface):
+        if surface is not self.mode_surface():
+            return
+        reply = await self.panel_request({"action": "close"} if message["event"] == "panel_close" else message)
+        if "request_id" in message:
+            self.mode_out(surface, {"event": "panel_result", "request_id": message["request_id"],
+                                    "revision": self.mode_revision, **reply})
 
     async def panel_request(self, message):
         action = message.get("action") if isinstance(message, dict) else None
         if action not in ("open", "close", "toggle", "status", "demo"):
             return {"ok": False, "error": "The panel takes open, close, toggle, demo or status."}
         requested = message.get("width")
+        if "side" in message and message["side"] not in ("left", "right"):
+            return {"ok": False, "error": "The panel side must be left or right."}
         if requested is not None and type(requested) is not int:
             return {"ok": False, "error": "The panel width must be a whole number of pixels."}
         if action == "demo" and message.get("mode") not in ("live", "rest", "listen", "think", "speak", "orrery"):
             return {"ok": False, "error": "Choose live, rest, listen, think, speak or orrery."}
         try:
-            async with asyncio.timeout(4), self.panel_lock:  # relay.py waits five seconds, including the queue.
+            async with asyncio.timeout(4), self.mode_lock:  # relay.py waits five seconds, including the queue.
                 if action == "toggle":
                     action = "close" if self.panel_open else "open"
                 if action != "status":
@@ -12938,9 +13078,11 @@ class Companion:
                     if action != "open" and (self.panel_open or not opened):
                         requested = self.panel_width
                     width = max(280, min(480, 360 if requested is None else requested))
-                    self.panel_revision += 1
-                    self.panel_pending = {"event": "panel", "revision": self.panel_revision,
-                                          "open": opened, "width": width, "demo": demo}
+                    self.mode_revision += 1
+                    self.panel_pending = {"event": "panel", "revision": self.mode_revision,
+                                          "open": opened, "width": width, "demo": demo,
+                                          "side": message.get("side", self.panel_side if self.panel_open else "right"),
+                                          "monitor": self.panel_monitor if self.panel_open else ""}
                     self.panel_waiter = asyncio.Event()
                     try:
                         await self.write_panel()
@@ -12950,20 +13092,42 @@ class Companion:
                     finally:
                         self.panel_pending = self.panel_waiter = None
                 return {"ok": True, "open": self.panel_open, "width": self.panel_width,
-                        "monitor": self.panel_monitor, "demo": self.panel_demo}
+                        "monitor": self.panel_monitor, "monitor_name": self.panel_monitor_name,
+                        "side": self.panel_side, "demo": self.panel_demo}
         except TimeoutError:
             return {"ok": False, "error": "The desktop helper did not confirm the panel change in time."}
         except (OSError, RuntimeError):
             return {"ok": False, "error": "The desktop helper is unavailable."}
 
+    def panel_applied(self, event):
+        if (type(event.get("revision")) is not int or event["revision"] != self.mode_revision
+                or not isinstance(event.get("open"), bool)
+                or type(event.get("width")) is not int or not isinstance(event.get("monitor"), str)
+                or not isinstance(event.get("demo"), str)
+                or event.get("side", self.panel_side) not in ("left", "right")
+                or not isinstance(event.get("monitor_name", ""), str)):
+            return
+        self.panel_width, self.panel_monitor, self.panel_demo = event["width"], event["monitor"], event["demo"]
+        self.panel_monitor_name = event.get("monitor_name", self.panel_monitor)
+        self.panel_side = event.get("side", (self.panel_pending or {}).get("side", self.panel_side))
+        if self.panel_open != event["open"]:
+            self.peek_visible = None
+            self.panel_docked(event["open"])
+        self.panel_pending = None
+        if self.panel_waiter:
+            self.panel_waiter.set()
+        self.companion_changed(event.get("companion_connected"))
+
     def panel_docked(self, opened):
         self.panel_open = opened
-        if notify := getattr(getattr(self.phone, "server", None), "set_panel_docked", None):
+        if notify := getattr(getattr(getattr(self, "phone", None), "server", None), "set_panel_docked", None):
             notify(opened)
 
     def panel_disconnected(self):
+        self.mode_session = None
+        self.companion_actual = False
         self.panel_docked(False)
-        self.panel_monitor, self.panel_demo = "", "live"
+        self.panel_monitor, self.panel_monitor_name, self.panel_demo = "", "", "live"
         if self.panel_waiter:
             self.panel_waiter.set()
 
@@ -12985,6 +13149,7 @@ class Companion:
                 elif kind == "talk_keys_refused":
                     self.log("talk_keys_refused", reason=event.get("reason"))
                 elif kind == "ready":
+                    self.panel_event({**event, "event": kind}, helper=True)
                     self.send_font()  # The page has loaded, so the font in force reaches it, as at an overlay's start.
                     self.send_answers()
                     try:
@@ -12992,20 +13157,6 @@ class Companion:
                     except (OSError, RuntimeError) as exc:
                         self.log("panel_replay_failed", error=repr(exc))
                     await self.replay_presence(self.mac_helper)
-                elif kind == "panel_applied":
-                    if (type(event.get("revision")) is not int or event["revision"] != self.panel_revision
-                            or not isinstance(event.get("open"), bool)
-                            or type(event.get("width")) is not int or not isinstance(event.get("monitor"), str)
-                            or not isinstance(event.get("demo"), str)):
-                        continue
-                    self.panel_width, self.panel_monitor, self.panel_demo = event["width"], event["monitor"], event["demo"]
-                    if self.panel_open != event["open"]:
-                        self.panel_docked(event["open"])
-                    self.panel_pending = None
-                    if self.panel_waiter:
-                        self.panel_waiter.set()
-                elif kind == "panel_close":
-                    self.loop.create_task(self.panel_request({"action": "close"}))  # This reader must take the reply.
                 elif kind == "typed":  # The owner typed on the panel's card.
                     images = []
                     for data in event.get("images") if isinstance(event.get("images"), list) else ():
@@ -13018,7 +13169,8 @@ class Companion:
                     self.last_key = time.monotonic()
                     self.save_presence()
                     router.handle({**event, "type": kind})
-                elif kind in ("peek_parked", "peek_applied", "quick_key_armed", "quick_key_refused", "quick_key",
+                elif kind in ("mode_session", "mode_commit", "companion_changed", "panel_applied", "panel_close",
+                              "panel_request", "peek_parked", "peek_applied", "quick_key_armed", "quick_key_refused", "quick_key",
                               "permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
                               "shown", "closed", "show_error", "open_media", "rendered"):
                     self.panel_event({**event, "event": kind}, helper=True)
@@ -13232,6 +13384,8 @@ class Companion:
                 if event.value == 1:
                     self.last_key = time.monotonic()
                     self.save_presence()
+                    if event.code == ecodes.KEY_ESC and self.overlay and self.overlay.returncode is None:
+                        self.mode_out(self.overlay, {"event": "drag_cancel"})
                     if chord_wait.pending and event.code != chord_wait.pending[1]:
                         chord_wait.other()  # Another key while a key that also types waits: it was typing.
                 if event.code in modifiers:

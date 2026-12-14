@@ -499,7 +499,7 @@ def leave(message=None):
 def companion_screen_said(value):
     """For companion_screen: the connected monitor value names (None when off or none matches), and a sentence that says
     no such monitor is connected now and lists the connected ones ("" when off or one matches)."""
-    if value == "off":
+    if value == "off" or desk.IS_MAC:  # RookHelper reports the actual connection to core.
         return None, ""
     monitors = desk.hyprland_json("monitors")
     if mon := desk.companion_screen_monitor(monitors, value):
@@ -3166,7 +3166,7 @@ def _plugin_help():
 def _usage():
     text = __doc__.strip()
     helps, edits = _optional_help()
-    helps.append("relay.py panel open|close|toggle|status|demo MODE [--width N]\n"
+    helps.append("relay.py panel open|close|toggle|status|demo MODE [--width N] [--side left|right]\n"
                  "                            Open the panel, preview a mode or return to the overlay.")
     for old, new in edits:
         text = text.replace(old, new, 1)
@@ -4336,11 +4336,17 @@ def quick_type_command(argv):
 
 
 def rail_command(argv):
-    """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on the right edge,
+    """relay.py panel (and its old name, relay.py rail): open, close or toggle Rook's panel on either edge,
     preview a form in it, or say how it stands."""
     demos = ("live", "rest", "listen", "think", "speak", "orrery")  # overlay.RAIL_DEMOS
-    usage = f"Usage: relay.py panel [open|close|toggle|status|demo {'|'.join(demos)}] [--width N]"
-    argv, width = list(argv), None
+    usage = f"Usage: relay.py panel [open|close|toggle|status|demo {'|'.join(demos)}] [--width N] [--side left|right]"
+    argv, width, side = list(argv), None, None
+    if "--side" in argv:
+        at = argv.index("--side")
+        if at + 1 >= len(argv) or argv[at + 1] not in ("left", "right"):
+            sys.exit("--side takes left or right.")
+        side = argv[at + 1]
+        del argv[at:at + 2]
     if "--width" in argv:
         at = argv.index("--width")
         try:
@@ -4356,9 +4362,12 @@ def rail_command(argv):
         sys.exit(usage)
     if width is not None:
         msg["width"] = width
-    if desk.uses_helper():
-        reply = ask_rook("panel", json.dumps(msg), wait=5)
-    else:
+    if side:
+        if action != "open":
+            sys.exit("Use --side with panel open.")
+        msg["side"] = side
+    reply = ask_rook("panel", json.dumps(msg), wait=5)
+    if reply is None and not desk.uses_helper():  # A standalone overlay still serves the original rail socket.
         path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", "rook-rail.sock")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
@@ -4374,7 +4383,12 @@ def rail_command(argv):
     if not reply.get("open"):
         print("The panel is closed.")
         return
-    where = f" on {reply['monitor']}" if reply.get("monitor") else ""
+    monitor = reply.get("monitor")
+    where = f" on {monitor}" if monitor else ""
+    if reply.get("monitor_name") and reply["monitor_name"] != monitor:
+        where += f" ({reply['monitor_name']})"
+    if reply.get("side"):
+        where += f", {reply['side']} side"
     demo = f", previewing {reply['demo']}" if reply.get("demo") else ""
     print(f"The panel is open, {reply.get('width')} px wide{where}{demo}.")
 

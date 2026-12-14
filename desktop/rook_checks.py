@@ -7518,7 +7518,7 @@ def check_speech():
                 del piped[:]
                 c.make_mac_talk_router = lambda: None
                 c.mac_helper.stdin.drain = lambda: asyncio.sleep(0)
-                c.loop, c.panel_lock = asyncio.get_running_loop(), asyncio.Lock()
+                c.loop = asyncio.get_running_loop()
                 c.init_peek()
                 cleared = []
                 revoked = []
@@ -7539,12 +7539,27 @@ def check_speech():
                 c.phone = None
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}},
-                    {"event": "panel", "revision": 0, "open": False, "width": 360, "demo": "live"},
+                    {"event": "panel", "revision": 0, "open": False, "width": 360, "demo": "live",
+                     "side": "right", "monitor": ""},
                     c.peek_control(), c.quick_key_pending]
                 assert c.quick_key_pending["key"] == relay.settings.DEFAULT_QUICK_KEY
                 c.panel_event({"event": "quick_key"}, helper=True)
                 await asyncio.sleep(0)
                 assert len(piped) == 4  # The Mac already toggled its page.
+
+                del piped[:]
+                with patch.object(_desk, "hyprland_json", side_effect=AssertionError("Mac queried Hyprland")):
+                    await helper_says(b'{"type":"ready","session":"mac"}\n',
+                                      b'{"event":"companion_changed","connected":true}\n',
+                                      b'{"event":"mode_commit","session":"mac","revision":1,"gen":1,'
+                                      b'"origin":"overlay","mode":"panel","monitor":"42","side":"left"}\n',
+                                      b'{"event":"companion_changed","connected":false}\n')
+                connected, rejected, disconnected = [json.loads(line) for line in piped[-3:]]
+                assert connected["event"] == disconnected["event"] == "peek"
+                assert (connected["revision"], disconnected["revision"]) == (1, 2)
+                assert rejected["event"] == "mode_result" and rejected["session"] == "mac" and rejected["gen"] == 1
+                assert rejected["revision"] == 1 and not rejected["accepted"] and rejected["snapshot"]["companion_connected"]
+                assert c.mode_session is None and not c.companion_actual
 
                 docked, controls = [], []
                 c.phone = SimpleNamespace(server=SimpleNamespace(set_panel_docked=docked.append))
@@ -7553,7 +7568,7 @@ def check_speech():
                 def respond(line):
                     command = json.loads(line)
                     controls.append(command)
-                    out.feed_data((json.dumps({**command, "event": "panel_applied", "monitor": "Desk",
+                    out.feed_data((json.dumps({**command, "event": "panel_applied", "monitor": "42", "monitor_name": "Desk",
                                                "width": min(400, command["width"])}) + "\n").encode())
 
                 async def panel(action, **options):
@@ -7562,9 +7577,10 @@ def check_speech():
                 c.mac_helper.stdin.write = respond
                 reader = asyncio.create_task(c.read_mac_helper(c.mac_helper))
                 try:
-                    opened, closed = await asyncio.gather(panel("open", width=550), panel("toggle"))
+                    opened, closed = await asyncio.gather(panel("open", width=550, side="left"), panel("toggle"))
                     assert controls[0]["width"] == 480 and opened == {
-                        "ok": True, "open": True, "width": 400, "monitor": "Desk", "demo": "live"}
+                        "ok": True, "open": True, "width": 400, "monitor": "42", "monitor_name": "Desk",
+                        "side": "left", "demo": "live"}
                     assert not closed["open"] and not (await panel("demo", mode="bad"))["ok"]
                     demo = await panel("demo", mode="orrery", width=1)
                     assert demo["open"] and demo["demo"] == "orrery" and demo["width"] == 280
@@ -19557,6 +19573,106 @@ def check_desktop():
         rook_settings.CONFIG.unlink()
         PEEK_STATE.unlink()
 
+    async def check_modes(hypr):
+        c, _ = _make_companion()
+        c.init_peek()
+        sent, docked = [], []
+        c.phone = SimpleNamespace(server=SimpleNamespace(set_panel_docked=docked.append))
+
+        def respond(line):
+            msg = json.loads(line)
+            sent.append(msg)
+            if msg["event"] == "panel":
+                c.panel_event({**msg, "event": "panel_applied", "monitor": "DP-1", "monitor_name": "Desk"})
+            elif msg["event"] == "peek":
+                c.panel_event({**msg, "event": "peek_applied"})
+
+        c.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+            write=respond, is_closing=lambda: False, drain=lambda: asyncio.sleep(0)))
+
+        def drop(gen, origin, mode, accepted, **fields):
+            before, start = c.mode_revision, len(sent)
+            msg = {"event": "mode_commit", "session": "linux", "revision": before, "gen": gen,
+                   "origin": origin, "mode": mode, "monitor": "DP-2", "monitor_name": "Side",
+                   "rx": 0.25, "ry": 0.75, "side": "left", **fields}
+            c.panel_event(msg)
+            result, = sent[start:]
+            assert result == {"event": "mode_result", "session": msg["session"], "gen": gen,
+                              "accepted": accepted, "revision": before + int(accepted), "snapshot": result["snapshot"]}
+            assert c.mode_revision == result["revision"]
+            return result["snapshot"]
+
+        drop(1, "overlay", "panel", False)
+        c.panel_event({"event": "mode_session", "session": "linux"})
+        drop(1, "overlay", "panel", False, session="wrong")
+        drop(1, "overlay", "panel", False, side="top")
+        drop(1, "overlay", "peek", False, rx=True)
+        assert not rook_settings.CONFIG.exists() and not PEEK_STATE.exists()
+        panel = drop(2, "overlay", "panel", True)
+        assert panel["mode"] == "panel" and panel["base"] == "overlay" and panel["panel"]
+        assert (panel["monitor"], panel["side"]) == ("DP-2", "left") and docked == [True]
+        assert not rook_settings.CONFIG.exists() and not PEEK_STATE.exists()
+        c.panel_event({"event": "mode_session", "session": "linux"})
+        for gen, fields in ((1, {}), (2, {}), (3, {"revision": 0}), (3, {"revision": True}), (3, {"session": "old"})):
+            assert drop(gen, "panel", "overlay", False, **fields) == panel
+
+        rook_settings.write_settings({"presence_mode": "overlay"}, {})
+        rook_settings.CONFIG.chmod(0o400)
+        try:
+            failed = drop(3, "panel", "peek", False)
+        finally:
+            rook_settings.CONFIG.chmod(0o600)
+        assert failed["base"] == "overlay" and failed["panel"] and docked == [True] and c.accepted_gen == 2
+        assert rook_settings.read_settings()[0]["presence_mode"] == "overlay"
+        assert read_peek() == (2, "DP-2", {"DP-2": [0.25, 0.75]})
+        assert (c.peek_monitor, c.peek_spots) == read_peek()[1:]
+        assert failed["peek"] == {"event": "peek", "revision": 1, "on": False, "monitor": "DP-2", "rx": 0.25, "ry": 0.75}
+        parked = drop(4, "panel", "peek", True, rx=0.6)
+        assert parked["base"] == parked["mode"] == "peek" and not parked["panel"] and docked == [True, False]
+        assert (parked["monitor"], parked["monitor_name"]) == ("DP-2", "Side")
+        assert read_peek() == (2, "DP-2", {"DP-2": [0.6, 0.75]})
+        assert rook_settings.read_settings()[0]["presence_mode"] == "peek"
+        saved, spot = rook_settings.CONFIG.read_bytes(), PEEK_STATE.read_bytes()
+        assert drop(5, "peek", "panel", True)["base"] == "peek" and rook_settings.CONFIG.read_bytes() == saved
+        home = drop(6, "panel", "overlay", True, monitor="DP-1", monitor_name="Desk")
+        assert home["mode"] == home["base"] == "overlay" and not home["panel"] and home["monitor"] == "DP-1"
+        assert rook_settings.read_settings()[0]["presence_mode"] == "overlay" and PEEK_STATE.read_bytes() == spot
+        assert docked == [True, False, True, False]
+
+        rook_settings.write_settings({"companion_screen": "DP-1"}, {})
+        hypr.replies["monitors"] = [{"name": "DP-1"}]
+        c.panel_event({"event": "companion_changed", "connected": True})
+        assert sent[-1]["event"] == "peek" and sent[-1]["revision"] == 5
+        assert drop(7, "overlay", "panel", False)["companion_connected"]
+        hypr.replies["monitors"] = []
+        c.panel_event({"event": "companion_changed", "connected": False})
+        assert sent[-1]["revision"] == 6
+        assert not (await c.panel_request({"action": "open", "side": "top"}))["ok"]
+        c.panel_event({"event": "panel_request", "action": "demo", "mode": "listen", "request_id": "rail"})
+        async with asyncio.timeout(1):
+            while sent[-1]["event"] != "panel_result":
+                await asyncio.sleep(0)
+        status = await c.panel_request({"action": "status"})
+        assert status == {"ok": True, "open": True, "side": "right", "width": 360,
+                          "monitor": "DP-1", "monitor_name": "Desk", "demo": "listen"}
+        assert sent[-1] == {"event": "panel_result", "request_id": "rail", "revision": 7, **status}
+        assert (await c.peek_request("open"))["mode"] == "peek" and sent[-1]["revision"] == 8
+        c.panel_event({"event": "panel_close"})
+        async with asyncio.timeout(1):
+            while c.panel_open:
+                await asyncio.sleep(0)
+        assert sent[-1]["event"] == "panel" and sent[-1]["revision"] == 9 and not sent[-1]["open"]
+        assert (await c.peek_request("status"))["on"]
+        # The monitor can connect before the overlay's display notification reaches core.
+        hypr.replies["monitors"] = [{"name": "DP-1"}]
+        c.panel_event({"event": "mode_commit", "session": "linux", "revision": 9, "gen": 8,
+                       "origin": "peek", "mode": "overlay", "monitor": "DP-1"})
+        assert sent[-2]["event"] == "peek" and sent[-2]["revision"] == 10
+        assert sent[-1]["event"] == "mode_result" and sent[-1]["revision"] == 10 and not sent[-1]["accepted"]
+        assert sent[-1]["snapshot"]["companion_connected"] and sent[-1]["snapshot"]["base"] == "peek"
+        rook_settings.CONFIG.unlink()
+        PEEK_STATE.unlink()
+
     async def run_desktop_checks():
         global LOCK_CHECK, INPUT, TAP_SECONDS, HOTPLUG_SETTLE_SECONDS, HOTPLUG_RETRY_SECONDS, KEY_POLL_SECONDS
         global TURN_PROBE_SECONDS, list_devices, InputDevice, INBOX, MODEL_PREFERENCES, read_preferences, t3_server
@@ -19564,6 +19680,7 @@ def check_desktop():
         wl = _WaylandStandIn(rt / "wl-check", ["win-narrow", "win-wide"])
         try:
             await check_peek(hypr)
+            await check_modes(hypr)
             # =====================================================================
             # 1. Active window on every request (hyprctl activewindow, socket first)
             # =====================================================================
@@ -20923,6 +21040,14 @@ def check_desktop():
                     assert kbd1_path in opened_devs and kbd2_path in opened_devs, "talk keys: both keyboards must open"
                     assert mouse_path in closed_devs, "talk keys: non-keyboard device must be closed and ignored"
                     d1, d2 = opened_devs[kbd1_path], opened_devs[kbd2_path]
+
+                    overlay_lines = []
+                    c_k.overlay = SimpleNamespace(returncode=None, stdin=SimpleNamespace(write=overlay_lines.append))
+                    for value in (1, 2, 0):
+                        d1.push(ecodes.KEY_ESC, value)
+                    await asyncio.sleep(0.03)
+                    assert [json.loads(line) for line in overlay_lines] == [{"event": "drag_cancel"}]
+                    c_k.overlay = None
 
                     # 6a. Hold key press & release (>= TAP_SECONDS) ends recording.
                     d1.push(ecodes.KEY_RIGHTCTRL, 1)

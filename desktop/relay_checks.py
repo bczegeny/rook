@@ -1569,6 +1569,25 @@ esac
             rail_command(["demo", "listen", "--width", "360"])
         ask.assert_called_once_with("panel", json.dumps({"action": "demo", "mode": "listen", "width": 360}), wait=5)
         assert out.getvalue() == "The panel is open, 360 px wide on main, previewing listen.\n"
+        for helper, side, monitor in ((True, "left", "42"), (False, "right", "DP-1")):
+            with patch.object(desk, "uses_helper", return_value=helper):
+                ask.return_value = {"ok": True, "open": True, "width": 320, "side": side,
+                                    "monitor": monitor, "monitor_name": "Desk"}
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rail_command(["open", "--side", side, "--width", "320"])
+                    ask.assert_called_with("panel", json.dumps({"action": "open", "width": 320, "side": side}), wait=5)
+                    rail_command(["status"])
+                    ask.assert_called_with("panel", json.dumps({"action": "status"}), wait=5)
+                assert out.getvalue() == f"The panel is open, 320 px wide on {monitor} (Desk), {side} side.\n" * 2
+        ask.reset_mock()
+        for args in (["open", "--side"], ["open", "--side", "top"], ["close", "--side", "left"]):
+            try:
+                rail_command(args)
+            except SystemExit as error:
+                assert "--side" in str(error)
+            else:
+                raise AssertionError(args)
+        ask.assert_not_called()
         ask.return_value = {"ok": False, "error": "helper unavailable"}
         try:
             rail_command(["toggle"])
