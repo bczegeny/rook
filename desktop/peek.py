@@ -78,7 +78,7 @@ def orbit_fit(cx, cy, fy, area):
     cs = s if not oy else max(MIN_SCALE, limit)
     drop = 40 + (WAVE - 20) * cs if oy else 0
     reach = drop + 133 * cs + LABEL if oy else 40 + 108 * cs + LABEL
-    flip = down + 1e-9 < reach and down < up
+    flip = bool(oy) and down + 1e-9 < reach and down < up
     return dict(open=True, regime=regime, ox=ox, oy=oy, scale=s,
                 crescent_ox=tuck(cs), crescent_oy=-drop if flip else drop, crescent_flip=flip, crescent_scale=cs)
 
@@ -108,7 +108,7 @@ def place_box(cx, cy, fy, area, width, height, gap=None, side=None):
         gap = 118 if below else 96
     mid = cy + fy
     cap = rooms(cx, mid, area)["D" if below else "U"] - gap
-    centered = cap < 240
+    centered = cap < min(height, 240)
     w = min(width, max(0, area["w"] - 2 * MARGIN))
     h = min(height, max(0, area["h"] - 2 * MARGIN if centered else cap))
     left = area["x"] + min(MARGIN, area["w"] / 2)
@@ -262,6 +262,16 @@ def _check():
                 verify(layout(x, y, a))
                 count += 1
     assert seen == {"center", "shift", "below", "above", "closed"}
+    # Compact boxes stay docked beside Rook whenever their own height fits on the chosen side.
+    docked = layout(640, 440, dict(x=0, y=0, w=1280, h=800))
+    assert all(not docked[k]["centered"] for k in ("caption", "guide", "quick", "quick_rest")), docked
+    import shutil
+    import subprocess
+    if node := shutil.which("node"):
+        done = subprocess.run([node, str(Path(__file__).resolve().parent.parent / "phone/peek.js"),
+                               "--check", str(Path(__file__).with_name("peek_vectors.json"))],
+                              capture_output=True, text=True, timeout=15)
+        assert done.returncode == 0, done.stderr or done.stdout
     print(f"Peek: {len(vectors)} vectors, {count} boundary positions, both planet arcs.")
 
 

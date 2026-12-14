@@ -61,7 +61,7 @@
     const cs = oy ? max(MIN_SCALE, limit) : scale;
     const drop = oy ? 40 + (WAVE - 20) * cs : 0;
     const reach = (oy ? drop + 133 * cs : 40 + 108 * cs) + LABEL;
-    const flip = D + 1e-9 < reach && D < U;
+    const flip = Boolean(oy) && D + 1e-9 < reach && D < U;
     return { open: true, regime, ox, oy, scale, crescent_ox: tuck(cs),
       crescent_oy: flip ? -drop : drop, crescent_flip: flip, crescent_scale: cs };
   }
@@ -85,7 +85,7 @@
     const below = side === "below", mid = cy + fy;
     if (gap == null) gap = below ? 118 : 96;
     const cap = rooms(cx, mid, area)[below ? "D" : "U"] - gap;
-    const centered = cap < 240;
+    const centered = cap < min(height, 240);
     const w = min(width, max(0, area.w - 2 * MARGIN));
     const h = min(height, max(0, centered ? area.h - 2 * MARGIN : cap));
     const left = area.x + min(MARGIN, area.w / 2);
