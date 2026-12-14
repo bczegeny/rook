@@ -4933,10 +4933,14 @@ def _parse_flights(items):
                              "agent": _clean_dispatch_text(c.get("agent"), 60),
                              "model": _clean_dispatch_text(c.get("model"), 60), "since": _flight_seconds(c.get("since")),
                              "doing": _clean_dispatch_text(c.get("doing"))})
+        agent = _clean_dispatch_text(f.get("agent"), 60)
         raw_name = _clean_dispatch_text(f.get("name"))
-        name = "" if raw_name.lower() in ("new thread", "untitled", "untitled thread", "a thread") else raw_name
+        if fid.startswith("herdr:") or agent == "herdr":
+            name = raw_name or "An agent"
+        else:
+            name = "" if raw_name.lower() in ("new thread", "untitled", "untitled thread", "a thread") else raw_name
         out.append({"id": fid, "name": name,
-                    "agent": _clean_dispatch_text(f.get("agent"), 60), "model": _clean_dispatch_text(f.get("model"), 60),
+                    "agent": agent, "model": _clean_dispatch_text(f.get("model"), 60),
                     "machine": _clean_dispatch_text(f.get("machine"), 60), "state": f["state"],
                     "since": _flight_seconds(f.get("since")), "finished": _flight_seconds(f.get("finished")),
                     "doing": _clean_dispatch_text(f.get("doing")), "children": kids})

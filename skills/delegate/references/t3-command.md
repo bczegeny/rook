@@ -16,7 +16,7 @@ Pass the brief on stdin with a quoted heredoc, so nothing in it is expanded.
 Always pass `--json`. Rook's thread watcher reads the run id and delivery from that JSON, so it watches the exact run.
 
 - Existing thread: `t3 thread send <thread-id> - --json <<'BRIEF'`, then the brief, then `BRIEF`. The JSON's `delivery` says `queued` when the brief waits behind other work, or `started` when the thread was idle. When it was queued, tell ⟦owner⟧ the thread picks it up after its current turn.
-- New thread: `t3 thread start <project-path> - --json --title "<three to six words>" --provider <p> --model <m> --option <id>=<value> <<'BRIEF'`. The JSON holds the new `threadId` and `runId`. Always pass the model. Without it, T3 starts the thread on its own default model, which may not be ⟦owner⟧'s default. Threads started this way run in full access.
+- New thread: `t3 thread start <project-path> - --json --title "<three to six words>" --provider <p> --model <m> --option <id>=<value> <<'BRIEF'`. Always supply an explicit `--title` here (the `t3` CLI fallback and Herdr do not use T3 MCP's `generateTitle: true`). The JSON holds the new `threadId` and `runId`. Always pass the model. Without it, T3 starts the thread on its own default model, which may not be ⟦owner⟧'s default. Threads started this way run in full access.
 
 ## What it cannot do
 

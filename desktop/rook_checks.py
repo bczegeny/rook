@@ -3930,6 +3930,11 @@ def check_agent():
                     gen_f3 = next(f for f in [m["flights"] for m in heard if "flights" in m][-1] if f["id"] == f"{local_m}/t-gen")
                     assert gen_f3["name"] == "Auto-name Orrery Planets", gen_f3
                     assert c.roster.title(local_m, "t-gen") == "Auto-name Orrery Planets"
+                    # Herdr flights never use T3 auto-title suppression: their explicit name always renders immediately.
+                    herdr_chk = flight_list({}, {local_m: []}, [{"orchestrator": "herdr", "machine": local_m,
+                                                                 "id": "fix-login", "title": "fix-login",
+                                                                 "status": "working"}], {local_m}, {}, local_m, 1000.0)
+                    assert herdr_chk["herdr:fix-login"]["name"] == "fix-login", herdr_chk
                     feed["now"] = [live]
                     del c.show
                     # The setting, on send_font's path: the overlay hears it, and off stops the reads.

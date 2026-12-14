@@ -543,9 +543,12 @@ const RookFlights = (() => {
             kids.push({ id: cid, agent: text(c.agent, 60), model: text(c.model, 60) });
           }
         }
+        const agent = text(f.agent, 60);
         const rawName = text(f.name);
-        const name = /^(new thread|untitled( thread)?|a thread)$/i.test(rawName) ? "" : rawName;
-        out.push({ id, name, agent: text(f.agent, 60), model: text(f.model, 60),
+        const name = (id.startsWith("herdr:") || agent === "herdr")
+          ? (rawName || "An agent")
+          : (/^(new thread|untitled( thread)?|a thread)$/i.test(rawName) ? "" : rawName);
+        out.push({ id, name, agent, model: text(f.model, 60),
                    since: Number.isFinite(f.since) && f.since > 0 ? now - max(0, wall - f.since) : null,
                    state: f.state, doing: text(f.doing), children: kids });
       }
