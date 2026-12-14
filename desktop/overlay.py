@@ -13480,20 +13480,34 @@ class Overlay(Gtk.Application):
         self._place_peek_caption(p, self._flights_active_for_captions(time.monotonic()), dt=None)
 
     def _flights_active_for_captions(self, now):
-        """True whenever planets or planet launch/spawning animations occupy the Orrery around Rook."""
+        """True only while planet launch animations or visible planets could actually overlap captions."""
         if getattr(self, "companion_stage", None) is not None or self._rail_pinned():
             return False
         scene = self.scene
-        if scene.dispatch_active(now) or scene.send_burst > 0.001:
+        if scene.dispatch_active(now):
             return True
         fl = scene.flights
-        if fl is None:
+        if fl is None or fl.flock is None or not fl.flock.bodies:
             return False
-        if fl.visible() or fl.native_open or fl.out > 0.001:
-            return True
-        if fl.flock is not None and any(b.bang_at is not None and now <= b.bang_at + 1.5 for b in fl.flock.bodies.values()):
-            return True
-        return False
+        if not (fl.visible() or fl.native_open or fl.out > 0.001):
+            return False
+        if p := getattr(self, "_peek", None):
+            if fl.out < 0.99 or any(b.bang_at is not None and now <= b.bang_at + 1.5 for b in fl.flock.bodies.values()):
+                return True
+            cap = p["caption"]
+            cy = p["cy"]
+            cap_top, cap_bot = cap["y"], cap["y"] + max(cap["height"], PEEK_CAPTION_H)
+            have_pos = False
+            for b in fl.flock.bodies.values():
+                if b.last is None:
+                    continue
+                have_pos = True
+                by, br = b.last[1], b.last[3]
+                py = cy + by
+                if py + br + 56 >= cap_top and py - br - 16 <= cap_bot:
+                    return True
+            return not have_pos
+        return True
 
     def _place_peek_caption(self, p, clear_orbit, dt=None):
         """Position Peek's caption box cleanly clear of orbiting/spawning planets when flights are active."""

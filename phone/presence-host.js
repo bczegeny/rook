@@ -116,7 +116,18 @@
   }
 
   function syncCaptionPlacement() {
-    const orbitClear = Boolean(flightRoom.below > 0 || planetBoxes.length > 0 || sendFormAt !== null);
+    let orbitClear = sendFormAt !== null;
+    if (!orbitClear && peekLayout) {
+      if (planetBoxes.length > 0) {
+        const cap = peekLayout.caption;
+        const capTop = cap.y - peekLayout.area.y, capBot = capTop + Math.max(cap.height, 144);
+        orbitClear = planetBoxes.some(([, , py, , ph]) => py + ph + 48 >= capTop && py - 12 <= capBot);
+      } else if (flightRoom.below > 0) {
+        orbitClear = true;
+      }
+    } else if (!orbitClear) {
+      orbitClear = flightRoom.below > 0;
+    }
     if (peekLayout) {
       const box = orbitClear ? peekLayout.captionOrbit : peekLayout.caption;
       placeBox(document.getElementById("caption"), box);
