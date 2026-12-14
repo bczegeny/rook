@@ -687,20 +687,31 @@ def starter_runs():
     """The spoken models the starters run on here, and the turn that asks to set them up, or None with no model."""
     have = models.available(CATALOG)
     try:
-        picks = {sid: starter_pick(sid, have) for sid in ("lead", "architect", "designer")}
+        picks = {sid: starter_pick(sid, have) for sid in ("architect", "lead", "designer")}
     except ValueError:
         return None
-    runs = ", ".join(f"the {sid.capitalize()} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
-    costly = {p["spoken"] for p in picks.values() if p["note"]}
+    labels = {"architect": "Architect", "lead": "Tech Builder", "designer": "Designer"}
+    runs = ", ".join(f"the {labels[sid]} on {p['spoken']} at {p['effort']} effort" for sid, p in picks.items())
+    plan_lead = models.resolve(CATALOG, "plan_lead", have)
+    plan_review = models.resolve(CATALOG, "plan_review", have, against=plan_lead["family"]) if plan_lead else None
+    if plan_lead and plan_review and not plan_review["fresh_context"]:
+        planning = f" For planning, {plan_lead['spoken']} writes the plan and {plan_review['spoken']} reviews it."
+    elif plan_lead:
+        planning = f" For planning, {plan_lead['spoken']} writes the plan and reviews it in a fresh pass."
+    else:
+        planning = ""
+    costly = {p["spoken"] for p in (*picks.values(), plan_lead, plan_review) if p and p["note"]}
     notes = "".join(f" {spoken} costs more, so it stays for that one job." for spoken in sorted(costly))
-    return (f"  Then. Say: \"I'd run {runs}.{notes} You can change these any time in the models file in my settings "
-            "folder, or just by asking me.\" Name only the ones they chose. Ask: \"Shall I set them up?\"\n")
+    return (f"  Then. Say: \"I'd run {runs}.{planning}{notes} You can change these any time in the models file in my "
+            "settings folder, or just by asking me.\" Name only the ones they chose (and their cost notes), and include "
+            "the planning line when they pick the Architect. Ask: \"Shall I set them up?\"\n")
 
 
 # The offer of starters for one project, in its own turn.
-STARTER_OFFER = ("  Then. Say: \"I can give it a standing Project Lead thread, which I recommend if you're new to managing "
-                 "coding agents. I can add an Architect for planning and a Designer for visual work too. You can always "
-                 "ask me for them later.\" Ask: \"Which would you like?\"\n")
+STARTER_OFFER = ("  Then. Say: \"I recommend starting with an Architect for planning and a Tech Builder thread for "
+                 "building, so new builds get planned with your strongest model and checked by another model when you "
+                 "have one before anything gets coded. I can add a Designer for visual work too. You can always ask me "
+                 "for them later.\" Ask: \"Want the recommended Architect and Tech Builder setup, or a different mix?\"\n")
 NO_STARTERS = "Starter threads: no Claude Code, Antigravity or Codex is here to run one. Ask nothing, and give no --starters."
 
 
@@ -714,7 +725,7 @@ def starter_line():
             "give no --starters. With T3 Code, follow the Starter threads lines of relay.py onboard --projects. With "
             "Herdr, one question per turn:\n"
             "  First. Ask: \"Which project do you work on most?\" Keep its folder for --main-project.\n"
-            + STARTER_OFFER + runs + "  Values: --starters lead[,architect][,designer] --main-project <folder>.")
+            + STARTER_OFFER + runs + "  Values: --starters architect,lead[,designer] --main-project <folder>.")
 
 
 def project_root(folder):
@@ -741,7 +752,7 @@ def projects_lines(folders):
                 "research project, where my research threads live.\" A name: give --first-project <projects "
                 "folder>/<name>. Nothing in mind: give --research-project, ask nothing more here, and give no --starters.\n"
                 + ("" if runs is None else STARTER_OFFER + runs +
-                   "  Values: --starters lead[,architect][,designer] --main-project <the first project's folder>."))
+                   "  Values: --starters architect,lead[,designer] --main-project <the first project's folder>."))
     roots = [project_root(folder) for folder in folders]
     top = max(dict.fromkeys(roots), key=roots.count)  # The most common, the first seen on a tie.
     most = roots.count(top) * 2 > len(roots)
@@ -757,16 +768,17 @@ def projects_lines(folders):
         return "\n".join(lines + [NO_STARTERS])
     lines += ["Starter threads: standing helper threads inside the projects they already have. Make no new project for "
               "them, and give no --research-project unless they ask for a research project. One question per turn.",
-              "  First. Say: \"I can also set up standing helper threads: a Project Lead, which I recommend if you're "
-              "new to managing coding agents, an Architect for planning, and a Designer for visual work. They can live "
-              "in the projects you pick, or I can make one general set that works across all your projects. You can "
-              "always ask me for them later.\" Ask: \"Which projects would you like them in, or would you rather have "
-              "one general set?\" Keep each project's folder for --main-project.",
+              "  First. Say: \"I can also set up standing helper threads. I recommend an Architect for planning paired "
+              "with a Tech Builder thread for building, so new builds get planned with your strongest model and checked "
+              "by another model when you have one before anything gets coded, plus an optional Designer for visual "
+              "work. They can live in the projects you pick, or I can make one general set that works across all your "
+              "projects. You can always ask me for them later.\" Ask: \"Which projects would you like them in, or would "
+              "you rather have one general set?\" Keep each project's folder for --main-project.",
               "  General set. Ask: \"Which of your projects should hold it?\" Keep that one project's folder for "
               "--main-project, and give --general.",
-              "  Then. Ask: \"Which of them would you like?\"",
+              "  Then. Ask: \"Want the recommended Architect and Tech Builder setup, or a different mix?\"",
               runs.rstrip("\n"),
-              "  Values: --starters lead[,architect][,designer] --main-project <folder>[,<folder>] [--general]."]
+              "  Values: --starters architect,lead[,designer] --main-project <folder>[,<folder>] [--general]."]
     return "\n".join(lines)
 
 

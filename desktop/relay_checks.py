@@ -997,8 +997,22 @@ def check_settings():
                 bad = run_cli("onboard", "--voice", "none", *args, **fake_path)
                 assert bad.returncode != 0 and words in bad.stderr, (args, bad.stdout, bad.stderr)
             scan = run_cli("onboard", "--scan", "--as", "t3")
-            assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Lead on Opus 5.5 at high effort, " \
-                "the Architect on Neon at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout, scan.stdout
+            assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Architect on Neon at high effort, " \
+                "the Tech Builder on Opus 5.5 at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout \
+                and "For planning, Fable 5.2 writes the plan and Astra 6.2 reviews it." in scan.stdout \
+                and "--starters architect,lead[,designer]" in scan.stdout, scan.stdout
+            # Single-model provider (Antigravity/Neon only): planning falls back to a fresh-context review pass.
+            models_file = cfg_home / "rook/models.toml"
+            all_models = models_file.read_text()
+            try:
+                models_file.write_text(
+                    "[providers.claudeAgent]\navailable = false\n[providers.codex]\navailable = false\n"
+                    "[providers.antigravity]\navailable = true\n"
+                )
+                solo = run_cli("onboard", "--scan", "--as", "herdr")
+                assert "For planning, Neon writes the plan and reviews it in a fresh pass." in solo.stdout, solo.stdout
+            finally:
+                models_file.write_text(all_models)
             # The t3 stand-in's projects all live in ~/Code: the scan notices it and offers no new project.
             assert "I notice most of your projects live in your Code folder." in scan.stdout \
                 and "Make no new project for them" in scan.stdout and "--first-project" not in scan.stdout, scan.stdout
@@ -1024,9 +1038,13 @@ def check_settings():
             assert began["thread-architect-demo"]["args"][-6:] == ["--provider", "antigravity", "--model", "gemini-4-neon",
                                                                    "--option", "thought_level=high"]
             lead_brief = began["thread-demo"]["brief"]
-            assert "standing Project Lead thread for demo" in lead_brief and str(demo) in lead_brief \
-                and "## Model routing" in lead_brief and "Post-work checker: first of" in lead_brief \
-                and "⟦" not in lead_brief and "Change nothing in this first task." in lead_brief, lead_brief
+            assert "standing Project Lead and Tech Builder thread for demo" in lead_brief and str(demo) in lead_brief \
+                and "standing Architect thread" in lead_brief and "## Model routing" in lead_brief \
+                and "Post-work checker: first of" in lead_brief and "⟦" not in lead_brief \
+                and "Change nothing in this first task." in lead_brief, lead_brief
+            arch_brief = began["thread-architect-demo"]["brief"]
+            assert "standing Architect thread for demo" in arch_brief and "Tech Builder / Project Lead" in arch_brief \
+                and "second available model review" in arch_brief and "⟦" not in arch_brief, arch_brief
             # A starter is never a build thread.
             threads = json.loads(settings_path.read_text())["build_threads"]
             assert list(threads) == ["builder"] and threads["builder"]["thread"] == "thread-rook-builder", threads
