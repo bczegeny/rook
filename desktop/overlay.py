@@ -5698,7 +5698,9 @@ class FlightsState:
             b.last = None
         for p in layout["planets"]:
             tid = p["id"] if isinstance(p["id"], str) else scene.engine.ids[p["index"]]
-            b = flock.bodies[scene.engine.aliases.get(tid, tid)]
+            b = flock.bodies.get(scene.engine.aliases.get(tid, tid))
+            if b is None:  # An async frame can predate a roster change.
+                continue
             x, y = p["x"], p["y"] - self.y_anchor
             b.last = x, y, p["depth"], p["radius"], 1.0
             b.behind, b.name_a = float(p["behind"]), p["label_alpha"]
@@ -5744,6 +5746,37 @@ class FlightsState:
         return rows
 
     # ---- names ----
+    @staticmethod
+    def label_bitmap(text, scale, grow, tint):
+        """Rust anchors the bitmap at the ink top. Keep the outline and fade long names at the atlas edge."""
+        font, spacing = _flight_type("name")
+        ink, box = _type_layout(text, _grown(font, grow), spacing * grow).get_pixel_extents()
+        top = round((14 - box.y + ink.y - 1) * scale)
+        w, h = min(512, math.ceil((box.width + 28) * scale)), min(128, math.ceil((ink.height + 8) * scale))
+        sprite = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        sprite.set_device_scale(scale, scale)
+        cr = cairo.Context(sprite)
+        source = _flight_sprite(cr, text, scale, grow, color=tint)
+        cr.set_source_surface(source, 0, -top / scale)
+        if source.get_width() > w:
+            fade = cairo.LinearGradient(w / scale - familiars.NAME_FADE, 0, w / scale, 0)
+            fade.add_color_stop_rgba(0, 0, 0, 0, 1)
+            fade.add_color_stop_rgba(1, 0, 0, 0, 0)
+            cr.mask(fade)
+        else:
+            cr.paint()
+        return FlightsState._label_rgba(sprite), w, h
+
+    @staticmethod
+    def _label_rgba(sprite):
+        sprite.flush()
+        rgba = bytearray(sprite.get_data())
+        if sys.byteorder == "little":
+            rgba[0::4], rgba[2::4] = rgba[2::4], rgba[0::4]
+        else:
+            rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = rgba[1::4], rgba[2::4], rgba[3::4], rgba[0::4]
+        return bytes(rgba)
+
     def geometry(self, text, grow, kind="name"):
         """Where _flight_sprite's letters sit in it (see _type_geometry)."""
         key = (text, grow, kind, _flight_font(), id(PALETTE))
@@ -11910,13 +11943,19 @@ class _DustGL:
         return builder.build(lambda *_: self.free.append((tex, sync, (w, h))), 1)
 
 
+class RookDmabufFrame(ctypes.Structure):
+    _fields_ = [("fd", ctypes.c_int32), ("slot", ctypes.c_uint32), ("width", ctypes.c_uint32),
+                ("height", ctypes.c_uint32), ("stride", ctypes.c_uint32), ("offset", ctypes.c_uint32),
+                ("fourcc", ctypes.c_uint32), ("reserved", ctypes.c_uint32), ("modifier", ctypes.c_uint64)]
+
+
 class _ParticleEngine:
-    """One GTK thread owns the v2 handle and its two reusable output buffers."""
+    """One GTK thread owns the engine handle and its reusable output buffers."""
 
     OPTIONAL = {"orbit_fit2": "orbit_fit2", "carry": "carry", "origin": "origin", "shimmer": "shimmer"}
 
-    def __init__(self, lib):
-        self.lib = lib
+    def __init__(self, lib, display=None):
+        self.lib, self.display = lib, display
         ptr, size, f, u = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_float, ctypes.c_uint32
         layout = [ptr, size, ctypes.POINTER(size)]
         lib.rook_engine_new.argtypes = [ctypes.c_char_p, size]
@@ -11925,8 +11964,25 @@ class _ParticleEngine:
         lib.rook_engine_free.restype = None
         lib.rook_engine_command.argtypes = [ptr, ctypes.c_char_p, size]
         lib.rook_engine_command.restype = ctypes.c_bool
-        lib.rook_engine_step_render_rgba.argtypes = [ptr, f, u, u, f, f, f, ptr, size, *layout]
+        step = [ptr, f, u, u, f, f, f]
+        lib.rook_engine_step_render_rgba.argtypes = [*step, ptr, size, *layout]
         lib.rook_engine_step_render_rgba.restype = ctypes.c_bool
+
+        def optional(name, args, result=ctypes.c_bool):
+            fn = getattr(lib, name, None)
+            if fn:
+                fn.argtypes, fn.restype = args, result
+            return fn
+
+        self.dmabuf = optional("rook_engine_step_render_dmabuf", [*step, ctypes.POINTER(RookDmabufFrame), *layout])
+        self.release = optional("rook_engine_dmabuf_release", [ptr, u], None)
+        self.async_rgba = optional("rook_engine_step_render_async_rgba", [
+            *step, ptr, size, ctypes.POINTER(u), ctypes.POINTER(u), ctypes.POINTER(ctypes.c_bool), *layout])
+        self.set_label = optional("rook_engine_set_label", [ptr, ptr, size, ptr, size, u, u, f])
+        self.clear_label = optional("rook_engine_clear_label", [ptr, ptr, size])
+        self.label_cache, self.label_key, self.gpu_labels = {}, None, False
+        self.present_path, self.last_texture = "sync-rgba", None
+        self.inflight, self.destroy_callbacks = [], {}
         lib.rook_engine_layout.argtypes = [ptr, *layout]
         lib.rook_engine_layout.restype = ctypes.c_bool
         lib.rook_engine_hit_test.argtypes = [ptr, f, f]
@@ -11937,7 +11993,7 @@ class _ParticleEngine:
             self.hit_thread.restype = size
             self.hit_buf = ctypes.create_string_buffer(800)
         self.pixels = self.last = self.pack = self.roster_key = None
-        self.layout_buf, self.length = ctypes.create_string_buffer(4096), size()
+        self.layout_buf, self.length = ctypes.create_string_buffer(32768), size()
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
         self.aliases = {}
         self.unsupported = set()
@@ -11952,9 +12008,10 @@ class _ParticleEngine:
         self.handle = None  # A viewer or flipbook alone never starts Vulkan.
 
     def close(self):
+        self.last_texture = None
         if self.handle:
-            self.lib.rook_engine_free(self.handle)
-            self.handle = None
+            handle, self.handle = self.handle, None
+            self.lib.rook_engine_free(handle)
 
     def hit(self, x, y):
         if self.hit_thread and self.supports("scene_snapshot_v3"):
@@ -12142,6 +12199,48 @@ class _ParticleEngine:
                 self.sent.pop("selection", None)  # A birth selects genesis in Rust.
         self.events = due
 
+    def _labels(self, flights, scale):
+        self.gpu_labels = bool(self.set_label and self.clear_label and self.supports("gpu_labels_v3"))
+        if not self.gpu_labels and not self.label_cache:
+            return
+        flock = flights.flock if flights else None
+        stage = flock.stage if flock else None
+        font = _flight_font()
+        key = (self.roster_key, id(PALETTE), familiars.PLANET_HUES, round(scale, 2), font,
+               stage.name_scale if stage else None, self.gpu_labels)
+        if key == self.label_key:
+            return
+        self.label_key = key
+        wanted = {}
+        if self.gpu_labels and stage and stage.names:
+            grow = stage.name_scale * familiars.NAME_SIZE
+            for planet, tid in zip(self.snapshot["threads"], self.ids):
+                body = flock.bodies[tid]
+                wire = str(planet["id"]).encode()
+                theme = id(PALETTE), _name_tint(body.family)
+                wanted[wire] = (wire, _cased(body.name, "name"), theme, round(scale, 2), font, grow)
+        for wire in self.label_cache.keys() - wanted.keys():
+            self.clear_label(self.handle, wire, len(wire))
+            del self.label_cache[wire]
+        for wire, key in wanted.items():
+            if self.label_cache.get(wire) == key:
+                continue
+            _, text, (_, tint), _, _, grow = key
+            try:
+                rgba, w, h = flights.label_bitmap(text, scale, grow, tint)
+                if not self.set_label(self.handle, wire, len(wire), rgba, len(rgba), w, h, scale):
+                    raise RuntimeError("Rust rejected the label bitmap")
+            except Exception as error:
+                # Restore the entire GTK layer, including any names already uploaded this frame.
+                for old in self.label_cache:
+                    self.clear_label(self.handle, old, len(old))
+                self.label_cache.clear()
+                self.unsupported.add("gpu_labels_v3")
+                self.gpu_labels = False
+                print(f"Rook uses GTK planet names: {error}", file=sys.stderr, flush=True)
+                break
+            self.label_cache[wire] = key
+
     def _crop(self, scene, width, height, centre, scale, at_rest):
         """Keep the crop on whole device pixels. The springs stay in working-centre coordinates."""
         cx, cy = centre
@@ -12203,24 +12302,13 @@ class _ParticleEngine:
         else:
             self.carry = max(0.0, self.carry - dt)
         x, y, visible, crop_height = self._crop(scene, width, height, centre, scale, at_rest)
-        self.origin = x, y
         if self.supports("scene_snapshot_v3"):
             self._flush(scene, width, height, centre, scale, x, y)
-        height = crop_height
-        # Pad only the readback when the window itself is narrower than an aligned crop.
-        width = (visible + 63) // 64 * 64
-        size = width * height * 4
-        if self.pixels is None or len(self.pixels) != size:
-            self.pixels = ctypes.create_string_buffer(size)
-        self.length.value = 0
-        ok = self.lib.rook_engine_step_render_rgba(
-            self.handle, dt, width, height, scale, centre[0] * scale - x, centre[1] * scale - y, self.pixels, size,
-            self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
-        if not ok and self.length.value > len(self.layout_buf):
-            self.layout_buf = ctypes.create_string_buffer(self.length.value)
-            ok = self.lib.rook_engine_layout(self.handle, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
-        if not ok:
-            raise RuntimeError("Rust could not render the particle frame")
+        self._labels(scene.flights, scale)
+        previous = self.last_texture
+        texture = self._present(dt, visible, crop_height, scale, centre, x, y)
+        if self.present_path == "async-ring" and texture is previous:
+            return texture  # Keep the previous layout with the previous pixels.
         was_open = self.layout.get("open", 0)
         data = self.layout_buf[:self.length.value]
         if data != self.layout_bytes:
@@ -12233,9 +12321,115 @@ class _ParticleEngine:
             scene.form, scene.form_at = form, scene.last
         if scene.flights and not (scene.rail_half is not None and scene.game_origin is None and not scene.flights_staged):
             scene.flights.native_layout(scene, self.layout)
-        # GSK can retain this frame after the next tick reuses the buffer. PyGObject copies bytes in bulk.
-        return Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-                                     GLib.Bytes.new(self.pixels.raw), width * 4)
+        return texture
+
+    def _render(self, fn, *args):
+        self.length.value = 0
+        ok = fn(self.handle, *args, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+        if not ok and self.length.value > len(self.layout_buf):
+            self.layout_buf = ctypes.create_string_buffer(self.length.value)
+            ok = self.lib.rook_engine_layout(self.handle, self.layout_buf, len(self.layout_buf), ctypes.byref(self.length))
+        if not ok:
+            raise RuntimeError("Rust could not render the particle frame")
+
+    def _dmabuf_texture(self, frame, *args):
+        handle, owner, token = self.handle, threading.get_ident(), object()
+
+        def release():
+            if self.handle is not None and self.handle == handle:
+                self.release(handle, frame.slot)
+
+        def destroy(*_):
+            if self.destroy_callbacks.pop(token, None) is None:
+                return
+            if frame.fd >= 0:
+                try:
+                    os.close(frame.fd)
+                finally:
+                    if threading.get_ident() == owner:
+                        release()
+                    else:
+                        GLib.idle_add(release)
+
+        self.destroy_callbacks[token] = destroy
+        try:
+            self._render(self.dmabuf, *args, ctypes.byref(frame))
+            builder = Gdk.DmabufTextureBuilder.new()
+            builder.set_display(self.display)
+            builder.set_width(frame.width)
+            builder.set_height(frame.height)
+            builder.set_fourcc(frame.fourcc)
+            builder.set_modifier(frame.modifier)
+            builder.set_premultiplied(True)
+            builder.set_n_planes(1)
+            builder.set_fd(0, frame.fd)
+            builder.set_stride(0, frame.stride)
+            builder.set_offset(0, frame.offset)
+            # GTK requires non-null user data whenever a destroy callback is set.
+            texture = builder.build(destroy, 1)
+            if texture is None:
+                raise RuntimeError("GDK rejected the DMA-BUF")
+            return texture
+        except Exception:
+            destroy()
+            raise
+
+    def _present(self, dt, visible, height, scale, centre, x, y):
+        cx, cy = centre[0] * scale - x, centre[1] * scale - y
+        if (self.display is not None and self.dmabuf and self.release and self.supports("dmabuf_v3")
+                and hasattr(Gdk, "DmabufTextureBuilder")):
+            frame = RookDmabufFrame(fd=-1)
+            try:
+                texture = self._dmabuf_texture(frame, dt, visible, height, scale, cx, cy)
+                self.present_path, self.origin = "dmabuf", (x, y)
+                return texture
+            except Exception as error:
+                self.unsupported.add("dmabuf_v3")
+                print(f"Rook disabled DMA-BUF: {error}", file=sys.stderr, flush=True)
+                if frame.fd >= 0:
+                    dt = 0.0  # Rust already advanced the simulation before GDK rejected the export.
+
+        # Pad only the readback when the window itself is narrower than an aligned crop.
+        width = (visible + 63) // 64 * 64
+        ring = self.async_rgba and self.supports("async_ring_v3")
+        if ring:
+            # Rust can retire both slots and return only the newer one. Give different origins
+            # distinct dimensions while both are pending, without changing the visible rectangle.
+            while width < 8192 and any(c[:2] == (width, height) and c[2:] != (visible, (x, y))
+                                       for c in self.inflight):
+                width += 4
+        size = width * height * 4
+        args = dt, width, height, scale, cx, cy
+        if ring:
+            self.present_path = "async-ring"
+            if self.pixels is None or len(self.pixels) < size:
+                self.pixels = ctypes.create_string_buffer(size)
+            w, h, ready = ctypes.c_uint32(), ctypes.c_uint32(), ctypes.c_bool()
+            self._render(self.async_rgba, *args, self.pixels, len(self.pixels),
+                         ctypes.byref(w), ctypes.byref(h), ctypes.byref(ready))
+            # A full ring cannot accept a third crop until an older slot completes.
+            self.inflight.append((width, height, visible, (x, y)))
+            if not ready.value:
+                del self.inflight[2:]
+                return self.last_texture
+            width, height = w.value, h.value
+            for i, crop in enumerate(self.inflight):
+                if crop[:2] == (width, height):
+                    _, _, visible, self.origin = crop
+                    del self.inflight[:i + 1]  # Rust returns the newest completed slot.
+                    break
+            else:
+                raise RuntimeError("Rust returned an unknown crop")
+            size = width * height * 4
+        else:
+            self.present_path, self.origin = "sync-rgba", (x, y)
+            if self.pixels is None or len(self.pixels) != size:
+                self.pixels = ctypes.create_string_buffer(size)
+            self._render(self.lib.rook_engine_step_render_rgba, *args, self.pixels, size)
+        # GSK can retain this frame after the next tick reuses the buffer.
+        self.last_texture = Gdk.MemoryTexture.new(visible, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                                  GLib.Bytes.new(self.pixels[:size]), width * 4)
+        return self.last_texture
 
 
 class _NativeDust(_DustGL):
@@ -12260,36 +12454,65 @@ class _NativeDust(_DustGL):
     def __init__(self, display, path, context=None):
         super().__init__(display, context)
         lib = ctypes.CDLL(os.fspath(path))
-        self.engine = _ParticleEngine(lib)
-        self.sample_mode = None
+        self.engine = _ParticleEngine(lib, display)
+        self.sample_mode = self.sample_clock = None
 
     def sample(self, clock, mode):
-        """Sample only snapshots we painted. Allow the Panel glide and pipeline warmup to finish."""
-        if self.sample_mode != mode:
-            self.sample_mode = mode
+        """Match delayed presentation times to the original snapshot, including the first frame."""
+        if self.sample_mode != mode or self.sample_clock != clock:
+            if self.sample_mode and len(self.sample_times) > self.reported:
+                self._report_pacing()
+            self.sample_mode, self.sample_clock = mode, clock
             self.sample_times, self.sample_ids, self.presented = [], [], []
-        if clock is None or len(self.sample_times) >= 230:
+            self.reported, self.pending_times = 0, {}
+        if clock is None or self.reported == 231:
             return
         counter = clock.get_frame_counter()
         if self.sample_ids and counter == self.sample_ids[-1]:
             return
-        self.sample_times.append(time.monotonic())
-        self.sample_ids.append(counter)
-        if len(self.sample_times) <= 50:
-            return
-        timing = clock.get_timings(self.sample_ids[-7])
-        if timing and timing.get_complete() and timing.get_presentation_time() > 0:
-            self.presented.append(timing.get_presentation_time() / 1e6)
-        if len(self.sample_times) == 230:
-            def rate(times):
-                if len(times) < 2 or times[-1] <= times[0]:
-                    return "unavailable"
-                gaps = sorted(b - a for a, b in zip(times, times[1:]))
-                return f"{len(gaps) / sum(gaps):.2f} fps, p95 {1000 * gaps[int(.95 * len(gaps))]:.2f} ms"
+        if len(self.sample_times) < 231:
+            self.pending_times[counter] = len(self.sample_times)
+            self.sample_times.append(time.monotonic())
+            self.sample_ids.append(counter)
+            self.presented.append(None)
+            self.sample_path = self.engine.present_path
+            self.sample_labels = self.engine.gpu_labels
+        for frame, index in tuple(self.pending_times.items()):
+            timing = clock.get_timings(frame)
+            if timing and timing.get_complete():
+                stamp = timing.get_presentation_time()
+                if stamp > 0:
+                    self.presented[index] = stamp / 1e6
+            elif counter - frame < 6:
+                continue
+            del self.pending_times[frame]
+        target = 51 if not self.reported else 231
+        if len(self.sample_times) >= target and all(i >= target for i in self.pending_times.values()):
+            self._report_pacing(target)
 
-            print(f"Rook native {mode}: submitted {rate(self.sample_times[-180:])}, "
-                  f"presented {rate(self.presented)} ({len(self.presented)}/180 timestamps)",
-                  file=sys.stderr, flush=True)
+    def _report_pacing(self, end=None):
+        def rate(times):
+            times = [t for t in times if t is not None]
+            gaps = sorted(b - a for a, b in zip(times, times[1:]))
+            if not gaps or sum(gaps) <= 0:
+                return "unavailable"
+            p95 = gaps[math.ceil(.95 * len(gaps)) - 1]
+            return f"{len(gaps) / sum(gaps):.2f} fps (p95 {1000 * p95:.2f} ms, max {1000 * gaps[-1]:.2f} ms)"
+
+        def window(name, start, stop):
+            # The interval ending at frame 51 belongs to the warm window.
+            first = max(0, start - 1)
+            count = sum(t is not None for t in self.presented[start:stop])
+            return (f"{name} {start}..{stop - 1} submitted {rate(self.sample_times[first:stop])}, "
+                    f"presented {rate(self.presented[first:stop])} ({count}/{stop - start} timestamps)")
+
+        self.reported = end or len(self.sample_times)
+        summary = window("cold", 0, min(self.reported, 51))
+        if self.reported > 51:
+            summary += ", " + window("warm", 51, self.reported)
+        labels = "on" if self.sample_labels else "off"
+        print(f"Rook native {self.sample_mode} [{self.sample_path}, gpu_labels={labels}]: {summary}",
+              file=sys.stderr, flush=True)
 
     def _fallback(self, scene, error):
         print(f"Rust particle frame failed, using GL: {error}", file=sys.stderr, flush=True)
@@ -15547,10 +15770,12 @@ class Overlay(Gtk.Application):
         if scene.engine and scene.engine.update_input:
             self._update_input_region()
         if isinstance(self._dust_gl, _NativeDust) and scene.engine:
-            self._dust_gl.sample(self.area.get_frame_clock(), "Panel" if self._rail_pinned() else "Overlay")
-        x, y = scene.engine.origin if scene.engine else (0, 0)
-        snap.append_texture(texture, Graphene.Rect().init(x / scale, y / scale, texture.get_width() / scale,
-                                                           texture.get_height() / scale))
+            mode = "Peek" if self._peek else "Panel" if self._rail_pinned() else "Overlay"
+            self._dust_gl.sample(self.area.get_frame_clock(), mode)
+        if texture is not None:  # The async ring may still be filling its first slot.
+            x, y = scene.engine.origin if scene.engine else (0, 0)
+            snap.append_texture(texture, Graphene.Rect().init(x / scale, y / scale, texture.get_width() / scale,
+                                                               texture.get_height() / scale))
         try:
             self._append_labels(snap, w, h, scale)
         except Exception as error:
@@ -15571,6 +15796,8 @@ class Overlay(Gtk.Application):
         lettering's dust as the fan's names are, then faded with its body and the view."""
         flights = self.scene.flights
         for text, x, top, alpha, t_r, anchor, grow, kind, cut, tint in flights.spots if flights is not None else ():
+            if kind == "name" and self.scene.engine and self.scene.engine.gpu_labels:
+                continue
             key = ("flight", text, scale, grow, kind, _flight_font(), id(PALETTE), tint)  # Whole: the mask cuts.
             if key not in self._name_textures:
                 while len(self._name_textures) > max(64, 2 * len(flights.spots)):  # The oldest goes; on screen stays.
@@ -16114,9 +16341,12 @@ class Overlay(Gtk.Application):
             self._update_input_region()
         rect = bx, by, bw, bh
         if scene.engine:
-            x, y = scene.engine.origin
-            rect = bx + x / scale, by + y / scale, texture.get_width() / scale, texture.get_height() / scale
-        snap.append_texture(texture, Graphene.Rect().init(*rect))
+            gl.sample(self.area.get_frame_clock(), "Companion")
+        if texture is not None:
+            if scene.engine:
+                x, y = scene.engine.origin
+                rect = bx + x / scale, by + y / scale, texture.get_width() / scale, texture.get_height() / scale
+            snap.append_texture(texture, Graphene.Rect().init(*rect))
         if fan:  # The fan's names, at the presence's size and set at that size, in the panel.
             snap.save()
             snap.translate(Graphene.Point().init(bx, by))
@@ -22155,9 +22385,217 @@ def _check_answer_while_busy():
     print("the answer card while busy, and its typing box: ok")
 
 
+def _check_particle_presentation():
+    from unittest.mock import Mock, patch
+
+    def export(*args):
+        frame = args[7]._obj
+        frame.fd, frame.slot = os.memfd_create("rook-check"), 1
+        frame.width, frame.height, frame.stride, frame.offset = 61, 8, 256, 16
+        frame.fourcc, frame.modifier = 0x34325241, 2**56 + 7
+        return True
+
+    def closed(fd):
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            assert error.errno == 9
+        else:
+            raise AssertionError("GDK leaked the exported descriptor")
+
+    assert ctypes.sizeof(RookDmabufFrame) == 40 and RookDmabufFrame.modifier.offset == 32
+    lib, display = Mock(), object()
+    lib.rook_engine_step_render_dmabuf.side_effect = export
+    args = 1 / 60, 61, 8, 1, (60, 20), 8, 4
+    with patch.object(Gdk, "DmabufTextureBuilder", create=True) as factory:
+        builder = factory.new.return_value
+        for close_first in (False, True):
+            engine = _ParticleEngine(lib, display)
+            engine.handle, engine.layout = 123, {"capabilities": ["dmabuf_v3", "async_ring_v3"]}
+            assert engine._present(*args) is builder.build.return_value
+            assert engine.present_path == "dmabuf" and engine.origin == (8, 4) and engine.pixels is None
+            builder.set_display.assert_called_with(display)
+            builder.set_width.assert_called_with(61)
+            builder.set_height.assert_called_with(8)
+            builder.set_stride.assert_called_with(0, 256)
+            builder.set_offset.assert_called_with(0, 16)
+            builder.set_fourcc.assert_called_with(0x34325241)
+            builder.set_modifier.assert_called_with(2**56 + 7)
+            builder.set_n_planes.assert_called_with(1)
+            builder.set_premultiplied.assert_called_with(True)
+            plane, fd = builder.set_fd.call_args.args
+            assert plane == 0 and os.fstat(fd)
+            destroy, data = builder.build.call_args.args
+            assert data == 1 and destroy in engine.destroy_callbacks.values()
+            if close_first:
+                engine.close()
+            destroy(None)
+            destroy(None)
+            closed(fd)
+            assert not engine.destroy_callbacks
+            if close_first:
+                engine.release.assert_not_called()
+            else:
+                engine.release.assert_called_once_with(123, 1)
+                engine.close()
+            engine.release.reset_mock()
+
+        engine = _ParticleEngine(lib, display)
+        engine.handle, engine.layout = 456, {"capabilities": ["dmabuf_v3", "async_ring_v3"]}
+        builder.build.side_effect = GLib.Error("unsupported modifier")
+        with patch.object(sys, "stderr", io.StringIO()) as log:
+            assert engine._present(*args) is None
+            closed(builder.set_fd.call_args.args[1])
+            engine.release.assert_called_once_with(456, 1)
+            assert not engine.destroy_callbacks and not engine.supports("dmabuf_v3")
+            assert engine.present_path == "async-ring" and engine.async_rgba.call_args.args[1] == 0
+            pixels = engine.pixels
+
+            def complete(*args):
+                args[9]._obj.value, args[10]._obj.value, args[11]._obj.value = 64, 8, True
+                return True
+
+            engine.async_rgba.side_effect = complete
+            texture = engine._present(.02, 32, 4, 1, (60, 20), 0, 12)
+            assert engine.async_rgba.call_args.args[7] is pixels and engine.async_rgba.call_args.args[8] == 64 * 8 * 4
+            assert (texture.get_width(), texture.get_height(), engine.origin) == (61, 8, (8, 4))
+            engine.async_rgba.side_effect = None
+            assert engine._present(*args) is texture and engine.origin == (8, 4)
+            assert log.getvalue().count("unsupported modifier") == 1
+            # Both slots finished. Only the newer frame survives, followed by a same-size crop at a new origin.
+            engine.async_rgba.side_effect = complete
+            assert engine._present(*args[:-2], 20, 12).get_width() == 61
+            assert engine.origin == (8, 4) and len(engine.inflight) == 1
+            padded = engine.async_rgba.call_args.args[2]
+            assert padded > 64
+
+            def moved(*args):
+                args[9]._obj.value, args[10]._obj.value, args[11]._obj.value = padded, 8, True
+                return True
+
+            engine.async_rgba.side_effect = moved
+            assert engine._present(*args).get_width() == 61 and engine.origin == (20, 12)
+        lib.rook_engine_step_render_rgba.assert_not_called()
+        engine.close()
+
+    legacy = Mock(spec=["rook_engine_" + name for name in
+                        ("new", "free", "command", "layout", "hit_test", "step_render_rgba")])
+    engine = _ParticleEngine(legacy, display)
+    engine.handle, engine.layout = 789, {"capabilities": ["dmabuf_v3", "async_ring_v3"]}
+    assert engine._present(*args).get_width() == 61 and engine.present_path == "sync-rgba"
+    legacy.rook_engine_step_render_rgba.assert_called_once()
+    engine.close()
+    print("DMA-BUF lifetime, import failure, async crop reuse and legacy RGBA: ok")
+
+
+def _check_particle_labels():
+    from unittest.mock import Mock, patch
+
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+    surface.get_data()[:] = struct.pack("=I", 0x80604020)
+    surface.mark_dirty()
+    assert FlightsState._label_rgba(surface) == b"\x60\x40\x20\x80"
+    engine, scene = _ParticleEngine(Mock()), Scene(0.)
+    engine.handle = 123
+    engine.layout = {"capabilities": ["gpu_labels_v3", "scene_snapshot_v3"]}
+    scene.spring_gl = True
+
+    def roster(names, scale=1):
+        scene.handle({"state": "ready", "flights": [
+            dict(id=tid, name=name, state="working") for tid, name in names.items()]}, scene.last)
+        scene.step(scene.last + 1 / 60, engine=engine)
+        engine.flights(scene)
+        engine._labels(scene.flights, scale)
+
+    with patch.dict(globals(), PALETTE=THEMES["dark"]):
+        roster({"é": "Alpha"})
+        assert engine.gpu_labels and engine.set_label.call_count == 1
+        _, wire, n, rgba, length, w, h, scale = engine.set_label.call_args.args
+        assert wire == "é".encode() and n == 2 and scale == 1
+        assert 0 < w <= 512 and 0 < h <= 128 and len(rgba) == length == w * h * 4 and any(rgba)
+        assert all(max(r, g, b) <= a for r, g, b, a in struct.iter_unpack("4B", rgba))
+        with patch.object(FlightsState, "label_bitmap", side_effect=AssertionError("cache miss")):
+            engine._labels(scene.flights, 1.001)
+        assert engine.set_label.call_count == 1 and engine.gpu_labels
+        host = types.SimpleNamespace(scene=scene, _name_textures={}, _probe_cr=cairo.Context(surface))
+        snap = Mock()
+        scene.flights.spots = [("Alpha", 0, 0, 1, -1, "c", 1, kind, None, None) for kind in ("name", "label")]
+        Overlay._flight_names(host, snap, 0, 0, 1)
+        assert snap.append_texture.call_count == 1 and next(iter(host._name_textures))[4] == "label"
+        with patch.object(scene, "engine", None):
+            Overlay._flight_names(host, snap, 0, 0, 1)
+        assert snap.append_texture.call_count == 3
+        roster({"é": "Beta"})
+        assert engine.set_label.call_count == 2 and engine.set_label.call_args.args[3] != rgba
+        with patch.dict(globals(), PALETTE=THEMES["light"], LETTERING=None):
+            engine._labels(scene.flights, 1)
+            assert engine.set_label.call_count == 3
+            engine._labels(scene.flights, 2)
+            assert engine.set_label.call_count == 4
+            with patch.dict(globals(), _FONT_ENTRY={}, LABEL_FONT=_font("Sans", 17, Pango.Weight.BOLD)):
+                engine._labels(scene.flights, 2)
+                assert engine.set_label.call_count == 5
+        roster({})
+        engine.clear_label.assert_called_once_with(123, wire, n)
+        assert not engine.label_cache
+        roster({"b": "W" * 200}, 2)
+        _, _, _, rgba, length, w, h, scale = engine.set_label.call_args.args
+        assert w == 512 and 0 < h <= 128 and length == w * h * 4 and scale == 2
+        scene.rail_half = 102
+        engine.flights(scene)
+        engine._labels(scene.flights, 2)
+        engine.clear_label.assert_called_with(123, b"b", 1)
+        assert not engine.label_cache
+        scene.rail_half = None
+        engine.set_label.side_effect = [True, False]
+        with patch.object(sys, "stderr", io.StringIO()) as log:
+            roster({"b": "Beta", "c": "Gamma"})
+            assert not engine.gpu_labels and not engine.label_cache and "rejected" in log.getvalue()
+            assert engine.clear_label.call_count == 3
+    engine.close()
+    print("Premultiplied RGBA, label cache, rename, theme, scale, font, departure, Panel and upload failure: ok")
+
+
+def _check_particle_pacing():
+    from unittest.mock import patch
+
+    dust = _NativeDust.__new__(_NativeDust)
+    dust.sample_mode = None
+    dust.engine = types.SimpleNamespace(present_path="dmabuf", gpu_labels=True)
+    clock = types.SimpleNamespace(get_frame_counter=lambda: frame)
+
+    def timings(index):
+        stamp = 1_000_000 + index * 16000 + (40000 if index >= 1 else 0) + (50000 if index >= 230 else 0)
+        return types.SimpleNamespace(get_complete=lambda: frame >= index + 2, get_presentation_time=lambda: stamp)
+
+    clock.get_timings = timings
+    with patch.object(sys, "stderr", io.StringIO()) as log, patch.object(time, "monotonic", lambda: now):
+        for frame in range(233):
+            now = frame * .01 + (.09 if frame >= 50 else 0) + (.07 if frame >= 51 else 0)
+            dust.sample(clock, "Overlay")
+            dust.sample(clock, "Overlay")
+        cold, warm = log.getvalue().splitlines()[-1].split(", warm ")
+        assert cold.startswith("Rook native Overlay [dmabuf, gpu_labels=on]: cold 0..50 submitted ")
+        assert "p95 10.00 ms, max 100.00 ms" in cold and "p95 16.00 ms, max 56.00 ms" in cold
+        assert "51/51 timestamps" in cold and warm.startswith("51..230 submitted ")
+        assert "p95 10.00 ms, max 80.00 ms" in warm and "p95 16.00 ms, max 66.00 ms" in warm
+        assert "180/180 timestamps" in warm and len(dust.sample_times) == 231
+        for mode in ("Peek", "Panel", "Overlay"):
+            now += 10
+            frame += 1
+            dust.sample(clock, mode)
+            assert dust.sample_times == [now] and dust.sample_ids == [frame] and dust.presented == [None]
+            assert dust.pending_times == {frame: 0} and dust.reported == 0
+    print("Cold 0..50 and warm 51..230 submissions, delayed presentations and mode resets: ok")
+
+
 def _check_particle_snapshots():
     """The first two draws keep the same scene even if the first render reveals v3 support."""
     from unittest.mock import Mock, patch
+
+    _check_particle_presentation()
+    _check_particle_labels()
+    _check_particle_pacing()
 
     def layout(*args):
         buf, _, length = args[-3:]
@@ -22264,7 +22702,21 @@ def _check_rust_engine():
 
     try:
         scene.handle({"state": "ready"}, 0)
-        with (patch.multiple(scene, _form_targets=forbidden, _move=forbidden, _step_dust=forbidden,
+        if engine.async_rgba:
+            scene.step(1 / 60, engine=engine)
+            texture = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+            if engine.supports("async_ring_v3"):
+                assert texture is None and engine.present_path == "async-ring"
+                deadline = time.monotonic() + 2
+                while texture is None and time.monotonic() < deadline:
+                    scene.step(scene.last + 1 / 60, engine=engine)
+                    texture = gl.draw_main(scene, WIDTH, 640, centre, 1, None)
+                assert texture is not None and gl.engine is engine and engine.present_path == "async-ring"
+                assert (texture.get_width(), texture.get_height()) == (192, 128)
+                assert abs(centroid(texture) - scene.rest_pad) < 10
+        # The same-tick crop and pixel checks below exercise the synchronous ABI.
+        with (patch.object(engine, "async_rgba", None),
+              patch.multiple(scene, _form_targets=forbidden, _move=forbidden, _step_dust=forbidden,
                              dispatch_gl_rows=forbidden),
               patch.multiple(familiars.Familiars, step=forbidden, rows=forbidden, _grains=forbidden),
               patch.object(devs_pack, "eval_helix_strands", forbidden),
