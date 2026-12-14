@@ -2400,6 +2400,7 @@ class Familiars:
         st, ly, n = self.stage, self.loop_y, TRACE
         unfurl = st.base is CRESCENT
         grow = 1.0 if unfurl or st.base is ORRERY and self.closing else 0.25 + 0.75 * ease_out(self.open_k)
+        fade = 1.0 if unfurl or self.closing else smooth((self.open_k - 0.3) / 0.7)  # In as the opening wave settles.
         drawn = 0.56 * ease_out(self.open_k)  # Unfurling: the line draws out both ways from under the loop.
         ph = getattr(self, "trace_phase", 0.0)
         alpha = getattr(self, "trace_a", 0.0)
@@ -2423,7 +2424,7 @@ class Familiars:
         for i in range(n):
             x, y, z, share = self._orbit_at(i, n, self.trace_spread)
             x, y = x * grow, ly + y * grow
-            v = TRACE_LIGHT * (TRACE_BACK + (1.0 - TRACE_BACK) * (0.5 + 0.5 * z)) * alpha * share
+            v = TRACE_LIGHT * (TRACE_BACK + (1.0 - TRACE_BACK) * (0.5 + 0.5 * z)) * alpha * share * fade
             if unfurl and self.open_k < 1.0:
                 u = abs(arc_u(TAU * i / n + ph) - 0.5)
                 v *= smooth((drawn - u) / 0.05) * (1.0 + 2.5 * exp(-0.5 * ((drawn - u) / 0.025) ** 2))
@@ -3578,7 +3579,8 @@ def wave_rows(flock, now, out):
     if opening:  # The view opens (or closes) on a ripple: the orbit's line runs out of the loop to its place.
         k = flock.open_k
         s = 0.25 + 0.75 * ease_out(min(1.0, k / 0.55))
-        light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.05) * (1.0 - smooth((k - 0.45) / 0.15))
+        # It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
+        light = WAVE_LIGHT * LOOP_REST * 0.8 * smooth(k / 0.2) * (1.0 - smooth((k - 0.5) / 0.5))
         for i, (ox, oy, z, dx, dy) in enumerate(flock._ring[1]):
             q = (5.0 + 10.0 * s) / (math.hypot(dx, dy) or 1.0)
             v = light * (0.55 + 0.225 * (1.0 + z)) * (1.0 - 0.4 * (i % 2))

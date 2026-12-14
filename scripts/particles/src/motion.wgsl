@@ -124,6 +124,9 @@ fn trace(s: Seed) -> Particle {
         xy = mix(pt.xy, vec2f(0,frame.orbit_y), 0.75*progress*progress*progress);
     }
     var v = 0.30 * (0.55 + 0.45 * (0.5 + 0.5 * pt.z));
+    if !crescent && frame.clock.z == 0.0 {
+        v *= smoothstep(0.3, 1.0, frame.clock.y);  // The line fades in as the opening wave settles onto it.
+    }
     if crescent {
         let u = arc_u(angle);
         v *= smoothstep(0.0, 0.035, u) * smoothstep(0.0, 0.035, 1.0 - u);
@@ -282,7 +285,8 @@ fn wave(i: u32, j: u32) -> Particle {
     let u = max(0.0,1.0-k/0.55);
     let spread = 1.0 - 0.75*u*u*u;
     let velocity = (5.0+10.0*spread)*normalize(orbit(a+0.02).xy-p.xy);
-    var v = 1.4*0.8*smoothstep(0.0,0.05,k)*(1.0-smoothstep(0.45,0.6,k));
+    // It fades in as it leaves the loop and rests on the orbit as the line fades in, gone as the view opens.
+    var v = 1.4*0.8*smoothstep(0.0,0.2,k)*(1.0-smoothstep(0.5,1.0,k));
     v *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*f32(j%2u));
     if ((i-640u)*2654435761u)%100u < 12u { v *= 0.5; }
     return Particle(vec4f(mix(vec2f(0,frame.orbit_y),p.xy,spread),v,0.45*p.z),vec4f(velocity,1.12,0.6),vec4f(1,2,1,0));
@@ -302,7 +306,7 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         if frame.wave_age>=-0.30 && frame.wave_age<0.57 && slot<480u {
             rows[i]=genesis_wave(i,slot,frame.wave_age+0.30);
-        } else if frame.crescent == 0.0 && frame.clock.z == 0.0 && frame.clock.y < 0.6 && slot<480u { rows[i] = wave(i,slot); }
+        } else if frame.crescent == 0.0 && frame.clock.z == 0.0 && frame.clock.y < 1.0 && slot<480u { rows[i] = wave(i,slot); }
         else { rows[i] = comet(i,slot-u32(bodies[ORBIT].motion.z)*480u); }
         return;
     }
