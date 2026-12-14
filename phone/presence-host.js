@@ -1850,6 +1850,10 @@
     if (d.origin && rollback) {
       peek = d.base;
       const { mode, width, displayId, side, demo } = d.origin;
+      if (mode === "companion") {
+        companion = true;
+        document.body.classList.add("companion");
+      }
       setPanelDock({ revision: rrev, open: mode === "panel", width, monitor: displayId, side, demo });
       park();
     }
@@ -1935,7 +1939,8 @@
     if (!d || d.request !== sample.request || d.terminal || sample.sampleSeq <= d.seq) return null;
     const { pointer, press, screen, time, dragToken, sampleSeq, origin } = sample;
     if (!d.dragToken) {
-      if (sample.gen <= rgen || sample.revision !== d.revision || companion) return null;
+      if (sample.gen <= rgen || sample.revision !== d.revision) return null;
+      if (companion && origin.mode !== "companion") return null;
       session = sample.session;
       rgen = sample.gen;
       rrev = Math.max(rrev, sample.revision);
@@ -1948,14 +1953,15 @@
     const { area } = screen;
     const free = { x: pointer.x - d.grabOffset.x, y: pointer.y - d.grabOffset.y };
     const panelOrigin = origin.mode === "panel";
+    const companionOrigin = origin.mode === "companion";
     if (d.phase === "tether") {
       const dx = pointer.x - d.press.x, dy = pointer.y - d.press.y;
       const gain = 1 / (1 + Math.hypot(dx, dy) / 64);
-      const elastic = panelOrigin
+      const elastic = (panelOrigin || companionOrigin)
         ? { x: d.anchor.x + dx * gain, y: d.anchor.y + dy * gain, broken: RookPeek.detached(dx, dy) }
         : RookPeek.tether_pos(d.anchor, pointer, d.press);
       if (!elastic.broken) {
-        indicators(screen, panelOrigin ? {} : { zone: "dock", dock_glow: 1 });
+        indicators(screen, (panelOrigin || companionOrigin) ? {} : { zone: "dock", dock_glow: 1 });
         const base = panelOrigin ? dockTarget(area, origin.width, origin.side) : [screen.home.x - area.x - area.w / 2,
           screen.home.y - area.y - ANCHOR_TOP, 1];
         d.home = base;
@@ -1968,6 +1974,9 @@
           d.suppress = origin.side;
           peek = null;
           setPanelDock({ revision: rrev, open: false, width: origin.width, monitor: origin.displayId, demo: "live" });
+        } else if (companionOrigin) {
+          companion = false;
+          document.body.classList.remove("companion");
         }
         if (!reduced.matches) d.residual = { x: elastic.x - free.x, y: elastic.y - free.y,
           scale: d.stage?.[2] ?? (panelOrigin ? dockScale(origin.width) : 1), time };
@@ -1976,6 +1985,16 @@
     }
     if (d.phase === "free") {
       if (screen.monitor !== origin.displayId) d.suppress = null;
+      if (screen.isCompanionHome) {
+        Object.assign(d, { monitor: screen.monitor, candidate: null, seam: null, zone: "companion" });
+        indicators(screen, {});
+        const fy = atRest() ? 0 : RookPeek.form_dy(RookPeek.rooms(free.x, free.y, area));
+        d.spot = RookPeek.to_spot(...RookPeek.park_clamp(free.x, free.y - fy, area), area);
+        peek = { on: true, revision: rrev, area, monitor: d.monitor, cx: free.x, cy: free.y - fy };
+        park();
+        render();
+        return { dragToken, sampleSeq, ...stageGeometry };
+      }
       const seams = RookPeek.seams(sample.frames, sample.index, pointer.y);
       const target = { ...screen, seams };
       let prev = screen.monitor === d.monitor ? d.zone : null;
@@ -2015,13 +2034,15 @@
     d.terminal = true;
     if (d.phase === "free") {
       const { monitor, monitor_name } = sample.screen;
-      const mode = d.zone === "dock" ? "overlay" : d.zone ? "panel" : "peek";
+      const mode = d.zone === "companion" ? "companion" : d.zone === "dock" ? "overlay" : d.zone ? "panel" : "peek";
       const origin = d.origin.mode;
-      const event = origin === "peek" && mode === "peek" ? "peek_parked" : "mode_commit";
-      result.commit = { event, origin, mode, session, gen: rgen, revision: sample.revision, monitor, monitor_name,
-        rx: d.spot[0], ry: d.spot[1], side: mode === "panel" ? d.zone : d.origin.side };
-      d.commit = result.commit;
-      d.screen = sample.screen;
+      if (!(origin === "companion" && mode === "companion")) {
+        const event = origin === "peek" && mode === "peek" ? "peek_parked" : "mode_commit";
+        result.commit = { event, origin, mode, session, gen: rgen, revision: sample.revision, monitor, monitor_name,
+          rx: d.spot[0], ry: d.spot[1], side: mode === "panel" ? d.zone : d.origin.side };
+        d.commit = result.commit;
+        d.screen = sample.screen;
+      }
     }
     snapDock.hidden = true;
     if (d.commit?.mode !== "panel") snapEdge.hidden = true;
@@ -2039,6 +2060,15 @@
     const { area, width, home } = d.screen;
     pendingMode = event === "mode_commit" ? d : null;
     const from = peekStage(peekLayout, stageGeometry?.stage?.[2]);
+    if (mode === "companion") {
+      settling = null;
+      companion = true;
+      document.body.classList.add("companion");
+      peek = { ...d.base, on: false, revision: rrev };
+      park();
+      render();
+      return;
+    }
     peek = mode === "panel" ? d.base : { on: mode === "peek", revision: rrev, area, monitor,
       cx: area.x + rx * area.w, cy: area.y + ry * area.h };
     park();
@@ -2069,6 +2099,8 @@
     if (result.accepted || stale) return;
     resetStage();
     const s = result.snapshot;
+    companion = !!s.companion_connected;
+    document.body.classList.toggle("companion", companion);
     const area = d.base?.monitor === s.peek.monitor ? d.base.area : d.screen.area;
     peek = { ...s.peek, revision: rrev, area, cx: area.x + s.peek.rx * area.w, cy: area.y + s.peek.ry * area.h };
     setPanelDock({ ...s, revision: rrev, open: s.panel });
@@ -2104,7 +2136,7 @@
       e.stopImmediatePropagation();
     }, true);
     hit.addEventListener("pointerdown", (e) => {
-      if (docked && !host.spatial || e.button !== 0 || spatial || companion) return;
+      if (docked && !host.spatial || e.button !== 0 || spatial || companion && !host.spatial) return;
       // Clear any stale pointer state from a resize-interrupted press; SpatialDrag.start takes over cleanly from settling.
       drag = null;
       if (host.spatial) {

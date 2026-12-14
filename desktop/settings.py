@@ -189,7 +189,7 @@ MEDIUM_VOICE_RENAMES = {"southern-ember": "ember", "velvet-test": "sound-enginee
 MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
-SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "listen_after", "smart_turn",
+SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "companion_home", "listen_after", "smart_turn",
             "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
@@ -295,7 +295,7 @@ def valid(data):
             found[key] = value.strip().lower()
         elif key == "quick_key" and (chord := parse_chord(value)):
             found[key] = chord
-        elif key == "companion_screen" and isinstance(value, str) and value.strip():
+        elif key in ("companion_screen", "companion_home") and isinstance(value, str) and value.strip():
             found[key] = "off" if value.strip().lower() == "off" else " ".join(value.split())
         elif key == "listen_after" and isinstance(value, str) and value.strip().lower() in LISTEN_AFTERS:
             found[key] = value.strip().lower()
@@ -701,6 +701,13 @@ def companion_screen_in_force(saved):
     """Return (companion_screen, source): the saved monitor, or "off", while valid, else the default, off."""
     if "companion_screen" in (found := valid({"companion_screen": saved.get("companion_screen")})):
         return found["companion_screen"], "settings file"
+    return COMPANION_SCREEN, "default"
+
+
+def companion_home_in_force(saved):
+    """Return (companion_home, source): the remembered drag-to-companion monitor, or "off", else the default, off."""
+    if "companion_home" in (found := valid({"companion_home": saved.get("companion_home")})):
+        return found["companion_home"], "settings file"
     return COMPANION_SCREEN, "default"
 
 

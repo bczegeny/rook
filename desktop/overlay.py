@@ -13081,6 +13081,7 @@ class Overlay(Gtk.Application):
         self._focus_move = None
         self._game_leave = None  # The GAME_LEAVE_MS timer after the game lost focus at rest, or None.
         self.companion_screen = None  # The companion_screen setting: the monitor Rook lives on alone, or None to follow focus.
+        self.companion_home = None  # Remembered monitor that enters Companion Mode when Rook is dropped onto it.
         # While it is connected, its stage (CompanionStage): the window covers it, and the presence and the panel live in it.
         self.companion_stage, self._panel_gl, self._hud = None, None, {}
         # Companion Screen mode's viewer, on the focused monitor while media shows: its scene, and that monitor's
@@ -16460,6 +16461,9 @@ class Overlay(Gtk.Application):
         base = snap["peek"]
         self._peek_target = (base["monitor"], base["rx"], base["ry"]) if base["on"] else None
         self._dock_hold = None
+        if "companion_screen" in snap:
+            self.companion_screen = snap["companion_screen"] or None
+            self._companion_connected = bool(snap.get("companion_connected"))
         if snap["panel"]:
             self._open_rail(snap["width"], snap["side"], self._monitor_named(snap["monitor"]), immediate=True)
             self._rail_preview(snap["demo"])
@@ -16499,6 +16503,8 @@ class Overlay(Gtk.Application):
                 self._stage_fall_back("the stage setting is off")
         if "companion_screen" in msg and (msg["companion_screen"] is None or isinstance(msg["companion_screen"], str)):
             self._set_companion_screen(msg["companion_screen"] or None)
+        if "companion_home" in msg and (msg["companion_home"] is None or isinstance(msg["companion_home"], str)):
+            self.companion_home = None if not msg["companion_home"] or msg["companion_home"] == "off" else msg["companion_home"]
         if isinstance(msg.get("font"), str):
             self._set_font(msg["font"])
         if isinstance(msg.get("light_dust"), str):
@@ -17632,7 +17638,8 @@ class Overlay(Gtk.Application):
         if self.carry:
             return
         self._click_only = None
-        if self.companion_stage or self._companion_connected:
+        from_companion = bool(self.companion_stage or self._companion_connected)
+        if from_companion and not self._on_loop(x, y, busy=True):
             self._click_only = x, y
             return
         interrupted, self._settle = self._settle, None
@@ -17643,7 +17650,7 @@ class Overlay(Gtk.Application):
         point, monitors = _drag_sample()
         if not point:
             return
-        if desk.companion_screen_monitor(monitors, self.companion_screen):
+        if not from_companion and desk.companion_screen_monitor(monitors, self.companion_screen):
             self._report_companion(True)
             return
         c.outputs, c.frames = self._carry_outputs(monitors)
@@ -17666,15 +17673,19 @@ class Overlay(Gtk.Application):
             self.in_game = False
             self.scene.game_origin = None
             self._set_theme(self._theme_now())
-        c.origin = "panel" if self.rail_open else "peek" if self._peek else "overlay"
-        c.phase = "free" if (self._game_drag() and not self.rail_open) or self._peek else "tether"
+        c.origin = "companion" if from_companion else "panel" if self.rail_open else "peek" if self._peek else "overlay"
+        c.phase = "free" if (not from_companion and ((self._game_drag() and not self.rail_open) or self._peek)) else "tether"
         c.side, c.demo = self.rail_side, getattr(self, "rail_demo", None)
         c.zone = c.dwell = c.suppress = c.catch = c.target = None
         c.press = c.pointer = point
         c.start = self.left, self.top
         ox, oy = c.outputs[c.source][2]
-        cx = self.left + (self._dispatch_cx or WIDTH / 2)
-        c.anchor = dict(x=ox + cx, y=oy + self.top + self._form_y())
+        if from_companion and self.companion_stage is not None:
+            cx, cy = self.companion_stage.centre(self.scene.last)
+            c.anchor = dict(x=ox + self.left + cx, y=oy + self.top + cy)
+        else:
+            cx = self.left + (self._dispatch_cx or WIDTH / 2)
+            c.anchor = dict(x=ox + cx, y=oy + self.top + self._form_y())
         c.grab_offset = point["x"] - c.anchor["x"], point["y"] - c.anchor["y"]
         if self.rail_open:
             self._clear_quick_focus()
@@ -17712,12 +17723,14 @@ class Overlay(Gtk.Application):
         if c.phase == "tether":
             shown = peek.tether_pos(c.anchor, point, c.press)
             broken = shown["broken"]
-            if c.origin == "panel":
+            if c.origin in ("panel", "companion"):
                 gain = 1 / (1 + math.hypot(dx, dy) / 64)
                 shown = dict(x=c.anchor["x"] + dx * gain, y=c.anchor["y"] + dy * gain)
                 broken = peek.detached(dx, dy)
             if not broken:
                 self.scene.drag = dict(state="tether", dx=dx, dy=dy)
+                if c.origin == "companion":
+                    return
                 monitor, area, (ox, oy), _ = c.outputs[c.source]
                 if c.origin == "overlay":
                     self._dock_preview(monitor, self._dock_screen(monitor, area), 1.0, True)
@@ -17755,6 +17768,17 @@ class Overlay(Gtk.Application):
         game_drag = self._game_drag()
         pointer = dict(x=point["x"] - ox, y=point["y"] - oy)
         anchor = dict(x=free["x"] - ox, y=free["y"] - oy)
+        over_companion = (
+            (c.origin == "companion" and name == c.source)
+            or bool(self.companion_home and desk.monitor_matches(self.companion_home, name, monitor.get_description() or ""))
+        )
+        if over_companion:
+            c.zone, c.dwell = "companion", None
+            self._dock_preview()
+            self._snap_preview(None)
+            c.shown, c.free_anchor = anchor, anchor
+            self._preview_park(monitor, anchor)
+            return
         snap = peek.snap(pointer, anchor, screen, c.zone, strict=game_drag, suppress_edge=c.suppress)
         if snap["suppress_cleared"]:
             c.suppress = None
@@ -17775,7 +17799,7 @@ class Overlay(Gtk.Application):
             if not k:
                 c.catch = None
         c.shown, c.free_anchor = shown, anchor
-        if name != c.source:
+        if name != c.source or c.origin == "companion":
             self._preview_park(monitor, shown)
             return
         self._preview_park()
@@ -17861,6 +17885,8 @@ class Overlay(Gtk.Application):
                 self._move_window(hx + round(WIDTH / 2 - (self._dispatch_cx or WIDTH / 2)), hy)
                 self._place("the rail glide was interrupted")
             return True
+        if c.origin == "companion":
+            return True
         if c.origin == "panel" and not self.rail_open:
             if self.monitor.is_valid():
                 self._open_rail(self.rail_width, c.side, self.monitor, immediate=True)
@@ -17908,7 +17934,7 @@ class Overlay(Gtk.Application):
                 self._carry_cancel()
                 return
             c.outputs, c.frames = self._carry_outputs(monitors)
-            if c.source not in c.outputs or desk.companion_screen_monitor(monitors, self.companion_screen):
+            if c.source not in c.outputs or (c.origin != "companion" and desk.companion_screen_monitor(monitors, self.companion_screen)):
                 self._carry_cancel()
                 self._check_focus()
                 return
@@ -17956,6 +17982,8 @@ class Overlay(Gtk.Application):
         self._carry_clear(keep_edge=edge)
         if c.phase == "tether":
             self._dock_hold = c.hold
+            if c.origin == "companion":
+                return
             hx, hy = self.home_xy or c.start
             hx += round(WIDTH / 2 - (self._dispatch_cx or WIDTH / 2))
             if _reduced_motion():
@@ -17973,6 +18001,23 @@ class Overlay(Gtk.Application):
                 self._place("a game drag ended")
             return
         monitor, area, _, _ = c.outputs[c.target]
+        if c.zone == "companion":
+            if c.origin == "companion" and c.target == c.source:
+                return
+            stable = desk.stable_monitor_name({"name": c.target, "description": monitor.get_description() or ""})
+            msg = dict(event="mode_commit", session=self._instance, revision=self._rrev, gen=c.gen,
+                       origin=c.origin, mode="companion", monitor=c.target, monitor_name=stable)
+            self._close_rail(home=False)
+            self._peek_target = self._dock_hold = self.home_xy = None
+            self.companion_screen = self.companion_home or stable
+            self._companion_connected = True
+            self._place("Rook dropped on the Companion home monitor")
+            self._emit(msg)
+            return
+        if c.origin == "companion":
+            self.companion_screen = None
+            self._companion_connected = False
+            self._use_stage(None)
         mode = "panel" if edge else "overlay" if c.zone == "dock" else "peek"
         msg = dict(event="mode_commit", session=self._instance, revision=self._rrev, gen=c.gen,
                    origin=c.origin, mode=mode, monitor=c.target, monitor_name=monitor.get_description() or c.target)

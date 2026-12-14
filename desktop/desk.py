@@ -3612,6 +3612,26 @@ def hyprland_json(command, timeout=0.5):
     return PLATFORM.hyprland_json(command, timeout=timeout)
 
 
+def stable_monitor_name(monitor):
+    """Stable monitor description without any trailing (connector) suffix, falling back to connector name."""
+    if not isinstance(monitor, dict):
+        return ""
+    name = str(monitor.get("name") or "").strip()
+    desc = str(monitor.get("description") or "").strip()
+    if desc and name and desc.endswith(f" ({name})"):
+        desc = desc[:-len(f" ({name})")].strip()
+    return desc or name
+
+
+def monitor_matches(wanted, name="", description=""):
+    """Whether a monitor with connector/id name and description matches wanted (off never matches)."""
+    wanted = (wanted or "").strip().casefold()
+    if not wanted or wanted == "off":
+        return False
+    return (str(name or "").strip().casefold() == wanted
+            or wanted in str(description or "").strip().casefold())
+
+
 def companion_screen_monitor(monitors, wanted):
     """The monitor in Hyprland's monitor list that the companion_screen setting names, or None. wanted is the connector
     name, such as DP-2, or text in the monitor's description, in any case, since a port can change on a replug."""
@@ -3831,6 +3851,12 @@ def _check_portability():
         os.environ["ROOK_HELPER"] = "/test/override"
         assert mac.helper_command() == ["/test/override"]
 
+    assert stable_monitor_name({"name": "DP-1", "description": "Graphica Computer 12.3FHD (DP-1)"}) == "Graphica Computer 12.3FHD"
+    assert stable_monitor_name({"name": "DP-1", "description": "Graphica Computer 12.3FHD"}) == "Graphica Computer 12.3FHD"
+    assert stable_monitor_name({"name": "DP-1", "description": ""}) == "DP-1"
+    assert monitor_matches("Graphica Computer 12.3FHD", "DP-3", "Graphica Computer 12.3FHD (DP-3)")
+    assert not monitor_matches("off", "DP-1", "off")
+    assert not monitor_matches("Graphica Computer 12.3FHD", "DP-2", "Samsung Odyssey G91SD")
     windows = _Windows()
     base = {"XDG_CONFIG_HOME": "caller", "OTHER": "kept"}
     for mac in (False, True):

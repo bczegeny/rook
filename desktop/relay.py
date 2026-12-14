@@ -384,7 +384,7 @@ from settings import (
     font_in_force, fonts, light_dust_in_force, light_dusts, listen_after_in_force, match_voice,
     medium_voice, medium_voice_url, points_to_engine, read_settings, recording_minutes_in_force,
     smart_turn_in_force, smart_turn_threshold_in_force, speak_thoughts_in_force, stage_in_force,
-    companion_screen_in_force, theme_pack_in_force, theme_packs,
+    companion_screen_in_force, companion_home_in_force, theme_pack_in_force, theme_packs,
     valid, valid_cloud_voice_url, valid_medium_voice_url, voice_python, voices, write_settings,
 )
 import update_check
@@ -513,13 +513,23 @@ def companion_screen_said(value):
                   "is. " + (f"Connected monitors: {listed}." if listed else missing))
 
 
-def save_presence_setting(key, value):
-    # Read again after the desktop replies so an unrelated change survives the wait.
+def save_presence_settings(updates):
+    # Read again after the desktop replies so unrelated changes survive the wait.
     saved, previous = read_settings(strict=True)
-    old = (settings.quick_key_in_force if key == "quick_key" else settings.presence_mode_in_force)(saved)[0]
-    if old != value:
-        previous[key] = old
-    write_settings({**saved, key: value}, previous, updated={key})
+    readers = {"quick_key": settings.quick_key_in_force, "presence_mode": settings.presence_mode_in_force,
+               "companion_screen": settings.companion_screen_in_force,
+               "companion_home": settings.companion_home_in_force}
+    merged = dict(saved)
+    for key, value in updates.items():
+        old = readers[key](saved)[0]
+        if old != value:
+            previous[key] = old
+        merged[key] = value
+    write_settings(merged, previous, updated=set(updates))
+
+
+def save_presence_setting(key, value):
+    save_presence_settings({key: value})
 
 
 def settings_command(argv):
@@ -529,9 +539,12 @@ def settings_command(argv):
         if not isinstance(monitors, list) or not monitors:
             leave("Rook could not list the connected monitors." if desk.IS_WINDOWS else
                   "Rook could not ask Hyprland for its monitors, so it cannot list them.")
-        pinned = desk.companion_screen_monitor(monitors, companion_screen_in_force(read_settings()[0])[0])
+        saved_screens = read_settings()[0]
+        pinned = desk.companion_screen_monitor(monitors, companion_screen_in_force(saved_screens)[0])
+        home = desk.companion_screen_monitor(monitors, companion_home_in_force(saved_screens)[0])
         for mon in monitors:
-            mark = " (companion screen)" if mon is pinned else ""
+            tags = [tag for cond, tag in ((mon is pinned, "companion screen"), (mon is home, "companion home")) if cond]
+            mark = f" ({', '.join(tags)})" if tags else ""
             utter(f"{mon.get('name')}{mark}: {mon.get('description') or 'no description'}")
         return
     if command == "voices":
@@ -600,6 +613,7 @@ def settings_command(argv):
             stage, source = stage_in_force(saved_file)
             values["stage"] = {"value": stage, "source": source}
             values["companion_screen"] = dict(zip(("value", "source"), companion_screen_in_force(saved_file)))
+            values["companion_home"] = dict(zip(("value", "source"), companion_home_in_force(saved_file)))
             listen, source = listen_after_in_force(saved_file)
             values["listen_after"] = {"value": listen, "source": source}
             st_mode, source = smart_turn_in_force(saved_file)
@@ -1069,6 +1083,7 @@ def settings_command(argv):
                       "speak_thoughts": speak_thoughts_in_force(saved)[0],
                       "stage": stage_in_force(saved)[0],
                       "companion_screen": companion_screen_in_force(saved)[0],
+                      "companion_home": companion_home_in_force(saved)[0],
                       "recording_minutes": recording_minutes_in_force(saved)[0]})
     from_previous = value.lower() == "previous"
     if from_previous:
@@ -1169,6 +1184,15 @@ def settings_command(argv):
         if value is None:
             leave("companion_screen takes off, or a monitor's name or words of its description. "
                   "relay.py screens lists them.")
+    elif key == "companion_home":
+        value = valid({key: value}).get(key)
+        if value is None:
+            leave("companion_home takes off, or a monitor's name or words of its description. "
+                  "relay.py screens lists them.")
+        if value != "off" and not from_previous and not desk.IS_MAC:
+            mon = desk.companion_screen_monitor(desk.hyprland_json("monitors"), value)
+            if mon:
+                value = desk.stable_monitor_name(mon) or value
     elif key == "listen_after":
         value = value.lower()
         if value not in LISTEN_AFTERS:
@@ -1227,8 +1251,8 @@ def settings_command(argv):
         previous = {**previous, key: in_force[key]}
     left = save_checked({**saved, key: value}, previous, updated={key})
     left_note = f" (left alone: {', '.join(left)})" if left else ""
-    screen, screen_note = companion_screen_said(value) if key == "companion_screen" else (None, "")
-    if key == "companion_screen" and (running is None or key not in running["settings"]):
+    screen, screen_note = companion_screen_said(value) if key in ("companion_screen", "companion_home") else (None, "")
+    if key in ("companion_screen", "companion_home") and (running is None or key not in running["settings"]):
         left_note = screen_note + left_note
     if key == "context_trigger_tokens":  # Rook reads it after each turn. Nothing to apply now.
         utter(f"Saved context_trigger_tokens = {shown}. Rook reads it after each turn.{left_note}")
@@ -1300,6 +1324,15 @@ def settings_command(argv):
                   f"your companion screen, whatever has focus. Media opens on the focused monitor.{left_note}")
         else:
             utter(f"Saved companion_screen = {shown}.{screen_note}{left_note}")
+        return
+    if key == "companion_home":
+        if applied.get("companion_home") == "off":
+            utter(f"Cleared the companion home monitor.{left_note}")
+        elif screen:
+            utter(f"Remembered {desk.stable_monitor_name(screen)} as your companion home monitor. "
+                  f"Drop Rook onto it to enter Companion Mode, and drag Rook off it to return to Peek Mode.{left_note}")
+        else:
+            utter(f"Saved companion_home = {shown}.{screen_note}{left_note}")
         return
     if key == "listen_after":
         utter(f"Listen after speaking is now {applied.get('listen_after')}, starting from the next answer.{left_note}")

@@ -800,17 +800,18 @@ class SpatialDrag:
         request = body.get("request")
         if not number(request):
             return
-        if h.companion or body.get("revision") != h.revision or (self.token and not self.settling):
+        if body.get("revision") != h.revision or (self.token and not self.settling):
             h.page("spatialCancel", {"request": request})
             return
         self.stop_input()
         h.cancel_motion()
-        screen = (screen_named(h.dock.get("monitor")) if h.docked else h.panel.screen()) or A.NSScreen.mainScreen()
+        screen = (h.companion or (screen_named(h.dock.get("monitor")) if h.docked else h.panel.screen())
+                  or A.NSScreen.mainScreen())
         if not screen:
             h.page("spatialCancel", None)
             return
         press = h.panel.down_point
-        self.origin = {"mode": "panel" if h.docked else "peek" if h.peek_visible else "overlay",
+        self.origin = {"mode": "companion" if h.companion else "panel" if h.docked else "peek" if h.peek_visible else "overlay",
                        "revision": h.revision, "displayId": monitor_id(screen), "side": h.dock.get("side", "right"),
                        "width": dock_width(h.dock, screen.visibleFrame().size.width), "demo": h.dock.get("demo", "live"),
                        "spot": [h.rx, h.ry], "hold": h.hold or {},
@@ -940,7 +941,12 @@ class SpatialDrag:
         top = A.NSMaxY(screens[0].frame())
         home = h.panel_frame(screen)
         area = screen.visibleFrame()
-        destination = {"monitor": monitor_id(screen), "monitor_name": screen.localizedName() or "",
+        mon_id, mon_name = monitor_id(screen), screen.localizedName() or ""
+        home_match = bool(h.companion_home and (
+            mon_id.casefold() == h.companion_home.casefold()
+            or h.companion_home.casefold() in mon_name.casefold()))
+        destination = {"monitor": mon_id, "monitor_name": mon_name,
+                       "isCompanionHome": home_match or (self.origin["mode"] == "companion" and mon_id == self.origin["displayId"]),
                        "area": logical_rect(area, top), "width": dock_width(h.dock, area.size.width),
                        "home": {"x": A.NSMidX(home), "y": top - A.NSMaxY(home) + 110}}
         self.seq += 1
@@ -982,15 +988,20 @@ class SpatialDrag:
             W.WKContentWorld.pageWorld(), completed)
 
     def valid(self, commit, monitor):
-        if not isinstance(commit, dict) or not self.origin or self.host.companion:
+        if not isinstance(commit, dict) or not self.origin:
+            return False
+        origin_mode = self.origin["mode"]
+        if self.host.companion and origin_mode != "companion":
             return False
         mode = commit.get("mode")
-        parked = mode == self.origin["mode"] == "peek"
+        if origin_mode == "companion" and mode == "companion":
+            return False
+        parked = mode == origin_mode == "peek"
         return (commit.get("session") == self.host.session and commit.get("gen") == self.generation
                 and commit.get("revision") == self.origin["revision"] and commit.get("monitor") == monitor
-                and commit.get("origin") == self.origin["mode"] and mode in ("overlay", "panel", "peek")
+                and commit.get("origin") == origin_mode and mode in ("overlay", "panel", "peek", "companion")
                 and commit.get("event") == ("peek_parked" if parked else "mode_commit")
-                and commit.get("side") in ("left", "right")
+                and (mode != "panel" or commit.get("side") in ("left", "right"))
                 and (mode != "peek" or (number(commit.get("rx")) and number(commit.get("ry")))))
 
     def finish(self, result, sample):
@@ -1005,19 +1016,36 @@ class SpatialDrag:
                 self.cancel()
                 return
             self.pending_gen = None if commit["event"] == "peek_parked" else self.generation
-            h.docked = commit["mode"] == "panel"
-            h.dock = {"open": h.docked, "revision": h.revision, "monitor": monitor, "width": screen["width"],
-                      "side": commit["side"], "demo": self.origin["demo"] if h.docked else "live"}
-            if not h.docked:
-                h.peek = commit["mode"] == "peek"
-                if h.peek:
-                    h.desired = h.current = monitor
-                    h.rx, h.ry = commit["rx"], commit["ry"]
-                else:
-                    h.hold = {"monitor": monitor, "focus": monitor_id(active_screen())}
+            left_companion = self.origin["mode"] == "companion"
+            if commit["mode"] == "companion":
+                h.docked = h.peek = False
+                h.companion_name = h.companion_home or screen["monitor_name"] or monitor
+                h.companion = screen_named(monitor)
+            else:
+                if left_companion:
+                    h.companion_name = ""
+                    h.companion = None
+                h.docked = commit["mode"] == "panel"
+                h.dock = {"open": h.docked, "revision": h.revision, "monitor": monitor, "width": screen["width"],
+                          "side": commit["side"], "demo": self.origin["demo"] if h.docked else "live"}
+                if not h.docked:
+                    h.peek = commit["mode"] == "peek"
+                    if h.peek:
+                        h.desired = h.current = monitor
+                        h.rx, h.ry = commit["rx"], commit["ry"]
+                    else:
+                        h.hold = {"monitor": monitor, "focus": monitor_id(active_screen())}
             self.target_monitor = monitor
             self.origin = None
             h.emit(commit)
+            if h.companion:
+                h.page("spatialFinish", self.token)
+                self.clear()
+                h.page("companionChanged", h.companion_name)
+                h.frame(h.companion.visibleFrame())
+                return
+            if left_companion:
+                h.page("companionChanged", None)
         self.watchdog(0.45)
         h.page("spatialFinish", self.token)
 
@@ -1027,7 +1055,7 @@ class Host:
         self.args, self.emit = args, emit
         self.session = str(uuid.uuid4()).upper()
         self.revision = self.rx = self.ry = self.min_width = self.min_height = 0
-        self.desired = self.current = self.companion_name = ""
+        self.desired = self.current = self.companion_name = self.companion_home = ""
         self.companion = self.hold = self.follow = self.outside = None
         self.dust = self.hero_bg = self.tap = self.quick = self.panel = self.web = None
         self.mouse_cache = self.hover_pos = None
@@ -1470,6 +1498,10 @@ class Host:
             return
         base = snapshot["peek"]
         self.drag.clear()
+        if "companion_screen" in snapshot:
+            comp = snapshot["companion_screen"]
+            self.companion_name = comp if isinstance(comp, str) and comp != "off" else ""
+            self.refresh_companion(True)
         self.peek = bool(base.get("on"))
         self.desired = base.get("monitor")
         self.rx, self.ry = base.get("rx", 0), base.get("ry", 0)
@@ -1539,6 +1571,9 @@ class Host:
                     self.refresh_companion(False)
                     if not self.companion:
                         overlay["companion_screen"] = None
+                if "companion_home" in overlay:
+                    home = overlay["companion_home"]
+                    self.companion_home = home if isinstance(home, str) and home != "off" else ""
                 state = overlay.get("state")
                 if isinstance(state, str):
                     self.at_rest = (state in ("ready", "hidden", "result", "error")
@@ -2064,6 +2099,17 @@ def self_check():
         host.update_mouse()
         assert ignored[0] and sent_moves[-1][3] == "exit"
         js_mock.assert_called_with("window.rookPresenceHost?.clearHover()")
+    host.drag.origin = {"mode": "companion", "revision": 3}
+    leave_comp = {"session": host.session, "gen": 0, "revision": 3, "mode": "peek", "origin": "companion",
+                  "side": "left", "event": "mode_commit", "monitor": "5", "rx": 0.2, "ry": 0.8}
+    assert host.drag.valid(leave_comp, "5")
+    stay_comp = {**leave_comp, "mode": "companion"}
+    assert not host.drag.valid(stay_comp, "5")
+    host.companion = None
+    host.drag.origin = {"mode": "peek", "revision": 3}
+    enter_comp = {"session": host.session, "gen": 0, "revision": 3, "mode": "companion", "origin": "peek",
+                  "side": "left", "event": "mode_commit", "monitor": "4"}
+    assert host.drag.valid(enter_comp, "4")
     with tempfile.TemporaryDirectory(prefix="rook-mac-host-") as directory:
         base = Path(directory)
         python, packages, app = base / "python", base / "packages", base / "Rook.app"

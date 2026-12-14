@@ -433,6 +433,17 @@ def check_settings():
         assert run_cli("set", "companion_screen", "Off", **hypr).stdout.startswith("Saved companion_screen = off. Rook is not")
         assert "companion_screen: off (settings file)" in run_cli("get", "companion_screen").stdout
 
+        # companion_home: remembers a monitor by stable description (never volatile DP port name when connected).
+        assert "companion_home: off (default)" in run_cli("get", "companion_home").stdout
+        ch_set = run_cli("set", "companion_home", "DP-2", **hypr)
+        assert ch_set.returncode == 0 and "Saved companion_home = Graphica Computer 12.3FHD." in ch_set.stdout, ch_set
+        assert json.loads(settings_path.read_text())["companion_home"] == "Graphica Computer 12.3FHD"
+        assert run_cli("screens", **hypr).stdout.splitlines() == [
+            "DP-1: Example Desk 27", "DP-2 (companion home): Graphica Computer 12.3FHD"]
+        assert run_cli("set", "companion_home", "off", **hypr).stdout.startswith("Saved companion_home = off.")
+        assert run_cli("set", "companion_home", "previous", **hypr).stdout.startswith("Saved companion_home = Graphica Computer 12.3FHD.")
+        assert run_cli("set", "companion_home", "off", **hypr).returncode == 0
+
         th_set = run_cli("set", "smart_turn_threshold", "0.65")
         assert th_set.returncode == 0 and "Saved smart_turn_threshold = 0.65." in th_set.stdout, (th_set.stdout, th_set.stderr)
         saved = json.loads(settings_path.read_text())
@@ -717,6 +728,7 @@ def check_settings():
                             "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
                             "speak_thoughts": {"value": sp_mode, "source": sp_source},
                             "companion_screen": dict(zip(("value", "source"), settings.companion_screen_in_force(cur))),
+                            "companion_home": dict(zip(("value", "source"), settings.companion_home_in_force(cur))),
                             # A Rook that knows the engine settings, so a voice set applies at once.
                             **({k: {"value": cur.get(k, d), "source": "settings file"}
                                 for k, d in (("voice_engine", "small"), ("voice_medium", "jarvis-poe"))}
@@ -748,6 +760,7 @@ def check_settings():
                             "speak_thoughts": speak_thoughts_in_force(cur)[0],
                             "speak_thoughts_beats_pending": speak_thoughts_in_force(cur)[0] in ("beats", "both"),
                             "companion_screen": settings.companion_screen_in_force(cur)[0],
+                            "companion_home": settings.companion_home_in_force(cur)[0],
                         }, "said": False}
                     elif cmd == "overlay" and "overlay" not in refuse:  # Rook tells its overlay a setting.
                         resp = {"ok": True}

@@ -7956,6 +7956,7 @@ class Companion:
         stage = relay.stage_in_force(saved)[0]
         was_pinned = getattr(self, "companion_screen_on", False)
         companion_screen = relay.companion_screen_in_force(saved)[0]
+        companion_home = relay.companion_home_in_force(saved)[0]
         self.companion_screen_on = companion_screen != "off"  # The companion stage's panel shows what a running tool works on.
         if not _desk.uses_helper() and (was_pinned or self.companion_screen_on):
             self.companion_changed(self.companion_connected(saved))
@@ -7975,6 +7976,7 @@ class Companion:
             send(self.overlay, {**({"font": font} if font else {}), **({"light_dust": dust} if dust else {}),
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
+                                "companion_home": None if companion_home == "off" else companion_home,
                                 "flights_view": self.flights_view, **colors,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
@@ -7988,6 +7990,7 @@ class Companion:
                 panel["debug_replay"] = self.debug_replay_on
             if was_pinned or self.companion_screen_on:
                 panel["companion_screen"] = companion_screen if self.companion_screen_on else None
+            panel["companion_home"] = None if companion_home == "off" else companion_home
             self.to_mac_panel({"event": "overlay", "overlay": panel})
 
     def voice_values(self):
@@ -8094,6 +8097,8 @@ class Companion:
                                                            "armed": self.quick_key_armed},
                                              "companion_screen": dict(zip(("value", "source"),
                                                                     relay.companion_screen_in_force(saved))),
+                                             "companion_home": dict(zip(("value", "source"),
+                                                                  relay.companion_home_in_force(saved))),
                                              "flights_view": dict(zip(("value", "source"),
                                                                 relay.settings.flights_view_in_force(saved))),
                                              "planet_colors": dict(zip(("value", "source"),
@@ -8232,6 +8237,7 @@ class Companion:
                                              "theme": relay.theme_pack_in_force(saved)[0],
                                              "stage": relay.stage_in_force(saved)[0],
                                              "companion_screen": relay.companion_screen_in_force(saved)[0],
+                                             "companion_home": relay.companion_home_in_force(saved)[0],
                                              "call_hold": self.call_hold, "voice_muted": self.voice_muted,
                                              "pair_on_loopback": self.pair_on_loopback,
                                              "listen_after": relay.listen_after_in_force(saved)[0],
@@ -13612,14 +13618,18 @@ class Companion:
 
     def mode_snapshot(self):
         peek = self.peek_control()
+        saved = relay.read_settings()[0]
+        companion = relay.companion_screen_in_force(saved)[0]
         base = "peek" if peek["on"] else "overlay"
         monitor = peek["monitor"] if peek["on"] else self.overlay_monitor
         name = (self.peek_monitor_name or monitor) if peek["on"] else self.overlay_monitor_name
-        return {"mode": "panel" if self.panel_open else base, "base": base, "panel": self.panel_open,
+        return {"mode": "companion" if self.companion_actual else "panel" if self.panel_open else base,
+                "base": base, "panel": self.panel_open,
                 "side": self.panel_side, "width": self.panel_width, "demo": self.panel_demo,
                 "monitor": self.panel_monitor if self.panel_open else monitor,
                 "monitor_name": self.panel_monitor_name if self.panel_open else name,
-                "rx": peek["rx"], "ry": peek["ry"], "peek": peek, "companion_connected": self.companion_actual}
+                "rx": peek["rx"], "ry": peek["ry"], "peek": peek, "companion_connected": self.companion_actual,
+                "companion_screen": None if not self.companion_actual or companion == "off" else companion}
 
     def mode_commit(self, message):
         try:
@@ -13634,35 +13644,61 @@ class Companion:
     def apply_mode_commit(self, message):
         # No await between validation, persistence and the Panel transition. The reader owns this step.
         session_id, revision, gen = message.get("session"), message.get("revision"), message.get("gen")
-        mode, monitor, side = message.get("mode"), message.get("monitor"), message.get("side")
+        origin, mode, monitor, side = message.get("origin"), message.get("mode"), message.get("monitor"), message.get("side")
         name = message.get("monitor_name", monitor)
         spot = [message.get("rx"), message.get("ry")]
-        modes = ("overlay", "peek", "panel")
+        modes = ("overlay", "peek", "panel", "companion")
         if (not self.mode_session or session_id != self.mode_session
                 or type(revision) is not int or revision != self.mode_revision
                 or type(gen) is not int or gen <= self.accepted_gen
                 or self.panel_pending or (self.peek_waiter and not self.peek_waiter.is_set())
-                or message.get("origin") not in modes or mode not in modes
+                or origin not in modes or mode not in modes
                 or not isinstance(monitor, str) or not monitor or not isinstance(name, str)
                 or (mode == "panel" and side not in ("left", "right"))
                 or (mode == "peek" and not valid_spot(spot))):
             return False
         saved = relay.read_settings(strict=True)[0]
         self.companion_changed(self.companion_connected(saved))
-        if self.companion_actual or revision != self.mode_revision:
+        if revision != self.mode_revision:
             return False
+        leaving_companion = False
+        if origin == "companion":
+            if not self.companion_actual or mode == "companion":
+                return False
+            leaving_companion = True
+        elif self.companion_actual:
+            return False
+        if mode == "companion":
+            home = settings.companion_home_in_force(saved)[0]
+            if home == "off" or not _desk.monitor_matches(home, monitor, name):
+                return False
+            relay.save_presence_setting("companion_screen", home)
+            self.companion_actual = self.companion_screen_on = True
+            self.panel_demo = "live"
+            self.mode_revision += 1
+            self.accepted_gen = gen
+            self.peek_visible = False
+            if self.panel_open:
+                self.panel_docked(False)
+            return True
+        updates = {"companion_screen": "off"} if leaving_companion else {}
         if mode == "panel":
+            if updates:
+                relay.save_presence_settings(updates)
             self.panel_monitor, self.panel_monitor_name, self.panel_side = monitor, name, side
         else:
             if mode == "peek":
                 self.save_peek(monitor, {**self.peek_spots, monitor: list(map(float, spot))})
                 self.peek_monitor_name = name
-            relay.save_presence_setting("presence_mode", mode)
+            updates["presence_mode"] = mode
+            relay.save_presence_settings(updates)
             if mode == "overlay":
                 self.overlay_monitor, self.overlay_monitor_name = monitor, name
             else:
                 self.peek_current = monitor
             self.panel_demo = "live"
+        if leaving_companion:
+            self.companion_actual = self.companion_screen_on = False
         self.mode_revision += 1
         self.accepted_gen = gen
         self.peek_visible = mode == "peek"

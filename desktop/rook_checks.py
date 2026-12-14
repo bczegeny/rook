@@ -19945,6 +19945,37 @@ def check_desktop():
         assert sent[-1]["revision"] == c.mode_revision and sent[-1]["demo"] == "live"
         rejected = drop(9, "overlay", "panel", False)
         assert not rejected["panel"] and rejected["companion_connected"] and rejected["mode"] != "panel"
+
+        # Remembered companion_home: dragging OFF Companion Mode exits into Peek/Panel/Overlay while preserving companion_home;
+        # dragging back ONTO the companion_home monitor automatically re-enters Companion Mode.
+        rook_settings.write_settings({"companion_screen": "Graphica Computer 12.3FHD",
+                                      "companion_home": "Graphica Computer 12.3FHD"}, {})
+        hypr.replies["monitors"] = [
+            {"name": "DP-2", "description": "Samsung Odyssey G91SD"},
+            {"name": "DP-1", "description": "Graphica Computer 12.3FHD"},
+        ]
+        # Drag OFF Companion Mode onto the ultrawide -> Peek Mode, companion_screen becomes off, companion_home stays saved.
+        left_comp = drop(10, "companion", "peek", True, monitor="DP-2", monitor_name="Samsung Odyssey G91SD", rx=0.25, ry=0.4)
+        assert not left_comp["companion_connected"] and left_comp["mode"] == "peek" and left_comp["monitor"] == "DP-2"
+        saved_after = rook_settings.read_settings()[0]
+        assert saved_after["companion_screen"] == "off" and saved_after["companion_home"] == "Graphica Computer 12.3FHD"
+        assert saved_after["presence_mode"] == "peek"
+        # Dragging to mode="companion" on a non-home monitor must be rejected.
+        bad_comp = drop(11, "peek", "companion", False, monitor="DP-2", monitor_name="Samsung Odyssey G91SD")
+        assert not bad_comp["companion_connected"] and bad_comp["mode"] == "peek"
+        # Dragging ONTO the remembered companion_home monitor automatically enters Companion Mode (even if DP port changed!).
+        entered = drop(12, "peek", "companion", True, monitor="DP-3", monitor_name="Graphica Computer 12.3FHD")
+        assert entered["companion_connected"] and entered["mode"] == "companion"
+        assert rook_settings.read_settings()[0]["companion_screen"] == "Graphica Computer 12.3FHD"
+        # Dragging OFF Companion Mode straight to Panel edge works too.
+        to_panel = drop(13, "companion", "panel", True, monitor="DP-2", monitor_name="Samsung Odyssey G91SD", side="left")
+        assert not to_panel["companion_connected"] and to_panel["panel"] and to_panel["side"] == "left"
+        assert rook_settings.read_settings()[0]["companion_screen"] == "off"
+        assert rook_settings.read_settings()[0]["companion_home"] == "Graphica Computer 12.3FHD"
+        # Dragging from Panel ONTO companion_home closes Panel and enters Companion Mode.
+        from_panel = drop(14, "panel", "companion", True, monitor="DP-1", monitor_name="Graphica Computer 12.3FHD")
+        assert from_panel["companion_connected"] and not from_panel["panel"] and from_panel["mode"] == "companion"
+
         hypr.replies["monitors"] = []
         rook_settings.CONFIG.unlink()
         PEEK_STATE.unlink()
