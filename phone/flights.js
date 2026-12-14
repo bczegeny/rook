@@ -378,22 +378,27 @@ const RookFlights = (() => {
       if (!named) return;
       const list = items.filter((e) => e && typeof e === "object" && typeof e.id === "string").slice(0, 32);
       lead = max(DISPATCH_FORM, Number.isFinite(lead) ? lead : 0);
+      const wakesIdle = (r) => Boolean(r.flight) && (!bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null)
+        && r.outcome !== "not-landed" && r.outcome !== "unknown";
       fl.fan = {
         t0: now, lead, settledAt: now, leftAt: null, born: false,
         rows: list.map((e, k) => {
           const flight = typeof e.flight === "string" && e.flight ? e.flight : null;
-          return {
-            id: e.id, name: String(e.name || "A thread"), outcome: normOutcome(e.outcome),
-            flight, launch: e.launch === true || fl.heldLaunches.includes(e.id),  // Rook marks t3_thread_launch.
+          const outcome = normOutcome(e.outcome);
+          const row = {
+            id: e.id, name: String(e.name || "A thread"), outcome,
+            flight, launch: e.launch === true || fl.heldLaunches.includes(e.id),  // Launch or idle-thread wake.
             begin: lead + k * DISPATCH_STAGGER, familiar: false, held: false, thrown: false,
           };
+          if (!row.launch && wakesIdle(row)) row.launch = true;
+          return row;
         }),
       };
       fl.woken = [...new Set([...fl.woken, ...fl.fan.rows.filter((r) => r.flight && !r.launch).map((r) => r.flight)])]
         .slice(-64);
       // Whether a row starts a planet on screen (a launch, or a send that wakes an idle thread).
       const starts = (r) => !r.flight || !bodies.has(r.flight) || bodies.get(r.flight).finishAt !== null;
-      // One wave a turn: only launches get the Big Bang; sends to existing threads get the ball's pulse and beam.
+      // One wave a turn: new launches and idle-thread wakes get the Big Bang; sends to live planets get pulse + beam.
       fl.fan.born = !(fl.turnFire !== null && now >= fl.turnFire) && fl.fan.rows.some((r) => r.launch);
       if (fl.fan.born) fl.turnFire = fl.fan.t0 + fl.fan.lead;
       if (fl.drawable) {  // A launch or wake shows on its planet alone: held so a repeated list never draws a strand.

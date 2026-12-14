@@ -6748,9 +6748,17 @@ class Scene:
                         lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.home), lead=lead)
                     self.dispatch = ds if ds.rows else None
-                    if self.dispatch is not None:  # Before this message's flights: a new thread is not in flight yet.
-                        for r in ds._tracked_rows():  # A launch sent again with its thread's id still is one.
-                            r["launch"] = r["launch"] or bool(self.held_sends.get(r["id"]))
+                    if self.dispatch is not None:  # Before this message's flights: a new or idle thread is not in flight yet.
+                        fl = self.flights
+                        live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
+
+                        def waking_idle(r):
+                            return (bool(r["flight"])
+                                    and (r["flight"] not in live or live[r["flight"]].finish_at is not None)
+                                    and r["outcome"] not in ("not-landed", "unknown"))
+
+                        for r in ds._tracked_rows():  # A launch or idle-thread wake spawns a new planet via Big Bang.
+                            r["launch"] = r["launch"] or bool(self.held_sends.get(r["id"])) or waking_idle(r)
                         self.woken.update(dict.fromkeys(r["flight"] for r in ds._tracked_rows()
                                                         if r["flight"] and not r["launch"]))
                         for k in list(self.woken)[:-64]:
@@ -6769,8 +6777,6 @@ class Scene:
                             # as its planet's birth alone (FlightsState._born): no strand, head, name or mark of its own.
                             # Rook sends the turn's whole list again as each call streams in, so a send held before
                             # stays held once its planet is in: never a send's strand.
-                            fl = self.flights
-                            live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
 
                             def launch(r):
                                 return ((not r["flight"] or r["id"] in self.held_sends or r["flight"] not in live
@@ -23068,16 +23074,33 @@ def _check_rust_engine():
             assert not engine.layout["closing"] and 0.8 < fl.out < 1 and not fl.boxes, fl.out
             frames(35)
             assert not fl.visible() and not fl.spots and not engine.update_input
-            # Existing-thread wake send during an active turn: opens full Orrery, selects Rust's ball-and-pulse
-            # ("breath"), never bangs, throws a beam, and swirls closed once the send finishes.
+            # Booting a preexisting idle thread (not yet in flight) spawns its planet via full Big Bang:
+            # opens full Orrery, selects send_genesis (shockwave + planet birth), and swirls closed once done.
             before = len(sent.call_args_list)
             scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
             frames(2)
             scene.handle({"send": [{"id": "w1", "name": "Wake", "flight": "t9", "outcome": "pending"}]}, scene.last)
             frames(40)
-            assert scene.send_burst == 0.0 and scene.form == "send_genesis" and engine.layout["form"] == "breath"
+            assert scene.send_burst == 1.0 and scene.form == "send_genesis" and engine.layout["form"] == "send_genesis"
             assert fl.flock.stage.base is familiars.ORRERY
             scene.handle({"send": [{"id": "w1", "outcome": "landed"}], "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            frames(200)
+            cmds = [c.args[0] for c in sent.call_args_list[before:]]
+            assert "bang" in cmds and "throw" not in cmds, cmds
+            scene.handle({"state": "ready", "flights": [
+                {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
+            frames(240)
+            assert not fl.visible()
+            # Sending to a thread ALREADY in flight skips the Big Bang: selects Rust's ball-and-pulse ("breath"),
+            # throws a comet beam into the existing planet, and swirls closed once the send finishes.
+            before = len(sent.call_args_list)
+            scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
+            frames(2)
+            scene.handle({"send": [{"id": "w1b", "name": "Wake", "flight": "t9", "outcome": "pending"}]}, scene.last)
+            frames(40)
+            assert scene.send_burst == 0.0 and scene.form == "send_genesis" and engine.layout["form"] == "breath"
+            scene.handle({"send": [{"id": "w1b", "outcome": "landed"}], "flights": [
                 {"id": "t9", "state": "working", "name": "Wake", "agent": "codex"}]}, scene.last)
             frames(120)
             cmds = [c.args[0] for c in sent.call_args_list[before:]]
@@ -23092,7 +23115,7 @@ def _check_rust_engine():
             assert engine.layout["form"] == "breath"  # The gathered form holds while the Orrery folds into it.
             frames(125)
             assert not fl.visible()
-            # Only t3_thread_launch bangs. A send whose thread Rook cannot place (no flight id) is still a send.
+            # A send whose thread Rook cannot place (no flight id, launch=False) still pulses without banging.
             scene.handle({"state": "transcribing"}, scene.last)
             scene.handle({"state": "thinking", "activity": "t3_thread_send"}, scene.last)
             before = len(sent.call_args_list)
@@ -23100,21 +23123,17 @@ def _check_rust_engine():
                          scene.last)
             frames(40)
             assert scene.send_burst == 0.0 and engine.layout["form"] == "breath"
-            # A launch and a wake in one turn: the new thread bangs, the woken one never does, even when its planet
-            # comes in after the fan, inside the launch's wave.
+            # A launch and a send to an already-live thread in one turn: only the new planet bangs.
             scene.handle({"send": [{"id": "l3", "name": "New", "outcome": "pending", "launch": True},
-                                   {"id": "w3", "name": "Old", "outcome": "pending", "flight": "t11",
+                                   {"id": "w3", "name": "Wake", "outcome": "pending", "flight": "t9",
                                     "launch": False}]}, scene.last)
             frames(20)
             scene.handle({"send": [{"id": "l3", "outcome": "landed", "flight": "t12"}, {"id": "w3", "outcome": "landed"}],
                           "flights": [{"id": "t9", "state": "working", "name": "Wake", "agent": "codex"},
                                       {"id": "t12", "state": "working", "name": "New", "agent": "codex"}]}, scene.last)
             frames(300)
-            scene.handle({"flights": [{"id": f, "state": "working", "name": f, "agent": "codex"}
-                                      for f in ("t9", "t12", "t11")]}, scene.last)
-            frames(60)
             bodies = fl.flock.bodies
-            assert bodies["t11"].bang_at is None and bodies["t12"].bang_at is not None
+            assert bodies["t12"].bang_at is not None
             assert [c.args[0] for c in sent.call_args_list[before:]].count("bang") == 1
             scene.handle({"state": "ready"}, scene.last)
             frames(240)
