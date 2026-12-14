@@ -587,6 +587,8 @@ def check():
               for found in re.finditer(r"relay\.py ([^)*]*)\*?\)", line)}
     active_relay = _active_relay_skills()
     assert skills == set(active_relay), (skills ^ set(active_relay))
+    for command in ("t3-pair", "t3-pair --check", "mac-access", "mac-access setup", "panel", "panel demo listen"):
+        assert bash(f"{relay} {command}") == "allow", command
     # Rook pairs the owner's phone and lists their devices when they ask; unpairing one stays a card.
     assert [bash(f"{relay} {c}") for c in ("device pair", "device list", "device revoke Pixel")] == [
         "allow", "allow", "ask"]

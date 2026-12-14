@@ -150,7 +150,7 @@ SCRIPTS = {ROOT / "desktop/relay.py", ROOT / "skills/delegate/scripts/t3_threads
 # commands. restart, reload and daily-restart are refused outright, by antigravity_home: Rook never restarts itself.
 RELAY_SKILLS = ("panel ", "get", "voices", "fonts", "dusts", "screens", "set ", "agent use ", "show ", "dark ", "decisions", "job ", "media", "forge ", "wow-note ", "wow-data ", "project new ",
                 "watch ", "work ", "notify ", "status", "models", "inbox", "threads", "mailbox ", "handoff --print ", "clip ", "audition", "voice ", "onboard ",
-                "starter ",
+                "starter ", "t3-pair", "mac-access",
                 "herdr agents", "herdr read ", "pi ", "update --install", "pronounce ")
 RELAY_CARD = ()
 RELAY_PROMPT = ("timer ", "remember ")

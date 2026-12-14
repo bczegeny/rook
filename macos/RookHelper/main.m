@@ -491,6 +491,7 @@ static const double kFollowSettle = 0.6;
 static const double kFollowRest = 2.5;
 // A check once a second catches a move no app switch reports, as Linux's _check_focus does once a second.
 static const double kFollowCheck = 1.0;
+static const double kReturnSeconds = 4.0;
 // The last-answer panel, with the Linux panel's numbers (TERM_W, TERM_SHARE, TERM_MARGIN in desktop/overlay.py). The
 // page draws it from kAnswerTop down, where the captions start, so the open window grows to hold it.
 static const CGFloat kAnswerTop = 228.0;
@@ -517,6 +518,13 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
     }
     return windows;
 }
+
+@interface PresenceWebView : WKWebView
+@end
+
+@implementation PresenceWebView
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
+@end
 
 @interface PresencePanel : NSPanel
 @property (nonatomic, assign) BOOL takesKeys;  // The answer panel and permission questions can take the keyboard.
@@ -574,6 +582,14 @@ static NSArray<NSDictionary *> *appWindows(pid_t pid) {
 @property (nonatomic, strong) NSNumber *allowedPort;
 @property (nonatomic, assign) BOOL atRest;
 @property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, strong) id outsideMonitor;
+@property (nonatomic, assign) NSPoint dragOffset;
+@property (nonatomic, assign) BOOL dragging;
+@property (nonatomic, strong) NSTimer *returnTimer;
+@property (nonatomic, strong) NSTimer *motionTimer;
+@property (nonatomic, assign) BOOL dockOpen;
+@property (nonatomic, strong) NSNumber *dockDisplay;
+@property (nonatomic, copy) NSDictionary *dockCommand;
 @property (nonatomic, copy) NSArray<NSValue *> *hitRects;  // Where the page takes the pointer, in page points.
 @property (nonatomic, strong) NSTimer *followTimer;
 @property (nonatomic, strong) NSScreen *followTarget;
@@ -614,6 +630,7 @@ static BOOL isLoopbackURL(NSURL *url) {
     panel.hasShadow = NO;
     panel.animationBehavior = NSWindowAnimationBehaviorNone;  // A resize for the orbits or the answer lands at once.
     panel.ignoresMouseEvents = YES;
+    panel.acceptsMouseMovedEvents = YES;
     panel.hidesOnDeactivate = NO;
     panel.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces
                                 | NSWindowCollectionBehaviorFullScreenAuxiliary
@@ -640,8 +657,11 @@ static BOOL isLoopbackURL(NSURL *url) {
                                                           contentWorld:WKContentWorld.pageWorld name:@"rookMetalEngine"];
     }
 #endif
-    WKWebView *webView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
-                                            configuration:config];
+    WKWebView *webView = [[PresenceWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)
+                                                  configuration:config];
+    [webView addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:(NSTrackingActiveAlways | NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingInVisibleRect)
+        owner:webView userInfo:nil]];
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     webView.navigationDelegate = self;
     [webView setValue:@NO forKey:@"drawsBackground"];
@@ -662,6 +682,8 @@ static BOOL isLoopbackURL(NSURL *url) {
     [panel orderFrontRegardless];
     self.panel = panel;
     self.webView = webView;
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:)
+        name:NSApplicationDidChangeScreenParametersNotification object:nil];
 
     [self loadPresenceInto:webView];
 
@@ -680,7 +702,7 @@ static BOOL isLoopbackURL(NSURL *url) {
         [weakFollower followActiveScreen];
     }];
     // Take the pointer only over the boxes the page reports, so the rest of the screen stays clickable.
-    [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
+    [NSTimer scheduledTimerWithTimeInterval:0.03 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
         [weakFollower updateMouseHitTest];
     }];
@@ -706,12 +728,33 @@ static BOOL isLoopbackURL(NSURL *url) {
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    [self watchOutsideClicks:NO];
+    [self cancelMotion];
 #ifdef ROOK_METAL
     [self.dust stop];
 #endif
     if (self.activityToken) {
         [[NSProcessInfo processInfo] endActivity:self.activityToken];
         self.activityToken = nil;
+    }
+}
+
+- (void)dealloc {
+    if (_outsideMonitor) [NSEvent removeMonitor:_outsideMonitor];
+}
+
+- (void)watchOutsideClicks:(BOOL)watch {
+    if (!watch && self.outsideMonitor) {
+        [NSEvent removeMonitor:self.outsideMonitor];
+        self.outsideMonitor = nil;
+    } else if (watch && !self.outsideMonitor) {
+        __weak typeof(self) weakSelf = self;
+        // AppKit delivers global events on the main thread, only for clicks sent to other apps.
+        self.outsideMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
+            handler:^(NSEvent *event) {
+                (void)event;
+                [weakSelf.webView evaluateJavaScript:@"window.rookPresenceHost?.closeAnswer()" completionHandler:nil];
+            }];
     }
 }
 
@@ -729,7 +772,97 @@ static BOOL isLoopbackURL(NSURL *url) {
     // Room the page asks for: the orbits round the loop. The top stays put, so the window grows down and out.
     w = MAX(w, MIN(self.minWidth, screenFrame.size.width));
     h = MAX(h, MIN(self.minHeight, screenFrame.size.height - 24));
-    return NSMakeRect(round(NSMidX(fullFrame) - w / 2), round(NSMaxY(screenFrame) - h - 24), w, h);
+    w = MIN(w, NSWidth(screenFrame));
+    h = MIN(h, NSHeight(screenFrame));
+    CGFloat homeX = MAX(NSMinX(screenFrame), MIN(round(NSMidX(fullFrame) - w / 2), NSMaxX(screenFrame) - w));
+    CGFloat homeY = MAX(NSMinY(screenFrame), round(NSMaxY(screenFrame) - h - 24));
+    CGFloat x = MAX(NSMinX(screenFrame), MIN(homeX + self.dragOffset.x, NSMaxX(screenFrame) - w));
+    CGFloat y = MAX(NSMinY(screenFrame), MIN(homeY + self.dragOffset.y, NSMaxY(screenFrame) - h));
+    if (self.dragging || self.returnTimer) self.dragOffset = NSMakePoint(x - homeX, y - homeY);
+    return NSMakeRect(x, y, w, h);
+}
+
+- (void)cancelMotion {
+    [self.followTimer invalidate];
+    self.followTimer = nil;
+    [self.returnTimer invalidate];
+    self.returnTimer = nil;
+    [self.motionTimer invalidate];
+    self.motionTimer = nil;
+    self.dragging = NO;
+    self.dragOffset = NSZeroPoint;
+}
+
+- (void)moveOn:(NSScreen *)screen to:(NSRect)target seconds:(double)seconds {
+    NSRect start = self.panel.frame;
+    if (seconds <= 0 || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion || NSEqualRects(start, target)) {
+        [self.panel setFrame:target display:YES];
+        return;
+    }
+    double began = NSProcessInfo.processInfo.systemUptime;
+    __weak typeof(self) weakSelf = self;
+    self.motionTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 60 repeats:YES block:^(NSTimer *timer) {
+        AppDelegate *app = weakSelf;
+        double t = (NSProcessInfo.processInfo.systemUptime - began) / seconds;
+        // The page may change its minimum size while the overlay returns.
+        NSRect end = app.dockOpen ? target : [app panelFrameOn:screen];
+        if (!app || t >= 1) {
+            [timer invalidate];
+            app.motionTimer = nil;
+            [app.panel setFrame:end display:YES];
+            return;
+        }
+        CGFloat mix = t * t * (3 - 2 * t);
+        NSRect frame = NSMakeRect(NSMinX(start) + mix * (NSMinX(end) - NSMinX(start)),
+                                  NSMinY(start) + mix * (NSMinY(end) - NSMinY(start)),
+                                  NSWidth(start) + mix * (NSWidth(end) - NSWidth(start)),
+                                  NSHeight(start) + mix * (NSHeight(end) - NSHeight(start)));
+        [app.panel setFrame:NSIntegralRect(frame) display:YES];
+    }];
+}
+
+- (void)applyDock:(NSDictionary *)command screen:(NSScreen *)screen seconds:(double)seconds {
+    [self cancelMotion];
+    self.dockCommand = command;
+    self.dockOpen = [command[@"open"] boolValue] && screen != nil;
+    self.dockDisplay = self.dockOpen ? screen.deviceDescription[@"NSScreenNumber"] : nil;
+    [self watchOutsideClicks:self.panelOpen && !self.dockOpen];
+    NSRect area = screen.visibleFrame;
+    NSInteger requested = [command[@"width"] isKindOfClass:NSNumber.class] ? [command[@"width"] integerValue] : 360;
+    NSInteger width = MAX(1, MIN(MAX(280, MIN(480, requested)), (NSInteger)(NSWidth(area) * 0.30)));
+    NSRect target = self.dockOpen ? NSMakeRect(NSMaxX(area) - width, NSMinY(area), width, NSHeight(area))
+                                  : [self panelFrameOn:screen];
+    [self moveOn:screen to:target seconds:seconds];
+    NSDictionary *state = @{@"event": @"panel_applied", @"revision": command[@"revision"], @"open": @(self.dockOpen),
+                            @"width": @(width), @"monitor": screen.localizedName ?: @"", @"demo": command[@"demo"]};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:state options:0 error:nil];
+    NSString *js = [NSString stringWithFormat:@"window.rookPresenceHost?.setPanelDock(%@)",
+                    [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+    emitJSON(state);
+}
+
+- (void)screensChanged:(NSNotification *)notification {
+    (void)notification;
+    if (!self.dockOpen) {
+        BOOL onLiveScreen = self.panel.screen && [NSScreen.screens containsObject:self.panel.screen];
+        if (!onLiveScreen || self.dragging || self.returnTimer || self.motionTimer) {
+            [self cancelMotion];
+            NSScreen *target = onLiveScreen ? self.panel.screen : NSScreen.mainScreen;
+            if (target) [self.panel setFrame:[self panelFrameOn:target] display:YES];
+        }
+        return;
+    }
+    for (NSScreen *screen in NSScreen.screens) {
+        if ([screen.deviceDescription[@"NSScreenNumber"] isEqual:self.dockDisplay]) {
+            [self applyDock:self.dockCommand screen:screen seconds:0];
+            return;
+        }
+    }
+    NSMutableDictionary *close = self.dockCommand.mutableCopy;
+    close[@"open"] = @NO;
+    close[@"demo"] = @"live";
+    [self applyDock:close screen:NSScreen.mainScreen seconds:0];
 }
 
 // The panel stays click-through except over the boxes the page reports: the swarm while there is an answer, the
@@ -792,7 +925,8 @@ static BOOL isLoopbackURL(NSURL *url) {
             self.panelOpen = nextOpen;
             resize = YES;
         }
-        if (resize && self.panel) {
+        [self watchOutsideClicks:self.panelOpen && !self.dockOpen && ![body[@"docked"] isEqual:@YES]];
+        if (resize && self.panel && !self.dockOpen && !self.motionTimer) {
             NSScreen *scr = self.panel.screen ?: NSScreen.mainScreen;
             NSRect next = [self panelFrameOn:scr];
             if (!NSEqualRects(next, self.panel.frame)) [self.panel setFrame:next display:YES];
@@ -810,6 +944,30 @@ static BOOL isLoopbackURL(NSURL *url) {
         }
 #endif
         [self updateMouseHitTest];
+    } else if ([action isEqualToString:@"drag"] && !self.dockOpen) {
+        if (![body[@"dx"] isKindOfClass:NSNumber.class] || ![body[@"dy"] isKindOfClass:NSNumber.class]) return;
+        double dx = [body[@"dx"] doubleValue], dy = [body[@"dy"] doubleValue];
+        if (!isfinite(dx) || !isfinite(dy)) return;
+        NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
+        if (!self.dragging) {
+            [self cancelMotion];
+            NSRect current = self.panel.frame, home = [self panelFrameOn:screen];
+            self.dragOffset = NSMakePoint(NSMinX(current) - NSMinX(home), NSMinY(current) - NSMinY(home));
+            self.dragging = YES;
+        }
+        self.dragOffset = NSMakePoint(self.dragOffset.x + dx, self.dragOffset.y - dy);
+        [self.panel setFrame:[self panelFrameOn:screen] display:YES];
+    } else if ([action isEqualToString:@"drag_end"] && self.dragging) {
+        self.dragging = NO;
+        __weak typeof(self) weakSelf = self;
+        self.returnTimer = [NSTimer scheduledTimerWithTimeInterval:kReturnSeconds repeats:NO block:^(NSTimer *timer) {
+            (void)timer;
+            AppDelegate *app = weakSelf;
+            app.returnTimer = nil;
+            app.dragOffset = NSZeroPoint;
+            NSScreen *screen = app.panel.screen ?: NSScreen.mainScreen;
+            [app moveOn:screen to:[app panelFrameOn:screen] seconds:0.7];
+        }];
     } else if ([action isEqualToString:@"open_url"]) {
         NSString *raw = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
         NSURL *url = raw ? [NSURL URLWithString:raw] : nil;
@@ -830,7 +988,7 @@ static BOOL isLoopbackURL(NSURL *url) {
             if (![key isKindOfClass:[NSString class]] || ![answers[key] isKindOfClass:[NSString class]]) return;
         }
         emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
-    } else if ([action isEqualToString:@"interrupt"]) {
+    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"panel_close"]) {
         emitJSON(@{@"event": action});
     } else if ([action isEqualToString:@"debug_replay"]) {
         if (body[@"shift"] && (!isJSONBool(body[@"shift"]) || ![body[@"shift"] boolValue])) return;
@@ -879,6 +1037,7 @@ static BOOL isLoopbackURL(NSURL *url) {
 // Focus is on the active screen. If that is another screen, the panel moves there once focus has stayed there
 // kFollowSettle in a turn or kFollowRest at rest, so a quick pass never moves it. With one screen nothing happens.
 - (void)followActiveScreen {
+    if (self.dockOpen || self.dragging || self.returnTimer || self.motionTimer) return;
     NSScreen *target = NSScreen.screens.count > 1 ? [self activeScreen] : nil;
     if (!target) return;
     if (NSEqualRects(target.frame, self.panel.screen.frame)) {  // Back on the panel's screen: a pending move ends.
@@ -1011,6 +1170,16 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
 
 // Kinds the helper handles itself, on the main queue. Return NO to send the line to the page.
 - (BOOL)handleNativeKind:(NSString *)kind message:(NSDictionary *)message {
+    if ([kind isEqualToString:@"panel"]) {
+        NSNumber *revision = message[@"revision"];
+        if (![revision isKindOfClass:NSNumber.class] || isJSONBool(revision) || revision.doubleValue < 0
+            || revision.doubleValue != floor(revision.doubleValue) || !isJSONBool(message[@"open"])
+            || ![message[@"demo"] isKindOfClass:NSString.class]) return YES;
+        NSScreen *screen = self.panel.screen ?: NSScreen.mainScreen;
+        BOOL open = [message[@"open"] boolValue];
+        [self applyDock:message screen:screen seconds:open ? 0.8 : (self.dockOpen ? 0.7 : 0)];
+        return YES;
+    }
     if ([kind isEqualToString:@"talk_keys"]) {
         [self.eventTap armKeys:message[@"keys"] ts:[[NSProcessInfo processInfo] systemUptime] isDown:nil];
         return YES;
@@ -1154,7 +1323,12 @@ static int runRequestAccess(NSString *grant) {
             dispatch_semaphore_signal(answered);
         }];
         dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)));
-    } else if ([grant isEqualToString:@"input"]) {
+        return runCheckAccess();
+    }
+    NSApplication *app = NSApplication.sharedApplication;
+    [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    [app finishLaunching];
+    if ([grant isEqualToString:@"input"]) {
         CGRequestListenEventAccess();
     } else if ([grant isEqualToString:@"screen"]) {
         CGRequestScreenCaptureAccess();
@@ -1164,6 +1338,8 @@ static int runRequestAccess(NSString *grant) {
         fprintf(stderr, "Usage: RookHelper --request-access microphone|input|screen|accessibility\n");
         return 2;
     }
+    // Let LaunchServices register the accessory while macOS presents its asynchronous prompt.
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
     return runCheckAccess();
 }
 

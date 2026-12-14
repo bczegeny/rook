@@ -1,20 +1,25 @@
 # Rook on macOS
 
-## Rook.app owns every permission
+**Run `relay.py mac-access setup`** to grant Rook permissions. For a default installation, use this command in Terminal.
 
-macOS gives each permission to the responsible process. launchd runs `Rook.app/Contents/MacOS/RookHelper --launch <python> desktop/rook.py ...`, and Python, the presence panel and every tool run as its children. So Microphone, Input Monitoring, Screen Recording, Accessibility and Automation all belong to `Rook.app` (`com.rook.helper`), and they survive Python and Rook updates. `launchd/install.sh` writes that plist.
+```sh
+~/.local/share/rook/venv/bin/python ~/.local/share/rook/live/desktop/relay.py mac-access setup
+```
 
-Opening the installed `Rook.app` in Finder loads and starts its login agent if needed. If the agent is already loaded, Finder and System Settings' "Quit & Reopen" restart the same job through launchd.
+**To retry one permission**, use `relay.py mac-access ask <grant>`. Choose `microphone`, `input`, `screen` or `accessibility`.
 
-`RookHelper --check-access` prints each grant without a prompt. `RookHelper --request-access microphone|input|screen|accessibility` shows Apple's prompt. Run them through `relay.py mac-access`, so the answer is Rook.app's.
+## Why Rook.app stays native
 
-## Helper build and dev signing
+**The signed app** gives macOS a stable identity for its privacy permissions (TCC). The login agent starts `Rook.app`, which launches Python and its tools. macOS associates Microphone, Input Monitoring, Screen Recording, Accessibility and Automation with `com.rook.helper`.
 
-Run `macos/RookHelper/build.sh` to compile and sign `~/Applications/Rook.app`. On first run, it creates a dedicated keychain at `~/Library/Keychains/rook-dev.keychain-db` (password stored with mode `0600` at `~/.config/rook/dev-keychain.pass`) and a self-signed `"Rook Dev"` code-signing certificate, without touching `login.keychain-db` or trust settings. Because the designated requirement binds to `com.rook.helper` and the certificate rather than a binary code hash, macOS keeps each grant across rebuilds.
+**The app bundle** includes the microphone and Apple Events usage descriptions in `Info.plist`. The hardened runtime uses `Rook.entitlements` for microphone access and Apple Events. The native helper hosts the presence panel, renders particles with Metal when available and captures windows with ScreenCaptureKit.
 
-Both signing paths use hardened runtime with `Rook.entitlements` (microphone and Apple Events). Without them, those calls fail silently.
+**Opening Rook.app in Finder** starts its login agent or restarts the existing job through launchd. "Quit & Reopen" in System Settings restarts the same job.
 
-## Public release signing
+## Signing
 
-A public release needs an Apple Developer ID Application certificate (passed via `ROOK_SIGN_IDENTITY`) instead of the local self-signed dev certificate.
-It also needs Apple notarisation (`xcrun notarytool` plus `xcrun stapler`) so Gatekeeper accepts the helper on other Macs without manual overrides.
+**Run `macos/RookHelper/build.sh`** to build and sign `~/Applications/Rook.app`. The first build creates a self-signed "Rook Dev" certificate in `~/Library/Keychains/rook-dev.keychain-db`. The script stores the password in `~/.config/rook/dev-keychain.pass` by default with mode `0600`. The login keychain and trust settings stay unchanged.
+
+**Local rebuilds retain permissions** because the signing requirement binds the bundle identifier to the certificate. Keep the same certificate across builds.
+
+**A future public release** can use an Apple Developer ID Application certificate through `ROOK_SIGN_IDENTITY`. Apple notarization with `xcrun notarytool` and `xcrun stapler` lets Gatekeeper accept the app on other Macs.

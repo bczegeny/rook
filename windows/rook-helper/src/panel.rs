@@ -1,11 +1,14 @@
+#[cfg(windows)]
 use crate::{
     Result,
-    bridge::{Message, native},
+    bridge::{Message, PanelCommand, native},
     emit, option,
     talk_key::hook,
 };
+#[cfg(windows)]
 use rook_particles::VisualEngine;
 use serde_json::{Value, json};
+#[cfg(windows)]
 use std::{
     cell::Cell,
     env, io,
@@ -14,12 +17,14 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use webview2_com::{
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CursorChangedEventHandler, ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*,
     wait_with_pump,
 };
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::*,
@@ -30,12 +35,70 @@ use windows::{
     core::{HSTRING, Interface, w},
 };
 
+#[cfg(windows)]
 thread_local! {
     static RESIZE: Cell<bool> = const { Cell::new(false) };
     static FOLLOW: Cell<bool> = const { Cell::new(false) };
     static CURSOR: Cell<HCURSOR> = Cell::default();
+    static ANSWER: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DISMISS: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
+            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+            if ANSWER.with(|cell| {
+                cell.try_borrow().is_ok_and(|rects| {
+                    !rects.is_empty() && !rects.iter().any(|&rect| contains(rect, pt.x, pt.y))
+                })
+            }) {
+                DISMISS.set(true);
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+fn contains([left, top, right, bottom]: [f64; 4], x: i32, y: i32) -> bool {
+    let (x, y) = (f64::from(x), f64::from(y));
+    x >= left && x < right && y >= top && y < bottom
+}
+
+fn dock_geometry(
+    [left, top, right, bottom]: [i32; 4],
+    dpi: u32,
+    requested: Option<i32>,
+) -> (i32, [i32; 4]) {
+    let logical = i64::from(right - left) * 96 / i64::from(dpi);
+    let cap = (logical * 30 / 100).max(1) as i32;
+    let width = requested.unwrap_or(360).clamp(280, 480).min(cap);
+    let pixels = ((width * dpi as i32 + 48) / 96).clamp(1, (right - left).max(1));
+    (width, [right - pixels, top, pixels, bottom - top])
+}
+
+// Exclude every interactive hit rect (loop, stop button, planets and answer card) from outside dismissal.
+fn hit_rects(state: &Value, x: i32, y: i32, dpi: f64) -> Vec<[f64; 4]> {
+    if state["open"] != true || state["docked"] == true || state["viewer"] == true {
+        return Vec::new();
+    }
+    let Some(hits) = state["hits"].as_array() else {
+        return Vec::new();
+    };
+    hits.iter()
+        .filter_map(|entry| {
+            let [left, top, w, h] = entry.as_array()?.as_slice() else {
+                return None;
+            };
+            let left = f64::from(x) + left.as_f64()? * dpi;
+            let top = f64::from(y) + top.as_f64()? * dpi;
+            Some([left, top, left + w.as_f64()? * dpi, top + h.as_f64()? * dpi])
+        })
+        .collect()
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn foreground(
     _: HWINEVENTHOOK,
     _: u32,
@@ -48,6 +111,7 @@ unsafe extern "system" fn foreground(
     FOLLOW.set(true);
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -68,6 +132,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     }
 }
 
+#[cfg(windows)]
 fn window(owner: Option<HWND>) -> Result<HWND> {
     unsafe {
         Ok(CreateWindowExW(
@@ -91,6 +156,7 @@ fn window(owner: Option<HWND>) -> Result<HWND> {
     }
 }
 
+#[cfg(windows)]
 fn environment() -> Result<ICoreWebView2Environment> {
     let path = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LocalAppData.")?)
         .join("Rook/WebView2");
@@ -111,6 +177,7 @@ fn environment() -> Result<ICoreWebView2Environment> {
     wait_with_pump(rx)??.ok_or_else(|| "WebView2 did not start.".into())
 }
 
+#[cfg(windows)]
 struct Host {
     base: HWND,
     input: HWND,
@@ -122,6 +189,7 @@ struct Host {
     web: ICoreWebView2,
 }
 
+#[cfg(windows)]
 impl Host {
     fn composition(
         env: &ICoreWebView2Environment,
@@ -287,6 +355,7 @@ impl Host {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Host {
     fn drop(&mut self) {
         unsafe {
@@ -296,6 +365,7 @@ impl Drop for Host {
     }
 }
 
+#[cfg(windows)]
 #[derive(Default)]
 struct Dust {
     engine: Option<VisualEngine>,
@@ -310,6 +380,7 @@ struct Dust {
     frames: u64,
 }
 
+#[cfg(windows)]
 impl Dust {
     fn position(&self, host: &Host, width: i32, dpi: f32) -> Result {
         unsafe {
@@ -454,6 +525,7 @@ impl Dust {
     }
 }
 
+#[cfg(windows)]
 fn monitor_named(name: &str) -> Option<HMONITOR> {
     unsafe extern "system" fn visit(
         monitor: HMONITOR,
@@ -489,11 +561,17 @@ fn monitor_named(name: &str) -> Option<HMONITOR> {
     data.1
 }
 
+#[cfg(windows)]
 struct Panel {
+    answer_hook: Option<windows_core::Owned<HHOOK>>,
     dust: Dust,
     host: Host,
     base_size: (f32, f32),
     screen: HMONITOR,
+    monitor: String,
+    dock: Option<PanelCommand>,
+    drag: Option<(f64, f64)>,
+    return_home: Option<(Instant, (f64, f64))>,
     companion: Option<String>,
     pending: Option<(HMONITOR, Instant)>,
     at_rest: bool,
@@ -506,21 +584,75 @@ struct Panel {
     smoke: bool,
 }
 
+#[cfg(windows)]
 impl Panel {
+    fn watch_answer(&mut self) -> Result {
+        unsafe {
+            let mut origin = POINT::default();
+            let rects = if self.dock.is_none() && self.state["open"] == true {
+                ClientToScreen(self.host.input, &mut origin).ok()?;
+                hit_rects(&self.state, origin.x, origin.y, self.dpi.into())
+            } else {
+                Vec::new()
+            };
+            let watching = !rects.is_empty();
+            ANSWER.replace(rects);
+            if !watching {
+                // Owned<HHOOK> calls UnhookWindowsHookEx here and on every shutdown path.
+                self.answer_hook = None;
+                DISMISS.set(false);
+            } else if self.answer_hook.is_none() {
+                let module = GetModuleHandleW(None)?.into();
+                self.answer_hook = Some(windows_core::Owned::new(SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(outside_click),
+                    Some(module),
+                    0,
+                )?));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_dock(&mut self, command: PanelCommand) -> Result {
+        self.pending = None;
+        self.drag = None;
+        self.return_home = None;
+        self.dock = Some(command);
+        self.place()
+    }
+
+    fn resize(&mut self) -> Result {
+        if self.dock.is_some()
+            && let Some(screen) = monitor_named(&self.monitor)
+        {
+            self.screen = screen;
+        } else {
+            self.screen = unsafe { MonitorFromWindow(self.host.input, MONITOR_DEFAULTTONEAREST) };
+            if let Some(command) = &mut self.dock {
+                command.open = false;
+                command.demo = "live".into();
+            }
+        }
+        self.place()
+    }
+
     fn place(&mut self) -> Result {
         unsafe {
-            if let Some(screen) = self.companion.as_deref().and_then(monitor_named) {
+            let docked = self.dock.as_ref().is_some_and(|d| d.open);
+            if !docked && let Some(screen) = self.companion.as_deref().and_then(monitor_named) {
                 self.screen = screen;
             }
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            GetMonitorInfoW(self.screen, &mut info).ok()?;
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            GetMonitorInfoW(self.screen, &mut info.monitorInfo).ok()?;
+            self.monitor = String::from_utf16_lossy(&info.szDevice)
+                .trim_end_matches('\0')
+                .to_owned();
             let (mut dx, mut dy) = (96, 96);
             GetDpiForMonitor(self.screen, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)?;
             let dpi = dx as f32 / 96.;
-            let area = info.rcWork;
+            let area = info.monitorInfo.rcWork;
             let max_w = (area.right - area.left) as f32 / dpi;
             let max_h = (area.bottom - area.top) as f32 / dpi;
             let (mut w, mut h) = self.base_size;
@@ -541,9 +673,36 @@ impl Panel {
             h = h
                 .max(self.state["minHeight"].as_f64().unwrap_or_default() as f32)
                 .min(max_h - margin);
-            let (width, height) = ((w * dpi).round() as i32, (h * dpi).round() as i32);
-            let x = (area.left + area.right - width) / 2;
-            let y = area.top + (margin * dpi).round() as i32;
+            let width = ((w * dpi).round() as i32).max(1);
+            let height = ((h * dpi).round() as i32).max(1);
+            let mut x = area.left + (area.right - area.left - width) / 2;
+            let mut y = (area.top + (margin * dpi).round() as i32).min(area.bottom - height);
+            if let Some(current) = self.drag {
+                let (t, (ox, oy)) = self.return_home.map_or((0., current), |(at, start)| {
+                    ((at.elapsed().as_secs_f64() / 0.7).clamp(0., 1.), start)
+                });
+                let factor = 1. - t * t * (3. - 2. * t);
+                let offset = |value: f64| (value * factor * dpi as f64).round() as i32;
+                let nx = x
+                    .saturating_add(offset(ox))
+                    .clamp(area.left, area.right - width);
+                let ny = y
+                    .saturating_add(offset(oy))
+                    .clamp(area.top, area.bottom - height);
+                if t < 1. {
+                    self.drag = Some(((nx - x) as f64 / dpi as f64, (ny - y) as f64 / dpi as f64));
+                } else {
+                    self.drag = None;
+                    self.return_home = None;
+                }
+                (x, y) = (nx, ny);
+            }
+            let (logical, frame) = dock_geometry(
+                [area.left, area.top, area.right, area.bottom],
+                dx,
+                self.dock.as_ref().and_then(|d| d.width),
+            );
+            let [x, y, width, height] = if docked { frame } else { [x, y, width, height] };
             let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
             SetWindowPos(
                 self.host.base,
@@ -581,6 +740,15 @@ impl Panel {
             self.width = width;
             self.dpi = dpi;
             self.dust.position(&self.host, width, dpi)?;
+            if let Some(command) = &self.dock {
+                let applied = command.applied(logical, &self.monitor);
+                self.host.post(applied.clone())?;
+                emit(applied);
+                if !docked {
+                    self.dock = None;
+                }
+            }
+            self.watch_answer()?;
         }
         Ok(())
     }
@@ -663,7 +831,7 @@ impl Panel {
     }
 
     fn follow(&mut self) -> Result {
-        if self.companion.is_some() {
+        if self.companion.is_some() || self.dock.is_some() || self.drag.is_some() {
             return Ok(());
         }
         unsafe {
@@ -692,6 +860,7 @@ impl Panel {
     }
 }
 
+#[cfg(windows)]
 fn stdin(smoke: bool) -> mpsc::Receiver<Value> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -709,6 +878,7 @@ fn stdin(smoke: bool) -> mpsc::Receiver<Value> {
     rx
 }
 
+#[cfg(windows)]
 fn smoke_report(panel: &Panel, loaded: bool) -> Result {
     let (tx, rx) = mpsc::channel();
     let callback = ExecuteScriptCompletedHandler::create(Box::new(move |hr, value| {
@@ -733,6 +903,7 @@ fn smoke_report(panel: &Panel, loaded: bool) -> Result {
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn run(args: &[String]) -> Result {
     let url = option(args, "--url").unwrap_or("http://127.0.0.1:47326/presence");
     let smoke = option(args, "--smoke-seconds")
@@ -751,11 +922,16 @@ pub fn run(args: &[String]) -> Result {
         let host = Host::new(&env)?;
         let (tx, rx) = mpsc::channel();
         let mut panel = Panel {
+            answer_hook: None,
             dust: Dust::default(),
             host,
             base_size: (width, height),
             companion: None,
             screen: MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
+            monitor: String::new(),
+            dock: None,
+            drag: None,
+            return_home: None,
             pending: None,
             at_rest: true,
             width: 0,
@@ -809,12 +985,16 @@ pub fn run(args: &[String]) -> Result {
             if msg.hwnd != hwnd || msg.message != WM_TIMER {
                 continue;
             }
+            if RESIZE.replace(false) {
+                panel.resize()?;
+            } else if panel
+                .return_home
+                .is_some_and(|(at, _)| Instant::now() >= at)
+            {
+                panel.place()?;
+            }
             if msg.wParam.0 == 2 || FOLLOW.replace(false) || panel.pending.is_some() {
                 panel.follow()?;
-            }
-            if RESIZE.replace(false) {
-                panel.screen = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                panel.place()?;
             }
             for event in rx.try_iter() {
                 match event {
@@ -846,10 +1026,28 @@ pub fn run(args: &[String]) -> Result {
                             ))
                         });
                         panel.state = state;
-                        if resize {
+                        if resize && panel.dock.is_none() {
                             panel.place()?;
-                        } else if reposition {
-                            panel.dust.position(&panel.host, panel.width, panel.dpi)?;
+                        } else {
+                            panel.watch_answer()?;
+                            if reposition {
+                                panel.dust.position(&panel.host, panel.width, panel.dpi)?;
+                            }
+                        }
+                    }
+                    Message::Drag(dx, dy) => {
+                        if panel.dock.is_none() {
+                            let (x, y) = panel.drag.unwrap_or_default();
+                            panel.drag = Some((x + dx, y + dy));
+                            panel.return_home = None;
+                            panel.pending = None;
+                            panel.place()?;
+                        }
+                    }
+                    Message::DragEnd => {
+                        if let Some(start) = panel.drag {
+                            panel.return_home =
+                                Some((Instant::now() + Duration::from_secs(4), start));
                         }
                     }
                     Message::Url(url) => native::open(&url),
@@ -879,6 +1077,12 @@ pub fn run(args: &[String]) -> Result {
                     }
                     continue;
                 }
+                if kind == "panel" {
+                    if let Some(command) = PanelCommand::parse(&body) {
+                        panel.apply_dock(command)?;
+                    }
+                    continue;
+                }
                 let overlay = body.get("overlay").unwrap_or(&body);
                 if let Some(screen) = overlay.get("companion_screen") {
                     panel.companion = screen
@@ -886,8 +1090,10 @@ pub fn run(args: &[String]) -> Result {
                         .filter(|s| !s.is_empty() && *s != "off")
                         .map(str::to_owned);
                     panel.pending = None;
-                    panel.follow()?;
-                    panel.place()?;
+                    if panel.dock.is_none() {
+                        panel.follow()?;
+                        panel.place()?;
+                    }
                 }
                 if kind == "overlay"
                     && let Some(state) = body["overlay"]["state"].as_str()
@@ -898,6 +1104,9 @@ pub fn run(args: &[String]) -> Result {
                 backlog.push(json!({"event":kind,"body":body}));
             }
             if loaded {
+                if DISMISS.replace(false) {
+                    panel.host.post(json!({"closeAnswer":true}))?;
+                }
                 for value in backlog.drain(..) {
                     panel.host.post(value)?;
                 }
@@ -917,4 +1126,48 @@ pub fn run(args: &[String]) -> Result {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_width_and_work_area() {
+        let work = [-2400, -200, 0, 1100];
+        assert_eq!(dock_geometry(work, 96, Some(0)).0, 280);
+        assert_eq!(dock_geometry(work, 96, Some(999)).0, 480);
+        assert_eq!(
+            dock_geometry(work, 144, None),
+            (360, [-540, -200, 540, 1300])
+        );
+        assert_eq!(
+            dock_geometry([-1850, -500, -350, 500], 144, Some(480)),
+            (300, [-800, -500, 450, 1000])
+        );
+        assert_eq!(dock_geometry([0, 0, 800, 600], 96, Some(0)).0, 240);
+        assert_eq!(dock_geometry([0, 0, 2, 1], 96, None).0, 1);
+    }
+
+    #[test]
+    fn outside_click_excludes_all_scaled_hits() {
+        let mut state =
+            json!({"open":true,"hits":[[90,76,148,68],[250,90,64,28],[16,228,900,400]]});
+        let rects = hit_rects(&state, -1800, -500, 1.5);
+        let inside = |x, y| rects.iter().any(|&rect| contains(rect, x, y));
+        // Inside the floating answer card.
+        assert!(inside(-1776, -158));
+        // Inside #swarm-hit and #stop: must not trigger outside dismissal mid-click.
+        assert!(inside(-1600, -370));
+        assert!(inside(-1400, -350));
+        // Truly outside all interactive hit regions.
+        assert!(!inside(-1777, -158));
+        assert!(!inside(-426, -158));
+        assert!(!inside(-1790, -490));
+        state["docked"] = json!(true);
+        assert!(hit_rects(&state, 0, 0, 1.).is_empty());
+        state["docked"] = json!(false);
+        state["open"] = json!(false);
+        assert!(hit_rects(&state, 0, 0, 1.).is_empty());
+    }
 }

@@ -83,6 +83,7 @@ def check_settings():
     """Self-check point conversions, round trips, friendly names, previous, and refusals on scratch folders."""
     import tempfile
     import threading
+    from unittest.mock import patch
     assert points_to_engine("voice_pace", 50) == 0.0
     # build_threads holds plain thread ids, as written by relay.py set, or objects from onboarding; readers get ids.
     mixed = {"build_threads": {"fable": "mcp:x", "builder": {"thread": "t-1", "model": "m", "extra": 3}}}
@@ -238,6 +239,17 @@ def check_settings():
                 env["ROOK_MEDIUM_VOICE_URL"] = med_url  # Never nimbus-pc.
             return run_relay(args, env)
 
+        settings_path.write_text("{}")
+        defaults = run_cli("get", "speed", "voice_muted", "call_hold").stdout
+        assert "speed: 70 of 100 (higher is faster, default) [-0.2]" in defaults, defaults
+        switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"))
+        for key, old, new in switches:
+            assert f"{key}: {old} (default)" in defaults
+            assert "must be on or off" in run_cli("set", key, "sometimes").stderr
+            assert f"Saved {key} = {new}." in run_cli("set", key, new).stdout
+            assert f"{key}: {new} (settings file)" in run_cli("get", key).stdout
+            assert f"Saved {key} = {old}." in run_cli("set", key, "previous").stdout
+        settings_path.write_text(json.dumps(initial, indent=2) + "\n")
         got = run_cli("get")
         assert got.returncode == 0, got.stderr
         assert "speed: 65 of 100 (higher is faster, settings file) [-0.15]" in got.stdout, got.stdout
@@ -410,7 +422,7 @@ def check_settings():
 
         # voice_engine and voice_medium: defaults, set, refusals, and the four known names while the server is down.
         assert "voice_engine: small (default)" in run_cli("get", "voice_engine").stdout
-        assert "voice_medium: late-night-architect (default)" in run_cli("get", "voice_medium").stdout
+        assert "voice_medium: sound-engineer (default)" in run_cli("get", "voice_medium").stdout
         assert "Saved voice_engine = medium." in run_cli("set", "voice_engine", "Medium").stdout
         # A new pronunciation is for the voice in use: medium here, small with no medium server, or the one --voice names.
         assert "on the medium voice" in run_cli("pronounce", "add", "Rook", "rook").stdout
@@ -437,7 +449,7 @@ def check_settings():
         assert added == {"lead": {"spelling": "leed", "sense": "the metal"}}, added
         (cfg_home / "rook/pronunciations.json").write_text(before_senses)
         assert "Saved voice_medium = ember." in run_cli("set", "voice_medium", "Southern Ember").stdout
-        assert "Saved voice_medium = late-night-architect." in run_cli("set", "voice_medium", "previous").stdout
+        assert "Saved voice_medium = sound-engineer." in run_cli("set", "voice_medium", "previous").stdout
         assert "Saved voice_medium = coastal-calm." in run_cli("set", "voice_medium", "Coastal Calm").stdout
         assert json.loads(settings_path.read_text())["voice_medium"] == "coastal-calm"
         assert "Saved voice_medium = ember." in run_cli("set", "voice_medium", "the southern ember").stdout
@@ -671,6 +683,7 @@ def check_settings():
                         resp = {"ok": True, "settings": {
                             **{k: {"value": cur[k], "source": "settings file"}
                                for k in ("voice", "voice_pace", "voice_volume", "voice_temperature")},
+                            **{k: {"value": cur.get(k, d), "source": "live"} for k, d, _ in switches},
                             "recording_minutes": {"value": minutes, "source": minutes_source},
                             "smart_turn": {"value": st_mode, "source": st_source},
                             "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -694,6 +707,7 @@ def check_settings():
                             **{k: cur[k] for k in ("voice", "voice_pace", "voice_volume", "voice_temperature")},
                             "voice_engine": cur.get("voice_engine", "small"),
                             "voice_medium": cur.get("voice_medium", "jarvis-poe"),
+                            **{k: cur.get(k, d) for k, d, _ in switches},
                             "recording_minutes": recording_minutes_in_force(cur)[0],
                             "smart_turn": smart_turn_in_force(cur)[0],
                             "smart_turn_threshold": smart_turn_threshold_in_force(cur)[0],
@@ -711,6 +725,10 @@ def check_settings():
         thread = threading.Thread(target=serve, daemon=True)
         thread.start()
         try:
+            for key, old, new in switches:
+                assert f"{key} is now {new}." in run_cli("set", key, new).stdout
+                assert f"{key}: {new} (live)" in run_cli("get", key).stdout
+                assert f"{key} is now {old}." in run_cli("set", key, "previous").stdout
             live = run_cli("set", "speed", "70")
             assert live.returncode == 0, (live.stdout, live.stderr)
             assert live.stdout.strip() == "Rook now speaks as Miles, at speed 70, volume 47, and expressiveness 65 of 100.", live.stdout
@@ -953,6 +971,8 @@ def check_settings():
                                                                          **no_claude).stdout
             settings_path.write_text(json.dumps({**saved, "agent": "codex", "permission_mode": "full"}))
             codex_scan = run_cli("onboard", "--scan", "--as", "t3", HOME=str(home)).stdout
+            assert ("Right now, I think best on Claude Opus on medium or Gemini Neon at medium. Would you like me "
+                    "to set Sol 6.2 at high effort for your current agent?") in codex_scan
             assert "Its nightly tidy runs with this agent" in codex_scan and "Right now I can take actions automatically " \
                 "when you ask me to, because I run with full permissions through your coding agent. We can change that " \
                 "now or any time, if you'd rather I ask first." in codex_scan, codex_scan
@@ -975,7 +995,31 @@ def check_settings():
             (t3_bin / "projects").mkdir()
             (t3_bin / "t3").write_text(f"#!{sys.executable}\n{FAKE_T3}")
             (t3_bin / "t3").chmod(0o755)
-            fake_path = {"PATH": f"{t3_bin}:{os.environ.get('PATH', '')}"}
+            fake_path = {"PATH": f"{t3_bin}:{os.environ.get('PATH', '')}", "HOME": str(home)}
+            runtime = home / ".t3/userdata/server-runtime.json"
+            runtime.parent.mkdir(parents=True)
+            stopped = run_cli("t3-pair", "--check", **fake_path)
+            assert stopped.returncode == 1 and "Start T3 Code, then run this again." in stopped.stderr
+            runtime.write_text(json.dumps({"host": "127.0.0.1", "port": 3773, "pid": os.getpid()}))
+            (t3_bin / "claude").write_text("""#!/bin/sh
+case "$*" in
+  "mcp get t3")
+    if ! test -f "$HOME/url"; then echo 'No MCP server named "t3".' >&2; exit 1; fi
+    echo "URL: $(cat "$HOME/url")"
+    if test -f "$HOME/signed"; then echo 'Status: ✓ Connected'; else echo 'Status: Needs authentication'; fi ;;
+  "mcp add --transport http --scope user t3 http://127.0.0.1:3773/mcp") echo "$8" > "$HOME/url" ;;
+  "mcp login t3")
+    test "$(cat "$HOME/clipboard")" = private-test-code || exit 2
+    if test -f "$HOME/replace"; then echo user-copy > "$HOME/clipboard"; fi
+    touch "$HOME/signed" ;;
+  *) exit 3 ;;
+esac
+""")
+            (t3_bin / "claude").chmod(0o755)
+            for name, cmd in (("wl-copy", 'cat > "$HOME/clipboard"'), ("wl-paste", 'cat "$HOME/clipboard"')):
+                (t3_bin / name).write_text("#!/bin/sh\n" + cmd + "\n")
+                (t3_bin / name).chmod(0o755)
+            fake_path["WAYLAND_DISPLAY"] = "stand-in"
             projects = base / "starter-projects"
             demo = projects / "demo"
             demo.mkdir(parents=True)
@@ -990,7 +1034,7 @@ def check_settings():
             for args, words in ((("--starters", "lead", "--orchestrator", "pi"), "need T3 Code or Herdr"),
                                 (("--starters", "lead", "--orchestrator", "t3"), "needs --main-project"),
                                 (("--starters", "boss", "--orchestrator", "t3", "--main-project", str(demo)), "--starters takes"),
-                                (("--starters", "lead", "--orchestrator", "t3", "--main-project", str(Path.home())),
+                                (("--starters", "lead", "--orchestrator", "t3", "--main-project", str(home)),
                                  "holds the home folder or the projects folder"),
                                 (("--starters", "lead", "--orchestrator", "t3", "--projects-folder", str(projects),
                                   "--main-project", str(projects)), "holds the home folder or the projects folder")):
@@ -1023,6 +1067,29 @@ def check_settings():
             assert dry.returncode == 0 and "start the lead starter \"demo\" on Opus 5.5 high, the architect starter " \
                 "\"Architect: demo\" on Neon high with t3 thread start" in dry.stdout and "project new research" in \
                 dry.stdout and not t3_calls(), (dry.stdout, dry.stderr)
+            missing = run_cli("t3-pair", "--check", **fake_path)
+            assert missing.returncode == 1 and "unregistered" in missing.stderr, missing
+            assert "T3 pairing: unregistered" in run_cli("onboard", "--scan", **fake_path).stdout
+            assert "relay.py t3-pair" in run_cli(*apply, **fake_path).stderr
+            assert "relay.py t3-pair" in run_cli("starter", "new", "lead", "--project", str(demo),
+                                                "--orchestrator", "t3", **fake_path).stderr
+            assert not t3_calls() and not (home / "url").exists()
+            for replace in (False, True):
+                if replace:
+                    (home / "signed").unlink()
+                    (home / "replace").touch()
+                    assert "needs-auth" in run_cli("t3-pair", "--check", **fake_path).stderr
+                paired = run_cli("t3-pair", **fake_path)
+                assert paired.returncode == 0 and "Restart Rook to load the tools." in paired.stdout, paired
+                assert "private-test-code" not in paired.stdout + paired.stderr
+                assert (home / "clipboard").read_text().strip() == ("user-copy" if replace else "")
+                assert run_cli("t3-pair", "--check", **fake_path).returncode == 0
+                assert "already connected" in run_cli("t3-pair", **fake_path).stdout
+            (home / "url").write_text("http://other/mcp")
+            assert "conflict" in run_cli("t3-pair", **fake_path).stderr
+            assert (home / "url").read_text() == "http://other/mcp"
+            assert t3_calls() == [["auth", "pairing", "create", "--json", "--ttl", "5m", "--label", "Rook"]] * 2
+            (home / "url").write_text("http://127.0.0.1:3773/mcp")
             real = run_cli(*apply, **fake_path)
             assert real.returncode == 0 and "Not done" not in real.stdout, (real.stdout, real.stderr)
             for words in ("Started Rook's build thread thread-rook-builder in T3 Code.",
@@ -1060,7 +1127,7 @@ def check_settings():
             (cfg_home / "rook/starters").mkdir()
             (cfg_home / "rook/starters/reviewer.md").write_text("Review {project} in {folder}. Keep {this} as it is.\n")
             calls = len(t3_calls())
-            for args, words in ((("new", "lead", "--project", str(Path.home())), "holds the home folder"),
+            for args, words in ((("new", "lead", "--project", str(home)), "holds the home folder"),
                                 (("new", "boss", "--project", str(demo)), "There is no starter named 'boss'"),
                                 (("new", "lead", "--project", str(demo), "--orchestrator", "pi"), "Usage"),
                                 (("new", "lead"), "Usage")):
@@ -1263,7 +1330,7 @@ def check_settings():
                 os.environ.pop("HOME") if old_home is None else os.environ.update(HOME=old_home)
             assert (cfg_home / "rook/onboarding.json").stat().st_mode & 0o777 == 0o600
             saved = json.loads(settings_path.read_text())
-            assert (saved["voice_medium"], saved["owner_name"]) == ("late-night-architect", "Test Owner"), saved
+            assert (saved["voice_medium"], saved["owner_name"]) == ("sound-engineer", "Test Owner"), saved
 
             # A talk key or permission mode left out keeps a saved one, rook included.
             before_keep = settings_path.read_text()  # The stand-in Rook reads this file: it comes back after.
@@ -1442,14 +1509,42 @@ def check_settings():
             thread.join(2)
         gone = run_cli("set", "debug_replay", "on")  # No Rook answers: the change waits for its next start.
         assert "Rook is not running, so it takes effect at Rook's next start." in gone.stdout, (gone.stdout, gone.stderr)
-    # mac-access wait polls a fresh helper check until the grant is on. The stand-in helper turns it on at its second
-    # call. Only the microphone and the timeout run here: input would restart the real service.
     import contextlib
     import io
+    ob = _onboard()
+    running = {"ok": True, "settings": {"voice_engine": {"value": "medium"}, "voice_medium": {"value": "quiet-pilot"}}}
+    for names in (["quiet-pilot", "ember", "sound-engineer"], ["ember"], []):
+        with patch.object(ob, "medium_voice", return_value={"loaded": True, "voices": names}), \
+                patch.object(ob, "ask_rook", side_effect=[running, {"ok": True, "lines": [{"spoke": True}] * 2}]) as ask, \
+                patch.object(ob.relay, "guide"), contextlib.redirect_stdout(io.StringIO()) as out:
+            ob.audition_command([])
+        lines = json.loads(ask.call_args.args[1])
+        if "sound-engineer" in names:
+            assert [line["voice_medium"] for line in lines] == ["sound-engineer", "ember"]
+            assert "which one, Sound Engineer or Ember?" in out.getvalue()
+        else:
+            assert [line["voice"] for line in lines] == ["Miles", "Bryony"]
+            assert "which one, Miles or Bryony?" in out.getvalue()
+    with patch.object(desk, "uses_helper", return_value=True), patch.object(ob.relay, "ask_rook") as ask:
+        ask.return_value = {"ok": True, "open": True, "width": 360, "monitor": "main", "demo": "listen"}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rail_command(["demo", "listen", "--width", "360"])
+        ask.assert_called_once_with("panel", json.dumps({"action": "demo", "mode": "listen", "width": 360}), wait=5)
+        assert out.getvalue() == "The panel is open, 360 px wide on main, previewing listen.\n"
+        ask.return_value = {"ok": False, "error": "helper unavailable"}
+        try:
+            rail_command(["toggle"])
+        except SystemExit as error:
+            assert str(error) == "helper unavailable"
+        else:
+            raise AssertionError("The panel command ignored the helper failure.")
+    # mac-access wait polls a fresh helper check until the grant is on. The stand-in helper turns it on at its second
+    # call. Only the microphone and the timeout run here: input would restart the real service.
     stub_dir = Path(tempfile.mkdtemp(dir=os.environ.get("XDG_RUNTIME_DIR")))
     stub = stub_dir / "helper"
     stub.write_text('#!/bin/sh\nn=$(cat "$0.n" 2>/dev/null || echo 0); echo $((n+1)) > "$0.n"\n'
-                    '[ "$n" -ge 1 ] && m=true || m=false\necho "{\\"microphone\\": $m, \\"input\\": false}"\n')
+                    '[ "$n" -ge 1 ] && m=allowed || m=denied\n'
+                    'echo "{\\"type\\": \\"access\\", \\"microphone\\": \\"$m\\", \\"input\\": false}"\n')
     stub.chmod(0o700)
     was_mac, was_wait, os.environ["ROOK_MAC_HELPER"] = desk.IS_MAC, MAC_WAIT_SECONDS, str(stub)
     try:
@@ -1466,6 +1561,62 @@ def check_settings():
         desk.IS_MAC, globals()["MAC_WAIT_SECONDS"] = was_mac, was_wait
         os.environ.pop("ROOK_MAC_HELPER")
         shutil.rmtree(stub_dir)
+    state = {"type": "access", "microphone": "allowed", "input": False, "screen": False, "accessibility": True}
+    paths, requests = [], []
+
+    def launch(args, **kwargs):
+        if args[1].startswith("x-apple."):
+            return subprocess.CompletedProcess(args, 0)
+        assert args[:4] == ["/usr/bin/open", "-n", "-g", "--stdout"] and args[6] == "--args"
+        output = Path(args[4])
+        assert output.parent.stat().st_mode & 0o777 == 0o700 and output not in paths
+        paths.append(output)
+        if args[7] == "--request-access":
+            requests.append(args[8])
+            if args[8] != "screen":
+                state[args[8]] = True
+        output.write_text('{"type":"other"}\n' + json.dumps(state) + "\n")
+        return subprocess.CompletedProcess(args, 0)
+
+    with patch.object(desk, "IS_MAC", True), patch.object(subprocess, "run", side_effect=launch), \
+            patch.object(subprocess, "Popen") as restart, patch.object(ob.relay, "write_note"), \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+        mac_access_command(["ask", "accessibility"])
+        assert out.getvalue() == "accessibility: allowed\n"
+        mac_access_command([])
+        assert f"Rook.app's permissions ({desk.mac_app()}):" in out.getvalue()
+        with patch.object(ob.relay, "MAC_WAIT_SECONDS", 0):
+            try:
+                mac_access_command(["setup"])
+            except SystemExit as stop:
+                assert stop.code == 1
+            else:
+                raise AssertionError("Setup claimed an ungranted permission.")
+        assert not restart.called and "System Settings shows the screen list." in out.getvalue()
+        state["screen"] = True  # The person found the switch after the wait ended.
+        mac_access_command(["setup"])
+        mac_access_command(["setup"])
+        assert requests == ["accessibility", "input", "screen"] and restart.call_count == 1
+        assert all(not path.exists() for path in paths)
+        mac_access_command(["done"])
+        with patch.object(time, "monotonic", side_effect=[0, 11]):
+            try:
+                mac_access_command([])
+            except SystemExit as stop:
+                assert "no complete access report" in str(stop)
+            else:
+                raise AssertionError("The permission check accepted a missing report.")
+    # Codex may finish OAuth during registration. No second login or clipboard change is needed then.
+    url = "http://127.0.0.1:3773/mcp"
+    signed = [{"name": "t3", "transport": {"url": url}, "enabled": True, "auth_status": "o_auth"}]
+    with patch.object(ob.relay, "read_settings", return_value=({"agent": "codex"}, {})), \
+            patch.object(ob.relay, "t3_runtime_url", return_value=url), patch.object(shutil, "which", return_value="cli"), \
+            patch.object(watch, "run", side_effect=[subprocess.CompletedProcess([], 0, output)
+                                                   for output in ("[]", "", json.dumps(signed))]) as calls, \
+            contextlib.redirect_stdout(io.StringIO()) as out:
+        t3_pair_command([])
+        assert "Restart Rook to load the tools." in out.getvalue()
+        assert [call.args[0][2] for call in calls.call_args_list] == ["list", "add", "list"]
     print("Relay voice points: all checks passed.")
 
 
@@ -1590,6 +1741,9 @@ base = pathlib.Path(sys.argv[0]).parent
 args = sys.argv[1:]
 with open(base / "calls.jsonl", "a") as log:
     log.write(json.dumps(args) + "\\n")
+if args[:3] == ["auth", "pairing", "create"]:
+    print(json.dumps({"credential": "private-test-code"}))
+    sys.exit(0)
 def slug(text):
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 if args[:2] == ["project", "add"]:

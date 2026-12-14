@@ -202,7 +202,8 @@ with tempfile.TemporaryDirectory(dir=data) as work:
     saved, previous = settings.read_settings(strict=True)
     if 'agent' not in saved or explicit == 'True':
         if not saved:
-            saved.update(voice_engine='small', voice='Miles', recogniser_model='en')
+            saved.update(voice_engine='small', voice='Miles', voice_medium='sound-engineer',
+                         voice_pace=-0.2, recogniser_model='en')
         saved['agent'] = agent
         settings.write_settings(saved, previous)
 

@@ -28,6 +28,14 @@
   let answer = "";
   let answerAt = 0;
   let panelOpen = false;
+  const dock = document.getElementById("panel-dock");
+  const history = document.getElementById("panel-history");
+  const feed = document.getElementById("panel-feed");
+  const compose = document.getElementById("answer-compose");
+  let docked = false;
+  let dockRevision = -1;
+  let demo = "live";
+  let feedTimer, feedRequest, demoTimer;
   let shownText = null;
   let details = "";  // This turn's written answer: while it is set, a click on the captions opens the panel.
   let detailsReplayed = false;
@@ -57,8 +65,9 @@
   // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
   const ANCHOR_TOP = 110;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
-  let flights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+  const liveFlights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
     ? RookFlights.create() : null;
+  let flights = liveFlights;
   let flightHits = "";
   let planetBoxes = [];
   let flightRoom = { minWidth: 0, below: 0 };
@@ -91,7 +100,8 @@
   }
 
   function reportHits() {
-    if (!document.getElementById("answer-panel").hidden) fitCompose();  // Before the panel's box is measured.
+    const shown = !docked && !document.getElementById("answer-panel").hidden;
+    if (shown) fitCompose();  // Before the panel's box is measured.
     const box = (el, grow = [0, 0, 0, 0]) => {
       const r = el.getBoundingClientRect();
       return [r.left - grow[0], r.top - grow[1], r.width + grow[0] + grow[2], r.height + grow[1] + grow[3]].map(Math.round);
@@ -101,21 +111,21 @@
     // the threads in flight.
     hits.push(box(document.getElementById("swarm-hit")));
     if (!stop.hidden) hits.push(box(stop));
-    if (companion) {
+    if (docked) hits.push(box(dock));
+    else if (companion) {
       for (const hit of document.querySelectorAll(".planet-hit:not([hidden])")) hits.push(box(hit));
     } else {
       for (const [, x, y, w, h] of planetBoxes) hits.push([x, y, w, h]);
     }
     // The panel keeps the pointer while it fades out; it gives up the keyboard (keys) at once on close.
-    const shown = !document.getElementById("answer-panel").hidden;
     if (shown) hits.push(box(document.getElementById("answer-panel")));
-    else if (captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
+    else if (!docked && captionOpens()) hits.push(box(document.getElementById("caption"), [12, 8, 12, 32]));
     let minWidth = flightRoom.minWidth;
     let minHeight = flightRoom.below ? Math.ceil(ANCHOR_TOP + flightRoom.below) : 0;
-    let keys = panelOpen;
+    let keys = panelOpen || (docked && document.activeElement === compose);
     if (!permission.hidden && !shown) {
       hits.push(box(permission));
-      keys = Boolean(permission.querySelector("input"));
+      keys ||= Boolean(permission.querySelector("input"));
       minWidth = Math.max(minWidth, 472);
       const body = document.getElementById("permission-body");
       const full = permission.offsetHeight + body.scrollHeight - body.clientHeight;
@@ -131,10 +141,10 @@
       minHeight = Math.max(minHeight, 260);
     }
     let stage = null;
-    if (companion) {
+    if (docked || companion) {
       const transform = new DOMMatrix(getComputedStyle(form).transform);
       stage = [transform.e, transform.f, transform.a];
-      minWidth = minHeight = 10000;
+      minWidth = minHeight = docked ? 0 : 10000;
     }
     if (media) {
       hits.splice(0, hits.length, box(viewer));
@@ -142,10 +152,10 @@
       minHeight = Math.max(minHeight, 860);
       keys = true;
     }
-    const key = JSON.stringify([shown, keys, hits, minWidth, minHeight, stage, !!media]);
+    const key = JSON.stringify([shown, docked, keys, hits, minWidth, minHeight, stage, !!media]);
     if (key === lastHits) return;
     lastHits = key;
-    postNative({ action: "panel_state", open: shown, keys, hits, minWidth, minHeight, stage, viewer: !!media });
+    postNative({ action: "panel_state", open: shown, docked, keys, hits, minWidth, minHeight, stage, viewer: !!media });
   }
 
   function flightContext(now) {
@@ -153,8 +163,9 @@
     const sending = /^(?:send_|breath$)/.test(form);
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
-    return { resting: moodAndKind()[0] === "resting", thinking: state.rook === "thinking",
-             drawable: !state.dark && !panelOpen && !diagram && !media, form, measure: measureName };
+    return { resting: moodAndKind(now)[0] === "resting", thinking: demo === "live" && state.rook === "thinking",
+             orrery: demo === "orrery",
+             drawable: (demo !== "live" || !state.dark) && !panelOpen && !diagram && !media, form, measure: measureName };
   }
 
   let nameContext;
@@ -169,6 +180,7 @@
     if (!flights || !presence?.stats?.metalV2) return;
     const now = performance.now() / 1000;
     flights.syncMetal(now, flightContext(now));
+    syncForm();
     syncFlightHits(0);
   }
 
@@ -185,6 +197,7 @@
       el.style.transform = `translate(${x}px, ${y}px)`;
     });
     flights.metalLayout(layout, performance.now() / 1000);
+    if (holdFrame) syncForm();
     // Rust already included the drop in every planet and label coordinate.
     drawFlightLabels(0, layout.offset_y);
     syncFlightHits(0);
@@ -193,6 +206,7 @@
   function flightsFrame() {
     const now = performance.now() / 1000;
     const frame = flights.step(now, flightContext(now));
+    if (!holdFrame && state.rook === "thinking" && flights.hold(now)) syncForm();
     drawFlightLabels(frame.offsetY);
     syncFlightHits(frame.offsetY);
     return frame;
@@ -264,7 +278,7 @@
     flightHits = key;
     planetBoxes = boxes;
     flightRoom = room;
-    if (companion) sizeStage();
+    if (companion || docked) sizeStage();
     reportHits();
   }
 
@@ -485,7 +499,7 @@
     const at = answerAt - (same ? 0 : answers.length - kept.length);
     answers = [...kept, text];
     same = same && at === kept.length;
-    if (panelOpen && !same && at >= 0 && at < kept.length) {
+    if ((panelOpen || docked && history.open) && !same && at >= 0 && at < kept.length) {
       answerAt = at;
       showHistory();
       return;
@@ -493,7 +507,7 @@
     answer = text;
     answerAt = answers.length - 1;
     showHistory();
-    if (panelOpen) showAnswer(same);
+    if (panelOpen || docked) showAnswer(same);
     reportHits();
   }
 
@@ -504,6 +518,7 @@
     answer = seeded.at(-1);
     answerAt = seeded.length - 1;
     showHistory();
+    if (docked) showAnswer();
     reportHits();
   }
 
@@ -523,7 +538,7 @@
     panel.hidden = false;
     if (shownText !== answer) showAnswer();
     else document.getElementById("answer-body").scrollTop = 0;
-    requestAnimationFrame(() => panel.classList.add("shown"));
+    requestAnimationFrame(() => { if (panelOpen) panel.classList.add("shown"); });
     document.getElementById("answer-compose").focus({ preventScroll: true });
     setCaptionHover(false);
     reportHits();
@@ -630,7 +645,10 @@
   }
 
   function toggleAnswer() {
-    if (panelOpen) closeAnswer();
+    if (docked) {
+      history.open = !history.open;
+      if (history.open) history.scrollIntoView({ block: "nearest" });
+    } else if (panelOpen) closeAnswer();
     else openAnswer();
   }
 
@@ -679,10 +697,16 @@
     }, 1200);
   }
 
-  function moodAndKind() {
+  const DEMOS = { rest: "resting", listen: "listening", think: "thinking", speak: "speaking", orrery: "resting" };
+  function moodAndKind(now = performance.now() / 1000) {
+    if (demo !== "live") return [DEMOS[demo], null, null];
     if (state.card || state.rook === "permission") return ["waiting", null, null];
+    if (state.rook === "thinking") {
+      const held = !diagram && !media && !panelOpen && !state.dark && flights?.hold(now);
+      return ["thinking", held || state.activity?.kind || null, state.activity?.n, held];
+    }
     if (state.activity && state.rook !== "speaking") return ["thinking", state.activity.kind || null, state.activity.n];
-    if (["listening", "transcribing", "speaking", "thinking", "error"].includes(state.rook)) return [state.rook, null, null];
+    if (["listening", "transcribing", "speaking", "error"].includes(state.rook)) return [state.rook, null, null];
     return [state.dark ? "dark" : "resting", null, null];
   }
 
@@ -699,7 +723,9 @@
 
   function drawLabel() {
     let [text, detail] = ["", ""];
-    if (hoverLoop && atRest() && answer) {
+    if (demo !== "live") {
+      text = STATE_LABELS[DEMOS[demo]] || "";
+    } else if (hoverLoop && atRest() && answer) {
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
@@ -873,6 +899,7 @@
     frameAt = captions.length ? frameAt : null;
     if (captions.length) requestAnimationFrame(drawCaptions);
     else {
+      document.getElementById("panel-caption").textContent = "";
       setCaptionHover(false);
       reportHits();
     }
@@ -882,6 +909,7 @@
     const now = performance.now() / 1000;
     const start = !captions.length;
     if (typeof data.caption === "string" && data.caption.trim()) {
+      document.getElementById("panel-caption").textContent = data.caption;
       const showing = captions.filter((c) => now < c.fadeAt + c.fadeFor);
       for (const c of showing) fadeCaption(c, now, BLINK / NEARLY_GONE);
       captions.push(newCaption(data.caption, data.seconds));
@@ -1071,6 +1099,11 @@
   }
 
   function sizeStage() {
+    if (docked) {
+      const wide = diagram || flightRoom.below || planetBoxes.length || demo === "orrery";
+      form.style.setProperty("--dock-scale", String(wide ? Math.min(1, innerWidth / 680) : 1));
+      return;
+    }
     const width = diagram || flightRoom.below ? 740 : 300;
     form.style.setProperty("--stage-scale", String(Math.min(1.65, innerWidth * 0.47 / width, innerHeight / 480)));
   }
@@ -1163,15 +1196,34 @@
     if (state.rook !== "thinking") state.activity = null;
   }
 
+  // Metal can skip unchanged layouts. Check the fan until it releases the latest live activity.
+  let holdFrame = 0;
+  function syncForm() {
+    if (!presence || diagram) return;
+    const [mood, kind, n, held] = moodAndKind();
+    presence.set(mood, kind, n, state.lightDust);
+    if (held && !holdFrame) {
+      holdFrame = requestAnimationFrame(() => {
+        holdFrame = 0;
+        syncForm();
+        if (!holdFrame) syncMetalFlights();
+      });
+    }
+  }
+
   function render() {
     drawLabel();
     banner.hidden = !guide || state.dark || state.rook === "hidden";
-    stop.hidden = !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
+    stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
+    if (docked) {
+      const mood = moodAndKind()[0];
+      const status = mood === "resting" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
+      document.getElementById("panel-status").textContent = demo === "live" ? status : `Demo · ${demo}`;
+    }
     reportHits();
     if (!presence) return;
-    const [mood, kind, n] = moodAndKind();
-    if (!diagram) presence.set(mood, kind, n, state.lightDust);
-    syncMetalFlights();
+    if (flights && presence.stats?.metalV2) syncMetalFlights();
+    else syncForm();
   }
 
   function level(value) {
@@ -1212,7 +1264,7 @@
     } else if (kind === "request") {
       if (data.answer || ["done", "failed", "empty", "cancelled"].includes(data.state)) state.activity = null;
     } else if (kind === "level" && typeof data.level === "number" && presence) {
-      level(data.level);
+      if (demo === "live") level(data.level);
       return;
     } else if (kind === "mood" && data.mood) {
       updateState({ state: data.mood === "resting" ? "ready" : data.mood });
@@ -1250,8 +1302,9 @@
         compose.value = o.draft + (compose.value ? "\n" + compose.value : "");
         reportHits();
       }
-      if (flights) {  // The flights' news, in the Linux overlay's order: a send comes before this message's flights.
+      if (liveFlights) {  // Update the live roster even while the preview owns the stage.
         const now = performance.now() / 1000;
+        const flights = liveFlights;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);
         flights.setColors(o.planet_colors);
         if (Array.isArray(o.send)) flights.send(o.send, now, sendFormAt === null ? 0 : sendFormAt + SEND_SETTLE - now);
@@ -1260,7 +1313,7 @@
       }
     }
     render();
-    if ((kind === "state" || kind === "mood") && typeof data.level === "number") level(data.level);
+    if (demo === "live" && (kind === "state" || kind === "mood") && typeof data.level === "number") level(data.level);
   }
 
   async function syncAndStream() {
@@ -1295,11 +1348,176 @@
     }
   }
 
+  function panelRow(section, item) {
+    const row = node("div", "panel-row");
+    const pr = section === "prs";
+    const url = safeUrl(item.url || item.link || "");
+    const title = item.title || item.name;
+    const label = node(url || item.media_id ? "button" : "span", "panel-title", title);
+    if (url) label.onclick = () => postNative({ action: "open_url", url });
+    else if (item.media_id) label.onclick = () => showMedia(item);
+    if (item.detail) {
+      const detail = node("details");
+      detail.append(node("summary", "", title), node("div", "panel-detail", item.detail));
+      row.append(detail);
+      if (url) {
+        label.textContent = "Open link";
+        row.append(label);
+      }
+    } else row.append(label);
+    let source = item.source;
+    if (item.until) source += " · " + new Date(item.until * 1000).toLocaleString();
+    if (section === "flights") {
+      const doing = item.state === "asking" ? "Waiting for you" : item.doing !== title && item.doing || item.model;
+      source = [item.machine, doing || item.agent || "Working"].filter(Boolean).join(" · ");
+    }
+    if (pr) {
+      row.dataset.state = item.state;
+      source = `${item.short_repo} #${item.number} · ${item.state}`;
+      const badge = node("span", "panel-check", item.stale ? "Unverified" : item.checks);
+      badge.dataset.checks = item.stale ? "unknown" : item.checks;
+      badge.title = item.checks_note || "";
+      row.append(badge);
+    }
+    if (source) row.append(node("small", "", source));
+    return row;
+  }
+
+  function showFeed(data) {
+    const top = feed.scrollTop;
+    const pending = document.getElementById("panel-pending");
+    pending.hidden = !data.pending;
+    pending.textContent = `${data.pending} waiting`;
+    for (const section of ["mailbox", "later", "flights", "assets", "prs", "recent"]) {
+      const list = document.getElementById("panel-" + section);
+      const items = data[section];
+      const summary = list.previousElementSibling;
+      summary.dataset.count = items.length;
+      // Keep unchanged rows mounted, including expanded questions and the user's text selection.
+      const old = new Map([...list.children].map(row => [row.key, row]));
+      let at = list.firstElementChild;
+      for (const item of items) {
+        if (section === "flights") {
+          const [machine, thread, extra] = item.id.split("/");
+          const env = data.environments[machine];
+          if (env && machine === item.machine && item.id.length < 200 && thread && extra === undefined &&
+              thread !== "." && thread !== "..") {
+            item.link = `https://app.t3.codes/threads/${env}/${encodeURIComponent(thread)}`;
+          }
+        }
+        const key = item.key || item.id || item.media_id || item.link || item.title;
+        const previous = old.get(key);
+        const value = JSON.stringify(item);
+        let row = previous;
+        if (!row || row.value !== value) {
+          row = panelRow(section, item);
+          row.key = key;
+          row.value = value;
+          if (item.detail && previous?.querySelector("details[open]")) row.querySelector("details").open = true;
+          if (previous === at) {
+            previous.replaceWith(row);
+            at = row;
+          }
+        }
+        if (row !== at) list.insertBefore(row, at);
+        at = row.nextElementSibling;
+        old.delete(key);
+      }
+      while (at) {
+        const next = at.nextElementSibling;
+        at.remove();
+        at = next;
+      }
+    }
+    feed.scrollTop = top;
+  }
+
+  async function refreshFeed() {
+    if (!docked || feedRequest) return;
+    const request = feedRequest = new AbortController();
+    const error = document.getElementById("panel-error");
+    try {
+      const response = await fetch("/presence-panel", { signal: request.signal, cache: "no-store" });
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (request.signal.aborted) return;
+      showFeed(data);
+      error.textContent = "";
+    } catch {
+      if (!request.signal.aborted) error.textContent = "The feed is unavailable. Rook will retry in three seconds.";
+    } finally {
+      if (feedRequest === request) feedRequest = null;
+    }
+  }
+
+  function setDemo(mode) {
+    if (mode === demo) return;
+    clearInterval(demoTimer);
+    demo = mode;
+    if (liveFlights) {
+      flights.resetMetal();
+      flights = demo === "live" ? liveFlights : RookFlights.create();
+      if (demo === "orrery") {
+        flights.setView("always");
+        flights.apply(["Dark theme", "Phone app", "Release checks", "Docs"].map((name, i) => ({
+          id: "rail-demo/" + i, name, agent: "codex", state: i === 2 ? "asking" : "working",
+        })), performance.now() / 1000);
+      }
+    }
+    if (demo === "listen" || demo === "speak") {
+      demoTimer = setInterval(() => {
+        const t = performance.now() / 1000;
+        level(Math.abs(Math.sin(t * 6.3) * Math.sin(t * 1.7)) * (demo === "listen" ? 0.12 : 0.8));
+      }, 50);
+    }
+  }
+
+  function setPanelDock({ revision, open, width, monitor, demo: mode }) {
+    if (revision < dockRevision) return;
+    dockRevision = revision;
+    dock.style.setProperty("--dock-width", width + "px");
+    dock.dataset.monitor = monitor;
+    if (docked !== open) {
+      const panel = document.getElementById("answer-panel");
+      const editor = compose.parentElement;
+      closeAnswer();
+      clearTimeout(closing);
+      docked = open;
+      document.body.classList.toggle("docked", open);
+      dock.hidden = !open;
+      panel.hidden = !open;
+      compose.style.maxBlockSize = "";
+      if (open) {
+        history.append(panel);
+        dock.querySelector("footer").prepend(editor);
+        if (shownText !== answer) showAnswer();
+        refreshFeed();
+        feedTimer = setInterval(refreshFeed, 3000);
+      } else {
+        clearInterval(feedTimer);
+        feedRequest?.abort();
+        feedRequest = null;
+        panel.append(editor);
+        viewer.before(panel);
+      }
+    }
+    setDemo(open && Object.hasOwn(DEMOS, mode) ? mode : "live");
+    sizeStage();
+    render();
+  }
+
   function bindAnswerPanel() {
     const hit = document.getElementById("swarm-hit");
     const caption = document.getElementById("caption");
     const body = document.getElementById("answer-body");
     const copyAll = document.getElementById("answer-copy");
+    document.getElementById("panel-close").onclick = () => postNative({ action: "panel_close" });
+    document.getElementById("panel-send").onclick = sendTyped;
+    document.getElementById("panel-pending").onclick = () => {
+      const mailbox = document.getElementById("panel-mailbox").parentElement;
+      mailbox.open = true;
+      mailbox.scrollIntoView({ block: "start" });
+    };
     document.getElementById("viewer-close").onclick = () => closeMedia("close mark");
     document.getElementById("viewer-open").onclick = () => {
       if (media?.shown) postNative({ action: "open_media", ...media.ref });
@@ -1308,7 +1526,34 @@
     seek.oninput = () => { if (media) media.element.currentTime = Number(seek.value); };
     form.addEventListener("transitionrun", e => { if (e.target === form) stageMotion(); });
     form.addEventListener("transitionend", e => { if (e.target === form) reportHits(); });
+    let drag = null, dragged = false;
+    hit.addEventListener("pointerdown", (e) => {
+      if (docked || e.button !== 0 || drag) return;
+      hit.setPointerCapture(e.pointerId);
+      drag = e;
+      dragged = false;
+    });
+    hit.addEventListener("pointermove", (e) => {
+      if (docked || drag?.pointerId !== e.pointerId) return;
+      const dx = e.screenX - drag.screenX, dy = e.screenY - drag.screenY;
+      if (!dragged && Math.hypot(dx, dy) < 6) return;
+      dragged = true;
+      drag = e;
+      postNative({ action: "drag", dx, dy });
+    });
+    function endDrag(e) {
+      if (drag?.pointerId !== e.pointerId) return;
+      drag = null;
+      postNative({ action: "drag_end" });
+    }
+    hit.addEventListener("pointerup", endDrag);
+    hit.addEventListener("pointercancel", endDrag);
     hit.addEventListener("click", (e) => {
+      if (dragged && !docked) {
+        dragged = false;
+        e.preventDefault();
+        return;
+      }
       if (debugReplay && atRest()) postNative({ action: "loop_click", shift: e.shiftKey });
       else toggleAnswer();
     });
@@ -1339,13 +1584,14 @@
     document.getElementById("answer-close").addEventListener("click", closeAnswer);
     // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
     window.addEventListener("resize", () => {
-      if (companion) sizeStage();
+      if (companion || docked) sizeStage();
       lastHits = "";
       reportHits();
     });
     reportHits();  // At once, so the resting loop takes the pointer before any answer or flight comes.
     copyAll.addEventListener("click", () => copyText(answer, copyAll, "copy all"));
-    const compose = document.getElementById("answer-compose");
+    compose.addEventListener("focus", reportHits);
+    compose.addEventListener("blur", reportHits);
     compose.addEventListener("input", reportHits);  // The box grows with its text, and the panel's box with it.
     // A paste with text pastes the text, as a chat box does; one with images and no text attaches them.
     compose.addEventListener("paste", (e) => {
@@ -1383,11 +1629,11 @@
         e.preventDefault();
         return;
       }
-      if (!panelOpen) return;
+      if (!panelOpen && !(docked && e.target === compose)) return;
       const key = e.key.toLowerCase();
       if (e.target === compose) {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) sendTyped();
-        else if (e.key === "Escape") closeAnswer();
+        else if (e.key === "Escape") docked ? compose.blur() : closeAnswer();
         else if (e.metaKey && key === "c") copyText(compose.value.slice(compose.selectionStart, compose.selectionEnd));
         else if (e.metaKey && key === "a") compose.select();
         else return;
@@ -1433,6 +1679,8 @@
   window.rookPresenceHost = {
     apply,
     toggleAnswer,
+    closeAnswer,
+    setPanelDock,
     stepHistory,
     sendTyped,
     info() {
@@ -1447,6 +1695,8 @@
         forms: presence?.forms ? presence.forms().length : 0,
         answers: answers.length,
         panelOpen,
+        docked,
+        demo,
         frames: presence?.stats?.frames ?? 0,
         running: Boolean(presence?.stats?.running),
         flights: flights ? flights.info() : null,

@@ -25,6 +25,25 @@
 </div>
 <div id="caption" aria-hidden="true"></div>
 <div id="read-more" aria-hidden="true">READ MORE</div>
+<aside id="panel-dock" hidden aria-label="Rook panel">
+  <header>
+    <span id="panel-status"></span>
+    <button id="panel-pending" hidden type="button"></button>
+    <button id="panel-close" type="button">Overlay</button>
+  </header>
+  <div id="panel-feed">
+    <div id="panel-caption"></div>
+    <div id="panel-error" role="status"></div>
+    <details open><summary>Mailbox</summary><div id="panel-mailbox"></div></details>
+    <details><summary>Later</summary><div id="panel-later"></div></details>
+    <details open><summary>In flight</summary><div id="panel-flights"></div></details>
+    <details open><summary>Assets</summary><div id="panel-assets"></div></details>
+    <details><summary>Pull requests</summary><div id="panel-prs"></div></details>
+    <details><summary>Recent work</summary><div id="panel-recent"></div></details>
+    <details id="panel-history"><summary>Answer history</summary></details>
+  </div>
+  <footer><button id="panel-send" type="button">Send</button></footer>
+</aside>
 <div id="guide" hidden role="status"><div id="guide-code"></div><div id="guide-text"></div></div>
 <section id="permission" hidden aria-labelledby="permission-title">
   <header><span id="permission-title"></span><span id="permission-count" hidden></span></header>

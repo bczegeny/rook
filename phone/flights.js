@@ -217,13 +217,6 @@ const RookFlights = (() => {
           RookPresence.sendCommand({ cmd: "state", state: "rest" });
         }
       }
-      if (fan && open && !fl.fan.born && !fl.fan.pulsed) {
-        fl.fan.pulsed = true;
-        const active = snapshot?.form || ctx.form;
-        if (active !== "breath" && active !== "send_genesis") {
-          RookPresence.sendCommand({ cmd: "form", form: "breath" });
-        }
-      }
       if (metalColors !== fl.planetColors) {
         metalColors = fl.planetColors;
         RookPresence.sendCommand({ cmd: "colors", value: metalColors ? "family" : "gold" });
@@ -295,6 +288,10 @@ const RookFlights = (() => {
     }
     const fanAtLoop = (now) => fl.drawable && fanActive(now);
 
+    function hold(now) {
+      return fanAtLoop(now) ? (fl.fan.born ? "launching" : "sending") : null;
+    }
+
     function normOutcome(val) {
       if (typeof val !== "string") return "pending";
       const s = val.trim().toLowerCase();
@@ -305,7 +302,7 @@ const RookFlights = (() => {
 
     // lead: seconds until the first strand would leave, as the send form needs to assemble (at least DISPATCH_FORM).
     function send(items, now, lead = DISPATCH_FORM) {
-      if (!Array.isArray(items)) return;
+      if (fl.view === "off" || !Array.isArray(items)) return;
       const named = items.some((e) => e && typeof e === "object" && (e.name || e.thread));
       if (!named && fl.fan && fanActive(now)) {
         for (const e of items) {
@@ -330,7 +327,7 @@ const RookFlights = (() => {
       const list = items.filter((e) => e && typeof e === "object" && typeof e.id === "string").slice(0, 32);
       lead = max(DISPATCH_FORM, Number.isFinite(lead) ? lead : 0);
       fl.fan = {
-        t0: now, lead, settledAt: now, leftAt: null, born: false, pulsed: false,
+        t0: now, lead, settledAt: now, leftAt: null, born: false,
         rows: list.map((e, k) => {
           const flight = typeof e.flight === "string" && e.flight ? e.flight : null;
           return {
@@ -1141,7 +1138,7 @@ const RookFlights = (() => {
       if (fl.fan && !ctx.thinking && fl.fan.leftAt === null) fl.fan.leftAt = now;
       if (!ctx.thinking) fl.turnFire = null;  // A new turn gets its own wave.
       const hovered = fl.hoverOn || now < fl.hoverUntil;
-      const fan = fanAtLoop(now);
+      const fan = fanAtLoop(now) || ctx.orrery;
       // After its send the orrery spirals into the presence (see draw): the presence stays down, and the orrery
       // shows, until it has gone (Scene._infold).
       const infold = !fan && fl.stage === ORRERY && fl.visible;
@@ -1219,10 +1216,22 @@ const RookFlights = (() => {
     }
 
     return {
-      apply, send, pulse, pointer, step, boxes, room, labels, syncMetal, metalLayout,
+      apply, send, hold, pulse, pointer, step, boxes, room, labels, syncMetal, metalLayout,
+      resetMetal() {
+        if (!native()) return;
+        RookPresence.sendCommand({ cmd: "orrery", open: false });
+        RookPresence.sendCommand({ cmd: "roster", planets: [] });
+        RookPresence.sendCommand({ cmd: "offset_y", value: 0 });
+        metalOpen = layoutFresh = false;
+        metalColors = snapshot = metalContext = null;
+        roster = [];
+        rosterDirty = true;
+        returning.clear();
+        fl.drop = 0;
+      },
       setView(v) {
         if (["hover", "always", "off"].includes(v)) fl.view = v;
-        if (v === "off") { bodies.clear(); fl.fan = null; rosterDirty = true; }
+        if (v === "off") { bodies.clear(); fl.fan = fl.turnFire = null; fl.drawable = false; rosterDirty = true; }
       },
       // The planet_colors setting, true or false: every frame's rows and names read it.
       setColors(on) {

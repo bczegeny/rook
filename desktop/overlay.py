@@ -16,7 +16,7 @@ Protocol, stdin (one JSON object per line):
     last-answer panel, and so does a click on the resting loop, which keeps the last
     answer until the next one arrives. The panel is a terminal-style window of its own:
     its text can be selected and copied, each code block has a copy control, it can be
-    dragged by its header, and it stays open until it is closed. A click on a link opens it in the default browser.
+    dragged by its header, and closed with an outside click on Hyprland. A link opens in the default browser.
     The panel keeps the last ANSWER_HISTORY answers, and the arrows in its header step through them.
     {"answers": ["oldest", ..., "newest"]} seeds that history, as the companion does at start.
     {"draft": "the words"} gives a typed message Rook did not send back to the box at the panel's foot, before any
@@ -725,6 +725,7 @@ LOOP_HIT = (148, 68)
 # RETURN_SECONDS after the release.
 DRAG_START = 8
 RETURN_SECONDS = 4.0
+FLIGHT_STREAK = 0.25
 # During a turn Rook follows the focused monitor once focus has stayed there this long, so a brief pass of the pointer
 # over the other screen does not move it.
 FOLLOW_SETTLE_MS = 600
@@ -882,6 +883,15 @@ def _placement(display, game=False, pin=None, panel=None):
     lift = max(0, int(window_top + height * TOP_SHARE) - GRAIN_INSET - top)
     return (gdk_mon, left, 0, lift + top, height, REST_PAD + top, (game_left, window_top, scale) if wow else None,
             bounds)
+
+
+def _grain_stretch(spd, streak_k, streak):
+    if spd <= 18.0 or streak_k <= 0.0:
+        return 0.0
+    stretch = min(1.35, ((spd - 18.0) / 145.0) * streak_k)
+    if streak is not None:
+        stretch *= streak
+    return stretch
 
 
 def _reader_box(card, left, top, lift):
@@ -2526,6 +2536,59 @@ def _no_layer_anim(why):
     if answer != "ok":
         print(f"Hyprland did not apply Rook's layer rules ({why}): {answer or 'no answer'}", file=sys.stderr, flush=True)
     return answer == "ok"
+
+
+# Each Lua handle removes just its own binding, even when the owner bound the same button.
+ANSWER_UNBIND = ('/eval for _, b in pairs(rook_answer_clicks or {}) do b:remove() end rook_answer_clicks = nil')
+ANSWER_BIND = (ANSWER_UNBIND + ' local function press() local pos = hl.get_cursor_pos() '
+               'hl.dispatch(hl.dsp.event("rook-click " .. pos.x .. " " .. pos.y)) end '
+               'rook_answer_clicks = {} '
+               'for _, key in ipairs({"mouse:272", "mouse:273"}) do '
+               'rook_answer_clicks[key] = hl.bind(key, press, { non_consuming = true }) end')
+
+
+def _classic_clicks(enable):
+    # Classic Hyprland removes every bind with the same key and modifier mask. Use an unused mask with
+    # ignore-mods, and check ownership again before removal. Never unbind plain or Super mouse buttons.
+    binds = _hypr_socket("j/binds")
+    if not isinstance(binds, list):
+        return
+    for key in ("mouse:272", "mouse:273"):
+        matches = [b for b in binds if b.get("modmask") == 160 and b.get("key") == key]
+        if enable and not matches:
+            _hypr_socket(f"/keyword bindni MOD3 MOD5,{key},event,rook-click-{os.getpid()}", raw=True)
+        elif not enable and len(matches) == 1 and matches[0].get("dispatcher") == "event" and (
+                matches[0].get("arg") == f"rook-click-{os.getpid()}"):
+            _hypr_socket(f"/keyword unbind MOD3 MOD5,{key}", raw=True)
+
+
+def _answer_clicks(overlay, enable):
+    if enable:
+        if getattr(overlay, "_focus_sock", None) is None or getattr(overlay, "rail_open", False):
+            return
+        reply = _hypr_socket(ANSWER_BIND, raw=True)
+        overlay._classic_clicks = reply is not None and "unknown request" in reply.lower()
+        if overlay._classic_clicks:
+            _classic_clicks(True)
+        elif reply != "ok":  # A failed second bind can leave the first handle live.
+            _hypr_socket(ANSWER_UNBIND, raw=True)
+    elif getattr(overlay, "_classic_clicks", False):
+        _classic_clicks(False)
+        overlay._classic_clicks = False
+    elif getattr(overlay, "_focus_sock", None) is not None:
+        _hypr_socket(ANSWER_UNBIND, raw=True)
+
+
+def _outside_answer(x, y, docked, origin, frame, window, rects):
+    """The card uses layer margins. The other input rectangles start at the main window's corner."""
+    if docked or frame[2] <= 0 or frame[3] <= 0:
+        return False
+    x, y = x - origin[0], y - origin[1]
+    ax, ay, w, h = frame
+    if ax <= x < ax + w and ay <= y < ay + h:
+        return False
+    x, y = x - window[0], y - window[1]
+    return not any(rx <= x < rx + rw and ry <= y < ry + rh for rx, ry, rw, rh in rects)
 
 
 class Page:
@@ -7600,7 +7663,7 @@ class Scene:
             if self.springs_on_gpu:
                 self.spring_kicks.append((i, kx, ky, until))
 
-    def draw_swarm(self, cr, w, now, top=0.0, centre=None, zoom=1.0, label=True, soft=None):
+    def draw_swarm(self, cr, w, now, top=0.0, centre=None, zoom=1.0, label=True, soft=None, streak=None):
         """Draw the grains around the working centre: the middle of the canvas below top, or an explicit
         centre for the reading surface. zoom shrinks the layout but keeps the grains their real size."""
         use_soft = _OFFSCREEN_SOFT if soft is None else soft
@@ -7654,9 +7717,9 @@ class Scene:
             else:
                 _scrim(cr, cx + vx, cy + vy, rx, ry, alpha)
         if PARTICLE_VARIANT != "baseline" and use_soft:
-            self._paint_grains_soft(cr, cx, cy, zoom, now)
+            self._paint_grains_soft(cr, cx, cy, zoom, now, streak)
         elif PARTICLE_VARIANT != "baseline":
-            self._paint_grains_fast(cr, cx, cy, zoom, now)
+            self._paint_grains_fast(cr, cx, cy, zoom, now, streak)
         else:
             buckets = [[] for _ in range(32)]
             x, y, depth, base, tone, blue, size = self.x, self.y, self.depth, self.base, self.tone, self.blue_rank, self.size
@@ -7686,7 +7749,7 @@ class Scene:
             if self.render is not None and self.form == "render":
                 self._render_labels(cr, cx, cy)
 
-    def _paint_grains_fast(self, cr, cx, cy, zoom, now=0.0):
+    def _paint_grains_fast(self, cr, cx, cy, zoom, now=0.0, streak=None):
         """Fast C-native Cairo fallback (< 1 ms/frame) for dark/light themes, flights, and reader box.
 
         Never drops dim grains (all visible grains draw into 4 luminance levels), uses REST_EVERY at rest on Cairo,
@@ -7762,24 +7825,40 @@ class Scene:
             sp_alpha = 0.42
         ember = (0.86, 0.34, 0.16)
         rect = cr.rectangle
+        streak_k = float(look.get("streak_strength", 1.0))
+
+        def grains(indices, h):
+            d = h * 2.0
+            if streak is None:
+                for i in indices:
+                    rect(cx + x[i] - h, cy + y[i] - h, d, d)
+                return
+            # The live reader uses fast Cairo. Keep its short streaks aligned with each grain's velocity.
+            for i in indices:
+                vx, vy = self.vx[i], self.vy[i]
+                stretch = _grain_stretch(math.hypot(vx, vy), streak_k, streak)
+                if not stretch:
+                    rect(cx + x[i] - h, cy + y[i] - h, d, d)
+                    continue
+                cr.save()
+                cr.translate(cx + x[i], cy + y[i])
+                cr.rotate(math.atan2(vy, vx))
+                a, b = h * (1 + stretch), h / math.sqrt(1 + 0.5 * stretch)
+                rect(-a, -b, 2 * a, 2 * b)
+                cr.restore()
+
         for t_idx, rgb in enumerate(cols):
             r_c, g_c, b_c = _mix(rgb, ember, err)
             for lv in range(4):
                 bkt = buckets[t_idx * 4 + lv]
                 if not bkt:
                     continue
-                h = rads[lv] * 0.8862  # Square with exact area pi * r^2 (4x faster than cr.arc in Cairo).
-                d = h * 2.0
-                for i in bkt:
-                    rect(cx + x[i] - h, cy + y[i] - h, d, d)
+                grains(bkt, rads[lv] * 0.8862)  # Square with exact area pi * r^2 (4x faster than cr.arc in Cairo).
                 cr.set_source_rgba(r_c, g_c, b_c, min(1.0, alphas[lv] * intensity))
                 cr.fill()
         if sparks:
             sr_c, sg_c, sb_c = _mix(sp_rgb, ember, err)
-            h = sp_rad * 0.8862
-            d = h * 2.0
-            for i in sparks:
-                rect(cx + x[i] - h, cy + y[i] - h, d, d)
+            grains(sparks, sp_rad * 0.8862)
             cr.set_source_rgba(sr_c, sg_c, sb_c, min(1.0, sp_alpha * intensity))
             cr.fill()
         cr.restore()
@@ -7804,7 +7883,7 @@ class Scene:
         """The scrim draw_swarm paints under the grains round (cx, cy), cached by size and alpha, or None when invisible."""
         return self.rest_scrim(scale, cx, cy)
 
-    def _paint_grains_soft(self, cr, cx, cy, zoom, now=0.0):
+    def _paint_grains_soft(self, cr, cx, cy, zoom, now=0.0, streak=None):
         """Soft round HDR sprites driven by themes/devs/manifest.json: fine amber dust, 10% hot white-gold sparkles,
         selective bright-grain bloom, and clean burnished amber cores with a faint warm shadow on light backgrounds."""
         if not self.idx:
@@ -7867,7 +7946,7 @@ class Scene:
             vxi = vx[i] if i < n_v else 0.0
             vyi = vy[i] if i < n_v else 0.0
             spd = hypot(vxi, vyi)
-            stretch = min(1.35, ((spd - 18.0) / 145.0) * streak_k) if (streak_k > 0.0 and spd > 18.0) else 0.0
+            stretch = _grain_stretch(spd, streak_k, streak)
             pts.append((gx, gy, r, b, d_val, zi, 3 if blue[i] < share else tone[i], is_spark, twk,
                         i, x[i], y[i], vxi / spd if stretch > 0.0 else 1.0, vyi / spd if stretch > 0.0 else 0.0, stretch))
             r_eff = r * (1.0 + stretch)
@@ -14167,7 +14246,8 @@ class Overlay(Gtk.Application):
     def _draw_reader(self, _area, cr, w, _h):
         if self.reader_box is not None:
             cx, cy = self._centre()
-            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]))
+            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]),
+                                  streak=FLIGHT_STREAK if self.flight is not None else None)
 
     def _drop_bad_scene(self, where, error, now):
         """Drop a broken scene so one bad diagram never freezes the overlay."""
@@ -14781,6 +14861,8 @@ class Overlay(Gtk.Application):
         self._dust_gl = False
 
     def do_shutdown(self):
+        if self.answer_open:
+            _answer_clicks(self, False)
         self._disable_gl()
         Gtk.Application.do_shutdown(self)
 
@@ -15120,7 +15202,10 @@ class Overlay(Gtk.Application):
         except OSError:
             chunk = b""
         if not chunk:
+            if self.answer_open:
+                _answer_clicks(self, False)
             self._focus_sock.close()
+            self._focus_sock = None
             print("focus events stopped: Rook now checks focus once a second", file=sys.stderr, flush=True)
             GLib.timeout_add(1000, self._poll_focus)
             return False
@@ -15138,7 +15223,39 @@ class Overlay(Gtk.Application):
                 self._follow(name, "Hyprland reported focus there")
             elif line.startswith(b"configreloaded>>"):
                 _no_layer_anim("Hyprland reloaded its config")
+                if self.answer_open:
+                    _answer_clicks(self, True)
+            elif self.answer_open and line.startswith(b"custom>>rook-click "):
+                try:
+                    x, y = map(float, line.split()[1:])
+                except ValueError:
+                    continue
+                if math.isfinite(x) and math.isfinite(y):
+                    self._answer_press(x, y)
+            elif (self.answer_open and not self.rail_open and getattr(self, "_classic_clicks", False)
+                  and line == f"custom>>rook-click-{os.getpid()}".encode()):
+                # Classic events carry no coordinates. Wayland keeps the press surface throughout a drag.
+                pointer = self.win.get_display().get_default_seat().get_pointer()
+                if pointer and pointer.get_surface_at_position()[0] is None:
+                    self._close_answer()
         return True
+
+    def _answer_press(self, x, y):
+        if self.monitor is None or self.left is None:
+            return
+        monitors = _hypr_socket("j/monitors")
+        if not isinstance(monitors, list):
+            return
+        mon = next((m for m in monitors if m.get("name") == self.monitor.get_connector()), None)
+        if not mon:
+            return
+        # Layer margins count from the space left by exclusive bars. A fan widens a centred window equally.
+        rl, rt = (mon.get("reserved") or [0, 0])[:2]
+        origin = mon["x"] + rl, mon["y"] + rt
+        left = self.left - (self.win.get_width() - WIDTH) // 2 if self._centred else self.left
+        frame = (*self._answer_xy, self.answer_win.get_width(), self.answer_win.get_height())
+        if _outside_answer(x, y, self.rail_open, origin, frame, (left, self.top), self._input_rects()):
+            self._close_answer()
 
     def _follow(self, name, why):
         """Focus is on the monitor called name. Rook waits for focus to settle there, FOLLOW_REST_MS at rest and
@@ -16311,16 +16428,17 @@ class Overlay(Gtk.Application):
             self.answer_scroll.get_vadjustment().set_value(0)
         self.answer_win.set_opacity(0.0)
         self.answer_win.set_visible(True)
+        _answer_clicks(self, True)
 
     def _close_answer(self, at_once=False):
-        """Close the panel: only from its close mark, Escape, a click on the resting loop or the captions, or when
-        Rook steps aside (the game takes focus without WoW mode, or loses it in WoW mode)."""
+        """Close the floating answer or the stage panel and return the keyboard."""
         if self.answer_open or self._stage_panel:  # Rook pins the answer it closed on for Shift+left-click.
             self._emit({"event": "answer_closed", "answer": self.answer,
                         "newest": self.answer_at >= len(self.answers) - 1})
         if self._stage_panel:
             self._stage_hide()
         if self.answer_open:  # The keyboard goes back at once.
+            _answer_clicks(self, False)
             LayerShell.set_keyboard_mode(self.answer_win, LayerShell.KeyboardMode.NONE)
         self.answer_open = False
         if at_once:
@@ -18274,6 +18392,13 @@ def _check_placement():
     in scratch folders. Opens no window and never touches the real compositor.
     """
     import tempfile
+
+    # A monitor left of the primary, with space reserved above the overlay.
+    regions = ((-1920, 32), (100, 80, 500, 300), (800, 20), [(5, 9, 30, 40)])
+    assert not _outside_answer(-1820, 112, False, *regions)
+    assert not _outside_answer(-1115, 61, False, *regions)
+    assert _outside_answer(-1320, 112, False, *regions)
+    assert not _outside_answer(10, 10, True, *regions)
 
     class _FakeMon:
         def __init__(self, name):
@@ -20552,6 +20677,7 @@ def _check_render():
     """The render tool's diagrams in the engine, on a virtual clock: an old scene gets a refusal, a diagram grows the
     swarm and the swarm shrinks back, steps answer, activity forms do not wipe a diagram, and its life follows the turn."""
     _check_placement()
+    assert 0 < _grain_stretch(400.0, 1.0, FLIGHT_STREAK) <= 0.34
     scene, clock = Scene(0.0), [0.0]
 
     def run(seconds):

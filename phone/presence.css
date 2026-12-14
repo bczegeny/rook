@@ -273,6 +273,7 @@ body.caption-hover #caption {
 
 /* The click target over the swarm. RookHelper takes the pointer only over the boxes the page reports. */
 #swarm-hit {
+  touch-action: none;
   position: absolute;
   inset-block-start: 20px;
   inset-inline-start: 50%;
@@ -349,7 +350,7 @@ body.caption-hover #caption {
   overflow-wrap: anywhere;
 }
 
-body:has(#answer-panel:not([hidden])) #permission {
+body:not(.docked):has(#answer-panel:not([hidden])) #permission {
   display: none;
 }
 
@@ -878,3 +879,149 @@ body.companion #permission:not([hidden]), body.companion #answer-panel {
   #viewer.playing:not(:hover, :focus-within) footer { opacity: 0; }
 }
 #viewer button:active { opacity: 0.7; }
+
+/* The helper draws the dust through the space between the controls and the feed. */
+body.docked #presence-form { transform: scale(var(--dock-scale, 1)); }
+body.docked :is(#caption, #read-more) { visibility: hidden; }
+body.docked #permission, body.docked #guide { z-index: 1; }
+body.docked #viewer { z-index: 2; }
+
+#panel-dock:not([hidden]) {
+  --surface: oklch(17% 0.005 270);
+  --amber: 242 178 71;
+  --pale-gold: oklch(94% 0.08 90);
+  --term-fg: oklch(95% 0.01 90);
+  --muted: oklch(76% 0.018 85);
+  --rule: oklch(30% 0.012 75);
+  --pad-x: 10px;
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: min(100%, var(--dock-width, 360px));
+  display: grid;
+  grid-template-rows: auto 178px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--term-fg);
+  font: 500 14px / 1.45 var(--face);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  color-scheme: dark;
+}
+
+#panel-dock > :is(header, footer), #panel-feed {
+  background: var(--surface);
+  pointer-events: auto;
+  border-inline-start: 1px solid var(--rule);
+}
+
+#panel-dock > :is(header, footer) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+}
+
+#panel-status { margin-inline-end: auto; padding-inline-start: 6px; color: var(--pale-gold); font-weight: 600; }
+#panel-dock button, #panel-dock summary {
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 7px;
+  cursor: pointer;
+}
+#panel-dock button { font-size: 13px; }
+#panel-dock :is(#panel-pending, #panel-send) {
+  flex: none;
+  color: var(--pale-gold);
+  background: color-mix(in oklch, var(--pale-gold) 12%, transparent);
+  padding-inline: 10px;
+}
+#panel-feed {
+  grid-row: 3;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--rule) transparent;
+  scrollbar-width: thin;
+  padding: 6px 10px 14px;
+  border-block-start: 1px solid oklch(74% 0.12 76);
+  user-select: text;
+  -webkit-user-select: text;
+}
+#panel-feed > details + details { border-block-start: 1px solid var(--rule); }
+#panel-feed > details > summary {
+  color: oklch(83% 0.076 80);
+  padding-block: 11px;
+  font-weight: 650;
+  font-size: 13px;
+}
+#panel-feed summary[data-count]::after {
+  content: attr(data-count);
+  margin-inline-start: 8px;
+  color: var(--muted);
+}
+#panel-caption:not(:empty), #panel-error:not(:empty) { padding: 10px 7px; color: var(--pale-gold); }
+#panel-mailbox:empty::before, #panel-flights:empty::before {
+  display: block;
+  margin: 0 7px 10px;
+  color: var(--muted);
+  font-size: 13px;
+  content: "None";
+}
+#panel-mailbox:empty::before { content: "Clear"; }
+.panel-row { padding-block-end: 9px; }
+.panel-row + .panel-row { margin-block-start: 4px; }
+#panel-mailbox .panel-row {
+  border-radius: 9px;
+  background: oklch(22% 0.022 75);
+  border: 1px solid oklch(35% 0.045 75);
+  margin-block-end: 8px;
+}
+#panel-dock .panel-title { display: block; padding: 6px 7px; font-size: 14px; }
+#panel-dock button.panel-title { color: var(--pale-gold); }
+.panel-row small, .panel-detail { display: block; padding-inline: 7px; color: var(--muted); }
+.panel-detail { white-space: pre-wrap; margin-block-end: 8px; }
+.panel-row[data-state] .panel-title::before {
+  content: "";
+  display: inline-block;
+  inline-size: 8px;
+  block-size: 8px;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  background: oklch(77% 0.13 77);
+}
+.panel-row[data-state="draft"] .panel-title::before { background: var(--muted); }
+.panel-row[data-state="merged"] .panel-title::before { background: oklch(77% 0.12 310); }
+.panel-check {
+  float: inline-end;
+  margin-inline: 6px;
+  padding-inline: 6px;
+  color: var(--muted);
+  background: var(--rule);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.panel-check[data-checks="passing"] { color: oklch(86% 0.1 152); }
+.panel-check[data-checks="running"] { color: var(--pale-gold); }
+.panel-check[data-checks="failing"] { color: oklch(80% 0.13 28); }
+#panel-dock #answer-panel {
+  position: static;
+  translate: none;
+  inline-size: 100%;
+  max-block-size: 48vh;
+  opacity: 1;
+  border: 0;
+  --pad-x: 8px;
+}
+#panel-history :is(.title, #answer-close) { display: none; }
+#panel-history .term-head { justify-content: space-between; padding-inline: 4px; gap: 2px; }
+#panel-dock > footer { grid-row: 4; border-block-start: 1px solid var(--rule); }
+#panel-dock .compose { flex: 1; min-inline-size: 0; max-block-size: 30vh; overflow: auto; }
+#panel-dock #answer-compose { padding-block: 8px; max-block-size: 22vh; background: oklch(22% 0.008 270); }
+#panel-dock :focus-visible { outline: 2px solid var(--pale-gold); outline-offset: -2px; }
+@media (hover: hover) and (pointer: fine) {
+  #panel-dock :is(button:enabled, summary):hover { background: var(--rule); }
+}
+#panel-dock :is(button:enabled, summary):active { opacity: 0.75; }

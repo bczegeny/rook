@@ -738,6 +738,27 @@ def check_presence(phone, scratch):
         assert not phone.js("commands.some(c => c.cmd === 'throw')")
         phone.js("layout(); layout()")
         assert phone.js("commands.filter(c => c.cmd === 'throw')") == [{"cmd": "throw", "index": 0}]
+        # An activity cannot interrupt the send. Its latest replacement returns without another event.
+        phone.js("""
+          window.activity = kind => rookPresenceHost.apply("activity", {kind});
+          window.lastForm = () => commands.findLast(c => ["state","form","activity"].includes(c.cmd));
+          activity("editing"); activity("reading");
+        """)
+        assert phone.js("lastForm().form") == "breath"
+        phone.js("now += 9000")
+        phone.wait("lastForm().activity === 'Read'")
+        phone.js("""
+          overlay({state:"ready"}); overlay({state:"thinking", send:[{id:"launch", name:"New", outcome:"landed"}],
+            flights:[{id:"f", name:"Build", state:"working"}, {id:"g", name:"New", state:"working"}]});
+          now += 4100; layout(); activity("running");
+        """)
+        assert phone.js("lastForm().form === 'send_genesis' && commands.some(c => c.cmd === 'bang')")
+        phone.js("now += 1000")
+        phone.wait("lastForm().activity === 'Bash'")
+        phone.js("overlay({send:[{id:'early', name:'Build', flight:'f'}]}); overlay({state:'ready'})")
+        assert phone.js("lastForm().state") == "rest"
+        phone.js("overlay({flights_view:'off', state:'thinking', send:[{id:'off', name:'No flight'}]}); activity('editing')")
+        assert phone.js("lastForm().activity === 'Edit' && !rookPresenceHost.info().flights.fan")
         phone.js("""
           window.chrome.webview = {postMessage:m => events.push(m)};
           delete window.webkit.messageHandlers.rookPanel;
@@ -772,6 +793,84 @@ def check_presence(phone, scratch):
         phone.wait("!el('diagram-labels').childElementCount && panel().stage?.[0] < -150 && hit('swarm-hit')")
         phone.js("overlay({companion_screen:null})")
         assert phone.js("!panel().stage && hit('swarm-hit')")
+        phone.wait("getComputedStyle(el('presence-form')).transform === 'none'")
+        phone.js("overlay({state:'ready',guide:null}); events.length = 0")
+
+        def pointer(kind, x, y):
+            phone.page.call("Input.dispatchMouseEvent", type=kind, button="left", x=x, y=y, clickCount=1,
+                            buttons=0 if kind == "mouseReleased" else 1)
+
+        pointer("mousePressed", 370, 110)
+        pointer("mouseMoved", 373, 114)
+        assert not phone.js("events.some(e => e.action === 'drag')")
+        pointer("mouseMoved", 370, 116)
+        pointer("mouseMoved", 366, 118)
+        pointer("mouseReleased", 366, 118)
+        assert phone.js("events.filter(e => e.action.startsWith('drag'))") == [
+            {"action": "drag", "dx": 0, "dy": 6}, {"action": "drag", "dx": -4, "dy": 2}, {"action": "drag_end"}]
+        assert not phone.js("rookPresenceHost.info().panelOpen")
+        phone.js("rookPresenceHost.toggleAnswer(); rookPresenceHost.closeAnswer(); rookPresenceHost.closeAnswer()")
+        assert phone.js("events.filter(e => e.action === 'answer_closed').length") == 1
+
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=360, height=680, deviceScaleFactor=1, mobile=False)
+        (Path(scratch) / "presence/turns.jsonl").write_text(json.dumps({"event": "media_shown", "path": str(image)}))
+        phone.js("""
+          window.reads = 0;
+          const read = window.fetch;
+          window.fetch = async (...args) => {
+            const response = await read(...args);
+            if (args[0] !== "/presence-panel") return response;
+            const data = await response.json();
+            data.recent = Array.from({length:20}, (_, i) => ({title:"<b>Work</b> " + i}));
+            data.prs = [{title:"Test", short_repo:"rook", number:1, state:"open", checks:"passing",
+                         url:"https://github.com/example/rook/pull/1"}];
+            data.pending = ++reads;
+            return Response.json(data);
+          };
+          window.dockPanel = (revision, open, demo="live") =>
+            rookPresenceHost.setPanelDock({revision, open, demo, width:360, monitor:"test"});
+          dockPanel(1, true);
+          rookPresenceHost.closeAnswer();
+        """)
+        phone.wait("el('panel-pending').textContent === '1 waiting'")
+        assert phone.js("panel().docked && !panel().open && !panel().keys && hit('panel-dock')")
+        assert phone.js("""el('panel-send').getBoundingClientRect().top > innerHeight - 60 &&
+            document.elementFromPoint(180, 110) === el('swarm-hit')""")
+        assert not phone.js("el('panel-recent').querySelector('b')")
+        phone.js("el('panel-assets').querySelector('button').click()")
+        phone.wait("panel().viewer && el('viewer-content').firstChild?.naturalWidth === 1")
+        phone.js("el('viewer-close').click(); el('panel-prs').querySelector('button').click()")
+        assert phone.js("events.at(-1)") == {"action": "open_url", "url": "https://github.com/example/rook/pull/1"}
+        phone.js("events.length = 0")
+        pointer("mousePressed", 180, 110)
+        pointer("mouseMoved", 200, 115)
+        pointer("mouseReleased", 200, 115)
+        assert not phone.js("events.some(e => e.action.startsWith('drag'))")
+        phone.js("""
+          const editor = el("answer-compose"), recent = el("panel-recent").parentElement;
+          recent.open = true;
+          el("panel-feed").scrollTop = 120;
+          editor.value = "Keep this draft";
+          editor.focus(); editor.setSelectionRange(2, 7);
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(["image"], "test.png", {type:"image/png"}));
+          editor.dispatchEvent(new ClipboardEvent("paste", {clipboardData:transfer}));
+          dockPanel(2, true, "orrery"); overlay({state:"listening"});
+        """)
+        assert phone.js("panel().keys && !panel().open && rookPresenceHost.info().flights.bodies === 4")
+        phone.wait("el('panel-pending').textContent === '2 waiting'")
+        assert phone.js("""editor === document.activeElement && editor.value === "Keep this draft" &&
+            editor.selectionStart === 2 && editor.selectionEnd === 7 && !el("answer-pasted").hidden &&
+            recent.open && el("panel-feed").scrollTop === 120 && !el("panel-error").textContent""")
+        phone.js("dockPanel(3, true); el('panel-close').click()")
+        assert phone.js("lastForm().state === 'listening' && events.at(-1).action === 'panel_close'")
+        phone.js("dockPanel(4, false); dockPanel(3, true)")
+        assert phone.js("!panel().open && !panel().docked && !panel().keys && editor.value === 'Keep this draft'")
+        phone.js("dockPanel(5, true, 'think'); el('panel-send').click()")
+        phone.wait("events.some(e => e.action === 'typed' && e.text === 'Keep this draft' && e.images.length === 1)")
+        assert phone.js("panel().docked && !panel().open && lastForm().state === 'thinking'")
+        phone.js("dockPanel(6, false)")
+        assert phone.js("lastForm().state === 'listening' && !panel().docked")
         assert not phone.js("errors"), phone.js("errors")
     finally:
         shutdown()
@@ -1119,8 +1218,8 @@ def check_voice(phone, base, hook):
            "n += d[i] > 0; return n; })()")
     moods = [("resting", None, "loop"), ("listening", None, "helix"), ("resting", None, "loop"),
              ("listening", None, "helix"), ("transcribing", None, "rows"), ("speaking", None, "sphere"),
-             ("waiting", None, "question"), ("error", None, "sink"), ("thinking", "sending", "send_turbine"),
-             ("thinking", "reading", "page"), ("thinking", "launching", "send_array")]
+             ("waiting", None, "question"), ("error", None, "sink"), ("thinking", "sending", "breath"),
+             ("thinking", "reading", "page"), ("thinking", "launching", "send_genesis")]
     moods += [("thinking", kind, None) for kind in ("reading", "searching", "running", "editing", "launching",
                                                      "waiting", "showing", "drawing", "timing", "game", "tool")]
     for mood, kind, form in moods:

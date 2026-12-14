@@ -1,5 +1,40 @@
 use serde_json::{Value, json};
 
+// main.rs only includes the native panel on Windows. Run its geometry tests on other hosts too.
+#[cfg(all(test, not(windows)))]
+#[path = "panel.rs"]
+mod panel;
+
+#[derive(Debug, PartialEq)]
+pub struct PanelCommand {
+    pub revision: u64,
+    pub open: bool,
+    pub width: Option<i32>,
+    pub demo: String,
+}
+
+impl PanelCommand {
+    pub fn parse(body: &Value) -> Option<Self> {
+        if body["event"] != "panel" {
+            return None;
+        }
+        Some(Self {
+            revision: body["revision"].as_u64()?,
+            open: body["open"].as_bool()?,
+            width: match &body["width"] {
+                Value::Null => None,
+                width => Some(i32::try_from(width.as_i64()?).ok()?),
+            },
+            demo: body["demo"].as_str()?.to_owned(),
+        })
+    }
+
+    pub fn applied(&self, width: i32, monitor: &str) -> Value {
+        json!({"event":"panel_applied","revision":self.revision,"open":self.open,
+               "width":width,"monitor":monitor,"demo":self.demo})
+    }
+}
+
 pub fn origin(url: &str) -> Option<&str> {
     let (authority, path) = url.strip_prefix("http://127.0.0.1:")?.split_once('/')?;
     let port = authority.parse::<u16>().ok()?;
@@ -28,6 +63,8 @@ fn web_url(url: &str) -> bool {
 #[derive(Debug, PartialEq)]
 pub enum Message {
     Panel(Value),
+    Drag(f64, f64),
+    DragEnd,
     Url(String),
     Copy(String),
     Emit(Value),
@@ -51,7 +88,11 @@ fn decode(expected: &str, source: &str, mut msg: Value) -> Option<Message> {
     }
     let action = body["action"].as_str()?;
     Some(match action {
-        "panel_state" => Message::Panel(body),
+        "panel_state" if body.get("docked").is_none_or(Value::is_boolean) => Message::Panel(body),
+        "drag" if body.as_object()?.len() == 3 => {
+            Message::Drag(body["dx"].as_f64()?, body["dy"].as_f64()?)
+        }
+        "drag_end" if body.as_object()?.len() == 1 => Message::DragEnd,
         "open_url" => {
             let url = body["url"].as_str()?;
             if !web_url(url) {
@@ -95,7 +136,7 @@ fn panel_event(action: &str, body: &Value) -> Option<Value> {
         {
             &["card", "allow", "answers"]
         }
-        "interrupt" => &[],
+        "interrupt" | "panel_close" => &[],
         "debug_replay" if body.get("shift").is_none_or(|v| v == true) => {
             event["shift"] = json!(true);
             &["shift"]
@@ -150,6 +191,8 @@ fn shim(expected: &str) -> String {
                 pending.delete(data.id);
             } else if (data.layout) window.RookPresence?._onMetalLayout(data.layout);
             else if (data.failed) window.RookPresence?._metalFailed();
+            else if (data.closeAnswer) window.rookPresenceHost?.closeAnswer();
+            else if (data.event === "panel_applied") window.rookPresenceHost?.setPanelDock(data);
             else if (data.event) window.rookPresenceHost?.apply(data.event, data.body);
         });
         window.webkit = {messageHandlers: {
@@ -358,6 +401,7 @@ mod tests {
                 json!({"card":"A","allow":true,"answers":{"a":"b"}}),
             ),
             ("interrupt", json!({})),
+            ("panel_close", json!({})),
             ("debug_replay", json!({"shift":true})),
             ("loop_click", json!({"shift":false})),
             ("answer_closed", json!({"answer":"a","newest":true})),
@@ -409,6 +453,53 @@ mod tests {
             assert!(panel(json!({"action":"open_url","url":url})).is_none());
         }
         assert!(web_url("https://example.org/hello"));
+    }
+
+    #[test]
+    fn panel_drag_and_dock_actions() {
+        let panel = |body: Value| decode(EXPECTED, URL, json!({"channel":"rookPanel","body":body}));
+        assert_eq!(
+            panel(json!({"action":"drag","dx":-5,"dy":1.5})),
+            Some(Message::Drag(-5., 1.5))
+        );
+        assert_eq!(panel(json!({"action":"drag_end"})), Some(Message::DragEnd));
+        let state = json!({"action":"panel_state","open":false,"docked":true});
+        assert_eq!(panel(state.clone()), Some(Message::Panel(state)));
+        for bad in [
+            json!({"action":"drag","dx":1}),
+            json!({"action":"drag","dx":"1","dy":2}),
+            json!({"action":"drag","dx":1,"dy":2,"event":"interrupt"}),
+            json!({"action":"drag_end","dx":1}),
+            json!({"action":"panel_state","docked":1}),
+            json!({"action":"panel_applied"}),
+        ] {
+            assert!(panel(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn panel_command_and_acknowledgement() {
+        let mut body = json!({"event":"panel","revision":7,"open":true,"demo":"rest"});
+        assert_eq!(PanelCommand::parse(&body).unwrap().width, None);
+        body["width"] = json!(999);
+        let command = PanelCommand::parse(&body).unwrap();
+        assert_eq!(command.width, Some(999));
+        assert_eq!(
+            command.applied(480, "DISPLAY2"),
+            json!({"event":"panel_applied",
+            "revision":7,"open":true,"width":480,"monitor":"DISPLAY2","demo":"rest"})
+        );
+        for (key, value) in [
+            ("event", json!("panel_close")),
+            ("revision", json!(-1)),
+            ("open", json!(1)),
+            ("width", json!(i64::MAX)),
+            ("demo", Value::Null),
+        ] {
+            let mut bad = body.clone();
+            bad[key] = value;
+            assert!(PanelCommand::parse(&bad).is_none());
+        }
     }
 
     #[test]

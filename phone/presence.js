@@ -23,9 +23,8 @@ const RookPresence = (() => {
   // it, the server serves the same files, and the content-security policy runs no script but the app's own.
   const QUIET = window.rookCheckPresence === "quiet";
   const QUIET_FPS = 10;
-  // The desktop's send cycle: a send steps it as its form starts, so the first send is the turbine.
-  const SEND_CYCLE = ["send_array", "send_turbine"];
   const KIND_FORMS = {
+    sending: "breath", launching: "send_genesis",
     reading: "page", searching: "magnifier", running: "prompt", editing: "quill",
     waiting: "spinner", showing: "film", drawing: "eye", timing: "hourglass", game: "sword", tool: "cog",
     speaking: "sphere",
@@ -52,7 +51,7 @@ const RookPresence = (() => {
   let allIdx = [];
 
   const view = {
-    form: "loop", prev: "loop", formAt: -Infinity, mood: "resting", kind: null, thinkingSince: null, sendTurn: 0,
+    form: "loop", prev: "loop", formAt: -Infinity, mood: "resting", kind: null, thinkingSince: null,
     loosen: 0, pace: 1, intensity: 0.85, share: 0.035, extra: 0, level: 0, heard: new Array(32).fill(0),
     voice: 0, dim: 0, err: 0, changedAt: 0, clock: 0, last: null, timer: null, frame: null, reduce: false,
     // Rook's voice while it speaks: the newest level and when it came, the envelope, and a wave for each syllable.
@@ -169,7 +168,9 @@ const RookPresence = (() => {
 
   // Where each grain belongs in a form at time t, as the overlay's _form_targets has it.
   function targets(name, t, ox_, oy_, ob_, oz_) {
-    const f = forms[name] ?? forms.loop;
+    // The WebGL flight layer draws the launch wave. Both sends gather into the same rotating ball.
+    const sending = name === "breath" || name === "send_genesis";
+    const f = sending ? forms.sphere : forms[name] ?? forms.loop;
     const { sin, cos } = Math;
     oz_.fill(0);
     if (f.type === "loop2") {
@@ -210,7 +211,8 @@ const RookPresence = (() => {
       const sa = sin(a);
       const ct = cos(data.tilt);
       const st = sin(data.tilt);
-      const [k, dx, dy] = f.fit;
+      const [fit, dx, dy] = f.fit;
+      const k = sending ? fit * (0.3 + 0.04 * sin(5 * t)) : fit;
       // Each wave is a ring: its angle from the pole and its strength. It fades in over its first 0.12 s and fades
       // out as it nears the far side.
       const rings = name !== "sphere" ? [] : view.waves.map(([start, loud]) => {
@@ -388,10 +390,6 @@ const RookPresence = (() => {
     if (m === "waiting") return "question";
     if (m === "error") return "sink";
     if (m === "thinking" && view.kind && view.kind !== "thinking") {
-      if (view.kind === "sending" || view.kind === "launching") {
-        // A send form keeps showing; a new send takes the next one (enterForm steps the cycle).
-        return SEND_CYCLE.includes(view.form) ? view.form : SEND_CYCLE[(view.sendTurn + 1) % SEND_CYCLE.length];
-      }
       return KIND_FORMS[view.kind] ?? "cog";
     }
     if (view.thinkingSince === null) view.thinkingSince = t;
@@ -580,8 +578,7 @@ const RookPresence = (() => {
     if (state === "resting") state = "rest";
     else if (state === "dark" || state === "away") state = "quiet";
     else if (state === "thinking" && view.kind && view.kind !== "thinking") {
-      if (view.kind === "sending") return sendCommand({ cmd: "form", form: "breath" });
-      else if (view.kind === "launching") state = "send";
+      if (view.kind === "sending" || view.kind === "launching") return sendCommand({ cmd: "form", form: KIND_FORMS[view.kind] });
       else if (view.kind === "speaking") state = "speaking";
       else if (view.kind === "game") return sendCommand({ cmd: "form", form: "sword3_a" });
       else return sendCommand({ cmd: "activity", activity: activities[view.kind] ?? view.kind });
@@ -761,9 +758,8 @@ const RookPresence = (() => {
     }
   }
 
-  // The swarm takes a new form. Entering a send form from another form steps the send cycle, as on the desktop.
+  // The swarm takes a new form.
   function enterForm(form) {
-    if (SEND_CYCLE.includes(form) && !SEND_CYCLE.includes(view.form)) view.sendTurn += 1;
     view.prev = view.form;
     view.form = form;
   }

@@ -3,9 +3,9 @@
 On an Apple Silicon Mac it runs on MLX. On Linux it runs qwentts.cpp (GGML) on an NVIDIA GPU through CUDA.
 It answers on loopback with the same HTTP interface as the remote medium voice server.
   GET  /health   -> {"loaded": bool, "model": ..., "default_voice": ..., "voices": [...], "temperature": {...}}
-  POST /load     {"voice": "late-night-architect"} -> load the model and warm the named voice
+  POST /load     {"voice": "sound-engineer"} -> load the model and warm the named voice
   POST /unload   -> free its memory
-  POST /tts      {"text": "...", "voice": "late-night-architect", "language": "English", "temperature": 0.9}
+  POST /tts      {"text": "...", "voice": "sound-engineer", "language": "English", "temperature": 0.9}
                  -> streamed 24 kHz mono 16-bit WAV; the first byte is the first audio
 
   python medium_voice.py             serve on 127.0.0.1:8090 (ROOK_MEDIUM_PORT)
@@ -35,7 +35,7 @@ REF_TEXT = ("Morning. I went through the overnight logs and nothing is on fire. 
 VOICES = {path.stem: path for path in sorted(VOICE_DIR.glob("*.wav"))}
 REF_TEXTS = {name: text.read_text().strip() if (text := path.with_suffix(".txt")).exists() else REF_TEXT
              for name, path in VOICES.items()}
-DEFAULT_VOICE = "late-night-architect"
+DEFAULT_VOICE = "sound-engineer"
 # Measured on an M4 Pro (2026-11-25): 8-bit runs at RTF 0.27 and 4-bit at 0.23, and both read back at 99%.
 MODELS = {
     "8bit": ("mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit", "50f45ef0047cde7e84c2ef04326acb8ada2436a7"),
