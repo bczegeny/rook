@@ -9,7 +9,9 @@ relay.py handoff [--to NAME] [--print [--work WISH [--project NAME] [--machine N
                             Line one gives the clientRequestId to send it with.
 relay.py handoff --again KEY
                             Print a handoff that did not reach its thread, to send again with the same key.
-relay.py device pair        Print a one-use code that pairs a phone with Rook. It lasts ten minutes.
+relay.py device pair [--no-overlay]
+                            Print a one-use code that pairs a phone with Rook. It lasts ten minutes.
+                            --no-overlay skips showing the pairing code on the desktop overlay.
 relay.py device list        List the paired devices.
 relay.py device revoke NAME Unpair a device by its name or id. Its open stream closes at once.
 relay.py surface type|note TEXT|-
@@ -4310,14 +4312,15 @@ def device_command(argv):
     import session
     try:
         store = server.DeviceStore(session.devices_path()).open()
-        if argv == ["pair"]:
+        if argv == ["pair"] or argv == ["pair", "--no-overlay"]:
             code = store.create_code()
             utter(f"Pairing code {code[:3]} {code[3:]}. It works once, within ten minutes.")
             name = session.tailnet_name()
             host = f"{name}:{session.SERVE_PORT}" if name else None
             line = (f"On your phone, open {host}" if len(f"On your phone, open {host}") <= 75 else host) if host \
                 else "Open Rook on your phone and enter this code"
-            guide({"code": f"{code[:3]} {code[3:]}", "text": line, "seconds": 600})  # The overlay shows both.
+            if "--no-overlay" not in argv:
+                guide({"code": f"{code[:3]} {code[3:]}", "text": line, "seconds": 600})  # The overlay shows both.
             if host:
                 utter(f"Phone address: https://{host}/#code={code}")
             utter("Open Rook on the phone, and enter the code with a name for the phone.")
@@ -4342,7 +4345,7 @@ def device_command(argv):
             return
     except server.StoreUnavailable as error:
         leave(str(error))
-    leave("Usage: relay.py device pair | list | revoke NAME")
+    leave("Usage: relay.py device pair [--no-overlay] | list | revoke NAME")
 
 
 def surface_command(argv):

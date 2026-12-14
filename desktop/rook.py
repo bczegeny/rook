@@ -3685,10 +3685,21 @@ class Companion:
 
     def guide(self, value):
         """Show an onboarding guide line or code on the overlay, or clear it with None. No overlay: nothing."""
+        if getattr(self, "guide_timer", None):
+            self.guide_timer.cancel()
+            self.guide_timer = None
         if surface := self.flights_surface():
             self.flights_out(surface, {"guide": value})
+            if (isinstance(value, dict) and hasattr(self, "loop")
+                    and isinstance(seconds := value.get("seconds"), (int, float))
+                    and not isinstance(seconds, bool) and math.isfinite(seconds)):
+                self.guide_timer = self.loop.call_later(max(0.0, float(seconds)), self._expire_guide)
             return True
         return False
+
+    def _expire_guide(self):
+        self.guide_timer = None
+        self.guide(None)
 
     def phone_paired(self):
         """A device paired: the overlay drops its pairing code, and Rook says so when it is free."""
