@@ -3025,8 +3025,8 @@ def check():
                                cfg_dir=test_cfg)
             assert role_add.returncode == 0 and role_add.stdout.splitlines() == [
                 "Added work 1, drafted. Name work 1 in the brief.", "Model: Sol 6.2 xhigh.",
-                'modelSelection: {"instanceId": "codex", "model": "gpt-6.2-sol", "options": [{"id": "reasoningEffort", '
-                '"value": "xhigh"}]}', "t3: --provider codex --model gpt-6.2-sol --option reasoningEffort=xhigh",
+                'modelSelection: {"instanceId": "codex", "model": "gpt-6.2-sol", "options": {"reasoningEffort": "xhigh"}}',
+                "t3: --provider codex --model gpt-6.2-sol --option reasoningEffort=xhigh",
                 "herdr: --kind codex --model gpt-6.2-sol --effort xhigh"], role_add.stdout
             bad_role = run_cli(role_state, ["work", "add", "tidy more", "--project", "rook", "--role", "gpt"], cfg_dir=test_cfg)
             assert bad_role.returncode != 0 and "'gpt' is not a model family or role" in bad_role.stderr, bad_role.stderr

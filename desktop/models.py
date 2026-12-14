@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -693,9 +694,9 @@ def said(chosen):
 
 
 def selection(chosen):
-    """T3's modelSelection for a pick."""
+    """T3's modelSelection for a pick (t3_thread_launch expects options as an object)."""
     return {"instanceId": chosen["provider"], "model": chosen["id"],
-            "options": [{"id": chosen["option"], "value": chosen["effort"]}]}
+            "options": {chosen["option"]: chosen["effort"]}}
 
 
 def pick_lines(chosen, where=None):
@@ -826,7 +827,8 @@ def command(argv):
     elif argv == ["brief"]:
         print(render_brief_block(data, have))
     elif argv == ["table"]:
-        _, block = render_prompt_table(live_by_machine=collect_local_live())
+        _, block = render_prompt_table(live_by_machine=collect_local_live(
+            local_name=socket.gethostname().split(".")[0] or "local"))
         print(block)
     elif argv[:1] == ["pick"]:
         args, where = argv[1:], None
@@ -912,7 +914,7 @@ def check():
     lines = pick_lines(lookup(data, "terra", every))
     assert lines == ["Model: Terra 6.1 high.",
                      'modelSelection: {"instanceId": "codex", "model": "gpt-6.1-terra", "options": '
-                     '[{"id": "reasoningEffort", "value": "high"}]}',
+                     '{"reasoningEffort": "high"}}',
                      "t3: --provider codex --model gpt-6.1-terra --option reasoningEffort=high",
                      "herdr: --kind codex --model gpt-6.1-terra --effort high"], lines
     lines = pick_lines(lookup(data, "build", every), "herdr")
@@ -920,7 +922,7 @@ def check():
                      "Next if it fails: Neon high."], lines
     assert "Note: Fable 5.2 is expensive" in pick_lines(lookup(data, "plan_lead", every))[0]
     assert "fresh context" in pick_lines(lookup(data, "checker", {"claudeAgent"}))[0]
-    assert pick_lines(lookup(data, "neon", every), "t3")[1].endswith('[{"id": "thought_level", "value": "high"}]}')
+    assert pick_lines(lookup(data, "neon", every), "t3")[1].endswith('"options": {"thought_level": "high"}}')
     # The brief block: single picks, ordered candidates for the differs roles, the planning line, and the mixed line
     # only when Opus and Neon are both here.
     block = render_brief_block(data, every)
@@ -1046,10 +1048,16 @@ def check():
         assert snap1["families"]["neon"][1] == "gemini-4-neon", snap1["families"]["neon"]
         assert '"model":"claude-opus-5-6"' in block1 and "gemini-4-hydrogen" in block1
         assert len(block1) < 3500, len(block1)
-        # Every embedded modelSelection JSON in the table parses cleanly.
-        for found in re.findall(r'-> (\{[^\n]+\})', block1):
+        # Every embedded modelSelection JSON in the table parses cleanly with options as an object (t3_thread_launch schema).
+        embedded = re.findall(r'-> (\{[^\n]+\})', block1)
+        assert embedded, block1
+        for found in embedded:
             parsed = json.loads(found)
-            assert set(parsed) == {"instanceId", "model", "options"} and parsed["options"][0]["id"] in EFFORT_OPTIONS
+            opts = parsed.get("options")
+            assert set(parsed) == {"instanceId", "model", "options"}, parsed
+            assert isinstance(opts, dict) and len(opts) == 1, parsed
+            opt_key, opt_val = next(iter(opts.items()))
+            assert opt_key in EFFORT_OPTIONS and isinstance(opt_val, str) and opt_val, parsed
         # Owner explicit family pin and provider disable are respected over live T3.
         own.write_text('[families.opus]\nid = "claude-opus-5-5"\n[providers.codex]\navailable = false\n')
         snap_pin, block_pin = render_prompt_table(
