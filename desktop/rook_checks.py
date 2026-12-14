@@ -15834,10 +15834,18 @@ def check_phone():
             assert status == 200, sent
             await until(lambda: agent.turns[-1][0] == sent["turn"], why="The tablet's request never went out.")
             first = agent.turns[-1][1].split("\n")[0]
-            assert first == relay.settings.render(
-                f"Images: 1 is the focused window on the Tablet (Notes: Shopping list). 2 is a photo {OWNER} sent from "
-                f"the Tablet. {OWNER_START} typed this on {pn('his')} Tablet."), first
-            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            m = re.match(
+                r"^" + re.escape(relay.settings.render(
+                    f"Images: 1 is a photo {OWNER} sent from the Tablet. "
+                    "Focused window on the Tablet (Notes: Shopping list); screenshot at "))
+                + r"(\S+)\. " + re.escape(relay.settings.render(f"{OWNER_START} typed this on {pn('his')} Tablet.")) + r"$",
+                first,
+            )
+            assert m, first
+            shot_path = Path(m.group(1))
+            assert shot_path.read_bytes() == b"\xff\xd8\xff\xe0the device's window"
+            assert (shot_path.stat().st_mode & 0o777) == 0o600
+            assert handed[-1] == [photo], handed[-1]
             assert not c.phone.images and not c.phone.pinned, "a claimed image stays in memory"
 
             # While the device's turn runs, relay.py surface reaches that device's surface, and checks the text first.
@@ -15956,14 +15964,16 @@ def check_phone():
             await until(lambda: not c.pending_turns)
             assert handed[-1][-2:] == [photo, other], handed[-1]
 
-            # Holding updates keeps the screenshots: the device's window and its photo go with the request.
+            # Holding updates keeps the screenshots: the device's window is captured on demand and its photo attaches.
             c.dark = {"since": time.time(), "until": None, "hold": True}
             await send_photo("c-hold")
             status, sent, _ = await lan_http("POST", "/command", {"id": "c-hold", "kind": "ask", "images": 1,
                                                                     "text": "And while I hold?"}, tablet)
             await until(lambda: agent.turns[-1][0] == sent["turn"])
             await until(lambda: not c.pending_turns)
-            assert handed[-1] == [b"\xff\xd8\xff\xe0the device's window", photo], handed[-1]
+            hold_first = agent.turns[-1][1].split("\n")[0]
+            assert "Focused window on the Tablet (Notes: Shopping list); screenshot at " in hold_first, hold_first
+            assert handed[-1] == [photo], handed[-1]
             assert not c.dark_held, c.dark_held
             # Dark: the photo the owner attached goes with the question at once, as the owner's own words are answered
             # while dark. Nothing on the device is read or captured, and nothing waits for the end of dark.
@@ -19519,8 +19529,12 @@ def check_desktop():
                 return await t, sent_buf[0]
 
             _, (txt_wow, shots_wow) = await _run_ask(c_wow, sent_wow, "Where am I?", image=True)
-            assert txt_wow.startswith("Mode: World of Warcraft. Images: 1 is the whole game window."), txt_wow
-            assert len(shots_wow) == 1 and len(wow_calls) == 1
+            wow_first = txt_wow.split("\n")[0]
+            wow_match = re.match(r"^Mode: World of Warcraft\. Images: none\. Focused window \(World of Warcraft\); "
+                                 r"screenshot at (\S+)\.$", wow_first)
+            assert wow_match and "\nGame data\n" in txt_wow, txt_wow
+            assert Path(wow_match.group(1)).read_bytes() == b"\xff\xd8\xff\xd9"
+            assert shots_wow == [] and len(wow_calls) == 1
             # While dark with game window focused: carries Mode: World of Warcraft + DARK_IMAGES, no shots.
             c_wow.dark = {"since": time.time() - 60, "until": None}
             _, (txt_dark, shots_dark) = await _run_ask(c_wow, sent_wow, "Time?", image=True)
@@ -19732,10 +19746,14 @@ def check_desktop():
                 {"id": 0, "name": "DP-1", "scale": 1.5, "solitaryBlockedBy": []},
                 {"id": 1, "name": "eDP-1", "scale": 1.6, "solitaryBlockedBy": []},
             ]
-            # Narrow window: 1000 * 1.5 = 1500 <= 2000 -> -s 1.
+            # Narrow window: 1000 * 1.5 = 1500 <= 2000 -> -s 1. Saved on demand in SHOTS_DIR, not auto-attached.
             grim_log.unlink(missing_ok=True)
             lbl_n, sh_n = await c_cap.screenshot(normal_win)
-            assert lbl_n == "Images: 1 is the focused window (foot: shell)." and sh_n == [b"\xff\xd8\xff\xd9"], (lbl_n, sh_n)
+            m_n = re.match(r"^Images: none\. Focused window \(foot: shell\); screenshot at (\S+)\.$", lbl_n)
+            assert m_n and sh_n == [], (lbl_n, sh_n)
+            p_n = Path(m_n.group(1))
+            assert p_n.parent == Path(SHOTS_DIR) and p_n.read_bytes() == b"\xff\xd8\xff\xd9"
+            assert (p_n.stat().st_mode & 0o777) == 0o600
             assert _read_lines(grim_log)[-1] == ["-t", "jpeg", "-T", "win-narrow", "-s", "1", "-"], _read_lines(grim_log)
 
             # Wide / fractional-scale window: 2560 * 1.6 = 4096 > 2000 -> -s 0.48828125.
@@ -19743,8 +19761,42 @@ def check_desktop():
                         "monitor": 1, "size": [2560, 1440], "stableId": "win-wide"}
             lbl_w, sh_w = await c_cap.screenshot(wide_win)
             expected_scale = str(min(1, 2000 / (2560 * 1.6)))
-            assert lbl_w == "Images: 1 is the focused window (chromium: Docs)." and sh_w == [b"\xff\xd8\xff\xd9"]
+            m_w = re.match(r"^Images: none\. Focused window \(chromium: Docs\); screenshot at (\S+)\.$", lbl_w)
+            assert m_w and sh_w == [], (lbl_w, sh_w)
+            # Identical frame bytes reuse the same ephemeral file so Rook can still inspect it on later turns.
+            assert Path(m_w.group(1)) == p_n
             assert _read_lines(grim_log)[-1] == ["-t", "jpeg", "-T", "win-wide", "-s", expected_scale, "-"], _read_lines(grim_log)
+
+            # Bounded rotation: saving more than SHOTS_KEEP distinct frames prunes the oldest files.
+            saved_paths = [c_cap.save_shot(b"\xff\xd8\xff\xe0" + bytes([i])) for i in range(SHOTS_KEEP + 4)]
+            assert all(saved_paths) and len(set(saved_paths)) == SHOTS_KEEP + 4
+            assert not any(p.exists() for p in saved_paths[:4]), "oldest ephemeral shots must be pruned"
+            assert all(p.is_file() for p in saved_paths[4:])
+            # Concurrent save_shot calls (identical + distinct frames) never raise ValueError or corrupt shot_files.
+            c_conc, _ = _make_companion()
+            payloads = [b"\xff\xd8\xff\xe0same"] * 12 + [b"\xff\xd8\xff\xe0" + bytes([i]) for i in range(16)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                conc_results = list(pool.map(c_conc.save_shot, payloads))
+            assert all(conc_results), conc_results
+            assert len(c_conc.shot_files) <= SHOTS_KEEP, c_conc.shot_files
+            assert len(c_conc.shot_files) == len(set(c_conc.shot_files)), c_conc.shot_files
+            assert all(p.is_file() for p in c_conc.shot_files), c_conc.shot_files
+            # Multi-shot game_screenshots replaces the whole Images: clause without leaving a dangling '2 is ...'.
+            async def _two_game_shots(_win):
+                return ("Mode: World of Warcraft. Images: 1 is whole window. 2 is minimap.\nExtra context.",
+                        [b"\xff\xd8\xff\xe1a", b"\xff\xd8\xff\xe1b"])
+            old_game_cap = c_cap.game
+            c_cap.game = SimpleNamespace(screenshots=_two_game_shots)
+            try:
+                g_lbl, g_shots = await c_cap.game_screenshots(normal_win)
+            finally:
+                c_cap.game = old_game_cap
+            assert g_shots == [] and "2 is" not in g_lbl and g_lbl.endswith("\nExtra context."), g_lbl
+            assert "Images: none. Focused window (World of Warcraft); screenshots at " in g_lbl, g_lbl
+            # Claude harness grants --add-dir for SHOTS_DIR so Read needs no permission prompt.
+            claude_argv = harness.Claude().command("PROMPT", {}, "s", ROOT / "plugin", ())
+            add_idx = claude_argv.index("--add-dir")
+            assert Path(claude_argv[add_idx + 1]) == Path(SHOTS_DIR)
 
             # grim fails (non-zero exit).
             grim_cfg.write_text(json.dumps({"rc": 1}))
@@ -19805,17 +19857,20 @@ def check_desktop():
             assert DARK_SCREENSHOTS is False
             assert await c_cap.no_shots(False) == (DARK_IMAGES, [])
 
-            # No screenshot file outlives a turn across all scratch directories.
+            # Ephemeral screenshots live ONLY in SHOTS_DIR (runtime dir), never in state/data/config/cache/home.
             hypr.replies["activewindow"] = normal_win
             def _scratch_files():
                 return {p.relative_to(base).as_posix() for p in base.rglob("*")
-                        if p.is_file() and p.name not in ("grim.jsonl", "hyprctl-cli.jsonl", "lock.jsonl")}
+                        if p.is_file() and p.name not in ("grim.jsonl", "hyprctl-cli.jsonl", "lock.jsonl")
+                        and Path(SHOTS_DIR) not in p.parents}
             files_before = _scratch_files()
             _, (txt_shot, shots_sent) = await _run_ask(c_cap, sent_cap, "What is on screen?", image=True)
-            assert "Images: 1 is the focused window (foot: shell)." in txt_shot and len(shots_sent) == 1
+            shot_match = re.search(r"Images: none\. Focused window \(foot: shell\); screenshot at (\S+)\.", txt_shot)
+            assert shot_match and shots_sent == [], (txt_shot, shots_sent)
+            assert Path(shot_match.group(1)).parent == Path(SHOTS_DIR)
             files_after = _scratch_files()
             new_files = files_after - files_before
-            assert not new_files, f"screenshot or turn leaked files on disk: {new_files}"
+            assert not new_files, f"screenshot or turn leaked files outside SHOTS_DIR: {new_files}"
 
             # =====================================================================
             # 3. Screen lock detection (Hyprland monitors, Omarchy fallback, unknown)
@@ -19953,10 +20008,11 @@ def check_desktop():
                         assert await c_cap.screenshot({}) == none, "no helper: no image"
                         os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
                         helper_cfg.write_text("{}")
-                        assert await c_cap.screenshot({}) == (
-                            "Images: 1 is the focused window (Safari: Docs).", [b"\xff\xd8mac\xff\xd9"])
+                        mac_lbl, mac_sh = await c_cap.screenshot({})
+                        mac_m = re.match(r"^Images: none\. Focused window \(Safari: Docs\); screenshot at (\S+)\.$", mac_lbl)
+                        assert mac_m and mac_sh == [], (mac_lbl, mac_sh)
+                        assert Path(mac_m.group(1)).read_bytes() == b"\xff\xd8mac\xff\xd9"
                         assert json.loads(helper_args.read_text()) == ["--capture-focused", "--max-width", "2000"]
-                        assert c_cap.window_shot == (b"\xff\xd8mac\xff\xd9", "Safari: Docs"), c_cap.window_shot
                         helper_cfg.write_text(json.dumps({"error": "Screen Recording is not allowed for Rook.app."}))
                         assert await c_cap.screenshot({}) == none
                         good = json.dumps({"app": "Safari", "title": "Docs", "jpeg": "/9htYWP/2Q=="})
@@ -20103,7 +20159,7 @@ def check_desktop():
             _, (txt_cost, shots_cost) = await _run_ask(c_cost, sent_cost, "Check cost.", image=True)
             ask_hypr_conns = hypr.connections - h_before
             ask_wl_conns = wl.connections - w_before
-            assert "Images: 1 is the focused window (foot: shell)." in txt_cost and len(shots_cost) == 1
+            assert "Images: none. Focused window (foot: shell); screenshot at " in txt_cost and shots_cost == []
             assert ask_hypr_conns == 2 and hypr.requests == ["j/activewindow", "j/monitors"], (
                 f"per-turn ask: expected 2 Hyprland conns, got {ask_hypr_conns} ({hypr.requests})"
             )
@@ -20430,7 +20486,7 @@ def check_desktop():
                     assert "rook: Rook found no Hyprland" in err_buf.getvalue(), err_buf.getvalue()
                     assert any(e == "desktop_recovered" for e, _ in ev4), ev4
                     _, (txt4_ok, sh4_ok) = await _run_ask(c4, sent4, "After 90s recovery.", image=True)
-                    assert "Images: 1 is the focused window (foot: shell)." in txt4_ok and len(sh4_ok) == 1
+                    assert "Images: none. Focused window (foot: shell); screenshot at " in txt4_ok and sh4_ok == []
                 await _run_so(c4, s4, _case4, poll_s=0.003, recheck_s=0.006)
             finally:
                 _desk.desktop_capabilities = real_dc
@@ -20512,7 +20568,7 @@ def check_desktop():
                     assert len(st8) == 1 and "grim" in st8[0][1] and "Hyprland" not in st8[0][1], st8
                     assert any(e == "desktop_recovered" for e, _ in ev8), ev8
                     _, (txt8_ok, sh8_ok) = await _run_ask(c8, sent8, "With grim.", image=True)
-                    assert "Images: 1 is the focused window (foot: shell)." in txt8_ok and len(sh8_ok) == 1
+                    assert "Images: none. Focused window (foot: shell); screenshot at " in txt8_ok and sh8_ok == []
                 await _run_so(c8, s8, _case8, poll_s=0.003, recheck_s=0.006)
             finally:
                 _desk.desktop_capabilities = real_dc

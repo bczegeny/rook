@@ -765,6 +765,10 @@ class Claude(Harness):
             *([self.rendered_skills / "delegate"] if self.rendered_skills else []), rook_skills_dir() / "workspace")))
         kept = self.keep_sessions and self.link_sessions()  # Transcripts go to RAM, or nowhere.
         self.resume_id = (self.resume or session) if kept else None
+        try:
+            shots_dir = desk.ensure_dir(desk.runtime_dir() / "rook-shots")
+        except OSError:
+            shots_dir = None
         return self.launch([
             "claude", "-p", "--model", self.model, "--effort", self.effort,
             # The overlay answers every permission request that the mode leaves.
@@ -784,6 +788,8 @@ class Claude(Harness):
             "--plugin-dir", str(owned),
             # The owner's custom skills live in ~/.config/rook/skills and load as rook-user:<name>.
             *(["--plugin-dir", str(custom_plugin)] if custom_plugin else []),
+            # Allow Read access to Rook's ephemeral per-turn screenshots without permission prompts.
+            *(["--add-dir", str(shots_dir)] if shots_dir else []),
             # Hide user coding skills and plugins while keeping user hooks such as DCG.
             *(["--settings", str(settings_path)] if settings_path else []),
             # Claude Code would otherwise keep every screenshot in its session history on disk.
