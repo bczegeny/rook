@@ -138,9 +138,10 @@ body.pack-mode #dust {
 #caption {
   display: grid;
   inline-size: 528px;
-  margin: 228px auto 0;
+  margin: calc(228px + var(--caption-orbit-drop, 0px)) auto 0;
   text-align: center;
   overflow-wrap: anywhere;
+  transition: margin-top 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Each page, and the box that measures them, keeps its own height and the plate's room at both sides. */
@@ -979,6 +980,7 @@ body.peek #caption {
   block-size: auto;
   padding-inline: 18px;
   box-sizing: border-box;
+  transition: inset-block-start 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 body.peek #read-more { inset-block-start: calc(var(--box-y) + 94px); }
 body.peek[data-stack="above"] #read-more { inset-block-start: var(--box-y); }

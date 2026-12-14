@@ -101,6 +101,35 @@
     placeBox(panel, quickOpen ? (atRest() ? quick_rest : quick) : answer);
   }
 
+  function peekCaptionOrbit(layout) {
+    const { caption: cap, surface: surf, area, stack_side } = layout;
+    const topMin = area.y + RookPeek.MARGIN, botMax = area.y + area.h - RookPeek.MARGIN;
+    const h = Math.min(Math.max(cap.height, 144), Math.max(cap.height, botMax - topMin));
+    const belowY = surf.y + surf.height + 10, aboveY = surf.y - 10 - h;
+    const belowRoom = botMax - belowY, aboveRoom = (surf.y - 10) - topMin;
+    const side = stack_side === "below"
+      ? (belowRoom >= h || belowRoom >= aboveRoom ? "below" : "above")
+      : (aboveRoom >= h || aboveRoom >= belowRoom ? "above" : "below");
+    const rawY = side === "below" ? belowY : aboveY;
+    const y = Math.min(Math.max(rawY, topMin), Math.max(topMin, botMax - h));
+    return { x: cap.x, y, width: cap.width, height: h, side, centered: false };
+  }
+
+  function syncCaptionPlacement() {
+    const orbitClear = Boolean(flightRoom.below > 0 || planetBoxes.length > 0 || sendFormAt !== null);
+    if (peekLayout) {
+      const box = orbitClear ? peekLayout.captionOrbit : peekLayout.caption;
+      placeBox(document.getElementById("caption"), box);
+      placeBox(document.getElementById("read-more"), box);
+      document.body.style.removeProperty("--caption-orbit-drop");
+    } else if (!docked && !companion) {
+      const drop = flightRoom.below ? Math.max(0, Math.ceil(ANCHOR_TOP + flightRoom.below - 216)) : 0;
+      document.body.style.setProperty("--caption-orbit-drop", `${drop}px`);
+    } else {
+      document.body.style.removeProperty("--caption-orbit-drop");
+    }
+  }
+
   function park() {
     const active = peek?.on && !docked && !companion;
     if (!active && !peekLayout) return;
@@ -108,18 +137,20 @@
     const body = document.body;
     body.classList.toggle("peek", !!peekLayout);
     if (peekLayout) {
-      const { cx, cy, area, fy, stack_side, stop_side, surface, caption, guide, permission: card } = peekLayout;
+      peekLayout.captionOrbit = peekCaptionOrbit(peekLayout);
+      const { cx, cy, area, fy, stack_side, stop_side, surface, guide, permission: card } = peekLayout;
       body.style.setProperty("--rook-x", `${cx - area.x}px`);
       body.style.setProperty("--rook-y", `${cy - area.y}px`);
       body.style.setProperty("--form-dy", `${fy}px`);
       body.dataset.stack = stack_side;
       body.dataset.stop = stop_side;
       placeBox(document.getElementById("dust"), surface);
-      placeBox(document.getElementById("caption"), caption);
-      placeBox(document.getElementById("read-more"), caption);
+      syncCaptionPlacement();
       placeBox(banner, guide);
       placeBox(permission, card);
       placePanel();
+    } else {
+      syncCaptionPlacement();
     }
     presence?.setPeek?.(peekLayout);
     flightHits = "";
@@ -241,8 +272,10 @@
   function flightContext(now) {
     const form = presence.form() || "";
     const sending = /^(?:send_|breath$)/.test(form);
+    const wasSending = sendFormAt !== null;
     if (sending && sendFormAt === null) sendFormAt = now;
     else if (!sending) sendFormAt = null;
+    if ((sendFormAt !== null) !== wasSending) syncCaptionPlacement();
     const mood = moodAndKind(now)[0];
     return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery", peek: peekLayout?.orbit,
@@ -390,6 +423,7 @@
     flightHits = key;
     planetBoxes = boxes;
     flightRoom = room;
+    syncCaptionPlacement();
     if (companion || docked) sizeStage();
     reportHits();
   }

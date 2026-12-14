@@ -895,6 +895,25 @@ def _placement(display, game=False, pin=None, panel=None):
             bounds)
 
 
+def _peek_caption_orbit(p):
+    """Where Peek's caption sits when planets or planet launch animations occupy the ring: clear of surface."""
+    cap, surf, area = p["caption"], p["surface"], p["area"]
+    w = cap["width"]
+    top_min, bot_max = area["y"] + peek.MARGIN, area["y"] + area["h"] - peek.MARGIN
+    h = min(max(cap["height"], PEEK_CAPTION_H), max(cap["height"], bot_max - top_min))
+    below_y = surf["y"] + surf["height"] + 10
+    above_y = surf["y"] - 10 - h
+    below_room = bot_max - below_y
+    above_room = (surf["y"] - 10) - top_min
+    if p["stack_side"] == "below":
+        side = "below" if below_room >= h or below_room >= above_room else "above"
+    else:
+        side = "above" if above_room >= h or above_room >= below_room else "below"
+    y = below_y if side == "below" else above_y
+    y = min(max(y, top_min), max(top_min, bot_max - h))
+    return dict(x=cap["x"], y=y, width=w, height=h, side=side, centered=False)
+
+
 def _peek_frame(p, whole=False):
     """Reserve the two-line caption, guide, permission and Stop zones once, including a hung orbit. For a drag,
     whole also reserves the tallest whole ring round Rook, so a live window never meets the canvas edge."""
@@ -902,7 +921,8 @@ def _peek_frame(p, whole=False):
     p["stop"] = peek.place_box(cx, mid + ORB / 2 - 28, 0, p["area"], 80, 36, 0, "below")
     p["guide_after"] = peek.place_box(cx, p["cy"], p["fy"], p["area"], 528, 80,
                                       230 if p["stack_side"] == "below" else 208)
-    boxes = [p[k] for k in ("surface", "caption", "guide", "guide_after", "permission", "stop")]
+    p["caption_orbit"] = _peek_caption_orbit(p)
+    boxes = [p[k] for k in ("surface", "caption", "caption_orbit", "guide", "guide_after", "permission", "stop")]
     if whole:
         need = peek.ring(1, peek.form_dy(dict(U=88, D=32)))[1]  # The form's furthest move makes the tallest ring.
         boxes.append(dict(x=cx - need["L"], y=p["cy"] - need["U"], width=need["L"] + need["R"],
@@ -13409,6 +13429,8 @@ class Overlay(Gtk.Application):
             self.lower.set_margin_start(0)
             self.lower.set_margin_top(0)
             self._peek_box = self._peek_card = self._peek_stack = self._peek_guide = self.upper = None
+            self._peek_cap_layout = self._peek_frame_h = None
+            self._peek_caption_mix = 0.0
             self.caption_area.set_content_width(WIDTH)
             self.caption_area.set_content_height(CAPTION_H)
             self._caption_h = CAPTION_H
@@ -13447,23 +13469,68 @@ class Overlay(Gtk.Application):
         stack.set_valign(Gtk.Align.START)
         box = p["caption"]
         hx, hy = self.home_xy or (self.left, self.top)
-        cap_w, base_h = int(box["width"]), int(box["height"])
-        margin_top = round(box["y"] - hy)
-        frame_h = frame_h if frame_h is not None else (self.area.get_content_height() or (margin_top + base_h))
-        if p["stack_side"] == "above":
-            extra = min(max(0, PEEK_CAPTION_H - base_h), max(0, margin_top))
-            margin_top -= extra
-            cap_h = base_h + extra
-        else:
-            cap_h = min(max(base_h, PEEK_CAPTION_H), max(base_h, frame_h - margin_top))
+        cap_w = int(box["width"])
+        self._peek_frame_h = frame_h if frame_h is not None else (self.area.get_content_height() or (round(box["y"] - hy) + int(box["height"])))
         stack.set_margin_start(round(box["x"] - hx))
-        stack.set_margin_top(margin_top)
         self.caption_area.set_content_width(cap_w)
-        self.caption_area.set_content_height(cap_h)
         width = min(CAPTION_W, max(200, cap_w - 2 * PEEK_CAPTION_PAD_X))
         if PEEK_CAPTION_W != width:
             PEEK_CAPTION_W = width
             self.scene.refont()
+        self._place_peek_caption(p, self._flights_active_for_captions(time.monotonic()), dt=None)
+
+    def _flights_active_for_captions(self, now):
+        """True whenever planets or planet launch/spawning animations occupy the Orrery around Rook."""
+        if getattr(self, "companion_stage", None) is not None or self._rail_pinned():
+            return False
+        scene = self.scene
+        if scene.dispatch_active(now) or scene.send_burst > 0.001:
+            return True
+        fl = scene.flights
+        if fl is None:
+            return False
+        if fl.visible() or fl.native_open or fl.out > 0.001:
+            return True
+        if fl.flock is not None and any(b.bang_at is not None and now <= b.bang_at + 1.5 for b in fl.flock.bodies.values()):
+            return True
+        return False
+
+    def _place_peek_caption(self, p, clear_orbit, dt=None):
+        """Position Peek's caption box cleanly clear of orbiting/spawning planets when flights are active."""
+        stack = getattr(self, "_peek_stack", None)
+        if stack is None or not p:
+            return
+        hx, hy = self.home_xy or (self.left, self.top)
+        box = p["caption"]
+        orbit_box = p.get("caption_orbit") or _peek_caption_orbit(p)
+        frame_h = getattr(self, "_peek_frame_h", None) or (self.area.get_content_height() or (round(box["y"] - hy) + int(box["height"])))
+        base_h = int(box["height"])
+        norm_top = round(box["y"] - hy)
+        if p["stack_side"] == "above":
+            extra = min(max(0, PEEK_CAPTION_H - base_h), max(0, norm_top))
+            norm_top -= extra
+            norm_h = base_h + extra
+        else:
+            norm_h = min(max(base_h, PEEK_CAPTION_H), max(base_h, frame_h - norm_top))
+        orb_top = round(orbit_box["y"] - hy)
+        orb_h = min(max(base_h, int(orbit_box["height"])), max(base_h, frame_h - orb_top))
+        same_side = orbit_box.get("side") == p["stack_side"]
+        goal = 1.0 if clear_orbit else 0.0
+        mix = getattr(self, "_peek_caption_mix", 0.0)
+        if dt is None or not same_side or _reduced_motion():
+            mix = goal
+        else:
+            mix += (goal - mix) * _glide(dt, 0.14)
+            if abs(mix - goal) < 0.01:
+                mix = goal
+        self._peek_caption_mix = mix
+        top = round(norm_top + (orb_top - norm_top) * mix) if same_side else (orb_top if clear_orbit else norm_top)
+        cap_h = round(norm_h + (orb_h - norm_h) * mix) if same_side else (orb_h if clear_orbit else norm_h)
+        if getattr(self, "_peek_cap_layout", None) != (top, cap_h):
+            self._peek_cap_layout = (top, cap_h)
+            stack.set_margin_top(top)
+            self.caption_area.set_content_height(cap_h)
+            self._region_key = None
 
     def _peek_card_place(self):
         view = self._peek_card
@@ -18296,6 +18363,8 @@ class Overlay(Gtk.Application):
         if not self._peek and self._caption_h != caption_h:
             self._caption_h = caption_h
             self.caption_area.set_content_height(caption_h)
+        elif self._peek:
+            self._place_peek_caption(self._peek, self._flights_active_for_captions(now), dt=dt)
         if self.in_game:
             self._step_home(now)
         if self.stop_btn.get_visible():
@@ -18420,7 +18489,7 @@ class Overlay(Gtk.Application):
         elif self.scene.dispatch_active(now):
             win_w = self.scene.dispatch_canvas_width()
             fl = getattr(self.scene, "flights", None)  # Overlay & Panel Orrery both need room below cy for the Big Bang.
-            grow = self._flights_grow() if fl is not None and fl.visible() else 0
+            grow = self._flights_grow() if fl is not None and (fl.visible() or self._flights_active_for_captions(now)) else 0
             size = (win_w, self.scene.lift + ORB_H + grow)
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
@@ -18429,7 +18498,7 @@ class Overlay(Gtk.Application):
             if now < getattr(self, "_rail_wake_until", 0.0) or carried:  # A flick may end before the engine draws.
                 width = WIDTH  # Hold full column width until the glide wake, landing whip or carried grains settle.
             grow = 0
-            if self.scene.flights is not None and self.scene.flights.visible():
+            if self.scene.flights is not None and (self.scene.flights.visible() or self._flights_active_for_captions(now)):
                 width = WIDTH  # The flights' orbit, inside the window the loop already has.
                 grow = self._flights_grow()  # Rows of seats under it, past twelve threads.
             size = (width, self.scene.lift + ORB_H + grow)
