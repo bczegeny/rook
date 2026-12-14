@@ -5774,7 +5774,7 @@ class Scene:
         self.label_sprites = {}
         self.guide = None  # The held guide asked for: {"text", "code", "until", "ends", "heard"}; see handle.
         self.guide_shown = None  # What the guide draws now: (text, code, home), or None.
-        self.guide_alpha, self.guide_at, self.guide_y, self.guide_w = 0.0, -math.inf, GUIDE_TOP, 0
+        self.guide_alpha, self.guide_at, self.guide_y, self.guide_w, self.guide_h = 0.0, -math.inf, GUIDE_TOP, 0, 0
         self.captions = []
         self.caption_gone_at = -math.inf
         # Pointer hints, set by the window: over the captions (they open the answer) or over the resting loop.
@@ -6433,7 +6433,7 @@ class Scene:
                 text, code = (" ".join(v.split())[:cap].strip() if isinstance(v, str) else ""
                               for v, cap in ((text, 75), (code, 12)))
                 timed = isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and math.isfinite(seconds)
-                if text or code:
+                if (text or code) and (not timed or seconds > 0):
                     self.guide = {"text": text, "code": code, "until": guide.get("until"), "heard": False,
                                   "ends": now + seconds if timed else math.inf}
         state = msg.get("state")
@@ -8161,6 +8161,16 @@ class Scene:
         x, y, offset, origin = self._label_spot(0.0, 0.0, w)
         return _fade_rows(_reveal_rows(geometry, t, origin, x + offset, y - h / 2), self.label_fade)
 
+    def dismiss_guide(self):
+        """Clear any active guide on user click so a pairing code never lingers on screen."""
+        self.guide = None
+
+    def guide_rect(self, cx, top):
+        """Hit box around the active guide centred on cx with its top at top, or None."""
+        if not (self.guide and self.guide_shown and self.guide_w > 0 and self.guide_h > 0):
+            return None
+        return (cx - self.guide_w / 2 - 12, top - 8, self.guide_w + 24, self.guide_h + 16)
+
     def _step_guide(self, now, dt):
         """The guide fades out, then reveals its new text or place, as the label does. In a turn it glides down under a
         caption and back up."""
@@ -8175,8 +8185,9 @@ class Scene:
             if self.guide_alpha <= 0:
                 self.guide_shown, self.guide_alpha, self.guide_at, self.guide_y = target, 0.0, now, slot
                 # Measured once per guide: the area at home grows only to this width (see Overlay._size_canvas).
-                self.guide_w = max((_type_geometry(*line)[0][2] for line in _guide_lines(*target[:2])),
-                                   default=0) if target else 0
+                geoms = [_type_geometry(*line)[0] for line in _guide_lines(*target[:2])] if target else []
+                self.guide_w = max((g[2] for g in geoms), default=0)
+                self.guide_h = sum(g[3] for g in geoms) + GUIDE_GAP * max(0, len(geoms) - 1) if geoms else 0
         elif target:
             self.guide_alpha = min(1.0, self.guide_alpha + dt / 0.3)
         if self.guide_y != slot:
@@ -8772,6 +8783,14 @@ class CompanionStage:
         image.set_device_scale(scale * k, scale * k)
         scene.draw_guide(cairo.Context(image), x, y, scene.guide_shown[2], self.guide_dim(scene, scene.last))
         return image, k
+
+    def guide_rect(self, scene):
+        """Where the active guide takes a click to dismiss on the companion stage, or None."""
+        if (not (scene.guide and scene.guide_shown and scene.guide_w > 0 and scene.guide_h > 0)
+                or self.guide_dim(scene, scene.last) >= 0.5):
+            return None
+        gx, gy, k = self.guide_spot(scene)
+        return ((gx - scene.guide_w / 2) * k - 12, gy * k - 8, scene.guide_w * k + 24, scene.guide_h * k + 16)
 
     def caption_rect(self, scene):
         """Where the captions take the pointer on the stage, to open the answer and show READ MORE, or None."""
@@ -16487,7 +16506,35 @@ class Overlay(Gtk.Application):
         else:
             self._open_answer()
 
-    def _caption_clicked(self, *_):
+    def _on_guide(self, x, y):
+        """True when (x, y) in self.area lands on a dismissible guide box."""
+        scene = self.scene
+        if not (scene.guide and scene.guide_shown):
+            return False
+        stage = getattr(self, "companion_stage", None)
+        if stage is not None:
+            rect = stage.guide_rect(scene)
+        elif scene.guide_shown[2]:
+            cx = self._canvas_cx(self.area.get_width() or self._win_width)
+            top = scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY
+            rect = scene.guide_rect(cx, top)
+        else:
+            return False
+        return bool(rect and rect[0] <= x <= rect[0] + rect[2] and rect[1] <= y <= rect[1] + rect[3])
+
+    def _caption_clicked(self, *args):
+        if len(args) >= 4 and self.scene.guide and self.scene.guide_shown and not self.scene.guide_shown[2]:
+            x, y = args[2], args[3]
+            widget = args[0].get_widget() if hasattr(args[0], "get_widget") else None
+            docked = widget is getattr(self, "rail_speech", None) or self._rail_pinned()
+            if docked:
+                w = (self.rail_speech.get_width() or WIDTH) if hasattr(self, "rail_speech") else WIDTH
+                rect = self.scene.guide_rect(w / 2, RAIL_SPEECH)
+            else:
+                rect = self.scene.guide_rect((self.caption_area.get_width() or WIDTH) / 2, self.scene.guide_y)
+            if rect and rect[0] <= x <= rect[0] + rect[2] and rect[1] <= y <= rect[1] + rect[3]:
+                self.scene.dismiss_guide()
+                return
         if self.details.strip() and self.scene.captions and self.answer:
             self._toggle_answer()
 
@@ -16630,6 +16677,8 @@ class Overlay(Gtk.Application):
                             "shift": bool(gesture and gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)})
             elif self._on_loop(x, y, busy=True):  # While Rook works too, and with no answer yet: the box is there.
                 self._toggle_answer()
+            elif self._on_guide(x, y):
+                self.scene.dismiss_guide()
             elif self._on_stage_captions(x, y):
                 self._caption_clicked()
             if self.wow and self.in_game and not self.game_focused:
@@ -17020,7 +17069,8 @@ class Overlay(Gtk.Application):
         self._step_home(now)
         # A settled native loop keeps its input region until its allocation or contents change.
         idle = (self.scene.engine and home and stage is None and not self.scene.captions
-                and not self.card.get_visible() and not (self.scene.flights and self.scene.flights.visible()))
+                and not self.scene.guide_shown and not self.card.get_visible()
+                and not (self.scene.flights and self.scene.flights.visible()))
         geometry = (self.area.get_width(), self.area.get_height(), self.column.get_width(),
                     self.scene.rest_pad, self._dispatch_cx) if idle else None
         if not idle or self._region_key is None or geometry != self._idle_geometry:
@@ -17274,6 +17324,8 @@ class Overlay(Gtk.Application):
                     rects.append((area[0] + cx + bx_ * z, area[1] + cy + by_ * z, bw_ * z, bh_ * z))
             if self.details.strip() and self.answer and not self.answer_open and (caption := stage.caption_rect(scene)):
                 rects.append((area[0] + caption[0], area[1] + caption[1], caption[2], caption[3]))
+            if guide_box := stage.guide_rect(scene):
+                rects.append((area[0] + guide_box[0], area[1] + guide_box[1], guide_box[2], guide_box[3]))
         elif (working or loop) and (area := origin(self.area)):
             x, y, w, _ = area
             cx_a = self._canvas_cx(w)
@@ -17284,14 +17336,23 @@ class Overlay(Gtk.Application):
                 for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
                     # Each body the pointer may rest on, only while the flights' view is open.
                     rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
+            if scene.guide_shown and scene.guide_shown[2] and (
+                    guide_box := scene.guide_rect(x + cx_a, y + scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY)):
+                rects.append(guide_box)
         if self.card.get_visible() and (card := origin(self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
-        if (stage is None and not self._rail_pinned() and scene.captions and scene.caption_box
-                and self.details.strip() and self.answer and not self.answer_open and not self._viewer_drawing()
-                and (captions := origin(self.caption_area))):
-            bx, by, bw, bh = scene.caption_box
-            rects.append((captions[0] + bx - 12, captions[1] + by - 8, bw + 24, bh + 40))
+        caption_hit = bool(scene.captions and scene.caption_box and self.details.strip() and self.answer
+                           and not self.answer_open)
+        guide_hit = bool(scene.guide_shown and not scene.guide_shown[2])
+        if (stage is None and not self._rail_pinned() and not self._viewer_drawing()
+                and (caption_hit or guide_hit) and (captions := origin(self.caption_area))):
+            if caption_hit:
+                bx, by, bw, bh = scene.caption_box
+                rects.append((captions[0] + bx - 12, captions[1] + by - 8, bw + 24, bh + 40))
+            if guide_hit and (
+                    guide_box := scene.guide_rect(captions[0] + captions[2] / 2, captions[1] + scene.guide_y)):
+                rects.append(guide_box)
         return [tuple(int(round(v)) for v in rect) for rect in rects]
 
     def _update_input_region(self):
@@ -21825,7 +21886,16 @@ def _check_render():
     guide = ink(lambda cr: g.draw_guide(cr, WIDTH / 2, g.guide_y, False))
     assert caption[1] + 8 < guide[0] and guide[1] < CAPTION_H + GUIDE_ROOM - 24 and 0 < guide[2] < guide[3] < WIDTH - 1, (
         caption, guide)
-    print("onboarding guide (shows, listens, clears, expires, dark, caps, send fan, worst case): ok")
+    # Clicking the guide dismisses it immediately and fades it out; seconds <= 0 never displays.
+    assert g.guide_rect(WIDTH / 2, g.guide_y) is not None
+    g.dismiss_guide()
+    assert g.guide is None
+    for step in range(20):
+        g.step(4.0 + step * 0.05)
+    assert g.guide_shown is None
+    g.handle({"guide": {"code": "123 456", "text": "Expired", "seconds": 0}}, 5.0)
+    assert g.guide is None
+    print("onboarding guide (shows, listens, clears, dismisses, expires, dark, caps, send fan, worst case): ok")
     global REST_LOOK
     default_look, REST_LOOK = REST_LOOK, "today"  # The comet checks below are today's look; the rest looks follow.
     # A quiet turn: Rook stays at rest with no label, form, or send fan, and only a comet lights the loop. Speaking

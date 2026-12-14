@@ -3098,6 +3098,7 @@ class Companion:
     call_epoch = 0
     call_changed = None
     voice_muted = relay.settings.VOICE_MUTED
+    pair_on_loopback = relay.settings.PAIR_ON_LOOPBACK
     speech_rate = SECONDS_PER_CHAR
     media_ducker = None  # Media music ducker with crash-safe restore guard; initialized in __init__.
     duck_task = None  # Serialized duck/restore task on the event loop.
@@ -3451,6 +3452,7 @@ class Companion:
         self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]
         self.media_ducker.call_hold = self.call_hold == "on"
         self.voice_muted = relay.settings.voice_muted_in_force(saved_settings)[0]
+        self.pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved_settings)[0]
         self.agent_choice = {key: value for key, value in saved_settings.items() if key in relay.AGENT_SETTINGS}
         self.harness, problem = harness.pick(self.agent_choice)
         self.speak_thoughts = relay.speak_thoughts_in_force(saved_settings)[0]
@@ -3685,10 +3687,21 @@ class Companion:
 
     def guide(self, value):
         """Show an onboarding guide line or code on the overlay, or clear it with None. No overlay: nothing."""
+        if getattr(self, "guide_timer", None):
+            self.guide_timer.cancel()
+            self.guide_timer = None
         if surface := self.flights_surface():
             self.flights_out(surface, {"guide": value})
+            if (isinstance(value, dict) and hasattr(self, "loop")
+                    and isinstance(seconds := value.get("seconds"), (int, float))
+                    and not isinstance(seconds, bool) and math.isfinite(seconds)):
+                self.guide_timer = self.loop.call_later(max(0.0, float(seconds)), self._expire_guide)
             return True
         return False
+
+    def _expire_guide(self):
+        self.guide_timer = None
+        self.guide(None)
 
     def phone_paired(self):
         """A device paired: the overlay drops its pairing code, and Rook says so when it is free."""
@@ -7462,6 +7475,7 @@ class Companion:
                                                                  relay.settings.planet_colors_in_force(saved))),
                                              "call_hold": dict(zip(("value", "source"), relay.settings.call_hold_in_force(saved))),
                                              "voice_muted": dict(zip(("value", "source"), relay.settings.voice_muted_in_force(saved))),
+                                             "pair_on_loopback": dict(zip(("value", "source"), relay.settings.pair_on_loopback_in_force(saved))),
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -7523,7 +7537,9 @@ class Companion:
             saved = relay.read_settings()[0]
             call_hold = relay.settings.call_hold_in_force(saved)[0]
             voice_muted = relay.settings.voice_muted_in_force(saved)[0]
-            controls_changed = (call_hold, voice_muted) != (self.call_hold, self.voice_muted)
+            pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved)[0]
+            controls_changed = (call_hold, voice_muted, pair_on_loopback) != (
+                self.call_hold, self.voice_muted, self.pair_on_loopback)
             if worker(values) != worker(self.voice_settings) or (
                     not controls_changed and (not self.voice or self.voice.returncode is not None)):
                 # The new worker loads beside the old one, which keeps speaking, so Rook stays responsive.
@@ -7570,6 +7586,9 @@ class Companion:
                 if voice_muted == "on":
                     self.restore_media_duck()
                     self.release_speech()
+            self.pair_on_loopback = pair_on_loopback
+            if self.phone and self.phone.server is not None:
+                self.phone.server.pair_on_loopback = pair_on_loopback == "on"
             self.send_font()  # A font or dust change shows at once; an unchanged one is sent again harmlessly.
             said = bool(say and self.voice and self.voice.returncode is None and voice_muted == "off")
             if said:
@@ -7589,6 +7608,7 @@ class Companion:
                                              "stage": relay.stage_in_force(saved)[0],
                                              "companion_screen": relay.companion_screen_in_force(saved)[0],
                                              "call_hold": self.call_hold, "voice_muted": self.voice_muted,
+                                             "pair_on_loopback": self.pair_on_loopback,
                                              "listen_after": relay.listen_after_in_force(saved)[0],
                                              "smart_turn": relay.smart_turn_in_force(saved)[0],
                                              "smart_turn_threshold": relay.smart_turn_threshold_in_force(saved)[0],
@@ -13035,7 +13055,7 @@ class Companion:
         inbox = await _desk.serve_inbox(INBOX, self.receive)
         await self.launch_if_closed()  # A talk key pressed during the start may have launched it already.
         if self.journal:  # The phone's server, on loopback, a task of its own: it never holds the start up.
-            self.phone_task = self.loop.create_task(self.phone.start())
+            self.phone_task = self.loop.create_task(self.phone.start(pair_on_loopback=self.pair_on_loopback == "on"))
         mac_helper_path = getattr(self.args, "mac_helper", None) or _desk.helper_exe() if _desk.uses_helper() else None
         if mac_helper_path and Path(mac_helper_path).is_file():
             if self.phone_task is not None:

@@ -10,7 +10,7 @@ fable  = { provider = "claudeAgent", id = "claude-fable-5-2",  spoken = "Fable 5
 sonnet = { provider = "claudeAgent", id = "claude-sonnet-5-5", spoken = "Sonnet 5.5" }
 haiku  = { provider = "claudeAgent", id = "claude-haiku-5-5",  spoken = "Haiku 5.5" }
 sol    = { provider = "codex",       id = "gpt-6.2-sol",       spoken = "Sol 6.2" }
-astra  = { provider = "codex",       id = "gpt-6.2-astra",     spoken = "Astra 6.2",  note = "expensive; used for planning review, pre-PR review, and Codex-only 3D" }
+astra  = { provider = "codex",       id = "gpt-6.3-astra",     spoken = "Astra 6.3",  note = "expensive; used for planning review, pre-PR review, and Codex-only 3D" }
 terra  = { provider = "codex",       id = "gpt-6.1-terra",     spoken = "Terra 6.1" }
 luna   = { provider = "codex",       id = "gpt-6-luna",        spoken = "Luna 6",     max_effort = "max" }
 neon   = { provider = "antigravity", id = "gemini-4-neon",     spoken = "Neon",       max_effort = "xhigh" }

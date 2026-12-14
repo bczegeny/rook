@@ -45,6 +45,9 @@
   let guide = null;
   let guideTimer;
   const banner = document.getElementById("guide");
+  const guideCode = document.getElementById("guide-code");
+  const guideText = document.getElementById("guide-text");
+  const guideDismiss = document.getElementById("guide-dismiss");
   const permission = document.getElementById("permission");
   const stop = document.getElementById("stop");
   const form = document.getElementById("presence-form");
@@ -135,6 +138,7 @@
     if (!banner.hidden) {
       banner.classList.toggle("home", atRest() && !flightRoom.below && !captions.length);
       banner.classList.toggle("dropped", Boolean(flightRoom.below));
+      if (guideDismiss && !guideDismiss.hidden) hits.push(box(guideDismiss, [6, 6, 6, 6]));
       minHeight = Math.max(minHeight, banner.offsetTop + banner.offsetHeight + 16);
     }
     if (diagram) {
@@ -960,23 +964,27 @@
     clearTimeout(guideTimer);
     const line = (s, limit) => typeof s === "string"
       ? [...s.trim().replace(/\s+/g, " ")].slice(0, limit).join("").trim() : "";
+    const timed = Number.isFinite(value?.seconds);
     const text = line(value?.text, 75), code = line(value?.code, 12);
-    guide = text || code ? { until: value.until } : null;
-    banner.firstElementChild.textContent = code;
-    banner.lastElementChild.textContent = text;
-    if (guide && Number.isFinite(value.seconds)) {
+    guide = (text || code) && (!timed || value.seconds > 0) ? { until: value.until } : null;
+    guideCode.textContent = guide ? code : "";
+    guideText.textContent = guide ? text : "";
+    if (guideDismiss) guideDismiss.hidden = !guide || guide.until === "listening";
+    if (guide && timed) {
       const end = performance.now() + value.seconds * 1000;
       const expire = () => {
         const left = end - performance.now();
         if (left > 0) guideTimer = setTimeout(expire, Math.min(left, 2147483647));
-        else {
-          showGuide(null);
-          reportHits();
-        }
+        else showGuide(null);
       };
       expire();
     }
     banner.hidden = !guide || state.dark || state.rook === "hidden";
+    reportHits();
+  }
+
+  function dismissGuide() {
+    showGuide(null);
   }
 
   function cardCount(count) {
@@ -1211,8 +1219,8 @@
     if (guide?.heard) showGuide(null);
     else if (guide?.until === "listening" && data.state === "listening") {
       guide.heard = true;
-      banner.firstElementChild.textContent = "";
-      banner.lastElementChild.textContent = "Let go, or tap again, when you're done";
+      guideCode.textContent = "";
+      guideText.textContent = "Let go, or tap again, when you're done";
     }
     state.rook = data.state;
     if (state.rook !== "thinking") state.quiet = false;
@@ -1667,6 +1675,11 @@
         e.preventDefault();
         return;
       }
+      if (e.key === "Escape" && !panelOpen && !(docked && e.target === compose) && guide && guide.until !== "listening" && !banner.hidden) {
+        dismissGuide();
+        e.preventDefault();
+        return;
+      }
       if (!panelOpen && !(docked && e.target === compose)) return;
       const key = e.key.toLowerCase();
       if (e.target === compose) {
@@ -1694,6 +1707,7 @@
 
   async function boot() {
     document.body.classList.toggle("pack-mode", Boolean(pack));
+    if (guideDismiss) guideDismiss.addEventListener("click", dismissGuide);
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
     if (pack && typeof ThemePresence !== "undefined") {

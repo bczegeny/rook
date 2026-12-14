@@ -136,12 +136,22 @@ def is_open(entry):
     return not entry.get("closed") and entry.get("state") != "dropped"
 
 
+def _machine_name(machine):
+    """Return a non-empty single-line machine name, falling back to this host's local machine."""
+    return one_line(machine) if isinstance(machine, str) and machine.strip() else _local_machine()
+
+
 def change(entry, fields, by, now):
     """Apply fields to an entry. link adds one link. Leaving waiting clears what it waited on, and reaching done or
     live records when."""
     for key, value in fields.items():
         if key == "link":
             entry["links"] = [link for link in entry.get("links") or () if link != value] + [value]
+        elif key == "machine":
+            if isinstance(value, str) and value.strip():
+                entry["machine"] = one_line(value)
+            elif not isinstance(entry.get("machine"), str) or not entry["machine"].strip():
+                entry["machine"] = _local_machine()
         elif key in ("brief", "name"):  # A name stays as written, so the thread's exact match still finds it.
             entry[key] = name_form(value) if key == "name" else value
         else:
@@ -226,6 +236,7 @@ def for_send(data, tool, machine, thread, title, message, key, by, now, project=
     --role leaves it. A brief marked as new work takes an untaken draft for its thread, else adds one. Any other send,
     such as a follow-up or a correction, joins the thread's newest open entry, and adds one when the thread has no open
     entry, so every send has its entry and a busy thread is always on the list."""
+    machine = _machine_name(machine)
     if (number := named(message)) and (entry := find(data, number)):
         return entry
     if entry := next((e for e in data["entries"] if key and e.get("send") == key), None):
@@ -261,6 +272,7 @@ def send_failed(data, key):
 def failed_draft(data, machine, thread, wish):
     """The open draft whose own send failed with this wish to this thread, which a retry takes over, or None. An empty
     wish matches nothing."""
+    machine = _machine_name(machine)
     if not (wish := wish_form(wish)):
         return None
     return next((e for e in reversed(data["entries"]) if e.get("failed") and e["state"] == "drafted" and is_open(e)
@@ -312,6 +324,7 @@ def landings(data, project, since):
 def with_commit(data, machine, thread, number=None):
     """The entry a send to a thread resumes, when it carries a commit: the entry the brief names, else the thread's
     newest entry with a commit. None without one."""
+    machine = _machine_name(machine)
     named = find(data, number) if number is not None else None
     if named and named.get("commit"):
         return named
@@ -334,6 +347,7 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
     answers each entry of the thread that waits on the owner: the entry it names, or with no number every such entry,
     runs again, and each other one closes as done, superseded, since newer work carries it on. A number whose entry is
     gone or closed changes nothing, since a late look at an old send answers nothing now."""
+    machine = _machine_name(machine)
     own = find(data, number) if number is not None else None
     if number is not None and not (own and is_open(own)):
         return
@@ -375,6 +389,7 @@ def thread_news(data, machine, thread, state, news, outcome, now):
     on the owner, since only the owner's answer does: an entry that waits on the thread's question waits on a check of
     it instead, since the request may have lapsed, and any other wait stays as it is. The watcher sends busy first
     when a user message shows the owner answered. A draft and a finished entry stay as they are."""
+    machine = _machine_name(machine)
     for entry in data["entries"]:
         if not is_open(entry) or entry["machine"] != machine or entry["thread"] != thread:
             continue
@@ -796,6 +811,23 @@ def check():
             assert not asks(old["waits_on"]) and owner_wait(saved["entries"][0])
             thread_sent(saved, "oak", "t-old", None, "steered", now)
         assert load(path)["entries"][0]["state"] == "running"
+        # None or empty machine never writes a malformed entry: add/change/for_send/thread_sent fall back to local machine.
+        local = _local_machine()
+        with changing(path) as saved:
+            added = add(saved, {"wish": "null machine", "machine": None}, "rook", now)
+            assert added["machine"] == local and well_formed(added)
+            change(added, {"machine": None}, "rook", now)
+            assert added["machine"] == local
+            change(added, {"machine": "oak"}, "rook", now)
+            change(added, {"machine": ""}, "rook", now)
+            assert added["machine"] == "oak"  # Empty/None never clobbers a valid machine.
+            sent_null = for_send(saved, "t3_thread_send", None, "t-null", None,
+                                 "New work on Rook's list: review patch.\n\nGo.", "call:null", "rook", now)
+            assert sent_null["machine"] == local and well_formed(sent_null)
+            thread_sent(saved, None, "t-null", None, "started", now, sent_null["id"])
+            assert sent_null["state"] == "running"
+        reloaded = load(path)
+        assert all(well_formed(e) for e in reloaded["entries"])
     print("Work list: all checks passed.")
 
 

@@ -240,9 +240,9 @@ def check_settings():
             return run_relay(args, env)
 
         settings_path.write_text("{}")
-        defaults = run_cli("get", "speed", "voice_muted", "call_hold").stdout
+        defaults = run_cli("get", "speed", "voice_muted", "call_hold", "pair_on_loopback").stdout
         assert "speed: 70 of 100 (higher is faster, default) [-0.2]" in defaults, defaults
-        switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"))
+        switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"), ("pair_on_loopback", "off", "on"))
         for key, old, new in switches:
             assert f"{key}: {old} (default)" in defaults
             assert "must be on or off" in run_cli("set", key, "sometimes").stderr
@@ -1043,7 +1043,7 @@ esac
             scan = run_cli("onboard", "--scan", "--as", "t3")
             assert "Starter threads: only with T3 Code or Herdr" in scan.stdout and "the Architect on Neon at high effort, " \
                 "the Tech Builder on Opus 5.5 at high effort, the Designer on Opus 5.5 at high effort" in scan.stdout \
-                and "For planning, Fable 5.2 writes the plan and Astra 6.2 reviews it." in scan.stdout \
+                and "For planning, Fable 5.2 writes the plan and Astra 6.3 reviews it." in scan.stdout \
                 and "--starters architect,lead[,designer]" in scan.stdout, scan.stdout
             # Single-model provider (Antigravity/Neon only): planning falls back to a fresh-context review pass.
             models_file = cfg_home / "rook/models.toml"
@@ -1358,6 +1358,12 @@ esac
             assert "must be on or off" in run_cli("set", "side_chat", "maybe").stderr
             assert "Saved side_chat = off. A side question is an ordinary request again." in run_cli(
                 "set", "side_chat", "previous").stdout
+            # pair_on_loopback: live toggle on/off/previous through running Rook, rejects invalid values.
+            assert "pair_on_loopback: off (live)" in run_cli("get", "pair_on_loopback").stdout
+            assert "pair_on_loopback is now on." in run_cli("set", "pair_on_loopback", "On").stdout
+            assert "pair_on_loopback: on (live)" in run_cli("get", "pair_on_loopback").stdout
+            assert "must be on or off" in run_cli("set", "pair_on_loopback", "maybe").stderr
+            assert "pair_on_loopback is now off." in run_cli("set", "pair_on_loopback", "previous").stdout
             # relay.py ask --side passes the flag to Rook's ask request, with the words as they are.
             import contextlib
             import io

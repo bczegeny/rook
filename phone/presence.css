@@ -247,10 +247,22 @@ body.pack-mode #dust {
   opacity: 1;
 }
 
-#guide > div {
+#guide-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-inline-size: 100%;
+}
+
+#guide > div, #guide-text {
   overflow: clip;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+#guide-code:empty {
+  display: none;
 }
 
 #guide-code:not(:empty) {
@@ -258,6 +270,35 @@ body.pack-mode #dust {
   letter-spacing: 0.08em;
   font-variant-numeric: tabular-nums;
   margin-block-end: 11px;
+}
+
+#guide-dismiss {
+  pointer-events: auto;
+  cursor: pointer;
+  inline-size: 22px;
+  block-size: 22px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 224, 150, 0.32);
+  background: rgba(16, 16, 20, 0.72);
+  color: rgba(255, 232, 180, 0.88);
+  -webkit-text-stroke: 0;
+  font: 600 11px / 1 var(--face);
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+#guide-dismiss[hidden] {
+  display: none;
+}
+
+#guide-dismiss:hover, #guide-dismiss:focus-visible {
+  background: rgba(34, 28, 18, 0.92);
+  border-color: rgba(255, 224, 150, 0.7);
+  color: #fff6dc;
+  outline: none;
 }
 
 #caption:empty ~ #guide {
