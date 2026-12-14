@@ -16597,7 +16597,7 @@ class Overlay(Gtk.Application):
                 bx, by, bw, bh = 0, 0, geo.width, geo.height
             x = min(max(x, bx + LOOP_HIT[0] / 2 - WIDTH / 2), bx + bw - LOOP_HIT[0] / 2 - WIDTH / 2)
             y = min(max(y, by + LOOP_HIT[1] / 2 - self.scene.rest_pad), by + bh - LOOP_HIT[1] / 2 - self.scene.rest_pad)
-        self._move_window(round(x), round(y))
+        self._move_window(round(x), round(y), carry=True)
 
     def _replay_clicked(self, gesture, _n, x, y):
         """A right-click on the resting loop. On Wayland an overlay with no keyboard focus never learns that Shift is
@@ -16637,7 +16637,10 @@ class Overlay(Gtk.Application):
         else:
             self._place("a drag ended")
 
-    def _move_window(self, x, y):
+    def _move_window(self, x, y, carry=False):
+        if carry and self.scene.engine:  # A drag or drag-back: the Rust grains trail and swirl, then gather into the form.
+            mx, my = self.scene.window_moved
+            self.scene.window_moved = (mx + x - self.left, my + y - self.top)
         if self._centred:  # Off its home, the left margin places the window.
             self._centred = False
             LayerShell.set_anchor(self.win, LayerShell.Edge.LEFT, True)
@@ -16676,10 +16679,7 @@ class Overlay(Gtk.Application):
         start, end, t0, seconds = self.flight
         (x, y), done = _return_glide_at(start, end, t0, now, seconds)
         if (x, y) != (self.left, self.top):
-            if self.scene.engine:  # The Rust grains trail and swirl behind, then gather into the form.
-                mx, my = self.scene.window_moved
-                self.scene.window_moved = (mx + x - self.left, my + y - self.top)
-            self._move_window(x, y)
+            self._move_window(x, y, carry=True)
         if done:
             self.flight = None
             self._place("Rook flew home")
@@ -22089,7 +22089,7 @@ def _check_send_window():
                                        return_at=None, flight=None, scene=Scene(0.0),
                                        column=types.SimpleNamespace(get_width=lambda: wide))
             ov.carry = [None, (ov.left, ov.top), (0, 0), False]
-            ov._move_window = lambda x, y: Overlay._move_window(ov, x, y)
+            ov._move_window = lambda x, y, carry=False: Overlay._move_window(ov, x, y, carry)
             before = (free - wide) / 2 + wide / 2  # The compositor centres the wide window.
             Overlay._carry_update(ov, None, 40.0, 0.0)
             after = margins[int(LayerShell.Edge.LEFT)] + Overlay._canvas_cx(ov, wide)
