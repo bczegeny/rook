@@ -13919,7 +13919,7 @@ class Overlay(Gtk.Application):
         left = _rail_left(monitor.get_geometry().width, self.rail_width, side=self.rail_side)
         if self.rail_side == "left":
             left += self.rail_width - self._rail_reserved_left
-        return monitor, left, RAIL_TOP, RAIL_LIFT, RAIL_LIFT + LOOP_HIT[1] // 2
+        return monitor, left, RAIL_TOP, RAIL_LIFT, RAIL_LIFT + ORB // 2
 
     def _open_rail(self, width=None, side=None, monitor=None, *, drop=None, immediate=False):
         """Open the rail on Rook's monitor, width px wide (see _rail_width), and glide Rook into its top. False when
@@ -13937,7 +13937,7 @@ class Overlay(Gtk.Application):
                 LayerShell.set_monitor(self.win, monitor)
                 self.monitor = monitor
             cx = self._dispatch_cx or WIDTH / 2
-            cy = RAIL_LIFT + (LOOP_HIT[1] if self.scene.home else ORB) / 2
+            cy = RAIL_LIFT + ORB / 2
             self._move_window(round(drop["x"] - cx), round(drop["y"] - cy))
         if side in ("left", "right"):
             self.rail_side = side
@@ -13992,7 +13992,7 @@ class Overlay(Gtk.Application):
         Overlay._clear_quick_focus(self)
         if not home:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
-            if surface := self.rail_win.get_surface():
+            if not getattr(self.carry, "from_hero", False) and (surface := self.rail_win.get_surface()):
                 surface.set_input_region(cairo.Region())
         if getattr(self, "_snap_win", None):
             self._snap_preview(None)
@@ -14785,18 +14785,18 @@ class Overlay(Gtk.Application):
         hero = Gtk.Overlay(css_classes=["rail-hero"])
         sky = Gtk.DrawingArea(content_height=RAIL_HERO)
         sky.set_draw_func(_rail_sky)
+        hero.set_child(sky)
         hero_drag = Gtk.GestureDrag()
         hero_drag.connect("drag-begin", self._carry_begin)
         hero_drag.connect("drag-update", self._carry_update)
         hero_drag.connect("drag-end", self._carry_end)
         hero_drag.connect("cancel", self._carry_cancel)
-        sky.add_controller(hero_drag)
+        hero.add_controller(hero_drag)
         self._hero_drag = hero_drag
         hero_motion = Gtk.EventControllerMotion()
         hero_motion.connect("enter", lambda *_: self._hover(True))
         hero_motion.connect("leave", lambda *_: self._hover(False))
         hero.add_controller(hero_motion)
-        hero.set_child(sky)
         controls = Gtk.Box(valign=Gtk.Align.START)
         self.rail_status = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-status"])
         controls.append(self.rail_status)
@@ -16312,8 +16312,8 @@ class Overlay(Gtk.Application):
         lower.set_margin_bottom(0)
 
     def _hover_card(self):
-        """Whether the card shows only because the pointer rests on Rook in a turn: the Stop card. It never moves Rook."""
-        return self.hovered and self.scene.state in ("thinking", "speaking")
+        """Whether the Stop pill shows because the pointer rests on Rook in a turn. It never moves Rook."""
+        return self.hovered and not getattr(self.scene, "home", False) and self.scene.state in ("thinking", "speaking")
 
     def _place_card(self, stage):
         x, _, w, _ = stage.panel()
@@ -17003,7 +17003,9 @@ class Overlay(Gtk.Application):
         if docked:
             self.stop_btn.set_visible(False)
             if rail_stop is not None:
-                rail_stop.set_margin_top(RAIL_TOP + RAIL_LIFT + ORB - 28)
+                rail_top = RAIL_TOP + RAIL_LIFT + ORB - 28
+                if getattr(rail_stop, "get_margin_top", lambda: None)() != rail_top:
+                    rail_stop.set_margin_top(rail_top)
                 rail_stop.set_visible(show)
             return
         if rail_stop is not None:
@@ -17011,36 +17013,50 @@ class Overlay(Gtk.Application):
         self.stop_btn.set_visible(show)
         if not show:
             return
-        bw = 58
-        if hasattr(self.stop_btn, "measure"):
+        # GTK4 Widget.measure() includes margin_start + margin_end; using it raw shrinks mx every frame and drifts left.
+        bw = self.stop_btn.get_width() if hasattr(self.stop_btn, "get_width") else 0
+        if bw <= 0 and hasattr(self.stop_btn, "measure"):
             try:
-                bw = max(56, self.stop_btn.measure(Gtk.Orientation.HORIZONTAL, -1)[1])
+                ms = self.stop_btn.get_margin_start() if hasattr(self.stop_btn, "get_margin_start") else 0
+                me = self.stop_btn.get_margin_end() if hasattr(self.stop_btn, "get_margin_end") else 0
+                bw = self.stop_btn.measure(Gtk.Orientation.HORIZONTAL, -1)[1] - ms - me
+            except Exception:
+                bw = 0
+        bw = max(56, bw or 58)
+        ax = ay = 0.0
+        if (wrap := getattr(self, "area_wrap", None)) is not None and hasattr(self.area, "compute_bounds"):
+            try:
+                ok, bounds = self.area.compute_bounds(wrap)
+                if ok:
+                    ax, ay = bounds.get_x(), bounds.get_y()
             except Exception:
                 pass
         if getattr(self, "companion_stage", None) is not None:
             cx, cy = self.companion_stage.centre(self.scene.last)
-            mx = max(0, round(cx - bw / 2))
-            my = max(0, round(cy + ORB * COMPANION_SCALE / 2 - 28))
+            mx = max(0, round(ax + cx - bw / 2))
+            my = max(0, round(ay + cy + ORB * COMPANION_SCALE / 2 - 28))
         else:
             w = self.area.get_width() or self.area.get_content_width() or ORB_W
             cx_a = self._canvas_cx(w)
-            mx = max(0, round(cx_a - bw / 2))
-            my = max(0, round(self.scene.lift + ORB - 28))
-        self.stop_btn.set_margin_start(mx)
-        self.stop_btn.set_margin_top(my)
+            mx = max(0, round(ax + cx_a - bw / 2))
+            my = max(0, round(ay + self.scene.lift + ORB - 28))
+        if getattr(self.stop_btn, "get_margin_start", lambda: None)() != mx:
+            self.stop_btn.set_margin_start(mx)
+        if getattr(self.stop_btn, "get_margin_top", lambda: None)() != my:
+            self.stop_btn.set_margin_top(my)
 
     def _stop(self, *_):
         self.scene.clear_captions(time.monotonic())
         self._emit({"event": "interrupt"})
 
     def _hover(self, value):
-        # The resting loop is not part of the turn, so hovering it neither shows the card nor holds a turn open.
-        self.hovered = value and not self.scene.home
+        # Track raw pointer presence so hovering Rook before a turn starts still reveals Stop immediately on thinking/speaking.
+        self.hovered = bool(value)
         self._apply_state()
 
     def _held(self):
         """Hovering keeps an error open."""
-        return self.hovered and self.scene.state == "error"
+        return self.hovered and not getattr(self.scene, "home", False) and self.scene.state == "error"
 
     # ---- the written answer ----
     def _build_answer(self):
@@ -17831,6 +17847,12 @@ class Overlay(Gtk.Application):
 
     def _carry_begin(self, _gesture, x, y):
         from_hero = _gesture is not None and _gesture is getattr(self, "_hero_drag", None)
+        if from_hero and (widget := _gesture.get_widget()) is not None and hasattr(widget, "pick"):
+            hit = widget.pick(x, y, Gtk.PickFlags.DEFAULT)
+            while hit is not None and hit is not widget:
+                if isinstance(hit, Gtk.Button):
+                    return
+                hit = hit.get_parent()
         fl = self.scene.flights
         at = self._flights_at(x, y) if fl is not None and fl.boxes and not self.rail_open and not from_hero else None
         if fl is not None and at is not None and not self._on_loop(x, y) and fl.hit(at) is not None:
@@ -17880,7 +17902,8 @@ class Overlay(Gtk.Application):
         c.grab_offset = point["x"] - c.anchor["x"], point["y"] - c.anchor["y"]
         if self.rail_open:
             self._clear_quick_focus()
-            LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
+            if not from_hero:
+                LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
         self.scene.drag = dict(state=c.phase, dx=0, dy=0) if c.phase == "tether" else dict(state="free")
         if c.phase == "tether" and c.origin == "overlay":
             self._dock_preview(self.monitor, self._dock_screen(self.monitor, c.outputs[c.source][1]), 1.0, True)
@@ -18026,6 +18049,8 @@ class Overlay(Gtk.Application):
         if self.rail_open:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.ON_DEMAND)
         elif getattr(self, "rail_win", None) is not None and not getattr(self, "_rail_fade_id", 0):
+            if surface := getattr(self.rail_win, "get_surface", lambda: None)():
+                surface.set_input_region(cairo.Region())
             if hasattr(self.rail_win, "set_visible"):
                 self.rail_win.set_visible(False)
 
@@ -18826,8 +18851,9 @@ class Overlay(Gtk.Application):
 
         # While the viewer shows, the swarm is at its box, so the home spot takes no input; the viewer's window does.
         # Listening too: a click opens the answer panel mid-sentence, and the recording goes on.
-        working = not scene.home and scene.view is None and not self._rail_pinned()
-        loop = scene.home and scene.view is None
+        docked = bool(self._rail_pinned())
+        working = not scene.home and scene.view is None and not docked
+        loop = scene.home and scene.view is None and not docked
         stage = self.companion_stage
         if stage is not None and (area := origin(self.area)):
             cx, cy = stage.centre(scene.last)
@@ -21373,7 +21399,7 @@ def _check_rail_docking():
                 assert sizes == [(480, 0)] and opacity[0] == 0.0 and ov._rail_fading[1] == 1.0
                 fade_ends(ov)
                 assert opacity[0] == 1.0 and ov._rail_fade_id == 0
-                assert placed[-1] == ("the rail opened", (ov.monitor, 4510, RAIL_TOP, RAIL_LIFT, RAIL_LIFT + LOOP_HIT[1] // 2))
+                assert placed[-1] == ("the rail opened", (ov.monitor, 4510, RAIL_TOP, RAIL_LIFT, RAIL_LIFT + ORB // 2))
                 # Docked layout fits captions, permission card and flights inside the rail and never clips mon_w.
                 assert CAPTION_COLUMN == 444 and card_end[0] == 12
                 assert real.flights.rail_half == 240.0
@@ -21773,7 +21799,7 @@ def _check_rail_orrery():
                 assert math.hypot(dx, dy) > r * (max(familiars.MOON_ORBIT) * reach + 0.32) + 5, (rw, angle)
         for n in (1, 4, 12, 16):
             sc = Scene(0.0)
-            sc.lift, sc.rest_pad = RAIL_LIFT, RAIL_LIFT + LOOP_HIT[1] // 2  # Docked (see Overlay._rail_spot).
+            sc.lift, sc.rest_pad = RAIL_LIFT, RAIL_LIFT + ORB // 2  # Docked (see Overlay._rail_spot).
             late = n == 4  # Flights already in flight when the Panel opens.
             if not late:
                 sc.rail_half = half
@@ -22212,6 +22238,34 @@ def _check_answer_while_busy():
     assert len(ov._input_rects()) == 2
     ov.rail_open, ov._rail_connector = True, "DP-1"
     assert len(ov._input_rects()) == 0
+    # Stop pill stays horizontally dead-centre over repeated frames (even when GTK4 measure() includes margin_start)
+    # and reveals immediately when already hovering before a turn begins.
+    stop_state = {"vis": False, "ms": 0, "mt": 0}
+    stop_stub = types.SimpleNamespace(
+        set_visible=lambda v: stop_state.__setitem__("vis", bool(v)),
+        get_visible=lambda: stop_state["vis"],
+        get_width=lambda: 0,
+        get_margin_start=lambda: stop_state["ms"],
+        get_margin_end=lambda: 0,
+        get_margin_top=lambda: stop_state["mt"],
+        set_margin_start=lambda v: stop_state.__setitem__("ms", int(v)),
+        set_margin_top=lambda v: stop_state.__setitem__("mt", int(v)),
+        measure=lambda _o, _f: (58 + stop_state["ms"], 58 + stop_state["ms"], -1, -1),
+    )
+    ov_stop = stand_in()
+    ov_stop.stop_btn = stop_stub
+    ov_stop.area = types.SimpleNamespace(get_width=lambda: WIDTH, get_content_width=lambda: WIDTH)
+    ov_stop._centred = True
+    ov_stop._hover_card = Overlay._hover_card.__get__(ov_stop)
+    ov_stop._canvas_cx = Overlay._canvas_cx.__get__(ov_stop)
+    ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.lift = True, "ready", 20
+    Overlay._hover(ov_stop, True)
+    assert ov_stop.hovered and not stop_state["vis"]
+    ov_stop.scene.home, ov_stop.scene.state = False, "thinking"
+    for _ in range(5):
+        Overlay._place_stop(ov_stop, home=False)
+    assert stop_state["vis"] and stop_state["ms"] == round(WIDTH / 2 - 58 / 2), stop_state
+    assert stop_state["mt"] == round(20 + ORB - 28), stop_state
     # The box at the panel's foot: Enter sends and clears it, Shift+Enter is the text view's own new line, and
     # whitespace sends nothing. The panel opens with no answer too; it takes the keyboard on demand, never in the game,
     # and closing gives it back.

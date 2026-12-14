@@ -24,7 +24,7 @@ const RookFlights = (() => {
   const HOVER_LIFT = 0.16, HOVER_DIM = 0.45, NAME_LIGHT = 0.9, NAME_MID = 0.85;
   const TRACE = 150, TRAIL_SECONDS = 2.5, TRAIL_MAX = 0.35, SCREEN_GAMMA = 2.2;
   const RIPPLE_TIME = 2.2, RIPPLE_SIGMA = 0.45, RIPPLE_LIFT = 0.6;
-  const WAVE_FROM = 0.06, WAVE_TRAVEL = 0.75, WAVE_GRAINS = 480, WAVE_LAG = 0.1, WAVE_LIGHT = 1.4, WAVE_GLOW = 0.9;
+  const WAVE_FROM = 0.06, WAVE_TRAVEL = 0.40, WAVE_GRAINS = 480, WAVE_LAG = 0.1, WAVE_LIGHT = 1.4, WAVE_GLOW = 0.9;
   const SHOCK_BODY = 0.45, SHOCK_LINK = 14.0;
   const BANG_SEED = 0.45, BANG_OUT = 0.45, BANG_SPREAD = 0.4, BANG_IN = 0.85;
   const BANG = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN;
@@ -478,7 +478,7 @@ const RookFlights = (() => {
     function bang(b, when) {
       b.seatFrom = b.theta = b.seat;
       b.seatAt = -Infinity;
-      if (fl.shocks.length) when = max(when, max(...fl.shocks) + WAVE_TRAVEL - BANG_SEED);
+      if (fl.shocks.length) when = max(when, max(...fl.shocks) + WAVE_TRAVEL);
       b.origin = true;
       b.bangAt = when;
       b.born = when + BANG - CONDENSE;
@@ -876,24 +876,23 @@ const RookFlights = (() => {
       }
     }
 
-    // Only a launch sends a wave across the orbit.
+    // Only a launch sends a shockwave out to the planet radius; it disappears as it hits the planets so no ring stays.
     function waves(now) {
       const st = fl.stage;
       for (const s0 of fl.shocks) {
         const age = now - s0;
-        if (age < 0 || age >= WAVE_TRAVEL + 0.12) continue;
+        if (age < 0 || age >= WAVE_TRAVEL + 0.02) continue;
         const progress = min(1, age / WAVE_TRAVEL), s = WAVE_FROM + (1 - WAVE_FROM) * (1 - (1 - progress) ** 1.6);
-        const light = WAVE_LIGHT * (1 - 0.4 * progress) * smooth(age / 0.06) * (1 - smooth((age - WAVE_TRAVEL + 0.04) / 0.16));
+        const light = WAVE_LIGHT * (1 - 0.35 * progress) * smooth(age / 0.05) * (1 - smooth((age - WAVE_TRAVEL * 0.7) / (WAVE_TRAVEL * 0.35)));
         for (let i = 0; i < WAVE_GRAINS; i++) {
           const u = i / WAVE_GRAINS, span = fit?.span ?? st.span;
           const a = (fit?.arc ?? 0) + span * (u - 0.5);
           const th = span < TAU ? a : a - 0.22 * sin(2 * a);
           at(th, p3, fit);
           const ox = p3[0], oy = p3[1], z = p3[2];
-          at(th + 0.02, p3, fit);
-          const dx = p3[0] - ox, dy = p3[1] - oy, q = (5 + 10 * s) / (hypot(dx, dy) || 1), b = i % 2;
-          const k = fit ? 1 : s * (1 - 0.02 * b);
-          put(k * ox, k * oy, light * (span < TAU ? windowFade(u) : 1) * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * b), 0.45 * z, dx * q, dy * q);
+          const q = (6 + 10 * (1 - progress)) / (hypot(ox, oy) || 1), b = i % 2;
+          const k = s * (1 - 0.02 * b);
+          put(k * ox, k * oy, light * (span < TAU ? windowFade(u) : 1) * (0.55 + 0.225 * (1 + z)) * (1 - 0.4 * b), 0.45 * z, ox * q, oy * q);
         }
       }
     }

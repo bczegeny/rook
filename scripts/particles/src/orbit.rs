@@ -757,7 +757,7 @@ impl Orbit {
         self.planets
             .iter()
             .map(|p| p.event[1])
-            .find(|age| (-0.30..0.57).contains(age))
+            .find(|age| (-0.40..0.02).contains(age))
     }
 
     pub fn step(&mut self, dt: f32, hover: Option<usize>, closing: f32) {

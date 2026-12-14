@@ -106,18 +106,21 @@ fn transition(s: Seed, b: Body, particle: Particle) -> Particle {
     return p;
 }
 
-// Emit one of the 480 grains in the wave from the loop to the orbit.
+// Emit one of the 480 grains in the expanding Big Bang shockwave from Rook out to the planet spawn radius.
+// The shockwave fades out completely right as it reaches the orbit (age == 0.40, birth == 0.0) so no ring remains.
 fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     let a = f32(j)/480.0;
     let p = orbit(a);
-    let u = clamp(age/0.75, 0.0, 1.0);
+    let u = clamp(age/0.40, 0.0, 1.0);
     let spread = 1.0 - 0.94 * pow(1.0-u, 1.6);
     let band = f32(j%2u);
-    let velocity = (5.0+10.0*spread)*normalize(orbit_tangent(p.xy - lane.center));
-    var light = 1.4*(1.0-0.4*u)*smoothstep(0.0, 0.06, age)*(1.0-smoothstep(0.71, 0.87, age));
+    let origin = vec2f(0.0, icon.form_y);
+    let radial = p.xy - origin;
+    let velocity = (6.0+10.0*(1.0-u))*(radial/max(length(radial), 1e-4));
+    var light = 1.4*(1.0-0.35*u)*smoothstep(0.0, 0.05, age)*(1.0-smoothstep(0.28, 0.42, age));
     light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band)*window_fade(a);
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
-    let xy = mix(vec2f(0,icon.form_y),p.xy,mix(spread*(1.0-0.02*band),1.0,lane.peek));
+    let xy = mix(origin,p.xy,spread*(1.0-0.02*band));
     return Particle(vec4f(xy,light,0.45*p.z),
                     vec4f(velocity,1.064,0.6),vec4f(1,2,1,0));
 }

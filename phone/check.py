@@ -1258,18 +1258,18 @@ def check_spatial(phone, base, pointer):
     phone.js("result(13,true)")
     phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
     assert phone.js("""rect("panel-dock").left === 0 && Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
-        center()[1] === 84 && document.elementFromPoint(...center()) === el("swarm-hit") &&
-        rect("panel-status").bottom < rect("swarm-hit").top + 20 && editor.value === "draft" """)
+        center()[1] === 112 && document.elementFromPoint(...center()) === el("swarm-hit") &&
+        rect("panel-status").bottom < rect("swarm-hit").top && editor.value === "draft" """)
     phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
-    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
-        rect("panel-status").bottom < rect("swarm-hit").top + 10 &&
+    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 && center()[1] === 112 &&
+        rect("panel-status").bottom < rect("swarm-hit").top &&
         rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
         events.at(-1).action === "close" && host.info().docked""")
     phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
       host.apply("overlay",{state:"ready"})""")
     phone.js("editor.focus()")
     press()
-    assert phone.js("""tick(150,100) && host.info().docked && !panel().keys && tick(9,150) &&
+    assert phone.js("""tick(150,120) && host.info().docked && !panel().keys && tick(9,150) &&
         !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170) &&
         tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
     phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")

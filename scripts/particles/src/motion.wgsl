@@ -282,7 +282,7 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         let wave_grains = u32(bodies[ORBIT].motion.z);
         if slot < wave_grains {
-            rows[i] = genesis_wave(i,slot,lane.wave_age+0.30);
+            rows[i] = genesis_wave(i,slot,lane.wave_age+0.40);
         } else {
             rows[i] = comet(i,slot-wave_grains);
         }

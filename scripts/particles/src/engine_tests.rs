@@ -622,10 +622,11 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
         for genesis in [false, true] {
             if genesis {
                 h.command(br#"{"cmd":"bang","index":0}"#).unwrap();
-                let delay = -h.gpu.time.orbit.bodies()[SYSTEMS][5] - 0.30;
+                let delay = -h.gpu.time.orbit.bodies()[SYSTEMS][5] - 0.40;
                 assert!(h.tick((delay / DT).floor() * DT, None, 1., 0., 0.));
             }
             let mut waves = 0;
+            let mut max_spread: f32 = 0.;
             for frame in 0..=60 {
                 assert!(h.pixels(DT, width as u32, height as u32, 1., left, top, &mut pixels));
                 let orbit = &h.gpu.time.orbit;
@@ -658,41 +659,42 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                 if !genesis {
                     assert!(orbit.wave().is_none());
                     assert!(wave.iter().all(|p| p[2] == 0.), "opening ring at {frame}");
-                } else if orbit.wave().is_some() {
-                    assert!(wave.iter().any(|p| p[2] > 0.), "dark wave at {frame}");
+                } else if let Some(birth) = orbit.wave() {
+                    let age = birth + 0.40;
+                    let w_u = (age / 0.40).clamp(0., 1.);
+                    let spread = 1. - 0.94 * (1. - w_u).powf(1.6);
+                    max_spread = max_spread.max(spread);
+                    if age > 0.02 && age < 0.40 {
+                        assert!(wave.iter().any(|p| p[2] > 0.), "dark wave at {frame}");
+                    }
                     waves += 1;
                     for (i, p) in wave.iter().enumerate() {
                         let u = i as f32 / 480.;
                         let a = arc + span * (u - 0.5);
-                        on_curve(
-                            p,
-                            if span == TAU {
-                                a - 0.22 * (2. * a).sin()
-                            } else {
-                                a
-                            },
-                        );
+                        let th = if span == TAU { a - 0.22 * (2. * a).sin() } else { a };
+                        let band = (i % 2) as f32;
+                        let k = spread * (1. - 0.02 * band);
+                        let err = (p[0] - k * rx * th.sin()).hypot(p[1] - k * ry * th.cos());
+                        assert!(err < 0.02, "{err}px at {frame}/{i}, {p:?}");
                         if span < TAU && i == 0 {
                             assert_eq!(p[2], 0.);
-                            assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+                            if age > 0.02 && age < 0.40 {
+                                assert!(wave[2][2] > 0. && wave[2][2] < wave[36][2]);
+                            }
                         }
                         inside(p[0], p[1], p[6] + p[4].hypot(p[5]));
-                        // The ends of an open arc have only one neighbour. Use the adjacent triple there.
-                        let j = if span == TAU { i } else { i.clamp(1, 478) };
-                        let p = wave[j];
-                        let prev = wave[(j + 479) % 480];
-                        let next = wave[(j + 1) % 480];
-                        assert_ne!(p[1], next[1], "flat wave at {frame}/{i}");
-                        let (dx, dy) = (p[0] - prev[0], p[1] - prev[1]);
-                        let (ex, ey) = (next[0] - p[0], next[1] - p[1]);
-                        assert!(
-                            dx * ey - dy * ex < 0. && (dx - ex).hypot(dy - ey) < 0.12,
-                            "wave kink at {frame}/{i}"
-                        );
                     }
+                } else if frame >= 30 {
+                    // Once the shockwave reaches the planets (birth >= 0.02), no persistent orbit ring remains.
+                    assert!(orbit.wave().is_none(), "lingering ring at {frame}");
                 }
             }
-            assert_eq!(waves, if genesis { 53 } else { 0 }, "roster {n}");
+            if genesis {
+                assert!((24..=26).contains(&waves), "roster {n} waves={waves}");
+                assert!(max_spread > 0.99, "shockwave must reach planet radius, got {max_spread}");
+            } else {
+                assert_eq!(waves, 0, "roster {n}");
+            }
             assert_eq!(h.gpu.time.open(), 1.);
         }
         h.command(br#"{"cmd":"close"}"#).unwrap();
@@ -1446,7 +1448,7 @@ fn track_free_orbits_and_panel_header() {
         .unwrap();
         let birth = h.gpu.time.orbit.bodies()[SYSTEMS + 1][5];
         assert!(birth < 0.);
-        assert!(h.tick(-birth, None, 1., 0., 0.));
+        assert!(h.tick(-birth - 0.12, None, 1., 0., 0.));
         assert!(h.gpu.time.orbit.wave().is_some());
         let data = read(&h.gpu, &h.gpu.rows);
         let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
@@ -1460,6 +1462,9 @@ fn track_free_orbits_and_panel_header() {
         } else {
             assert!(wave[0][2] > 0.1 && wave[479][2] > 0.1);
         }
+        // Once the shockwave reaches the planet spawn radius (birth >= 0.02), it disappears completely (no ring).
+        assert!(h.tick(0.16, None, 1., 0., 0.));
+        assert!(h.gpu.time.orbit.wave().is_none());
         scene(&mut h, mode, fit, "", true);
         assert!(h.tick(DT, None, 1., 0., 0.));
         let data = read(&h.gpu, &h.gpu.rows);

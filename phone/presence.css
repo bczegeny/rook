@@ -384,9 +384,12 @@ body.spatial:not(.peek, .docked, .companion) #swarm-hit {
 
 /* Stop sits centred right over the bottom edge of whatever animation is playing. */
 #stop {
-  inset-block-start: calc(174px + var(--flight-drop, 0px));
+  inset-block-start: 174px;
   inset-inline-start: 50%;
   translate: -50% 0;
+}
+body.spatial:not(.peek, .docked, .companion) #stop {
+  inset-block-start: calc(174px + var(--flight-drop, 0px));
 }
 
 #permission:not([hidden]) {
@@ -1083,9 +1086,7 @@ body.spatial.docked #presence-form {
   transform: translate(calc(var(--dock-x) - 50%), calc(var(--dock-y) - 110px)) scale(var(--dock-scale));
 }
 body.spatial.docked #label { visibility: hidden; }
-body.spatial.docked #panel-dock { grid-template-rows: 146px 0 minmax(0, 1fr) auto; }
-body.spatial.docked:not(.at-rest) #panel-dock,
-body.spatial.docked.diagram #panel-dock { grid-template-rows: 216px 0 minmax(0, 1fr) auto; }
+body.spatial.docked #panel-dock { grid-template-rows: 216px 0 minmax(0, 1fr) auto; }
 body.spatial #panel-dock > header {
   background: transparent;
   pointer-events: none;
