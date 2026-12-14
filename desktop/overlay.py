@@ -16641,6 +16641,8 @@ class Overlay(Gtk.Application):
         if carry and self.scene.engine:  # A drag or drag-back: the Rust grains trail and swirl, then gather into the form.
             mx, my = self.scene.window_moved
             self.scene.window_moved = (mx + x - self.left, my + y - self.top)
+            if self.area.get_content_width() < WIDTH:  # Room for the trail, as for the rail glide's wake.
+                self.area.set_content_width(WIDTH)
         if self._centred:  # Off its home, the left margin places the window.
             self._centred = False
             LayerShell.set_anchor(self.win, LayerShell.Edge.LEFT, True)
@@ -17115,8 +17117,8 @@ class Overlay(Gtk.Application):
         else:
             guide = self.scene.guide_shown and self.scene.guide_shown[2]  # At home it may be wider than the loop.
             width = min(WIDTH, max(ORB_W, 2 * math.ceil(self.scene.guide_w / 2 + GUIDE_MARGIN))) if guide else ORB_W
-            if now < getattr(self, "_rail_wake_until", 0.0):
-                width = WIDTH  # Hold full column width until the glide wake and landing whip settle.
+            if now < getattr(self, "_rail_wake_until", 0.0) or self.scene.engine and self.scene.engine.carry:
+                width = WIDTH  # Hold full column width until the glide wake, landing whip or carried grains settle.
             grow = 0
             if self.scene.flights is not None and self.scene.flights.visible():
                 width = WIDTH  # The flights' orbit, inside the window the loop already has.
@@ -22090,8 +22092,12 @@ def _check_send_window():
                                        column=types.SimpleNamespace(get_width=lambda: wide))
             ov.carry = [None, (ov.left, ov.top), (0, 0), False]
             ov._move_window = lambda x, y, carry=False: Overlay._move_window(ov, x, y, carry)
+            # With the Rust engine, a resting ORB_W canvas widens so the carried grains trail unclipped.
+            ov.scene.engine, area_w = types.SimpleNamespace(carry=0.0), [ORB_W]
+            ov.area = types.SimpleNamespace(get_content_width=lambda: area_w[0], set_content_width=area_w.append)
             before = (free - wide) / 2 + wide / 2  # The compositor centres the wide window.
             Overlay._carry_update(ov, None, 40.0, 0.0)
+            assert area_w[-1] == WIDTH and ov.scene.window_moved[0], (area_w, ov.scene.window_moved)
             after = margins[int(LayerShell.Edge.LEFT)] + Overlay._canvas_cx(ov, wide)
             assert not ov._centred and (int(LayerShell.Edge.LEFT), True) in anchors, anchors
             assert after == before + 40.0 and Overlay._canvas_cx(ov, wide) == wide / 2, (before, after)

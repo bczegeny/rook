@@ -362,7 +362,9 @@ impl Engine {
             "carry" => {
                 if let Some((x, y)) = value.split_once(' ') {
                     if let (Ok(x), Ok(y)) = (x.parse::<f32>(), y.parse::<f32>()) {
-                        self.carry(x, y)
+                        if x.is_finite() && y.is_finite() {
+                            self.carry(x, y)
+                        }
                     }
                 }
             }
@@ -474,8 +476,11 @@ impl Engine {
     /// The carry uniform for this tick: the shift the grains feel as the window moves, then their swirl and their
     /// gather. Gather rises as the window slows, holds 0.4 s once it stops so the form settles, then fades out.
     fn carry_step(&mut self, steps: u32, drawn: bool) -> [f32; 4] {
-        if steps == 0 || self.still == u32::MAX {
+        if self.still == u32::MAX {
             return [0.; 4];
+        }
+        if steps == 0 {
+            return [0., 0., 0., 1.]; // A redraw with no step moves nothing, and the grains stay round dots.
         }
         // The shift needs this frame's drawn area, so a missed tick leaves it for the drawn one.
         let shift = if drawn {
