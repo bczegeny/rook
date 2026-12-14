@@ -14210,8 +14210,7 @@ class Overlay(Gtk.Application):
 
     # ---- reading the gear card ----
     def _build_reader(self):
-        """A second, input-free surface for the flight to the gear card and for the flight home after a drag. It
-        shows only during a flight."""
+        """A second, input-free surface for the flight to a WoW gear card. It shows only during a gear-card reading."""
         reader = Gtk.Window(application=self)
         LayerShell.init_for_window(reader)
         LayerShell.set_namespace(reader, "rook-reading")
@@ -14265,8 +14264,7 @@ class Overlay(Gtk.Application):
     def _draw_reader(self, _area, cr, w, _h):
         if self.reader_box is not None:
             cx, cy = self._centre()
-            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]),
-                                  streak=FLIGHT_STREAK if self.flight is not None else None)
+            self.scene.draw_swarm(cr, w, time.monotonic(), centre=(cx - self.reader_box[0], cy - self.reader_box[1]))
 
     def _drop_bad_scene(self, where, error, now):
         """Drop a broken scene so one bad diagram never freezes the overlay."""
@@ -16650,7 +16648,7 @@ class Overlay(Gtk.Application):
         reading surface or exploding particle springs. An open answer panel keeps Rook aside at rest, and a gear-card
         reading holds the return until it ends."""
         if (self.return_at is not None and now >= self.return_at and self.carry is None
-                and getattr(self, "_rail_glide", None) is None
+                and self.flight is None and getattr(self, "_rail_glide", None) is None
                 and not (self.answer_open and self.scene.home) and self.scene.reading is None):
             self.return_at = None
             if self._away():
@@ -16914,7 +16912,7 @@ class Overlay(Gtk.Application):
             if home:
                 # A turn has ended: follow the focused monitor if it changed during the turn.
                 self._place("a turn ended")
-            elif self.carry is None and self._away():
+            elif self.carry is None and self.flight is None and self._away():
                 # A new turn sends a dragged Rook home first, so the turn shows where it always does.
                 self.return_at = now
             self._apply_state()
@@ -19233,6 +19231,14 @@ def _check_placement():
                         ov.game_focused = True
                         ov._rail_size()
                         assert ov.flight[0] == (f0[0][0] + 360, f0[0][1]) and ov.flight[1] == (f0[1][0] + 360, f0[1][1]), (f0, ov.flight)
+                        # A new turn arriving mid-glide must not restart self.flight or schedule a second return.
+                        shifted_flight = ov.flight
+                        t_mid = shifted_flight[2] + shifted_flight[3] * 0.4
+                        ov._step_home(t_mid)
+                        ov.return_at = t_mid
+                        ov._step_home(t_mid + 0.05)
+                        assert ov.flight == shifted_flight, (shifted_flight, ov.flight)
+                        ov.return_at = None
                         ov._step_home(ov.flight[2] + ov.flight[3])
                         assert (ov.left, ov.top) == ov.home_xy and not ov._away() and ov.flight is None, (ov.left, ov.top, ov.home_xy)
                     finally:
