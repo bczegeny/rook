@@ -443,6 +443,12 @@ def commands(command):
     return found
 
 
+SAFE_TEMP_PATH = re.compile(r"^/(?:var/)?tmp/[A-Za-z0-9._/*?+-]+$")
+# Only read-only inspection and rm/rmdir may share a compound command with the /tmp cleanup exemption,
+# preventing same-command TOCTOU such as `ln -s ~/.local/share/rook /tmp/rook-x && rm -rf /tmp/rook-x/*` or `shopt`.
+SAFE_TEMP_COMPANIONS = frozenset({"rm", "rmdir", "du", "ls", "stat", "echo", "printf", "true", "wc", "sort", "head", "tail"})
+
+
 def _protected_delete_roots():
     """All roots that file-deletion commands may never target through a /tmp path or symlink."""
     return tuple(dict.fromkeys(Path(os.path.realpath(path)) for path in (
@@ -451,45 +457,74 @@ def _protected_delete_roots():
 
 
 def _is_safe_temp_path(arg):
-    """True only for literal POSIX child paths under /tmp/ or /var/tmp/ with no traversal, shell expansion,
-    or symlink escape into Rook's code, state, data, config, runtime, or protected roots."""
-    if desk.IS_WINDOWS or not isinstance(arg, str) or not arg:
+    """True only for literal POSIX child paths (or leaf-only */? globs) strictly inside real /tmp or /var/tmp,
+    with no shell expansion, traversal, or symlink escape into outside directories or Rook roots."""
+    if desk.IS_WINDOWS or not isinstance(arg, str) or not SAFE_TEMP_PATH.match(arg):
         return False
-    if any(ch in arg for ch in ("\\", ":", "$", "`", "~", "\n", "\r")):
-        return False
-    if not (arg.startswith("/tmp/") or arg.startswith("/var/tmp/")):
-        return False
-    if ".." in arg.split("/"):
+    if ".." in arg.split("/") or "**" in arg:
         return False
     norm = posixpath.normpath(arg)
     if not (norm.startswith("/tmp/") or norm.startswith("/var/tmp/")):
         return False
-    roots = _protected_delete_roots()
+    try:
+        temp_roots = tuple(dict.fromkeys(Path(os.path.realpath(p)) for p in ("/tmp", "/var/tmp")))
+        roots = _protected_delete_roots()
 
-    def in_protected(path):
-        real = Path(os.path.realpath(path))
-        return any(real == root or root in real.parents for root in roots)
+        def inside_temp(path):
+            real = Path(os.path.realpath(path))
+            return any(root in real.parents for root in temp_roots)
 
-    def escapes(candidate):
-        real = Path(os.path.realpath(candidate))
-        if any(real == root or root in real.parents or real in root.parents for root in roots):
-            return True
-        return in_protected(os.path.dirname(candidate))
+        def in_protected(path):
+            real = Path(os.path.realpath(path))
+            return any(real == root or root in real.parents for root in roots)
 
-    if any(ch in norm for ch in "*?["):
-        if in_protected(os.path.dirname(norm)):
+        stop_roots = {Path("/tmp"), Path("/var/tmp"), *temp_roots}
+
+        def has_symlink(candidate):
+            cur = Path(candidate)
+            while cur not in stop_roots and cur != cur.parent:
+                if cur.is_symlink():
+                    return True
+                cur = cur.parent
             return False
-        for hit in glob.glob(norm):
-            if escapes(hit):
+
+        def escapes(candidate):
+            if has_symlink(candidate):
+                return True
+            real = Path(os.path.realpath(candidate))
+            if not any(root in real.parents for root in temp_roots):
+                return True
+            if any(real == root or root in real.parents or real in root.parents for root in roots):
+                return True
+            return in_protected(os.path.dirname(candidate))
+
+        if "*" in norm or "?" in norm:
+            first_glob = min(i for i, ch in enumerate(norm) if ch in "*?")
+            if "/" in norm[first_glob:]:  # Globs may only match leaf entries, never traverse intermediate dirs.
                 return False
-        return True
-    return not escapes(norm)
+            parent = os.path.dirname(norm)
+            if has_symlink(parent):
+                return False
+            real_parent = Path(os.path.realpath(parent))
+            if not (real_parent in temp_roots or inside_temp(parent)) or in_protected(parent):
+                return False
+            for hit in glob.glob(norm, include_hidden=True):
+                if escapes(hit):
+                    return False
+            return True
+        return not escapes(norm)
+    except (OSError, ValueError):
+        return False
 
 
 def stops_rook(command):
     """Whether a command stops or restarts Rook through systemctl, launchctl, kill or relay's module, or merges a pull request
     through GitHub's API. Judged on program words, never on quoted text."""
-    for name, args in commands(command):
+    cmds = commands(command)
+    temp_cleanup_ok = bool(cmds) and all(n in SAFE_TEMP_COMPANIONS for n, _ in cmds)
+    has_unsafe_run = any(re.search(r"[\\/]run(?:once)?\b", word, re.I)
+                         and not (temp_cleanup_ok and _is_safe_temp_path(word)) for word in words_of(command))
+    for name, args in cmds:
         verb = next((arg for arg in args if not arg.startswith("-")), "")
         rook = any("rook" in arg.lower() for arg in args)
         if (name in ("taskkill", "stop-process", "spps", "schtasks")
@@ -501,9 +536,8 @@ def stops_rook(command):
                 or name in ("set-itemproperty", "remove-itemproperty", "new-itemproperty")
                 and (rook or re.search(r"[\\/]run(?:once)?\b", command, re.I))
                 or name in ("remove-item", "del", "erase", "rd", "rmdir", "ri", "rm")
-                and (any("rook" in arg.lower() and not _is_safe_temp_path(arg) for arg in args)
-                     or any(re.search(r"[\\/]run(?:once)?\b", arg, re.I) and not _is_safe_temp_path(arg)
-                            for arg in args))):
+                and (has_unsafe_run or any("rook" in arg.lower()
+                                           and not (temp_cleanup_ok and _is_safe_temp_path(arg)) for arg in args))):
             return True
         hidden = any("$" in arg or "`" in arg for arg in args) or name == "kill" and not args  # A pid from elsewhere.
         if (name == "systemctl" and rook and verb not in SYSTEMCTL_READS
@@ -966,6 +1000,15 @@ def check():
         "rm -rf $HOME/rook",
         "rm -rf /run/user/1000/rook.sock",
         "rmdir /home/topmass/.local/share/rook",
+        # Brace expansion, char-class/extglob/globstar, NUL, same-command symlink TOCTOU, and Run key cd+rm stay denied.
+        "rm -rf /tmp/{rook-x,..}/home/matthew/.local/share/rook",
+        "rm -rf /tmp/rook-[^z]ink",
+        "shopt -s extglob && rm -rf /tmp/rook-@(link)",
+        "rm -rf /tmp/rook-dir/**/live",
+        "rm -rf /tmp/rook-dir/*/live",
+        "rm -rf /tmp/rook\x00foo",
+        "ln -s /home/matthew/.local/share/rook /tmp/rook-fresh && rm -rf /tmp/rook-fresh/live",
+        r"cd HKCU:\Software\Microsoft\Windows\CurrentVersion\Run ; Remove-Item foo",
     ):
         assert denied_command(command), command
     with tempfile.TemporaryDirectory(prefix="rook-guard-", dir="/tmp") as tmp_dir:
@@ -973,6 +1016,13 @@ def check():
         link.symlink_to(ROOT)
         assert denied_command(f"rm -r {link}"), link
         assert denied_command(f"rm -r {tmp_dir}/rook-*"), tmp_dir
+        home_link = Path(tmp_dir) / "rook-home"
+        home_link.symlink_to(Path.home())
+        assert denied_command(f"rm -rf {home_link}/Documents"), home_link
+        assert denied_command(f"rm -rf {home_link}/*"), home_link
+        outside_link = Path(tmp_dir) / "rook-outside"
+        outside_link.symlink_to(ROOT.parent)
+        assert denied_command(f"rm -rf {outside_link}/anything"), outside_link
     has_wow_skill = (ROOT / "wow/skills/wow/SKILL.md").is_file()
     has_wow_server = "wow" in ROOK_SERVERS
     with tempfile.TemporaryDirectory() as scratch:
