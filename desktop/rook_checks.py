@@ -10483,6 +10483,7 @@ def check_mailbox():
             globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = traced_delivery, 0.001, walk_sleep
             c.deliver_one, c.ensure_agent, c.startup_mail, c.inbox.done = one, marked_agent, startup_mail, done
             c.list_read, c.plugin_hold, c.microphone_busy = counted_read, plugin_hold, microphone_busy
+            c.wait_call_tick = lambda: walk_sleep(1)  # A call hold polls here, on a real second, not asyncio.sleep.
             c.harness.turn = turn
             c.present = lambda path, title, source=None: real_sleep(0, {"ok": True})
             try:
@@ -10527,6 +10528,7 @@ def check_mailbox():
             finally:
                 globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = real_delivery, real_retry, real_sleep
                 c.harness.turn = real_turn
+                del c.wait_call_tick
                 for code in watched:
                     mon.set_local_events(tool, code, 0)
                 mon.register_callback(tool, mon.events.PY_YIELD, None)
