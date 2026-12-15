@@ -1719,7 +1719,7 @@ echo "=== Case 38: Mac: Rook.app goes to /Applications when writable, stays wher
 SB38="$(new_sandbox mac-app-place)"
 SYS38="$SB38/sysapps"  # Stands in for /Applications.
 mkdir -p "$SYS38"
-mac38() { mac_sb "$SB38" FAKE_CURL_OK=1 "$@" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no --service yes \
+mac38() { mac_sb "$SB38" FAKE_CURL_OK=1 ROOK_MAC_HOST=helper "$@" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no --service yes \
   --recogniser-source "$FAKE_WHEEL"; }
 set +e
 mac38 ROOK_SYSTEM_APPS="$SYS38" >"$TEST_ROOT/out38.txt" 2>&1
@@ -1735,7 +1735,7 @@ set +e
 mac38 >"$TEST_ROOT/out38b.txt" 2>&1
 RC38B=$?
 set -e
-[ "$RC38B" -eq 2 ] && grep -qF "OK: Built and signed $SYS38/Rook.app." "$TEST_ROOT/out38b.txt" \
+[ "$RC38B" -eq 2 ] && grep -qF "OK: Installed $SYS38/Rook.app." "$TEST_ROOT/out38b.txt" \
   || fail "38 the rerun did not rebuild Rook.app where it was recorded ($RC38B): $(cat "$TEST_ROOT/out38b.txt")"
 [ ! -e "$SB38/Applications/Rook.app" ] || fail "38 the rerun moved Rook.app to ~/Applications"
 mac_sb "$SB38" ROOK_SYSTEM_APPS="$SYS38" -- "$UNINSTALL_SH" --yes >/dev/null
@@ -1745,7 +1745,7 @@ SYS38C="$SB38C/sysapps"
 mkdir -p "$SYS38C/Rook.app"
 echo "someone else's app" >"$SYS38C/Rook.app/notes.txt"
 set +e
-mac_sb "$SB38C" FAKE_CURL_OK=1 ROOK_SYSTEM_APPS="$SYS38C" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no \
+mac_sb "$SB38C" FAKE_CURL_OK=1 ROOK_MAC_HOST=helper ROOK_SYSTEM_APPS="$SYS38C" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no \
   --service yes --recogniser-source "$FAKE_WHEEL" >/dev/null 2>&1
 RC38C=$?
 set -e
@@ -1758,7 +1758,7 @@ SYS38D="$SB38D/sysapps"
 mkdir -p "$SYS38D" "$SB38D/Applications/Rook.app/Contents/MacOS"
 echo "an earlier Rook.app, made before the manifest" >"$SB38D/Applications/Rook.app/notes.txt"
 set +e
-mac_sb "$SB38D" FAKE_CURL_OK=1 ROOK_SYSTEM_APPS="$SYS38D" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no \
+mac_sb "$SB38D" FAKE_CURL_OK=1 ROOK_MAC_HOST=helper ROOK_SYSTEM_APPS="$SYS38D" -- "$INSTALL_SH" --voice small --voice-model no --recogniser no \
   --service yes --recogniser-source "$FAKE_WHEEL" >"$TEST_ROOT/out38d.txt" 2>&1
 RC38D=$?
 set -e
