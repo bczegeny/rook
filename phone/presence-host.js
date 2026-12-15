@@ -1273,8 +1273,9 @@
 
   function dockStage() {
     const r = dock.getBoundingClientRect();
-    const scale = diagram ? Math.min(1, r.width / 680) : Math.min(0.82, r.width / 350);
-    const x = r.width / 2, y = 112;
+    const w = r.width || parseFloat(dock.style.getPropertyValue("--dock-width")) || 360;
+    const scale = diagram ? Math.min(1, w / 680) : Math.min(0.82, w / 350);
+    const x = w / 2, y = 112;
     form.style.setProperty("--dock-x", (r.left + x) + "px");
     form.style.setProperty("--dock-y", y + "px");
     form.style.setProperty("--dock-scale", scale);
@@ -1403,6 +1404,7 @@
   }
 
   function render() {
+    document.body.classList.toggle("metal-host", Boolean(presence?.stats?.metalV2));
     document.body.classList.toggle("at-rest", docked && host.spatial
       ? ["resting", "quiet"].includes(moodAndKind()[0]) : atRest());
     if (docked && host.spatial) sizeStage();
@@ -1573,6 +1575,14 @@
     const label = node(url || item.media_id ? "button" : "span", "panel-title", title);
     if (url) label.onclick = () => postNative({ action: "open_url", url });
     else if (item.media_id) label.onclick = () => showMedia(item);
+    if (section === "assets" && item.kind === "image" && /^[A-Za-z0-9_-]{24}$/.test(item.media_id)) {
+      const thumb = node("img");
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      thumb.onerror = () => thumb.remove();
+      thumb.src = "/presence-media/" + item.media_id;
+      label.prepend(thumb);
+    }
     if (item.detail) {
       const detail = node("details");
       detail.append(node("summary", "", title), node("div", "panel-detail", item.detail));
@@ -1585,7 +1595,9 @@
     let source = item.source;
     if (item.until) source += " · " + new Date(item.until * 1000).toLocaleString();
     if (section === "flights") {
-      const doing = item.state === "asking" ? "Waiting for you" : item.doing !== title && item.doing || item.model;
+      const waiting = item.state === "asking" || item.state === "waiting";
+      row.classList.toggle("waiting", waiting);
+      const doing = waiting ? "Waiting for you" : item.doing !== title && item.doing || item.model;
       source = [item.machine, doing || item.agent || "Working"].filter(Boolean).join(" · ");
     }
     if (pr) {
@@ -1603,6 +1615,7 @@
   function showFeed(data) {
     const top = feed.scrollTop;
     const pending = document.getElementById("panel-pending");
+    dock.classList.toggle("has-pending", Boolean(data.pending));
     pending.hidden = !data.pending;
     pending.textContent = `${data.pending} waiting`;
     for (const section of ["mailbox", "later", "flights", "assets", "prs", "recent"]) {
@@ -1708,7 +1721,7 @@
       compose.style.maxBlockSize = "";
       if (open) {
         history.append(panel);
-        dock.querySelector("footer").prepend(editor);
+        dock.querySelector(".panel-compose").prepend(editor);
         if (shownText !== answer) showAnswer();
         refreshFeed();
         feedTimer = setInterval(refreshFeed, 3000);
@@ -1725,6 +1738,12 @@
     setDemo(open && Object.hasOwn(DEMOS, mode) ? mode : "live");
     sizeStage();
     render();
+    requestAnimationFrame(() => {
+      if (docked) {
+        sizeStage();
+        reportHits();
+      }
+    });
   }
 
   // The helper serializes the samples. Only its validated terminal callback may write to core.
@@ -1952,9 +1971,9 @@
     const body = document.getElementById("answer-body");
     const copyAll = document.getElementById("answer-copy");
     document.getElementById("panel-close").onclick = () => {
-      if (!host.spatial) return postNative({ action: "panel_close" });
+      if (!host.spatial) return postNative({ action: "panel_close", mode: "overlay" });
       panelRequest = String(++request);
-      postNative({ event: "panel_request", request_id: panelRequest, action: "close" });
+      postNative({ event: "panel_request", request_id: panelRequest, action: "close", mode: "overlay" });
     };
     document.getElementById("panel-send").onclick = sendTyped;
     document.getElementById("panel-pending").onclick = () => {

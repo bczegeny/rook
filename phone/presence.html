@@ -32,10 +32,11 @@
   <header>
     <span id="panel-status"></span>
     <button id="panel-pending" hidden type="button"></button>
-    <button id="panel-close" type="button">Overlay</button>
+    <button id="panel-close" type="button" title="Switch to the floating overlay">Overlay</button>
   </header>
+  <div id="panel-caption"></div>
+  <div class="panel-horizon"></div>
   <div id="panel-feed">
-    <div id="panel-caption"></div>
     <div id="panel-error" role="status"></div>
     <details open><summary>Mailbox</summary><div id="panel-mailbox"></div></details>
     <details><summary>Later</summary><div id="panel-later"></div></details>
@@ -45,7 +46,7 @@
     <details><summary>Recent work</summary><div id="panel-recent"></div></details>
     <details id="panel-history"><summary>Answer history</summary></details>
   </div>
-  <footer><button id="panel-send" type="button">Send</button></footer>
+  <footer><div class="panel-compose"><button id="panel-send" type="button">Send</button></div></footer>
 </aside>
 <div id="guide" hidden role="status"><div id="guide-code"></div><div id="guide-row"><div id="guide-text"></div><button id="guide-dismiss" type="button" hidden aria-label="Dismiss guide" title="Dismiss">✕</button></div></div>
 <section id="permission" hidden aria-labelledby="permission-title">

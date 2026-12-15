@@ -900,6 +900,9 @@ def check_presence(phone, scratch):
         """)
         phone.wait("el('panel-pending').textContent === '1 waiting'")
         assert phone.js("panel().docked && !panel().open && !panel().keys && hit('panel-dock')")
+        assert phone.js("""el("panel-dock").classList.contains("has-pending") &&
+            getComputedStyle(document.querySelector(".panel-horizon")).opacity === "1" &&
+            el("panel-caption").getBoundingClientRect().bottom + 1 === el("panel-feed").getBoundingClientRect().top""")
         phone.js("rookPresenceHost.toggleQuickType()")
         assert phone.js("panel().docked && !panel().quick && panel().keys && document.activeElement === el('answer-compose')")
         assert phone.js("""el('panel-send').getBoundingClientRect().top > innerHeight - 60 &&
@@ -933,7 +936,7 @@ def check_presence(phone, scratch):
             editor.selectionStart === 2 && editor.selectionEnd === 7 && !el("answer-pasted").hidden &&
             recent.open && el("panel-feed").scrollTop === 120 && !el("panel-error").textContent""")
         phone.js("dockPanel(3, true); el('panel-close').click()")
-        assert phone.js("lastForm().state === 'listening' && events.at(-1).action === 'panel_close'")
+        assert phone.js("lastForm().state === 'listening' && events.at(-1)") == {"action": "panel_close", "mode": "overlay"}
         phone.js("dockPanel(4, false); dockPanel(3, true)")
         assert phone.js("!panel().open && !panel().docked && !panel().keys && editor.value === 'Keep this draft'")
         phone.js("rookPresenceHost.toggleQuickType('open')")
@@ -1166,6 +1169,9 @@ def check_spatial(phone, base, pointer):
       const rect = id => el(id).getBoundingClientRect();
       const panel = () => events.findLast(e => e.action === "panel_state");
       const center = () => {const r = rect("swarm-hit"); return [r.x+r.width/2, r.y+r.height/2]};
+      // Chromium rounds the scaled hit box to floats. Check the actual stage translation exactly.
+      const inHero = () => Math.abs(center()[0] - rect("panel-dock").width / 2) < 0.001 &&
+        Math.abs(center()[1] - 112) < 0.001 && new DOMMatrix(getComputedStyle(el("presence-form")).transform).f === 2;
       const area = {x:-1200,y:40,w:1200,h:800}, point = (x,y) => ({x:x+area.x,y:y+area.y});
       const screenInfo = {area, monitor:"7", monitor_name:"Side", width:360, home:point(600,110)};
       const frames = [{x:-1200,y:0,w:1200,h:840},{x:0,y:0,w:1600,h:900}];
@@ -1257,14 +1263,15 @@ def check_spatial(phone, base, pointer):
         host.info().docked && el("panel-dock").dataset.side === "left" """)
     phone.js("result(13,true)")
     phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
-    assert phone.js("""rect("panel-dock").left === 0 && Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
-        center()[1] === 112 && document.elementFromPoint(...center()) === el("swarm-hit") &&
+    assert phone.js("""rect("panel-dock").left === 0 && inHero() && document.elementFromPoint(...center()) === el("swarm-hit") &&
         rect("panel-status").bottom < rect("swarm-hit").top && editor.value === "draft" """)
     phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
-    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 && center()[1] === 112 &&
+    assert phone.js("""inHero() &&
         rect("panel-status").bottom < rect("swarm-hit").top &&
         rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
-        events.at(-1).action === "close" && host.info().docked""")
+        events.at(-1).action === "close" && events.at(-1).mode === "overlay" && host.info().docked &&
+        document.body.classList.contains("metal-host") &&
+        getComputedStyle(el("panel-dock").querySelector("header")).backgroundImage === "none" """)
     phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
       host.apply("overlay",{state:"ready"})""")
     phone.js("editor.focus()")
@@ -1313,6 +1320,10 @@ def check_spatial(phone, base, pointer):
     phone.js("host.setPeek({on:false, revision:16}); RookPresence._metalFailed()")
     phone.wait("RookPresence.stats.gl && RookPresence.stats.frames > 2")
     assert phone.js(pixels), "The WebGL shimmer must change the icon for 400 ms only."
+    phone.js('host.setPanelDock({revision:17, open:true, width:360, monitor:"7"})')
+    assert phone.js('getComputedStyle(el("panel-dock").querySelector("header")).backgroundImage.startsWith("radial-gradient")')
+    phone.page.call("Emulation.setDeviceMetricsOverride", width=360, height=963, deviceScaleFactor=1, mobile=False)
+    phone.wait("panel().stage[0] === 0 && inHero() && document.elementFromPoint(...center()) === el('swarm-hit')")
     phone.page.call("Emulation.setEmulatedMedia", features=[
         {"name": "prefers-reduced-motion", "value": "reduce"}, {"name": "prefers-color-scheme", "value": "light"}])
     phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookCheckPresence = 'quiet'")

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 P, N, U, F = C.c_void_p, C.c_size_t, C.c_uint32, C.c_float
@@ -247,6 +248,8 @@ def make_metal(controller, read_message, smoke):
     dust.view = RookMetalView.alloc().initWithFrame_(A.NSZeroRect)
     dust.view.setWantsLayer_(True)
     dust.layer = dust.view.layer()
+    dust.layer.setOpaque_(False)
+    dust.layer.setBackgroundColor_(None)
     dust.view.setHidden_(True)
     dust.view.setAutoresizingMask_(A.NSViewMinXMargin | A.NSViewMaxXMargin | A.NSViewMinYMargin)
     controller.addScriptMessageHandlerWithReply_contentWorld_name_(dust.view, W.WKContentWorld.pageWorld(),
@@ -260,6 +263,8 @@ class MetalDust:
         self.engine = self.clock = self.web = None
         self.callbacks, self.samples = [], []
         self.peek = self.spatialDragging = self.failed = False
+        self.idle = self.throttled = False
+        self.idle_after = 0
         self.scale = self.backing = 1
         self.last_push = 0
         self.reset()
@@ -279,16 +284,56 @@ class MetalDust:
         import Foundation as NS
         import Quartz as Q
         self.last_tick = Q.CACurrentMediaTime()
+        self.throttled = False
         self.clock = self.view.displayLinkWithTarget_selector_(self.view, "displayFrame:")
         if self.clock:
             screen = self.view.window().screen()
-            hz = (screen and screen.maximumFramesPerSecond()) or 60
-            self.clock.setPreferredFrameRateRange_((min(60, hz), hz, hz))
+            self.hz = (screen and screen.maximumFramesPerSecond()) or 60
+            self.clock.setPreferredFrameRateRange_(self.frame_rate())
             self.clock.addToRunLoop_forMode_(NS.NSRunLoop.mainRunLoop(), NS.NSRunLoopCommonModes)
         else:
-            self.clock = NS.NSTimer.timerWithTimeInterval_repeats_block_(
-                1 / 60, True, lambda timer: self.display(Q.CACurrentMediaTime()))
-            NS.NSRunLoop.mainRunLoop().addTimer_forMode_(self.clock, NS.NSRunLoopCommonModes)
+            self.start_timer()
+
+    def start_timer(self):
+        import Foundation as NS
+        import Quartz as Q
+        self.clock = NS.NSTimer.timerWithTimeInterval_repeats_block_(
+            1 / (20 if self.throttled else 60), True, lambda timer: self.display(Q.CACurrentMediaTime()))
+        NS.NSRunLoop.mainRunLoop().addTimer_forMode_(self.clock, NS.NSRunLoopCommonModes)
+
+    def frame_rate(self):
+        return (15, 20, 20) if self.throttled else (min(60, self.hz), self.hz, self.hz)
+
+    def throttle(self, enabled):
+        if enabled == self.throttled:
+            return
+        self.throttled = enabled
+        if not self.clock:
+            return
+        if hasattr(self.clock, "setPreferredFrameRateRange_"):
+            self.clock.setPreferredFrameRateRange_(self.frame_rate())
+        else:
+            self.invalidate_clock()
+            self.start_timer()
+
+    def wake(self):
+        self.idle_after = time.monotonic() + 1.5
+        self.throttle(False)
+
+    def set_idle(self, idle):
+        if self.idle != idle:
+            self.idle = idle
+            self.wake()
+
+    def update_rate(self):
+        if self.idle:
+            if self.spatialDragging or self.interactive or self.planet_hit:
+                self.wake()
+            elif time.monotonic() >= self.idle_after:
+                self.throttle(True)
+
+    def bounds_changed(self):
+        self.dirty = True
 
     def screen_changed(self):
         window = self.view.window()
@@ -327,6 +372,7 @@ class MetalDust:
             return
         try:
             if self.tick(now):
+                self.update_rate()
                 return
         except Exception as error:
             print(f"Rook Metal: {error}", file=sys.stderr)
@@ -385,16 +431,18 @@ class MetalDust:
         return True
 
     def set_peek(self, peek):
+        self.wake()
         if self.peek != peek:
             self.peek = peek
             self.surface = self.origin = None
             self.dirty = True
 
     def set_dragging(self, active):
+        self.wake()
         self.spatialDragging = active
+        self.dirty = True
         if not active:
             self.stage = self.surface = self.origin = None
-            self.dirty = True
 
     def place(self, x, y, w, h, scale, top):
         if not (numbers([x, y, w, h, scale, top], 6) and 0 < w <= 1480 and 0 < h <= 960 and 0 < scale <= 4
@@ -405,6 +453,7 @@ class MetalDust:
         return True
 
     def apply_stage(self, stage, surface):
+        self.wake()
         if (self.peek or self.spatialDragging) and isinstance(surface, list) and len(surface) == 6:
             if numbers(surface, 6) and self.place(*surface[:4], self.backing, surface[5]):
                 self.surface, self.stage = surface, None
@@ -412,13 +461,15 @@ class MetalDust:
             self.stage = stage if numbers(stage, 3) else None
             self.dirty = True
 
+    def surface_tier(self, w, h):
+        return ((1480, 960) if self.peek or self.spatialDragging or w > 740 or h > 600
+                else (740, 600) if w > 256 or h > 200 else (256, 200))
+
     def commit_surface(self):
         import AppKit as A
         import Quartz as Q
         x, y, w, h = self.rect
-        tier = ((1480, 960) if self.peek or self.spatialDragging or w > 740 or h > 600
-                else (740, 600) if w > 256 or h > 200 else (256, 200))
-        self.tier = max(self.tier, tier)
+        self.tier = self.surface_tier(w, h)
         tw, th = self.tier
         dx, dy = (tw - w) / 2, (th - h) / 2
         bounds = self.view.superview().bounds()
@@ -462,6 +513,7 @@ class MetalDust:
 
     def configure(self, body):
         import objc
+        self.wake()
         scale = body.get("scale", 0)
         if not 0 < scale <= 4:
             return False
@@ -497,6 +549,7 @@ class MetalDust:
         return self.lib.rook_metal_engine_command(self.engine, raw, len(raw))
 
     def command(self, body):
+        self.wake()
         if not self.engine or not isinstance(body, dict):
             return False
         cmd = body.get("cmd")
