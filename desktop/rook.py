@@ -5230,6 +5230,8 @@ class Companion:
                 return "stopped"
             if heeded:
                 note = f"{heeded}\n{note}" if note else heeded
+        if source != "show" and (not client or not self.pending_turns):
+            self.pending_video = None
         if (self.replay_armed and source in ("spoken", "typed") and not client and turn is None
                 and not self.pending_turns):  # The armed debug replay: the words are ignored and never sent.
             self.replay_armed, self.replay_task = False, self.loop.create_task(self.debug_replay(self.replay_tape))
@@ -6328,6 +6330,7 @@ class Companion:
             self.unheard(self.stamp)
         asked = bool(self.pending_turns)
         self.pending_turns.clear()
+        self.pending_video = None
         self.usage_mark, self.usage_context, self.line_turns = None, None, frozenset()
         self.names_unanswered()
         self.turn_clients = {}  # No turn runs, so no device is in use.
@@ -6430,6 +6433,7 @@ class Companion:
         else:  # Only speech: it stops, and a notice it carried counts as heard, so it is not said again.
             self.cut_side()  # A side question that outlived its main turn is cut as well.
             self.stop_voice()  # News the turn took along goes back to the queue here.
+            self.pending_video = None
             # Nothing else of a cut turn is heard: its work entries and mailbox items stay as they were. What it told
             # itself is settled with its notices, so it is not given again.
             self.settle_cut()
@@ -6709,10 +6713,13 @@ class Companion:
         self.stop_voice()
         if self.latest_turn in self.pending_turns:
             self.silenced_turn = self.latest_turn
-        elif spoke and began:  # The owner heard part of an ended turn and cut it, as with the stop word.
-            self.settle_cut()
-        elif spoke and self.stamp and self.stamp.get("turns"):  # Cut before its first sound: its news went back, and
-            self.stamp = None  # the stamp goes, as the cut above drops it, with its mailbox items still open.
+        else:
+            if spoke and began:  # The owner heard part of an ended turn and cut it, as with the stop word.
+                self.settle_cut()
+            elif spoke and self.stamp and self.stamp.get("turns"):  # Cut before its first sound: its news went back, and
+                self.stamp = None  # the stamp goes, as the cut above drops it, with its mailbox items still open.
+            if getattr(self, "pending_video", None) is not None:
+                self.flush_pending_video()
         if spoke or self.latest_turn in self.pending_turns:
             self.silenced_at = time.time()
 
@@ -6733,8 +6740,6 @@ class Companion:
             self.silence(True)
             if self.phone and self.latest_turn:
                 self.phone.stop_speech(self.latest_turn)
-            if getattr(self, "pending_video", None) is not None:
-                self.flush_pending_video()
             self.show_resting()
             return False
         return self.stop_turn()

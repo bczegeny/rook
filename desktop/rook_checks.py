@@ -188,6 +188,83 @@ def check_steps():
                 assert res_dark["ok"] and not res_dark.get("deferred") and opened == [(str(clip), "Dark clip")]
                 c.dark = False
                 c.pending_turns.clear()
+                # 6. Silencing after turn end (empty talk-key press or silence phrase) flushes pending_video instead of
+                # stranding it, while silencing mid-turn keeps it staged until the turn finishes.
+                c.cut_side = lambda *a, **kw: None
+                c.stop_voice = lambda: None
+                c.settle_cut = lambda *a, **kw: None
+                c.show_resting = lambda: None
+                c.stamp, c.silenced_turn, c.silenced_at = None, None, None
+                c.pending_turns = {"turn-sil"}
+                c.latest_turn = "turn-sil"
+                opened.clear()
+                await c.present(str(clip), "Mid-turn clip", source="spoken")
+                c.silence(True)
+                await asyncio.sleep(0.05)
+                assert c.pending_video is not None and not opened, "silence mid-turn must not open early"
+                c.pending_turns.clear()
+                c.silence(True)
+                await asyncio.sleep(0.05)
+                assert c.pending_video is None and opened == [(str(clip), "Mid-turn clip")], opened
+                # 7. Speech-only stop word clears pending_video (no leak into next turn), while silence phrase flushes.
+                c.turn_calls, c.playing, c.overlay_last = {}, set(), {}
+                opened.clear()
+                c.pending_turns = {"turn-shh"}
+                c.latest_turn = "turn-shh"
+                await c.present(str(clip), "Shush clip", source="spoken")
+                c.pending_turns.clear()
+                c.voice_id = "sp-shh"
+                assert await c.heed_stop("hush") is True
+                await asyncio.sleep(0.05)
+                assert c.pending_video is None and opened == [(str(clip), "Shush clip")], opened
+                opened.clear()
+                c.pending_turns = {"turn-stop"}
+                c.latest_turn = "turn-stop"
+                await c.present(str(clip), "Stop clip", source="spoken")
+                c.pending_turns.clear()
+                assert await c.heed_stop("stop") is True
+                await asyncio.sleep(0.05)
+                assert c.pending_video is None and not opened, (c.pending_video, opened)
+                # 8. Barge-in talk-key press (owner_cut) followed by a non-show turn clears pending_video in submit();
+                # a silence phrase via submit() still flushes via heed_stop before the non-show clear.
+                c.end_listen_after = lambda: None
+                c.handsoff = lambda: False
+                c.replay_armed = True
+                c.replay_tape = None
+                c.debug_replay = lambda tape: asyncio.sleep(0)
+                opened.clear()
+                c.pending_video = {"path": str(clip), "title": "Hush via submit", "source": "spoken"}
+                assert await c.submit("hush", source="spoken") == "stopped"
+                await asyncio.sleep(0.05)
+                assert c.pending_video is None and opened == [(str(clip), "Hush via submit")], opened
+                opened.clear()
+                c.pending_video = {"path": str(clip), "title": "Barge-in clip", "source": "spoken"}
+                c.owner_cut()
+                assert await c.submit("what's the weather", source="spoken") == "replayed"
+                assert c.pending_video is None and not opened
+                c.replay_armed = False
+                # Mid-turn agent exit/crash in read_agent() clears pending_video alongside pending_turns.
+                class _DeadAgent:
+                    returncode = 1
+                c.pending_turns = {"turn-crash"}
+                c.pending_video = {"path": str(clip), "title": "Crash clip", "source": "spoken"}
+                c.agent = _DeadAgent()
+                c.harness = SimpleNamespace(name="Claude Code", read=lambda _a: (_ for _ in ()))
+                c.clear_handoff = lambda: None
+                c.stall_cut = None
+                c.journal_write = lambda *a, **kw: None
+                c.unheard = lambda *a, **kw: None
+                c.names_unanswered = lambda: None
+                c.finish_deferred = lambda **kw: None
+                c.warming, c.retrying, c.waiters = False, False, {}
+                c.exit = asyncio.Event()
+                c.exit.set()
+                async def _empty_read(_a):
+                    if False:
+                        yield
+                c.harness.read = _empty_read
+                await c.read_agent()
+                assert c.pending_video is None and not c.pending_turns
         voice.feed_eof()
         await reader
 
