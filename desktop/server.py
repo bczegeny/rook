@@ -729,7 +729,7 @@ def _diagram_plan(doc: dict) -> dict:
     if not isinstance(graph, str) or not isinstance(title, str):
         raise _HttpError(400, "A diagram needs a graph.")
     title, nodes, drawing, _ = constellation.make(f"{title} | {graph}" if title else graph,
-                                                  shapes=doc.get("shapes"), room=(720, 204))
+                                                  shapes=doc.get("shapes"), room=(720, 204), budget=0)
     if not drawing:
         raise _HttpError(400, "A diagram needs at least two nodes.")
     plan = drawing.plan
