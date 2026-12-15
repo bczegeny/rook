@@ -902,9 +902,22 @@ def _mac_input_device_running(ca):
     return []
 
 
+# Dedicated macOS call apps that only run CoreAudio output (`piro == 1`) during an active call.
+# Detecting active output catches calls (e.g. Tuple, Zoom, FaceTime) even when the user mutes their mic!
+_MAC_CALL_OUTPUT_APPS = ("tuple", "zoom.us", "facetime", "webex")
+
+
+def _is_mac_call_output_cmd(cmd):
+    low = (cmd or "").lower()
+    if not low:
+        return False
+    base = os.path.basename(low.split()[0])
+    return any(tok in base or f"/{tok}.app/" in low for tok in _MAC_CALL_OUTPUT_APPS)
+
+
 def _mac_mic_apps(timeout=0.4):
-    """Return structured caller dicts for non-ignored processes capturing macOS CoreAudio mic input, [] when idle,
-    or None when the query fails."""
+    """Return structured caller dicts for non-ignored processes capturing macOS CoreAudio mic input (or dedicated
+    call apps like Tuple with active call audio output even while muted), [] when idle, or None when the query fails."""
     import ctypes
     from ctypes import c_int32, c_uint32, byref
 
@@ -918,25 +931,52 @@ def _mac_mic_apps(timeout=0.4):
             return _mac_input_device_running(ca)
         if procs is None:
             return None
-        running_addr = _Addr(_mac_fourcc("piri"), _mac_fourcc("glob"), 0)
+        running_in_addr = _Addr(_mac_fourcc("piri"), _mac_fourcc("glob"), 0)
+        running_out_addr = _Addr(_mac_fourcc("piro"), _mac_fourcc("glob"), 0)
         pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
         own_pid = os.getpid()
-        active_pids = []
+        own_in = False
+        active_in_pids = []
+        active_out_pids = []
         unknown_count = 0
         for po in procs:
             rin, rs = c_uint32(0), c_uint32(4)
-            if ca.AudioObjectGetPropertyData(po, byref(running_addr), 0, None, byref(rs), byref(rin)) != 0 or not rin.value:
+            in_ok = ca.AudioObjectGetPropertyData(po, byref(running_in_addr), 0, None, byref(rs), byref(rin)) == 0 and bool(rin.value)
+            rout, ros = c_uint32(0), c_uint32(4)
+            out_ok = (not in_ok) and ca.AudioObjectGetPropertyData(po, byref(running_out_addr), 0, None, byref(ros), byref(rout)) == 0 and bool(rout.value)
+            if not in_ok and not out_ok:
                 continue
             pid, ps = c_int32(0), c_uint32(4)
             if ca.AudioObjectGetPropertyData(po, byref(pid_addr), 0, None, byref(ps), byref(pid)) != 0:
-                unknown_count += 1
+                if in_ok:
+                    unknown_count += 1
                 continue
             if pid.value == own_pid:
+                if in_ok:
+                    own_in = True
                 continue
-            active_pids.append(pid.value)
-        cmds = _mac_pid_commands(active_pids, timeout=timeout)
-        entries = [(pid, cmds.get(pid, "")) for pid in active_pids] + [(None, "")] * unknown_count
-        return _mac_filter_mic_apps(entries, os.environ.get("ROOK_MIC_IGNORE", ""), own_pid=own_pid)
+            if in_ok:
+                active_in_pids.append(pid.value)
+            elif out_ok:
+                active_out_pids.append(pid.value)
+        all_pids = list(dict.fromkeys(active_in_pids + active_out_pids))
+        cmds = _mac_pid_commands(all_pids, timeout=timeout) if all_pids else {}
+        entries = [(pid, cmds.get(pid, "")) for pid in active_in_pids] + [(None, "")] * unknown_count
+        # Dedicated call apps (e.g. Tuple) with active CoreAudio output count as busy even when the user mutes their mic.
+        for pid in active_out_pids:
+            cmd = cmds.get(pid, "")
+            if _is_mac_call_output_cmd(cmd):
+                entries.append((pid, cmd))
+        filtered = _mac_filter_mic_apps(entries, os.environ.get("ROOK_MIC_IGNORE", ""), own_pid=own_pid)
+        if filtered:
+            return filtered
+        # Safety net: if no process (including Rook itself) reported `piri == 1`, check whether any CoreAudio
+        # input device is running somewhere (catches VoiceProcessingIO / aggregate capture).
+        if not active_in_pids and not own_in and unknown_count == 0:
+            fallback = _mac_input_device_running(ca)
+            if fallback:
+                return fallback
+        return []
     except (OSError, AttributeError):
         return None
 
