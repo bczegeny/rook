@@ -300,7 +300,7 @@ jobs:
           peak_used = base_used
           peak_load, peak_runnable = read_load()
           prev_tot, prev_idle = read_cpu()
-          cpu_samples = []
+          cpu_samples, mem_series, load_series = [], [], []
           while not os.path.exists(stop_path):
               time.sleep(1.0)
               tot, idle = read_cpu()
@@ -309,9 +309,11 @@ jobs:
                   cpu_samples.append(100.0 * (1.0 - (idle - prev_idle) / dt))
               prev_tot, prev_idle = tot, idle
               _, used = read_mem_gib()
+              mem_series.append(round(used, 1))
               if used > peak_used:
                   peak_used = used
               ld, run = read_load()
+              load_series.append(round(ld, 1))
               if ld > peak_load:
                   peak_load = ld
               if run > peak_runnable:
@@ -328,6 +330,9 @@ jobs:
                   "load_peak_1m": round(peak_load, 2),
                   "runnable_peak": peak_runnable,
                   "samples": len(cpu_samples),
+                  "cpu_series": [round(v) for v in cpu_samples],
+                  "mem_series": mem_series,
+                  "load_series": load_series,
               }, f)
           PY
           pid_sampler=$!
@@ -339,7 +344,7 @@ jobs:
             rc=0
             ( "$@" ) > "$log_dir/${name}.log" 2>&1 || rc=$?
             t1="$(date +%s)"
-            echo "$rc $((t1 - t0))" > "$log_dir/${name}.res"
+            echo "$rc $((t1 - t0)) $t0" > "$log_dir/${name}.res"
           }
 
           # Track 1: release-checks --no-cache
@@ -430,66 +435,11 @@ jobs:
             echo "| \`$track\` | $status | ${secs}s |" >> "$GITHUB_STEP_SUMMARY"
           done
 
-          # Lightweight nerd-stats card for hardware utilization, Rust timing, and speedup.
-          python3 - "$log_dir" "$cores" "$wall_secs" "$has_vulkan" "$CI_CACHE_DIR" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json, os, re, subprocess, sys
-          log_dir, cores, wall_secs, has_vulkan, cache_dir = sys.argv[1], int(sys.argv[2]), max(1, int(sys.argv[3])), sys.argv[4] == "true", sys.argv[5]
-
-          stats = {}
-          sp = os.path.join(log_dir, "stats.json")
-          if os.path.exists(sp):
-              with open(sp) as f:
-                  stats = json.load(f)
-
-          track_secs = {}
-          for t in ("release-checks", "parity", "rust-particles", "install-options"):
-              rp = os.path.join(log_dir, f"{t}.res")
-              if os.path.exists(rp):
-                  parts = open(rp).read().split()
-                  track_secs[t] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-
-          rc_log = open(os.path.join(log_dir, "release-checks.log"), errors="replace").read() if os.path.exists(os.path.join(log_dir, "release-checks.log")) else ""
-          check_times = [int(m) for m in re.findall(r"^(?:ok|FAIL)\s+\S+\s+\((\d+)\s*s\)", rc_log, re.M)]
-          rc_cpu_sum = sum(check_times)
-          rc_count = len(check_times)
-
-          rust_split = None
-          rsp = os.path.join(log_dir, "rust-split.res")
-          if os.path.exists(rsp):
-              a, b = open(rsp).read().split()[:2]
-              rust_split = (int(a), int(b))
-
-          # Estimated sequential work: sum of every release-check + parity + rust + install-options.
-          serial_est = (rc_cpu_sum or track_secs.get("release-checks", 0)) + track_secs.get("parity", 0) + track_secs.get("rust-particles", 0) + track_secs.get("install-options", 0)
-          speedup_serial = serial_est / wall_secs if wall_secs else 1.0
-          # Rough 4-core single-job runner estimate: release-checks at ~4 workers + serialized parity, rust, install.
-          est_4core = int(round((rc_cpu_sum / 3.2 if rc_cpu_sum else track_secs.get("release-checks", 0)) + track_secs.get("parity", 0) + track_secs.get("rust-particles", 0) + track_secs.get("install-options", 0)))
-          speedup_4core = est_4core / wall_secs if wall_secs else 1.0
-
-          cache_size = "n/a"
-          try:
-              cache_size = subprocess.check_output(["du", "-sh", cache_dir], text=True).split()[0]
-          except Exception:
-              pass
-
-          print("")
-          print("### Hardware & Speedup Nerd Stats")
-          print("| Metric | Value |")
-          print("|---|---|")
-          if stats:
-              peak_cores = round(stats["cpu_peak_pct"] * cores / 100.0, 1)
-              avg_cores = round(stats["cpu_avg_pct"] * cores / 100.0, 1)
-              print(f"| CPU utilization | avg **{stats['cpu_avg_pct']}%** (~{avg_cores}/{cores} cores), peak **{stats['cpu_peak_pct']}%** (~{peak_cores}/{cores} cores) |")
-              print(f"| Peak load / runnable | 1m load **{stats['load_peak_1m']}**, peak **{stats['runnable_peak']}** runnable threads |")
-              print(f"| RAM usage (for VM sizing) | peak **{stats['mem_peak_gib']} GiB** of {stats['mem_total_gib']} GiB (baseline {stats['mem_base_gib']} GiB, CI delta **+{stats['mem_delta_gib']} GiB**) |")
-          if rust_split is not None:
-              test_s, build_s = rust_split
-              mode = "26 wgpu tests + compile" if has_vulkan else "test compile only"
-              print(f"| Rust particles (`scripts/particles`) | `cargo test` ({mode}): **{test_s}s**, `cargo build --release`: **{build_s}s** |")
-          print(f"| Total parallel wall clock | **{wall_secs}s** across {rc_count} checks + 3 tracks |")
-          print(f"| Speedup vs serial / est. 4-core | **{speedup_serial:.1f}x** vs serial (~{serial_est}s), **~{speedup_4core:.1f}x** vs est. 4-core single-job (~{est_4core}s) |")
-          print(f"| Persistent CI cache (`~/.cache/rook-ci`) | **{cache_size}** |")
-          PY
+          # The nerd-stats card, one history record and the dashboard. A dashboard error never fails the run.
+          python3 scripts/ci_dashboard.py record --log-dir "$log_dir" --cores "$cores" --wall "$wall_secs" \
+            --wall-start "$wall_t0" --vulkan "$has_vulkan" --cache-dir "$CI_CACHE_DIR" \
+            --out-dir "${RUNNER_TEMP:-/tmp}/ci-dashboard" >> "$GITHUB_STEP_SUMMARY" \
+            || echo "::warning::The CI dashboard could not be written."
 
           if [ "$has_gtk4_layer" != "true" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -501,3 +451,12 @@ jobs:
           fi
 
           exit "$failed"
+
+      - name: Upload CI dashboard
+        if: ${{ always() && inputs.mode != 'probe' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-dashboard
+          path: ${{ runner.temp }}/ci-dashboard
+          retention-days: 30
+          if-no-files-found: ignore

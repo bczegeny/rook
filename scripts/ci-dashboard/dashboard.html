@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Rook CI telemetry</title>
+<style>
+/* Martian Mono, OFL 1.1, subset to the characters this page prints. See OFL.txt beside the template. */
+@font-face { font-family: "Martian Cond"; font-weight: 400; font-display: block;
+  src: url(data:font/woff2;base64,__FONT_CONDENSEDREGULAR__) format("woff2"); }
+@font-face { font-family: "Martian Cond"; font-weight: 500; font-display: block;
+  src: url(data:font/woff2;base64,__FONT_CONDENSEDMEDIUM__) format("woff2"); }
+@font-face { font-family: "Martian"; font-weight: 500; font-display: block;
+  src: url(data:font/woff2;base64,__FONT_MEDIUM__) format("woff2"); }
+
+:root {
+  color-scheme: dark;
+  --bg: oklch(0.155 0.004 80);
+  --bg-raised: oklch(0.185 0.005 80);
+  --rule: oklch(0.31 0.007 80);
+  --rule-soft: oklch(0.235 0.005 80);
+  --ink: oklch(0.94 0.012 88);
+  --dim: oklch(0.74 0.012 85);
+  --faint: oklch(0.61 0.01 85);
+  --gold: oklch(0.83 0.135 84);
+  --gold-soft: oklch(0.83 0.135 84 / 0.16);
+  --gold-dim: oklch(0.6 0.095 80);
+  --fail: oklch(0.69 0.18 33);
+  --track-checks: var(--gold);
+  --track-parity: oklch(0.75 0.06 235);
+  --track-rust: oklch(0.71 0.13 52);
+  --track-install: oklch(0.87 0.025 95);
+  --ram: oklch(0.75 0.06 235);
+  --gutter: clamp(1rem, 3.2vw, 2.75rem);
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--bg); scrollbar-color: var(--rule) var(--bg); }
+body {
+  margin: 0;
+  color: var(--ink);
+  font: 400 0.875rem/1.5 "Martian Cond", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "zero" 1;
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--gold); color: var(--bg); }
+a { color: inherit; text-decoration-color: var(--gold-dim); text-underline-offset: 0.2em; }
+a:hover { text-decoration-color: var(--gold); }
+:focus-visible { outline: 1.5px solid var(--gold); outline-offset: 3px; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+
+.shell { max-inline-size: 1480px; margin-inline: auto; padding: 0 var(--gutter) 4rem; }
+
+.label {
+  font-size: 0.6875rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+/* Masthead */
+.mast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  padding-block: 1.25rem 1rem;
+  border-block-end: 1px solid var(--rule);
+}
+.mark { display: flex; align-items: baseline; gap: 0.9rem; }
+.mark b { font: 500 0.95rem/1 "Martian", monospace; letter-spacing: 0.32em; color: var(--gold); }
+.mark span { color: var(--dim); letter-spacing: 0.04em; }
+.mast .runner { color: var(--faint); font-size: 0.75rem; letter-spacing: 0.04em; }
+
+/* Run tape: one bar per run, its height the wall clock. It is the run selector. */
+.tape-wrap {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: end;
+  gap: 1.25rem;
+  padding-block: 1.1rem 0.9rem;
+  border-block-end: 1px solid var(--rule-soft);
+}
+.tape-meta { display: grid; gap: 0.2rem; padding-block-end: 0.15rem; }
+.tape-meta .scale { color: var(--dim); font-size: 0.75rem; }
+.tape {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  block-size: 64px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-block-start: 4px;
+}
+.tape::-webkit-scrollbar { display: none; }
+.tick {
+  flex: 1 0 10px;
+  max-inline-size: 30px;
+  block-size: 100%;
+  display: flex;
+  align-items: flex-end;
+  position: relative;
+}
+.tick i {
+  display: block;
+  inline-size: 100%;
+  block-size: var(--h);
+  min-block-size: 3px;
+  background: var(--gold-dim);
+  opacity: 0.55;
+  transition: opacity 160ms var(--ease), background-color 160ms var(--ease);
+}
+.tick[data-status="fail"] i { background: var(--fail); opacity: 0.7; }
+.tick:hover i { opacity: 0.9; }
+.tick[aria-pressed="true"] i { background: var(--gold); opacity: 1; }
+.tick[aria-pressed="true"][data-status="fail"] i { background: var(--fail); }
+.tick[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: -7px;
+  block-size: 2px;
+  background: var(--ink);
+}
+.stepper { display: flex; gap: 0.25rem; padding-block-end: 0.1rem; }
+.stepper button {
+  inline-size: 2.25rem;
+  block-size: 2.25rem;
+  border: 1px solid var(--rule);
+  color: var(--dim);
+  transition: color 140ms var(--ease), border-color 140ms var(--ease);
+}
+.stepper button:hover:not(:disabled) { color: var(--gold); border-color: var(--gold-dim); }
+.stepper button:disabled { opacity: 0.35; cursor: default; }
+
+/* Hero: the selected run's wall clock and commit */
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 1rem clamp(1.5rem, 4vw, 4rem);
+  padding-block: clamp(1.75rem, 4vw, 3rem) clamp(1.25rem, 3vw, 2rem);
+}
+.clock {
+  font: 500 clamp(4.25rem, 10.5vw, 9rem)/0.82 "Martian", monospace;
+  letter-spacing: -0.045em;
+  color: var(--ink);
+  white-space: nowrap;
+  margin-block-start: 0.6rem;
+}
+.clock small {
+  font-size: 0.3em;
+  letter-spacing: 0;
+  color: var(--gold);
+  margin-inline: 0.06em 0.22em;
+  vertical-align: 0.05em;
+}
+.clock small:last-child { margin-inline-end: 0; }
+.clock-sub { margin-block-start: 1rem; color: var(--dim); font-size: 0.8125rem; }
+.delta-better { color: var(--gold); }
+.delta-worse { color: var(--fail); }
+.commit { min-inline-size: 0; padding-block-end: 0.35rem; }
+.subject {
+  margin: 0.55rem 0 0.7rem;
+  font: 500 clamp(1.25rem, 2.3vw, 1.9rem)/1.2 "Martian Cond", monospace;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+.meta { display: flex; flex-wrap: wrap; gap: 0.25rem 1.1rem; color: var(--dim); font-size: 0.8125rem; }
+.meta .sha { color: var(--gold); }
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.95rem 0.5rem;
+  border: 1px solid currentColor;
+  font: 500 0.8125rem/1 "Martian", monospace;
+  letter-spacing: 0.22em;
+  color: var(--gold);
+  margin-block-end: 0.45rem;
+}
+.status::before { content: ""; inline-size: 0.5rem; block-size: 0.5rem; border-radius: 50%; background: currentColor; }
+.status[data-status="fail"] { color: var(--fail); }
+
+/* Readout rail */
+.rail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+  border-block: 1px solid var(--rule);
+}
+.cell {
+  padding: 0.95rem 1.1rem 1rem;
+  border-inline-start: 1px solid var(--rule-soft);
+  min-inline-size: 0;
+}
+.cell:first-child { border-inline-start: 0; padding-inline-start: 0; }
+.cell .v {
+  margin-block: 0.45rem 0.15rem;
+  font: 500 1.45rem/1.1 "Martian", monospace;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+.cell .v small { font-size: 0.55em; color: var(--dim); letter-spacing: 0; margin-inline-start: 0.2em; }
+.cell .s { color: var(--faint); font-size: 0.75rem; }
+.cell.key .v { color: var(--gold); }
+
+/* Sections */
+section.block { padding-block-start: clamp(2rem, 4vw, 3rem); }
+.head {
+  display: flex;
+  align-items: baseline;
+  gap: 1rem;
+  margin-block-end: 1rem;
+}
+.head h2 { margin: 0; font: 500 0.75rem/1 "Martian Cond", monospace; letter-spacing: 0.16em; text-transform: uppercase; color: var(--ink); }
+.head::after { content: ""; flex: 1; border-block-start: 1px solid var(--rule-soft); transform: translateY(-0.2em); }
+.head .note { order: 2; color: var(--faint); font-size: 0.75rem; }
+
+.chart { position: relative; }
+.chart svg { display: block; overflow: visible; }
+svg text { font-family: "Martian Cond", monospace; font-size: 11px; fill: var(--faint); }
+svg .tl { fill: var(--dim); letter-spacing: 0.08em; }
+svg .val { fill: var(--ink); font-size: 11.5px; }
+svg .grid { stroke: var(--rule-soft); stroke-width: 1; }
+svg .axis { stroke: var(--rule); stroke-width: 1; }
+svg .tickmark { stroke: var(--rule); }
+svg .hit { fill: transparent; cursor: pointer; }
+svg .sel { fill: var(--gold-soft); }
+
+.readout {
+  position: absolute;
+  inset-block-start: 0;
+  pointer-events: none;
+  padding: 0.55rem 0.7rem;
+  background: oklch(0.12 0.004 80 / 0.94);
+  border: 1px solid var(--rule);
+  font-size: 0.75rem;
+  line-height: 1.55;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 120ms var(--ease);
+}
+.readout.on { opacity: 1; }
+.readout b { font-weight: 500; color: var(--gold); }
+.readout .k { color: var(--faint); }
+
+.split {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr));
+  gap: 0 clamp(2rem, 4vw, 3.5rem);
+}
+
+/* Rust breakdown */
+.rust-bar { display: flex; block-size: 1.6rem; gap: 2px; margin-block: 0.4rem 1.1rem; }
+.rust-bar span { min-inline-size: 3px; }
+.rows { display: grid; gap: 0; margin: 0; }
+.rows > div {
+  display: grid;
+  grid-template-columns: 0.7rem 1fr auto;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding-block: 0.5rem;
+  border-block-start: 1px solid var(--rule-soft);
+}
+.rows dt { color: var(--dim); }
+.rows dd { margin: 0; font-family: "Martian", monospace; font-weight: 500; }
+.sw { inline-size: 0.55rem; block-size: 0.55rem; align-self: center; }
+.tag {
+  display: inline-block;
+  padding: 0.2rem 0.45rem 0.15rem;
+  border: 1px solid var(--rule);
+  font-size: 0.6875rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+.tag.hot { color: var(--gold); border-color: var(--gold-dim); }
+.aside { margin-block-start: 0.9rem; color: var(--faint); font-size: 0.8125rem; max-inline-size: 60ch; }
+.aside b { color: var(--dim); font-weight: 500; }
+
+/* Slowest checks */
+.checks { display: grid; gap: 0.3rem; margin: 0; padding: 0; list-style: none; }
+.checks li {
+  display: grid;
+  grid-template-columns: minmax(7rem, 11rem) 1fr 4.2rem;
+  align-items: center;
+  gap: 0.8rem;
+  font-size: 0.8125rem;
+}
+.checks .n { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.checks .b { block-size: 0.7rem; background: var(--rule-soft); }
+.checks .b i { display: block; block-size: 100%; background: var(--gold-dim); }
+.checks li:first-child .b i { background: var(--gold); }
+.checks li.bad .n, .checks li.bad .t { color: var(--fail); }
+.checks li.bad .b i { background: var(--fail); }
+.checks .t { text-align: end; font-family: "Martian", monospace; font-weight: 500; }
+
+/* Trends */
+.trends {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 2rem clamp(1.5rem, 3vw, 2.5rem);
+}
+.trend .top { display: flex; justify-content: space-between; align-items: start; gap: 1rem; margin-block-end: 0.6rem; }
+.trend .now { font: 500 1.05rem/1 "Martian", monospace; text-align: end; white-space: nowrap; }
+.trend .now small { color: var(--dim); font-size: 0.7em; margin-inline-start: 0.15em; }
+.trend .now .sub { display: block; margin-block-start: 0.35rem; font: 400 0.75rem/1.2 "Martian Cond", monospace; color: var(--faint); }
+
+/* Run log */
+.table-wrap { overflow-x: auto; max-block-size: 34rem; border-block-start: 1px solid var(--rule); }
+table { inline-size: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--bg);
+  text-align: start;
+  font-weight: 400;
+  font-size: 0.6875rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--faint);
+  padding: 0.7rem 1rem 0.6rem 0;
+  border-block-end: 1px solid var(--rule);
+  white-space: nowrap;
+}
+td { padding: 0.55rem 1rem 0.5rem 0; border-block-end: 1px solid var(--rule-soft); white-space: nowrap; color: var(--dim); }
+td.subj { white-space: normal; color: var(--ink); min-inline-size: 16rem; }
+td.num, th.num { text-align: end; }
+tr[aria-selected="true"] td { background: var(--gold-soft); }
+tr[aria-selected="true"] td:first-child { box-shadow: inset 2px 0 var(--gold); }
+td button { color: var(--gold); padding-inline-start: 0.6rem; }
+tbody tr { cursor: pointer; }
+tbody tr:hover td { background: oklch(0.2 0.005 80); }
+.dot { display: inline-block; inline-size: 0.45rem; block-size: 0.45rem; border-radius: 50%; background: var(--gold); margin-inline-end: 0.45rem; vertical-align: 0.05em; }
+.dot.fail { background: var(--fail); }
+
+footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem 2rem;
+  margin-block-start: 3rem;
+  padding-block-start: 1rem;
+  border-block-start: 1px solid var(--rule);
+  color: var(--faint);
+  font-size: 0.75rem;
+}
+kbd { font: inherit; padding: 0.05rem 0.35rem; border: 1px solid var(--rule); color: var(--dim); }
+
+.empty { padding-block: 22vh; text-align: center; }
+.empty p { color: var(--dim); max-inline-size: 44ch; margin: 1rem auto 0; }
+
+@media (max-width: 760px) {
+  .hero { grid-template-columns: 1fr; align-items: start; }
+  .hero .status { justify-self: start; order: -1; }
+  .tape-wrap { grid-template-columns: 1fr auto; }
+  .tape-meta { grid-column: 1 / -1; }
+  .cell { padding-inline: 0.8rem; }
+  .cell:nth-child(odd) { border-inline-start: 0; padding-inline-start: 0; }
+  .rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cell { border-block-start: 1px solid var(--rule-soft); }
+  .cell:nth-child(-n+2) { border-block-start: 0; }
+  .checks li { grid-template-columns: minmax(6rem, 9rem) 1fr 3.8rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
+</style>
+</head>
+<body>
+<script id="data" type="application/json">__DATA__</script>
+<div class="shell">
+  <header class="mast">
+    <div class="mark"><b>ROOK</b><span>Linux CI telemetry</span></div>
+    <div class="runner" id="runner"></div>
+  </header>
+  <main id="app"></main>
+  <footer id="foot"></footer>
+</div>
+<script>
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const num = v => typeof v === "number" && isFinite(v);
+const DATA = JSON.parse($("#data").textContent || "{}");
+const RUNS = (DATA.runs || []).filter(r => r && typeof r === "object");
+const TRACKS = [
+  { id: "release-checks", short: "checks", color: "var(--track-checks)" },
+  { id: "parity", short: "parity", color: "var(--track-parity)" },
+  { id: "rust-particles", short: "rust", color: "var(--track-rust)" },
+  { id: "install-options", short: "install", color: "var(--track-install)" },
+];
+const WINDOW = 40;  // Runs shown in the tape and the trends. The run log lists every run.
+
+function dur(s) {
+  if (!num(s)) return "n/a";
+  if (s < 10 && s % 1) return s.toFixed(2) + "s";
+  const r = Math.round(s);
+  if (r < 60) return r + "s";
+  return Math.floor(r / 60) + "m " + String(r % 60).padStart(2, "0") + "s";
+}
+const gib = v => num(v) ? v.toFixed(1) : "n/a";
+const pct = v => num(v) ? Math.round(v) + "%" : "n/a";
+const short = sha => String(sha || "").slice(0, 7) || "local";
+function when(t, withYear) {
+  const d = new Date(t);
+  if (isNaN(d)) return "";
+  return d.toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+    ...(withYear ? { year: "numeric" } : {}) });
+}
+function size(bytes) {
+  if (!num(bytes)) return ["n/a", ""];
+  if (bytes >= 2 ** 30) return [(bytes / 2 ** 30).toFixed(1), "GiB"];
+  return [(bytes / 2 ** 20).toFixed(0), "MiB"];
+}
+const trackOf = (r, id) => (r.tracks || {})[id];
+const span = r => Math.max(1, num(r.wall_s) ? r.wall_s : 0,
+  ...TRACKS.map(t => { const k = trackOf(r, t.id); return k ? (k.start || 0) + (k.secs || 0) : 0; }));
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v)), f = v / p;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * p;
+}
+const svg = (w, h, body, label) =>
+  `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" role="img" aria-label="${esc(label)}">${body}</svg>`;
+
+let sel = RUNS.length - 1;
+
+/* The page skeleton. Each part fills from the selected run. */
+function skeleton() {
+  if (!RUNS.length) {
+    $("#app").innerHTML = `<div class="empty"><div class="label">No runs yet</div>
+      <p>The Linux CI workflow adds one record per run. This page fills after the next run finishes.</p></div>`;
+    return false;
+  }
+  $("#app").innerHTML = `
+    <div class="tape-wrap">
+      <div class="tape-meta"><span class="label">Wall clock, last ${Math.min(WINDOW, RUNS.length)} runs</span><span class="scale" id="tape-scale"></span></div>
+      <div class="tape" id="tape" role="group" aria-label="Choose a run"></div>
+      <div class="stepper">
+        <button type="button" id="prev" aria-label="Older run"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M8 1.5 3.5 6 8 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+        <button type="button" id="next" aria-label="Newer run"><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 1.5 8.5 6 4 10.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+      </div>
+    </div>
+    <div class="hero" id="hero"></div>
+    <div class="rail" id="rail"></div>
+    <section class="block" aria-labelledby="h-rec">
+      <div class="head"><h2 id="h-rec">Flight recorder</h2><span class="note" id="rec-note"></span></div>
+      <div class="chart" id="recorder"><div class="readout" id="readout"></div></div>
+    </section>
+    <div class="split">
+      <section class="block" aria-labelledby="h-rust">
+        <div class="head"><h2 id="h-rust">Rust particles</h2><span class="note" id="rust-note"></span></div>
+        <div id="rust"></div>
+      </section>
+      <section class="block" aria-labelledby="h-checks">
+        <div class="head"><h2 id="h-checks">Slowest checks</h2><span class="note" id="checks-note"></span></div>
+        <div id="checks"></div>
+      </section>
+    </div>
+    <section class="block" aria-labelledby="h-trends">
+      <div class="head"><h2 id="h-trends">Trends</h2><span class="note">The selected run is gold. Click a column to open its run.</span></div>
+      <div class="trends" id="trends"></div>
+    </section>
+    <section class="block" aria-labelledby="h-log">
+      <div class="head"><h2 id="h-log">Run log</h2><span class="note">${RUNS.length} recorded</span></div>
+      <div class="table-wrap" id="log"></div>
+    </section>`;
+  return true;
+}
+
+function tape() {
+  const lo = Math.max(0, RUNS.length - WINDOW), win = RUNS.slice(lo);
+  const max = niceMax(Math.max(...win.map(r => r.wall_s || 0)));
+  $("#tape-scale").textContent = "scale 0 to " + dur(max);
+  $("#tape").innerHTML = win.map((r, k) => {
+    const i = lo + k;
+    return `<button type="button" class="tick" data-run="${i}" data-status="${esc(r.status)}" aria-pressed="${i === sel}"
+      aria-label="Run ${esc(r.run_number)}, ${r.status === "fail" ? "failed" : "passed"}, ${dur(r.wall_s)}"
+      title="#${esc(r.run_number)}  ${dur(r.wall_s)}"><i style="--h:${(100 * (r.wall_s || 0) / max).toFixed(1)}%"></i></button>`;
+  }).join("");
+  const t = $("#tape");
+  t.scrollLeft = t.scrollWidth;
+  $("#prev").disabled = sel <= 0;
+  $("#next").disabled = sel >= RUNS.length - 1;
+}
+
+function hero(r) {
+  const prev = RUNS[sel - 1];
+  let delta = "";
+  if (prev && num(prev.wall_s) && num(r.wall_s)) {
+    const d = r.wall_s - prev.wall_s;
+    delta = d === 0 ? "same as the run before"
+      : `<span class="${d < 0 ? "delta-better" : "delta-worse"}">${d < 0 ? "−" : "+"}${dur(Math.abs(d))}</span> vs the run before`;
+  }
+  const s = Math.round(r.wall_s || 0), m = Math.floor(s / 60), sec = String(s % 60).padStart(2, "0");
+  const clock = m ? `${m}<small>m</small>${sec}<small>s</small>` : `${s % 60}<small>s</small>`;
+  const nChecks = (r.checks || []).length;
+  const where = [r.event, r.branch].filter(Boolean);
+  $("#hero").innerHTML = `
+    <div>
+      <div class="label">Wall clock</div>
+      <div class="clock">${clock}</div>
+      <div class="clock-sub">${delta || "first recorded run"}</div>
+    </div>
+    <div class="commit">
+      <div class="label">Run #${esc(r.run_number)}${r.attempt > 1 ? ", attempt " + esc(r.attempt) : ""}${where.length ? " · " + esc(where.join(" to ")) : ""}</div>
+      <h1 class="subject">${esc(r.subject || "Commit message not recorded")}</h1>
+      <div class="meta">
+        <span class="sha">${esc(short(r.sha))}</span>
+        <span>${esc(when(r.time, true))}</span>
+        <span>${nChecks} checks + 3 tracks</span>
+        ${r.url ? `<a href="${esc(r.url)}">Open the run on GitHub</a>` : ""}
+      </div>
+    </div>
+    <div class="status" data-status="${esc(r.status)}">${r.status === "fail" ? "FAIL" : "PASS"}</div>`;
+}
+
+function rail(r) {
+  const cores = r.runner?.cores, cpu = r.cpu || {}, mem = r.mem || {}, wall = Math.max(1, r.wall_s || 1);
+  const ofCores = v => num(v) && num(cores) ? `${(v * cores / 100).toFixed(1)} of ${cores} cores` : "";
+  const [cs, cu] = size(r.cache_bytes);
+  const cells = [
+    ["Speedup vs serial", num(r.serial_s) ? (r.serial_s / wall).toFixed(1) : "n/a", "×", num(r.serial_s) ? `${dur(r.serial_s)} run one by one` : "", true],
+    ["Vs 4-core runner", num(r.four_core_s) ? (r.four_core_s / wall).toFixed(1) : "n/a", "×", num(r.four_core_s) ? `about ${dur(r.four_core_s)} there` : "", true],
+    ["CPU average", num(cpu.avg) ? Math.round(cpu.avg) : "n/a", "%", ofCores(cpu.avg)],
+    ["CPU peak", num(cpu.peak) ? Math.round(cpu.peak) : "n/a", "%", ofCores(cpu.peak)],
+    ["Load peak, 1 min", num(cpu.load_peak) ? cpu.load_peak.toFixed(1) : "n/a", "", num(cpu.runnable_peak) ? `${cpu.runnable_peak} threads runnable` : ""],
+    ["RAM peak", gib(mem.peak), "GiB", num(r.runner?.mem_gib) ? `of ${Math.round(r.runner.mem_gib)} GiB` : ""],
+    ["RAM above idle", num(mem.delta) ? "+" + mem.delta.toFixed(1) : "n/a", "GiB", num(mem.base) ? `idle at ${gib(mem.base)} GiB` : ""],
+    ["CI cache", cs, cu, "kept between runs"],
+  ];
+  $("#rail").innerHTML = cells.map(([k, v, u, s, key]) =>
+    `<div class="cell${key ? " key" : ""}"><div class="label">${k}</div><div class="v">${v}${u && v !== "n/a" ? `<small>${u}</small>` : ""}</div><div class="s">${esc(s)}</div></div>`).join("");
+}
+
+/* Flight recorder: CPU and RAM at 1 Hz on one time axis, with each track as a lane beneath. */
+function recorder(r) {
+  const box = $("#recorder"), W = Math.max(300, box.clientWidth), narrow = W < 640;
+  const L = narrow ? 58 : 128, R = narrow ? 8 : 14, PW = W - L - R;
+  const T = span(r), x = t => L + PW * Math.min(t, T) / T;
+  const cpu = r.cpu?.series || [], mem = r.mem?.series || [];
+  const cpuTop = 16, cpuH = narrow ? 104 : 150, memTop = cpuTop + cpuH + 26, memH = narrow ? 48 : 62;
+  const laneTop = memTop + memH + 30, laneH = narrow ? 26 : 30, axisY = laneTop + TRACKS.length * laneH + 6, H = axisY + 26;
+  const memMax = niceMax(Math.max(r.mem?.peak || 0, ...mem, 1));
+  const yc = v => cpuTop + cpuH - cpuH * Math.max(0, Math.min(100, v)) / 100;
+  const ym = v => memTop + memH - memH * Math.max(0, v) / memMax;
+  let b = "";
+
+  // A fine dot field behind the plots, like a scope graticule.
+  b += `<defs><pattern id="gr" width="8" height="8" patternUnits="userSpaceOnUse"><circle cx="0.5" cy="0.5" r="0.5" fill="oklch(0.31 0.007 80)"/></pattern>
+    <linearGradient id="cpuFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="oklch(0.83 0.135 84)" stop-opacity="0.42"/><stop offset="1" stop-color="oklch(0.83 0.135 84)" stop-opacity="0.04"/></linearGradient></defs>`;
+  b += `<rect x="${L}" y="${cpuTop}" width="${PW}" height="${cpuH}" fill="url(#gr)"/>`;
+  for (const g of [0, 25, 50, 75, 100]) {
+    b += `<line class="${g ? "grid" : "axis"}" x1="${L}" x2="${W - R}" y1="${yc(g)}" y2="${yc(g)}"/>`;
+    if (!narrow || g % 50 === 0) b += `<text x="${L - 10}" y="${yc(g) + 4}" text-anchor="end">${g}%</text>`;
+  }
+  b += narrow ? `<text class="tl" x="${L}" y="${cpuTop - 6}">CPU %</text>` : `<text class="tl" x="0" y="${cpuTop + 4}">CPU</text>`;
+  if (cpu.length > 1) {
+    const pts = cpu.map((v, i) => `${x(i).toFixed(1)},${yc(v).toFixed(1)}`);
+    b += `<path d="M${x(0)},${yc(0)} L${pts.join(" L")} L${x(cpu.length - 1)},${yc(0)} Z" fill="url(#cpuFill)"/>`;
+    b += `<path d="M${pts.join(" L")}" fill="none" stroke="var(--gold)" stroke-width="1.5" stroke-linejoin="round"/>`;
+    if (num(r.cpu.avg)) {
+      b += `<line x1="${L}" x2="${W - R}" y1="${yc(r.cpu.avg)}" y2="${yc(r.cpu.avg)}" stroke="var(--gold-dim)" stroke-dasharray="2 4"/>`;
+      b += `<text x="${W - R}" y="${yc(r.cpu.avg) - 6}" text-anchor="end" fill="var(--gold)" style="fill:var(--gold)">avg ${pct(r.cpu.avg)}</text>`;
+    }
+  } else {
+    b += `<text x="${L + PW / 2}" y="${cpuTop + cpuH / 2}" text-anchor="middle">No CPU samples in this run</text>`;
+  }
+
+  b += `<rect x="${L}" y="${memTop}" width="${PW}" height="${memH}" fill="url(#gr)"/>`;
+  b += `<line class="axis" x1="${L}" x2="${W - R}" y1="${ym(0)}" y2="${ym(0)}"/><line class="grid" x1="${L}" x2="${W - R}" y1="${ym(memMax)}" y2="${ym(memMax)}"/>`;
+  b += `<text x="${L - 10}" y="${ym(memMax) + 4}" text-anchor="end">${memMax}G</text><text x="${L - 10}" y="${ym(0) + 4}" text-anchor="end">0</text>`;
+  b += narrow ? `<text class="tl" x="${L}" y="${memTop - 6}">RAM GiB</text>` : `<text class="tl" x="0" y="${memTop + 4}">RAM</text>`;
+  if (mem.length > 1) {
+    const pts = mem.map((v, i) => `${x(i).toFixed(1)},${ym(v).toFixed(1)}`);
+    b += `<path d="M${x(0)},${ym(0)} L${pts.join(" L")} L${x(mem.length - 1)},${ym(0)} Z" fill="oklch(0.75 0.06 235 / 0.14)"/>`;
+    b += `<path d="M${pts.join(" L")}" fill="none" stroke="var(--ram)" stroke-width="1.5" stroke-linejoin="round"/>`;
+    if (num(r.mem.base)) b += `<line x1="${L}" x2="${W - R}" y1="${ym(r.mem.base)}" y2="${ym(r.mem.base)}" stroke="var(--rule)" stroke-dasharray="2 4"/>`;
+  }
+
+  // Track lanes. The lane that ends last set the wall clock.
+  const ends = TRACKS.map(t => { const k = trackOf(r, t.id); return k && k.status !== "skip" ? (k.start || 0) + (k.secs || 0) : -1; });
+  const longest = ends.indexOf(Math.max(...ends));
+  TRACKS.forEach((t, n) => {
+    const k = trackOf(r, t.id), y = laneTop + n * laneH, bh = narrow ? 12 : 14, by = y + (laneH - bh) / 2;
+    b += `<line class="grid" x1="${L}" x2="${W - R}" y1="${y + laneH}" y2="${y + laneH}"/>`;
+    b += `<text class="tl" x="0" y="${by + bh - 3}">${(narrow ? t.short : t.id).toUpperCase()}</text>`;
+    if (!k) { b += `<text x="${L + 4}" y="${by + bh - 3}">not recorded</text>`; return; }
+    if (k.status === "skip") { b += `<text x="${L + 4}" y="${by + bh - 3}">skipped on this runner</text>`; return; }
+    const x0 = x(k.start || 0), x1 = x((k.start || 0) + (k.secs || 0)), w = Math.max(2, x1 - x0);
+    const fill = k.status === "fail" ? "var(--fail)" : t.color;
+    b += `<rect x="${x0}" y="${by}" width="${w}" height="${bh}" style="fill:${fill}"/>`;
+    const lab = `${dur(k.secs)}${k.status === "fail" ? "  FAILED" : ""}${n === longest && !narrow ? "  sets the wall clock" : ""}`;
+    const inside = x1 + 8 + lab.length * 6.6 > W - R;
+    b += `<text class="val" x="${inside ? x1 - 6 : x1 + 8}" y="${by + bh - 3}" text-anchor="${inside ? "end" : "start"}"${inside ? ' style="fill:var(--bg)"' : ""}>${lab}</text>`;
+  });
+
+  // Time axis with ticks at a step that keeps labels apart.
+  const steps = [1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600];
+  const step = steps.find(s => PW / (T / s) >= (narrow ? 52 : 70)) || 600;
+  b += `<line class="axis" x1="${L}" x2="${W - R}" y1="${axisY}" y2="${axisY}"/>`;
+  for (let t = 0; t <= T + 0.001; t += step) {
+    b += `<line class="tickmark" x1="${x(t)}" x2="${x(t)}" y1="${axisY}" y2="${axisY + 5}"/>`;
+    b += `<text x="${x(t)}" y="${axisY + 18}" text-anchor="${t === 0 ? "start" : "middle"}">${t ? dur(t) : "0"}</text>`;
+  }
+  // The wall clock end, drawn through every plot.
+  const xw = x(r.wall_s || T);
+  b += `<line x1="${xw}" x2="${xw}" y1="${cpuTop - 6}" y2="${axisY}" stroke="var(--gold)" stroke-width="1" stroke-dasharray="1 3"/>`;
+  b += `<line id="xh" x1="0" x2="0" y1="${cpuTop}" y2="${axisY}" stroke="var(--ink)" stroke-width="1" opacity="0"/>`;
+  b += `<circle id="xc" r="3.5" fill="var(--bg)" stroke="var(--gold)" stroke-width="1.5" opacity="0"/>`;
+  b += `<circle id="xm" r="3.5" fill="var(--bg)" stroke="var(--ram)" stroke-width="1.5" opacity="0"/>`;
+  b += `<rect id="scrub" x="${L}" y="${cpuTop}" width="${PW}" height="${axisY - cpuTop}" fill="transparent"/>`;
+
+  const label = `CPU and RAM over ${dur(r.wall_s)}. CPU averaged ${pct(r.cpu?.avg)} and peaked at ${pct(r.cpu?.peak)}. ` +
+    TRACKS.map(t => { const k = trackOf(r, t.id); return k ? `${t.id} ${k.status === "skip" ? "skipped" : dur(k.secs)}` : ""; }).filter(Boolean).join(", ") + ".";
+  box.querySelectorAll("svg").forEach(s => s.remove());
+  box.insertAdjacentHTML("afterbegin", svg(W, H, b, label));
+  $("#rec-note").textContent = cpu.length ? `${cpu.length} samples at 1 Hz` : "";
+
+  const ro = $("#readout"), s = box.querySelector("svg");
+  const move = e => {
+    const rect = s.getBoundingClientRect(), px = e.clientX - rect.left;
+    const t = Math.max(0, Math.min(T, (px - L) / PW * T)), i = Math.round(t);
+    const xx = x(t);
+    $("#xh").setAttribute("x1", xx); $("#xh").setAttribute("x2", xx); $("#xh").setAttribute("opacity", 0.55);
+    const c = cpu[Math.min(i, cpu.length - 1)], m = mem[Math.min(i, mem.length - 1)];
+    if (num(c)) { $("#xc").setAttribute("cx", x(Math.min(i, cpu.length - 1))); $("#xc").setAttribute("cy", yc(c)); $("#xc").setAttribute("opacity", 1); }
+    if (num(m)) { $("#xm").setAttribute("cx", x(Math.min(i, mem.length - 1))); $("#xm").setAttribute("cy", ym(m)); $("#xm").setAttribute("opacity", 1); }
+    const live = TRACKS.filter(tr => { const k = trackOf(r, tr.id); return k && k.status !== "skip" && t >= (k.start || 0) && t <= (k.start || 0) + (k.secs || 0); });
+    ro.innerHTML = `<b>t + ${dur(i) === "0s" ? "0s" : dur(i)}</b><br><span class="k">CPU</span> ${num(c) ? c + "%" : "n/a"}` +
+      `&nbsp;&nbsp;<span class="k">RAM</span> ${num(m) ? m.toFixed(1) + " GiB" : "n/a"}<br><span class="k">running</span> ${live.length ? live.map(tr => tr.short).join(", ") : "none"}`;
+    const w = ro.offsetWidth;
+    ro.style.insetInlineStart = (xx + 14 + w > W ? xx - 14 - w : xx + 14) + "px";
+    ro.style.insetBlockStart = cpuTop + 6 + "px";
+    ro.classList.add("on");
+  };
+  const leave = () => { ["#xh", "#xc", "#xm"].forEach(id => $(id).setAttribute("opacity", 0)); ro.classList.remove("on"); };
+  $("#scrub").addEventListener("pointermove", move);
+  $("#scrub").addEventListener("pointerleave", leave);
+}
+
+function rust(r) {
+  const k = r.rust, el = $("#rust");
+  if (!k) { el.innerHTML = `<p class="aside">This run kept no Rust timings.</p>`; $("#rust-note").textContent = ""; return; }
+  const parts = [
+    ["Test compile", k.test_compile_s, "var(--track-rust)"],
+    [k.gpu ? `${k.tests_passed} GPU tests` : "Tests (no GPU)", k.gpu ? k.tests_s : null, "var(--gold)"],
+    ["Release compile", k.release_compile_s, "var(--track-install)"],
+  ];
+  const total = parts.reduce((a, p) => a + (num(p[1]) ? p[1] : 0), 0) || 1;
+  const compile = (k.test_compile_s || 0) + (k.release_compile_s || 0);
+  const cold = compile > 5;
+  // The coldest build on record, so a warm run shows what the cache saved.
+  let ref = null;
+  for (const o of RUNS) {
+    const c = o.rust ? (o.rust.test_compile_s || 0) + (o.rust.release_compile_s || 0) : 0;
+    if (c > 5 && (!ref || c > ref.c)) ref = { c, r: o };
+  }
+  $("#rust-note").innerHTML = `<span class="tag${cold ? "" : " hot"}">${cold ? "Cold build" : "Warm cache"}</span>`;
+  el.innerHTML = `
+    <div class="rust-bar" role="img" aria-label="Rust track split: ${parts.map(p => `${p[0]} ${dur(p[1])}`).join(", ")}">
+      ${parts.filter(p => num(p[1])).map(p => `<span style="flex:${Math.max(p[1] / total, 0.004)};background:${p[2]}"></span>`).join("")}
+    </div>
+    <dl class="rows">
+      ${parts.map(p => `<div><span class="sw" style="background:${p[2]}"></span><dt>${esc(p[0])}</dt><dd>${dur(p[1])}</dd></div>`).join("")}
+      <div><span class="sw"></span><dt>Test results</dt><dd>${num(k.tests_passed) ? `${k.tests_passed} passed, ${k.tests_failed || 0} failed` : "n/a"}</dd></div>
+    </dl>
+    ${ref && !cold ? `<p class="aside">The cache saved <b>${dur(ref.c - compile)}</b> of compile. The coldest build on record, run #${esc(ref.r.run_number)}, spent ${dur(ref.r.rust.test_compile_s)} on the test build and ${dur(ref.r.rust.release_compile_s)} on the release build.</p>` : ""}
+    ${cold ? `<p class="aside">This run compiled from an empty cache. Later runs reuse its build and skip most of this time.</p>` : ""}`;
+}
+
+function checks(r) {
+  const list = [...(r.checks || [])].sort((a, b) => b.secs - a.secs), el = $("#checks");
+  if (!list.length) { el.innerHTML = `<p class="aside">This run kept no per-check times.</p>`; $("#checks-note").textContent = ""; return; }
+  const sum = list.reduce((a, c) => a + c.secs, 0), bad = list.filter(c => !c.ok).length;
+  const top = list.slice(0, 12), max = top[0].secs || 1;
+  // A failed check always shows, even when it was fast.
+  list.filter(c => !c.ok && !top.includes(c)).forEach(c => top.push(c));
+  $("#checks-note").textContent = `${list.length} checks, ${dur(sum)} of work${bad ? `, ${bad} failed` : ""}`;
+  el.innerHTML = `<ol class="checks">${top.map(c => `<li class="${c.ok ? "" : "bad"}"><span class="n" title="${esc(c.name)}">${esc(c.name)}</span>` +
+    `<span class="b"><i style="inline-size:${(100 * c.secs / max).toFixed(1)}%"></i></span><span class="t">${dur(c.secs)}</span></li>`).join("")}</ol>`;
+}
+
+/* Small multiples over the last runs. Each column is a run, and the selected one is gold. */
+function trends() {
+  const el = $("#trends"), lo = Math.max(0, RUNS.length - WINDOW), win = RUNS.slice(lo);
+  const specs = [
+    { name: "CPU envelope", unit: "%", now: r => r.cpu?.avg, fmt: v => num(v) ? Math.round(v) : "n/a", sub: r => num(r.cpu?.peak) ? `avg, peak ${pct(r.cpu.peak)}` : "avg",
+      max: () => 100, draw: (r, X, Y, w, on) => {
+        const a = r.cpu?.avg, p = r.cpu?.peak;
+        if (!num(a)) return "";
+        return `<line x1="${X}" x2="${X}" y1="${Y(p ?? a)}" y2="${Y(a)}" stroke="${on ? "var(--gold)" : "var(--gold-dim)"}" stroke-width="${Math.max(2, Math.min(7, w * 0.3))}" opacity="${on ? 1 : 0.55}"/>` +
+          `<rect x="${X - w * 0.42}" y="${Y(a) - 1}" width="${w * 0.84}" height="2.5" fill="${on ? "var(--ink)" : "var(--dim)"}"/>`;
+      } },
+    { name: "RAM above idle", unit: "GiB", now: r => r.mem?.delta, fmt: v => num(v) ? "+" + v.toFixed(1) : "n/a", sub: r => num(r.mem?.peak) ? `peak ${gib(r.mem.peak)} GiB` : "",
+      max: rs => niceMax(Math.max(...rs.map(r => r.mem?.delta || 0))), line: r => r.mem?.delta },
+    { name: "Rust compile", unit: "", now: r => r.rust ? (r.rust.test_compile_s || 0) + (r.rust.release_compile_s || 0) : null, fmt: v => dur(v), sub: () => "test + release",
+      max: rs => niceMax(Math.max(...rs.map(r => r.rust ? (r.rust.test_compile_s || 0) + (r.rust.release_compile_s || 0) : 0))),
+      draw: (r, X, Y, w, on) => {
+        if (!r.rust) return "";
+        const a = r.rust.test_compile_s || 0, b = r.rust.release_compile_s || 0, bw = w * 0.62;
+        return `<rect x="${X - bw / 2}" y="${Y(a)}" width="${bw}" height="${Math.max(0, Y(0) - Y(a))}" fill="var(--track-rust)" opacity="${on ? 1 : 0.5}"/>` +
+          `<rect x="${X - bw / 2}" y="${Y(a + b)}" width="${bw}" height="${Math.max(1.5, Y(a) - Y(a + b))}" fill="var(--track-install)" opacity="${on ? 1 : 0.45}"/>`;
+      } },
+    { name: "Speedup vs serial", unit: "×", now: r => num(r.serial_s) && r.wall_s ? r.serial_s / r.wall_s : null, fmt: v => num(v) ? v.toFixed(1) : "n/a", sub: () => "serial time / wall",
+      max: rs => niceMax(Math.max(...rs.map(r => num(r.serial_s) && r.wall_s ? r.serial_s / r.wall_s : 0))), line: r => num(r.serial_s) && r.wall_s ? r.serial_s / r.wall_s : null },
+  ];
+  el.innerHTML = specs.map((s, n) => `<div class="trend"><div class="top"><span class="label">${s.name}</span><span class="now" id="tn${n}"></span></div><div class="chart" id="tc${n}"></div></div>`).join("");
+  specs.forEach((s, n) => {
+    const box = $("#tc" + n), W = Math.max(240, box.clientWidth), H = 112, top = 8, bot = 18, PH = H - top - bot;
+    const mx = s.max(win) || 1, cw = W / Math.max(win.length, 1), X = k => cw * (k + 0.5), Y = v => top + PH - PH * Math.max(0, Math.min(v, mx)) / mx;
+    const k0 = sel - lo;
+    let b = "";
+    if (k0 >= 0) b += `<rect class="sel" x="${cw * k0}" y="${top - 4}" width="${cw}" height="${PH + 8}"/>`;
+    b += `<line class="grid" x1="0" x2="${W}" y1="${Y(mx)}" y2="${Y(mx)}"/><line class="axis" x1="0" x2="${W}" y1="${Y(0)}" y2="${Y(0)}"/>`;
+    b += `<text x="0" y="${H - 3}">${s.unit === "%" ? "0 to 100%" : "0 to " + (s.unit === "" ? dur(mx) : mx + " " + s.unit)}</text>`;
+    b += `<text x="${W}" y="${H - 3}" text-anchor="end">${win.length} runs</text>`;
+    if (s.line) {
+      const pts = win.map((r, k) => [X(k), s.line(r)]).filter(p => num(p[1]));
+      if (pts.length > 1) b += `<path d="M${pts.map(p => p[0].toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" L")}" fill="none" stroke="var(--gold-dim)" stroke-width="1.25"/>`;
+      win.forEach((r, k) => { const v = s.line(r); if (num(v)) b += `<circle cx="${X(k)}" cy="${Y(v)}" r="${k === k0 ? 4 : 2.2}" fill="${k === k0 ? "var(--gold)" : r.status === "fail" ? "var(--fail)" : "var(--dim)"}"/>`; });
+    } else {
+      win.forEach((r, k) => { b += s.draw(r, X(k), Y, cw, k === k0); });
+    }
+    win.forEach((r, k) => { b += `<rect class="hit" data-run="${lo + k}" x="${cw * k}" y="0" width="${cw}" height="${H - bot}"><title>#${esc(r.run_number)}  ${esc(s.fmt(s.now(r)))}${s.unit && s.unit !== "%" ? " " + s.unit : s.unit}</title></rect>`; });
+    box.innerHTML = svg(W, H, b, `${s.name} for the last ${win.length} runs`);
+    const r = RUNS[sel], v = s.now(r);
+    $("#tn" + n).innerHTML = `${esc(s.fmt(v))}${s.unit && num(v) ? `<small>${s.unit}</small>` : ""}<span class="sub">${esc(s.sub(r))}</span>`;
+  });
+}
+
+function log() {
+  const rows = RUNS.map((r, i) => [r, i]).reverse();
+  $("#log").innerHTML = `<table><thead><tr><th>Run</th><th>Finished</th><th>Branch</th><th>Commit</th><th>Message</th><th class="num">Wall</th><th class="num">CPU avg</th><th class="num">RAM peak</th><th>Result</th></tr></thead><tbody>` +
+    rows.map(([r, i]) => `<tr data-run="${i}" aria-selected="${i === sel}"><td><button type="button" data-run="${i}" aria-label="Open run ${esc(r.run_number)}">#${esc(r.run_number)}</button></td>` +
+      `<td>${esc(when(r.time))}</td><td>${esc(r.branch)}</td><td>${esc(short(r.sha))}</td><td class="subj">${esc(r.subject)}</td>` +
+      `<td class="num">${dur(r.wall_s)}</td><td class="num">${pct(r.cpu?.avg)}</td><td class="num">${num(r.mem?.peak) ? gib(r.mem.peak) + " GiB" : "n/a"}</td>` +
+      `<td><span class="dot${r.status === "fail" ? " fail" : ""}"></span>${r.status === "fail" ? "fail" : "pass"}</td></tr>`).join("") + `</tbody></table>`;
+}
+
+function render() {
+  const r = RUNS[sel];
+  tape(); hero(r); rail(r); recorder(r); rust(r); checks(r); trends(); log();
+  document.title = `Rook CI #${r.run_number} ${dur(r.wall_s)} ${r.status === "fail" ? "FAIL" : "PASS"}`;
+}
+
+function select(i, push) {
+  i = Math.max(0, Math.min(RUNS.length - 1, i));
+  if (i === sel && !push) return;
+  sel = i;
+  history.replaceState(null, "", "#run=" + encodeURIComponent(RUNS[i].run_id || RUNS[i].run_number));
+  render();
+}
+
+function boot() {
+  const r0 = RUNS[RUNS.length - 1];
+  $("#runner").textContent = r0 ? [r0.runner?.label, num(r0.runner?.mem_gib) ? Math.round(r0.runner.mem_gib) + " GiB RAM" : ""].filter(Boolean).join(" · ") : "";
+  $("#foot").innerHTML = `<span>Generated ${esc(when(DATA.generated, true))} UTC from history.jsonl. One record per Linux CI run.</span>` +
+    `<span><kbd>←</kbd> <kbd>→</kbd> step through runs</span>`;
+  if (!skeleton()) return;
+  const want = decodeURIComponent((location.hash.match(/run=([^&]+)/) || [])[1] || "");
+  const found = RUNS.findIndex(r => String(r.run_id) === want || String(r.run_number) === want);
+  if (found >= 0) sel = found;
+  render();
+  document.addEventListener("click", e => {
+    const t = e.target.closest("[data-run]");
+    if (t) select(Number(t.dataset.run));
+  });
+  $("#prev").addEventListener("click", () => select(sel - 1));
+  $("#next").addEventListener("click", () => select(sel + 1));
+  document.addEventListener("keydown", e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || /input|textarea|select/i.test(e.target.tagName)) return;
+    if (e.key === "ArrowLeft") { e.preventDefault(); select(sel - 1); }
+    if (e.key === "ArrowRight") { e.preventDefault(); select(sel + 1); }
+  });
+  let frame = 0, lastW = innerWidth;
+  addEventListener("resize", () => {
+    if (innerWidth === lastW) return;
+    lastW = innerWidth;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => { recorder(RUNS[sel]); trends(); });
+  });
+}
+document.fonts.ready.then(boot);
+</script>
+</body>
+</html>
