@@ -37,7 +37,8 @@ DAY = 24 * 3600  # The window reaches at least this far back: the owner's design
 WEEK = 7 * DAY  # The short view covers the seven days before the window: the owner's design.
 PROMPT = memory.ROOT / "prompts/reflect.md"
 WORK_TIMES = ("made", "changed", "finished", "live_at", "closed", "quiet_since")  # A work entry's times, in seconds.
-EXPORT = ("day.md", "week.md", "tallies.md", "work.md", "relay.md", "skills")  # Present only while a pass runs.
+EXPORT = ("day.md", "week.md", "tallies.md", "work.md", "relay.md", "skills")
+WORKSPACE_CHAR_BUDGET = 14_000  # Soft budget (about 3,500 tokens) for ~/.config/rook/skills/workspace/SKILL.md.  # Present only while a pass runs.
 RELAY = Path(_HERE) / "relay.py"
 
 
@@ -494,8 +495,20 @@ def _skills(target):
         files = [file for file in sorted(skill.rglob("*.md")) if file.is_file()]
         for file in files:
             memory._write_private_atomic(copy / file.relative_to(skill), file.read_text(errors="replace"))
-        index.append(f"- {skill.name} ({kind}): {_description(skill_md.read_text(errors='replace'))} "
-                     f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes. Copy: skills/{copy.name}/, "
+        skill_text = skill_md.read_text(errors="replace")
+        chars = len(skill_text)
+        budget_note = ""
+        if kind == "the owner's own" and skill.name == "workspace":
+            approx_tokens = round(chars / 4)
+            if chars > WORKSPACE_CHAR_BUDGET:
+                budget_note = (f" OVER BUDGET: {chars:,} characters (about {approx_tokens:,} tokens, "
+                               f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters, about 3,500 tokens).")
+            else:
+                budget_note = (f" Budget check: {chars:,} characters (about {approx_tokens:,} tokens, "
+                               f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters).")
+        index.append(f"- {skill.name} ({kind}): {_description(skill_text)} "
+                     f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes, {chars:,} characters.{budget_note} "
+                     f"Copy: skills/{copy.name}/, "
                      f"with {', '.join(str(file.relative_to(skill)) for file in files)}.")
     memory._write_private_atomic(target / "index.md", "\n".join(index) + "\n")
 
@@ -1077,6 +1090,29 @@ def check():
     prompt = PROMPT.read_text()
     assert '"new relay command"' in prompt and "At most three pitches a night" in prompt, "the brief's marks"
     assert "relay.md" in prompt and "skills/extend" in prompt and "build thread" in prompt
+    assert "OVER BUDGET" in prompt and "14,000 characters" in prompt
+
+    # Workspace skill budget guard: exact Python character count flags OVER BUDGET only above 14,000 chars.
+    ws_dir = own.parent / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    ws_md = ws_dir / "SKILL.md"
+    ws_out = where / "ws-budget-check"
+    try:
+        under = '---\nname: workspace\ndescription: "Owner workspace."\n---\n\n# Workspace\n\nShort setup.\n'
+        ws_md.write_text(under)
+        _skills(ws_out)
+        ws_index = (ws_out / "index.md").read_text()
+        assert f"Budget check: {len(under):,} characters" in ws_index and "OVER BUDGET:" not in ws_index, ws_index
+        shutil.rmtree(ws_out)
+        over = '---\nname: workspace\ndescription: "Owner workspace."\n---\n\n' + ("x" * (WORKSPACE_CHAR_BUDGET + 250))
+        ws_md.write_text(over)
+        _skills(ws_out)
+        ws_index = (ws_out / "index.md").read_text()
+        assert f"OVER BUDGET: {len(over):,} characters" in ws_index, ws_index
+        assert f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters" in ws_index, ws_index
+    finally:
+        shutil.rmtree(ws_out, ignore_errors=True)
+        shutil.rmtree(ws_dir, ignore_errors=True)
 
     # Memory searches from recall.py's log surface in tallies.md: each one in the window, and counts for the week.
     recall.log_path().write_text("\n".join([

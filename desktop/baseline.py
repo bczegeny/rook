@@ -26,7 +26,7 @@ import time
 import desk
 
 FILE = "rook-baseline.json"  # In the runtime folder, beside rook-started.json.
-PRELOADED = ("skill:delegate", "owner-skill:workspace")  # The setup turn carries these two skills' bodies.
+PRELOADED = ("skill:delegate", "owner-skill:workspace")  # Setup turn and post-compaction reload carry these bodies.
 ABOUT_LIMIT = 300  # Characters of a skill's description in a note: enough to tell what it does.
 _STAMPS = {}  # path -> ((mtime_ns, size, ino), sha256): a file is read again only when its stat changes.
 
@@ -170,6 +170,14 @@ def note(change):
     stale = (" The copy loaded in your setup turn is stale: read the file again before you follow it."
              if change.key in PRELOADED else " Read it again before you use it.")
     return f"{what} changed, at {path}. It replaces what your prompt holds from that file.{about}{stale}"
+
+
+def compact_reload(body):
+    """Wrap fresh preloaded skill bodies for the first turn after context compaction, or "" when none loaded."""
+    body = (body or "").strip()
+    if not body:
+        return ""
+    return "Context was compacted, so your preloaded skills were reloaded fresh below.\n\n" + body
 
 
 def save(baseline, path):

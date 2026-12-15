@@ -38,31 +38,24 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
   `scripts/release-checks` fails any run over 120 seconds.
 - A new check that pushes the total past 2 minutes is not added as it is. First prune or speed up older or
   lower-value checks.
-- To put a feature branch live, compile the changed files and run only the one or two named checks for the
-  touched module: `scripts/release-checks <name>`. This takes seconds, not minutes.
-- Then get one final Neon Reviewer review. Fix real blockers, not nitpicks, and avoid review loops of many rounds.
+- During routine `dev` work, compile the changed files, check `git diff --check`, and run only the one or two named
+  checks for the touched module: `scripts/release-checks <name>`. This takes seconds, not minutes.
+- Save a final Neon Reviewer pass for ready changes or merges into `main`. Fix real blockers, not nitpicks, and avoid
+  review loops of many rounds.
 - Run Every State (TLA+) only when you change a risky state machine or concurrency.
-- Then push the feature branch and put its commit live, so the owner sees it quickly.
 - A trivial change takes the fast track and skips Neon Reviewer. Trivial means data, copy, docs, a phonetic spelling,
   or a one-line default, with no change to control flow, behavior, timing, concurrency or security. Write
   `Fast track` in the commit message and the report.
 - The full `scripts/release-checks --no-cache` run, `scripts/parity.py` and the installer suites belong to a merge
-  into `main` only, never to putting a feature branch live.
+  into `main` only, never to routine `dev` commits.
 
 ## Branches
 
-- `main` is the only standing branch. Users update from it.
-- Start each piece of work on a feature branch from `origin/main`.
-- When the live checkout runs a feature branch that is not on `main` yet, branch from that live branch instead, so
-  the owner keeps what they are testing. Say so in the report.
-- The owner lives on the live branch until it feels good. Merge it into `main` with `--no-ff` only on the owner's
-  word.
-
-## Tidy up after a merge
-
-The owner set this as standard practice. Once your branch is merged into `main`:
-
-- Delete the feature branch on GitHub: `git push origin --delete <branch>`.
-- Remove your worktree with `git worktree remove <path>` once it is clean, then delete the local branch.
-- Delete only a branch whose work is all in `main`: `git cherry origin/main <branch>` prints no line that starts with `+`.
-- Leave `main`, the branch the live checkout runs, and any branch that still waits on review or the owner's word.
+- `dev` is the standing shared workbench for day-to-day development. Work directly on `dev` rather than creating separate
+  feature branches, unless the owner explicitly asks for a branch or isolated experiment.
+- Before pushing to `dev`, fetch and rebase onto `origin/dev` if another agent pushed commits while you worked.
+- `main` is production, and users update from it. Never commit directly to `main`, never force-push `main`, and merge
+  `dev` into `main` only on the owner's explicit word.
+- If you do use a feature branch for an isolated experiment, once it is merged into `main`, delete the remote branch
+  (`git push origin --delete <branch>`), remove the worktree once clean, and delete the local branch only when
+  `git cherry origin/main <branch>` prints no line starting with `+`.

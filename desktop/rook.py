@@ -3363,6 +3363,7 @@ class Companion:
     line_turns = frozenset()  # Turns that carry turn lines their agent has not answered with output yet.
     lines_reader = None  # The record's reader connection for the owed turn lines, opened at the first turn.
     baseline = None  # The agent session's baseline.Baseline, taken at its launch, or None before one.
+    preload_owed = False  # True after compact_boundary so the next non-steered turn reloads preloaded skills fresh.
     baseline_owed = ()  # Turn lines the baseline compare made that no turn has carried yet, kept beside the record.
     last_usage = None  # The last finished turn's usage.TurnUsage, for relay.py status.
     usage_mark = None  # (hand-over time, idle seconds before it, first output time or None) of the agent's running turn.
@@ -4462,6 +4463,7 @@ class Companion:
         start, as before. With carry, a resumed session keeps the replaceable inputs it was last told of, so a file
         changed during the restart reaches it as a turn note."""
         self.baseline_owed = []
+        self.preload_owed = False
         try:
             self.baseline = baseline.take(fixed(), self.replaceable_inputs())
         except Exception as exc:
@@ -5548,6 +5550,13 @@ class Companion:
             now += "\n" + prefs_update
         if models_update:
             now += "\n" + models_update
+        preload_reloaded = False
+        if getattr(self, "preload_owed", False) and not steer:
+            preload_fn = getattr(self.harness, "preload", None)
+            preload_text = baseline.compact_reload(preload_fn()) if callable(preload_fn) else ""
+            if preload_text:
+                now += "\n" + preload_text
+            preload_reloaded = True
         # Every part passes as it is: whoever made it filled the owner tokens in Rook's own words, and the data inside,
         # such as a thread's message, a mailbox line, the preferences file, a window title or game data, is never rendered.
         sent_label, sent_shots = label, shots
@@ -5576,6 +5585,8 @@ class Companion:
             self.cut_note = None
             # A steered reply goes on: the pieces this note told are never told again.
             self.reply_said = {item: piece for item, piece in self.reply_said.items() if item not in cut["said"]}
+        if preload_reloaded:
+            self.preload_owed = False
         if lines_owed:  # Carried by this turn until its agent's output settles them.
             delivered = {line.id for line in lines_owed}
             self.baseline_owed = [line for line in self.baseline_owed if line.id not in delivered]
@@ -5726,6 +5737,7 @@ class Companion:
                     self.schedule_models_refresh(force=True)
             elif kind == "system" and message.get("subtype") == "compact_boundary":  # Older history, images too, is gone.
                 self.frame_sent = None
+                self.preload_owed = True
             elif kind == "result":
                 self.clear_thought_state()
                 self.result_health(agent_name, message)

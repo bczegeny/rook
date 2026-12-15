@@ -2962,14 +2962,36 @@ def check_agent():
                 c.interrupt()
                 await shot_turn(b"\xff\xd8 frame B")
                 assert len(sent()[0]) == 1
-                # A compaction may drop earlier images, on each agent's own signal: the next frame goes again.
-
-                async def compacted(_):
-                    yield {"type": "system", "subtype": "compact_boundary"}
-                c.harness.read, c.agent.stdout = compacted, None
-                await c.read_stream()
-                await shot_turn(b"\xff\xd8 frame B")
-                assert len(sent()[0]) == 1
+                # A compaction may drop earlier images and preloaded skills, on each agent's own signal: the next
+                # non-steered turn sends the frame again and reloads delegate + workspace fresh once.
+                workspace_md.parent.mkdir(parents=True, exist_ok=True)
+                workspace_md.write_text("---\nname: workspace\ndescription: Private setup.\n---\n\n"
+                                        "# Workspace\n\nProject rook uuid: fresh-after-compact.\n")
+                try:
+                    async def compacted(_):
+                        yield {"type": "system", "subtype": "compact_boundary"}
+                    c.harness.read, c.agent.stdout = compacted, None
+                    await c.read_stream()
+                    assert c.preload_owed is True
+                    # A steered turn still re-sends the frame after compaction, but leaves the skill reload for the
+                    # next non-steered turn.
+                    c.pending_turns.add(c.latest_turn)
+                    await shot_turn(b"\xff\xd8 frame B")
+                    steer_images, steer_words = sent()
+                    assert len(steer_images) == 1
+                    assert c.preload_owed is True and "Context was compacted" not in steer_words, steer_words
+                    c.pending_turns.clear()
+                    await shot_turn(b"\xff\xd8 frame B")
+                    _, words = sent()
+                    assert "Context was compacted, so your preloaded skills were reloaded fresh below." in words, words
+                    assert "Project rook uuid: fresh-after-compact." in words, words
+                    assert "--- The rook:delegate skill, from " in words, words
+                    assert not c.preload_owed
+                    # Normal turns after the single reload carry zero repeated skill body overhead.
+                    await shot_turn(b"\xff\xd8 frame B")
+                    assert "Context was compacted" not in sent()[1], sent()[1]
+                finally:
+                    workspace_md.unlink(missing_ok=True)
                 boundary = {"type": "system", "subtype": "compact_boundary"}
                 for kind, signals in (
                         ("antigravity", [{"method": "session/update", "params": {"update": {
