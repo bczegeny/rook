@@ -951,9 +951,15 @@ body.peek :is(#flights, #diagram-labels) {
   inset-inline-start: var(--rook-x);
   inset-block-start: var(--rook-y);
 }
+body.spatial-drag #label {
+  visibility: hidden;
+  opacity: 0;
+  transition: none;
+}
+
 body.peek #label {
   inline-size: min(528px, 100vw - 24px);
-  inset-inline: clamp(12px, var(--rook-x) - 264px, 100vw - 540px) auto;
+  inset-inline: clamp(12px, var(--rook-x) - 264px, max(12px, 100vw - 540px)) auto;
   inset-block-start: calc(var(--rook-y) - 110px);
 }
 

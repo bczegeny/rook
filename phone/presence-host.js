@@ -880,11 +880,21 @@
     return !state.card && (["ready", "resting", "hidden", "result", "error"].includes(state.rook) || state.quiet);
   }
 
+  function clearLabelNow() {
+    clearTimeout(labelTimer);
+    labelShown = "\n";
+    const el = document.getElementById("label");
+    el.classList.remove("on");
+    el.firstElementChild.textContent = "";
+    el.lastElementChild.textContent = "";
+  }
+
   function drawLabel() {
+    if (spatial || settling) return clearLabelNow();
     let [text, detail] = ["", ""];
     if (demo !== "live") {
       text = STATE_LABELS[DEMOS[demo]] || "";
-    } else if (hoverLoop && atRest() && answer && !panelOpen) {
+    } else if (hoverLoop && atRest() && answer && !panelOpen && !drag) {
       text = "LAST ANSWER";
     } else if (state.quiet || state.card) {
       // Nothing to show.
@@ -1765,6 +1775,14 @@
 
   function resetStage(moving = false) {
     settling = null;
+    document.body.classList.toggle("spatial-drag", moving);
+    if (moving) {
+      hoverLoop = false;
+      hoverPlanet = null;
+      setCaptionHover(false);
+      flights?.pointer(false, null, performance.now() / 1000);
+      clearLabelNow();
+    }
     if (!moving || !spatialFrames) form.style.removeProperty("transform");
     dock.style.removeProperty("opacity");
     indicators();
@@ -2049,6 +2067,7 @@
       } else drag = e;
       try { hit.setPointerCapture(e.pointerId); } catch {}
       dragged = false;
+      if (labelShown === "LAST ANSWER\n") clearLabelNow();
     });
     hit.addEventListener("pointermove", (e) => {
       if (docked && !host.spatial || drag?.pointerId !== e.pointerId) return;
@@ -2065,6 +2084,7 @@
         return;
       }
       if (peekLayout) {
+        clearLabelNow();
         const offsetX = drag.clientX - (peekLayout.cx - peekLayout.area.x);
         const offsetY = drag.clientY - (peekLayout.cy - peekLayout.area.y);
         drag = null;
@@ -2105,6 +2125,7 @@
       postNative({ action: "interrupt" });
     });
     const loopHover = (on) => {
+      if (on && (spatial || settling)) return;
       hoverLoop = on;
       flights?.pointer(on, hoverPlanet, performance.now() / 1000);
       render();

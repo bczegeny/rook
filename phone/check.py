@@ -1218,15 +1218,33 @@ def check_spatial(phone, base, pointer):
         pointer("mouseReleased", x + 8, y)
         phone.js(f"begin({x},{y})")
 
-    press()
+    # Hovering shows LAST ANSWER, pressing immediately clears it, spatial drag hides #label and ignores mid-drag hover.
+    phone.js("""
+      host.apply("overlay", {overlay:{state:"ready", answers:["First answer."], details:"First answer.", flights_view:"off"}});
+      el("swarm").dispatchEvent(new PointerEvent("pointerenter"));
+    """)
+    phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER' && el('label').classList.contains('on')")
+    x0, y0 = phone.js("center()")
+    pointer("mousePressed", x0, y0)
+    assert phone.js("el('label').firstElementChild.textContent === '' && !el('label').classList.contains('on')")
+    pointer("mouseMoved", x0 + 8, y0)
+    pointer("mouseReleased", x0 + 8, y0)
+    phone.js(f"begin({x0},{y0})")
+    assert phone.js("document.body.classList.contains('spatial-drag')")
+    phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter'))")
     assert phone.js("""tick(688,110).stage[0] > 31 && Math.abs(center()[0] - 631.0588235) < 0.001 &&
+        el('label').firstElementChild.textContent === '' && !el('label').classList.contains('on') &&
         rect("snap-dock").width === 128 && !el("snap-dock").hidden && getComputedStyle(el("snap-dock")).pointerEvents === "none" &&
         !panel().hits.some(h => h[2] === 128) && !drop(688,110).commit && host.info().phase === "settling" """)
     phone.wait("landed() && center()[0] === 600")
     phone.js('restore("stale")')
     assert phone.js('host.info().phase === "settling" && el("presence-form").style.transform !== ""')
     phone.js("restore()")
-    assert phone.js("host.info().phase === 'idle' && center()[0] === 600 && el('snap-dock').hidden")
+    assert phone.js("host.info().phase === 'idle' && !document.body.classList.contains('spatial-drag') && center()[0] === 600 && el('snap-dock').hidden")
+    phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter'))")
+    phone.wait("el('label').firstElementChild.textContent === 'LAST ANSWER'")
+    phone.js("host.clearHover()")
+    phone.wait("el('label').firstElementChild.textContent === ''")
     assert phone.js("!effects().length && !panel().open && editor.value === 'draft'")
     press()
     assert phone.js("tick(689,110).surface.length === 6 && !effects().length && host.info().phase === 'free'")

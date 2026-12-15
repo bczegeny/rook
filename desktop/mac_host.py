@@ -869,6 +869,7 @@ class SpatialDrag:
         self.finishing = self.settling = False
         self.token = self.origin = None
         h = self.host
+        h.hover_pos = None
         if h.dust:
             h.dust.set_peek(h.peek_visible)
             h.dust.set_dragging(False)
@@ -1029,7 +1030,7 @@ class Host:
         self.desired = self.current = self.companion_name = ""
         self.companion = self.hold = self.follow = self.outside = None
         self.dust = self.hero_bg = self.tap = self.quick = self.panel = self.web = None
-        self.mouse_cache = None
+        self.mouse_cache = self.hover_pos = None
         self.hits_version = 0
         self.loaded = self.peek = self.docked = self.panel_open = self.quick_open = False
         self.at_rest = True
@@ -1066,7 +1067,7 @@ class Host:
     def frame(self, frame):
         if self.panel.frame() != frame:
             self.panel.setFrame_display_(frame, True)
-            self.mouse_cache = None
+            self.mouse_cache = self.hover_pos = None
             if self.dust:
                 self.dust.bounds_changed()
             if self.loaded and not self.drag.token:
@@ -1292,41 +1293,66 @@ class Host:
             mask = A.NSEventMaskLeftMouseDown | A.NSEventMaskRightMouseDown
             self.outside = A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, clicked)
 
-    def mouse_move(self, point, flags, ts):
+    def mouse_targets(self):
+        seen, targets = set(), []
+        for ta in self.web.trackingAreas() or ():
+            owner = ta.owner()
+            if (owner is not None and owner != self.web and (ta.options() & A.NSTrackingMouseMoved)
+                    and id(owner) not in seen):
+                seen.add(id(owner))
+                targets.append(owner)
+        return targets or [self.web]
+
+    def mouse_move(self, point, flags, ts, kind="move"):
+        wid = self.panel.windowNumber()
+        targets = self.mouse_targets()
+        if kind in ("enter", "exit"):
+            ev_type = A.NSEventTypeMouseEntered if kind == "enter" else A.NSEventTypeMouseExited
+            make_ee = A.NSEvent.enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData_
+            ee = make_ee(ev_type, point, flags, ts, wid, None, 0, 0, None)
+            sel = "mouseEntered:" if kind == "enter" else "mouseExited:"
+            method = "mouseEntered_" if kind == "enter" else "mouseExited_"
+            if ee:
+                for target in targets:
+                    if target.respondsToSelector_(sel):
+                        getattr(target, method)(ee)
+            if kind == "exit":
+                return
         make = A.NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_
-        event = make(A.NSEventTypeMouseMoved, point, flags, ts, self.panel.windowNumber(), None, 0, 0, 0)
+        event = make(A.NSEventTypeMouseMoved, point, flags, ts, wid, None, 0, 0, 0)
         if event:
-            self.web.mouseMoved_(event)
+            for target in targets:
+                if target.respondsToSelector_("mouseMoved:"):
+                    target.mouseMoved_(event)
 
     def planet_hit(self, point):
         return A.NSPointInRect(point, self.panel.contentView().bounds()) and self.dust.planet_at(point)
 
-    def update_planet(self, event):
-        if not self.dust.interactive and not self.dust.planet_hit:
+    def update_planet(self, event, from_global=False):
+        if not self.dust or (not self.dust.interactive and not self.dust.planet_hit):
             if not self.drag.token:
-                self.update_mouse()
+                self.update_mouse(event=event, from_global=from_global)
             return
         point = self.panel.convertPointFromScreen_(screen_point(event))
         hit = self.planet_hit(point)
         if hit == self.dust.planet_hit:
             if not self.drag.token:
-                self.update_mouse()
+                self.update_mouse(event=event, from_global=from_global)
             return
         self.dust.planet_hit = hit
-        self.mouse_cache = None
-        entering = hit and self.panel.ignoresMouseEvents()
-        self.update_mouse()
-        if entering and not self.panel.ignoresMouseEvents():
-            self.mouse_move(point, event.modifierFlags(), event.timestamp())
+        self.mouse_cache = self.hover_pos = None
+        self.update_mouse(event=event, from_global=from_global)
 
-    def update_mouse(self, clock=None):
+    def update_mouse(self, clock=None, event=None, from_global=False):
         take = False
         interactive = not self.panel.ignoresMouseEvents()
+        at = pos = None
         if not self.smoke:
             at, frame = A.NSEvent.mouseLocation(), self.panel.frame()
             pressed = A.NSEvent.pressedMouseButtons()
-            key = (round(at.x, 1), round(at.y, 1), pressed, frame, self.hits_version, interactive)
-            if not self.drag.token and key == self.mouse_cache:
+            pos = (round(at.x, 1), round(at.y, 1))
+            key = (*pos, pressed, frame, self.hits_version, interactive)
+            if not self.drag.token and key == self.mouse_cache and not (from_global and interactive and pos != self.hover_pos):
                 return
             self.mouse_cache = key
             page = (at.x - frame.origin.x, A.NSMaxY(frame) - at.y)
@@ -1337,10 +1363,22 @@ class Host:
                 take = True
         if take != interactive:
             if not take:
-                self.mouse_move((-1, -1), 0, uptime())
+                self.hover_pos = None
+                self.mouse_move((-1, -1), 0, uptime(), "exit")
             self.panel.setIgnoresMouseEvents_(not take)
-            if not take:
+            if take and at is not None and not self.drag.token:
+                self.hover_pos = pos
+                point = self.panel.convertPointFromScreen_(at)
+                flags = event.modifierFlags() if event else A.NSEvent.modifierFlags()
+                ts = event.timestamp() if event else uptime()
+                self.mouse_move(point, flags, ts, "enter")
+            elif not take:
                 self.js("window.rookPresenceHost?.clearHover()")
+        elif (take and from_global and at is not None and pos != self.hover_pos and not self.drag.token
+              and event and event.type() == A.NSEventTypeMouseMoved):
+            self.hover_pos = pos
+            point = self.panel.convertPointFromScreen_(at)
+            self.mouse_move(point, event.modifierFlags(), event.timestamp(), "move")
 
     def hand_back(self):
         self.panel.orderOut_(None)
@@ -1644,13 +1682,17 @@ class Host:
             request.setValue_forHTTPHeaderField_(token, "X-Rook-Presence-Token")
         web.loadRequest_(request)
         self.timers = [timer(1, self.follow_active), timer(0.05, self.update_mouse)]
-        if self.dust:
-            def local(event):
-                self.update_planet(event)
-                return event
-            mask = A.NSEventMaskMouseMoved | A.NSEventMaskLeftMouseDown
-            self.monitors = [A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, self.update_planet),
-                             A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, local)]
+
+        def global_mouse(event):
+            self.update_planet(event, from_global=True)
+
+        def local_mouse(event):
+            self.update_planet(event, from_global=False)
+            return event
+
+        mask = A.NSEventMaskMouseMoved | A.NSEventMaskLeftMouseDown
+        self.monitors = [A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, global_mouse),
+                         A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, local_mouse)]
         if self.args.enable_keys:
             self.tap = EventTapHost(self.emit, self.args.talk_keys)
             self.tap.start()
@@ -1979,6 +2021,49 @@ def self_check():
     assert host.drag.valid(commit, "4") and not host.drag.valid(dict(commit, gen=1), "4")
     host.companion = True
     assert not host.drag.valid(commit, "4")
+    # Verify non-key hover forwarding targets WebKit's NSTrackingMouseMoved observer and deduplicates owners.
+    fake_a = Mock()
+    fake_a.NSTrackingMouseMoved = 2
+    fake_a.NSEventTypeMouseMoved = 5
+    fake_a.NSMaxY = lambda rect: rect.origin.y + rect.size.height
+    fake_a.NSPointInRect = lambda pt, rect: (rect[0] <= pt[0] <= rect[0] + rect[2]
+                                             and rect[1] <= pt[1] <= rect[1] + rect[3])
+    fake_a.NSEvent.pressedMouseButtons.return_value = 0
+    fake_a.NSEvent.modifierFlags.return_value = 0
+    obs = Mock()
+    host.web = Mock()
+    host.web.trackingAreas.return_value = [
+        Mock(owner=lambda: host.web, options=lambda: 2),
+        Mock(owner=lambda: obs, options=lambda: 2),
+        Mock(owner=lambda: obs, options=lambda: 2),
+    ]
+    pt_cls = lambda x, y: argparse.Namespace(x=x, y=y)
+    rect_obj = argparse.Namespace(origin=pt_cls(100, 100), size=argparse.Namespace(width=560, height=340))
+    ignored = [True]
+    host.panel = Mock()
+    host.panel.ignoresMouseEvents.side_effect = lambda: ignored[0]
+    host.panel.setIgnoresMouseEvents_.side_effect = lambda v: ignored.__setitem__(0, v)
+    host.panel.frame.return_value = rect_obj
+    host.panel.convertPointFromScreen_.side_effect = lambda p: (p.x - 100, p.y - 100)
+    host.hits = [(190, 20, 180, 180)]
+    sent_moves = []
+    with patch.dict(globals(), A=fake_a), patch.object(sys.modules[__name__], "uptime", return_value=1.0), \
+            patch.object(host, "mouse_move", side_effect=lambda *a: sent_moves.append(a)), patch.object(host, "js") as js_mock:
+        assert host.mouse_targets() == [obs]
+        fake_a.NSEvent.mouseLocation.return_value = pt_cls(380, 330)
+        host.update_mouse()
+        assert not ignored[0] and sent_moves[-1][3] == "enter"
+        # Global move at a new point inside the hit rect forwards "move" even if the timer cached first.
+        fake_a.NSEvent.mouseLocation.return_value = pt_cls(390, 330)
+        host.update_mouse()
+        ev = Mock(type=lambda: 5, modifierFlags=lambda: 0, timestamp=lambda: 2.0)
+        host.update_mouse(event=ev, from_global=True)
+        assert sent_moves[-1][3] == "move" and sent_moves[-1][0] == (290, 230)
+        # Moving outside sends "exit", re-enables click-through, and clears hover.
+        fake_a.NSEvent.mouseLocation.return_value = pt_cls(10, 10)
+        host.update_mouse()
+        assert ignored[0] and sent_moves[-1][3] == "exit"
+        js_mock.assert_called_with("window.rookPresenceHost?.clearHover()")
     with tempfile.TemporaryDirectory(prefix="rook-mac-host-") as directory:
         base = Path(directory)
         python, packages, app = base / "python", base / "packages", base / "Rook.app"
