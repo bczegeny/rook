@@ -51,7 +51,7 @@ impl Presence {
         let mut warm = [[0.; 4]; 640];
         thinking::targets(Default::default(), "rook", 0., 0., &mut warm);
         sketch::targets(None, "read7_a", 0., 0., None, &mut [0.; 640], &mut warm);
-        genesis::targets(0., 0., -1., &mut warm);
+        genesis::targets(0., 0., &mut warm);
         card::targets(0., 0., -1., 384., 192., 0, 0., &mut warm);
         Self {
             pack: crate::pack::Pack::new(crate::json::Json::Null).unwrap(),
@@ -93,6 +93,11 @@ impl Presence {
     pub fn age(&self, tick: u64) -> f32 {
         tick.saturating_sub(self.since) as f32 * DT
     }
+    // A launch can precede its thread ID. Emit one wave per gather, even for a batch.
+    pub fn wave(&self, tick: u64) -> Option<f32> {
+        let age = (self.age(tick) - 0.64) * 1.16;
+        (self.name == "send_genesis" && (0.0..0.40).contains(&age)).then_some(age)
+    }
     pub fn wide(&self) -> bool {
         matches!(self.name, "frame" | "render")
             || matches!(self.old.0, "frame" | "render") && self.motion[0] < 1.2
@@ -118,6 +123,8 @@ impl Presence {
             && name == "send_genesis"
             && self.age(tick) < genesis::SEND_FIRE
         {
+            let elapsed = genesis::gather_time(self.age(tick));
+            self.since = tick - (elapsed / DT).round() as u64;
             self.name = name;
             return;
         }
@@ -206,7 +213,8 @@ impl Presence {
         }
         let age = self.age(tick);
         let name = self.name;
-        let home = name == "loop";
+        let boom = name == "send_genesis";
+        let home = name == "loop" || boom;
         let error = name == "sink";
         let glide = |x: &mut f32, goal: f32, tau: f32| *x += (goal - *x) * (1. - (-DT / tau).exp());
         let level = t.raw_level().unwrap_or(0.);
@@ -244,7 +252,7 @@ impl Presence {
         glide(&mut self.mode[3], error as u8 as f32, 0.8);
         glide(&mut self.cohesion, if error { 0.4 } else { 1. }, 0.3);
         self.dim = (self.dim
-            + if home && (age > 1.2 || self.since == 0) {
+            + if home && (boom || self.old.0 == "send_genesis" || age > 1.2 || self.since == 0) {
                 DT / 2.
             } else {
                 -DT / 0.6
@@ -262,12 +270,15 @@ impl Presence {
                 0.2,
             )
         }
-        let fly = if home || voiced(name) {
+        let delay = if boom { 0.30 } else { self.delay() };
+        let fly = if boom && self.old.0 != "loop" {
+            0.16
+        } else if home || voiced(name) {
             0.
         } else {
             0.35 * self.delay()
         };
-        let loosen = if self.since == 0 {
+        let loosen = if self.since == 0 || boom {
             0.
         } else if self.fast {
             1.
@@ -275,8 +286,8 @@ impl Presence {
             0.08
         };
         self.mode[0] = self.light as u8 as f32;
-        self.mode[1] = (!home) as u8 as f32;
-        self.mode[2] = if age >= 0.31 * self.delay() + fly || self.since == 0 {
+        self.mode[1] = if boom { 2. } else { (!home) as u8 as f32 };
+        self.mode[2] = if age >= 0.31 * delay + fly || self.since == 0 {
             0.
         } else if self.old.0 == "loop" {
             1.
@@ -285,7 +296,7 @@ impl Presence {
         };
         self.motion = [
             if self.since == 0 { 10. } else { age },
-            self.delay(),
+            delay,
             fly,
             self.pace,
         ];
@@ -314,18 +325,13 @@ impl Presence {
                 return self.diagram.targets(age, out);
             }
             let out = &mut out[..640];
-            let fire = if age < genesis::SEND_FIRE {
-                -1.
-            } else {
-                age - genesis::SEND_FIRE
-            };
             let form = self.pack.form(n);
             match n {
                 "loop" => (),
                 "frame" => {
                     card::targets(now, age, close, self.card[0], self.card[1], 0, level, out)
                 }
-                "send_genesis" => genesis::targets(now, age, fire, out),
+                "send_genesis" => genesis::targets(now, age, out),
                 "send_turbine" | "send_array" => genesis::device(
                     n == "send_turbine",
                     now,
@@ -333,7 +339,7 @@ impl Presence {
                     form.persp.unwrap_or(320.),
                     out,
                 ),
-                "breath" => genesis::breath_targets(now, age, fire, out),
+                "breath" => genesis::breath_targets(now, age, out),
                 n if voiced(n) => {
                     self.voice.targets(form, n, now, out);
                     if self.light && n == "sphere" {

@@ -549,10 +549,10 @@ impl Engine {
             "bang" => {
                 self.time.opened = true;
                 p.select("genesis", tick);
-                let remaining = (crate::genesis::SEND_FIRE - p.age(tick)).max(0.);
+                let remaining = (crate::genesis::BIRTH - p.age(tick)).max(0.);
                 self.time.orbit.event(
                     planet,
-                    -remaining - 0.4 - crate::DT,
+                    -remaining - crate::DT,
                     -1.,
                     0.,
                 );
@@ -730,7 +730,7 @@ impl Engine {
             self.queue
                 .write_buffer(&self.braid, 0, cast_slice(&p.strands));
         }
-        let wave_age = self.time.orbit.wave();
+        let wave_age = p.wave(self.time.tick);
         let mut label_count = 0;
         if busy {
             let mut bodies = self.time.orbit.bodies();

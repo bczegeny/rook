@@ -78,7 +78,9 @@ fn spring(i: u32, s: Seed) -> Particle {
     let period = 2.0 + 2.0 * f32((hash >> 8u) & 255u) / 255.0;
     let now = viewport.elapsed + 6.0;
     let age = icon.motion.x;
-    let pace = icon.motion.w;
+    let boom = icon.mode.y == 2.0;
+    let blend = select(0.0,smoothstep(0.0,0.12,age)*(1.0-smoothstep(1.15,1.47,age)),boom);
+    let pace = icon.motion.w + 0.80*blend;
     let since = age - s.color.z*icon.motion.y;
     let a = s.id.x + now * TAU / 10.5;
     var loop_goal = vec4f(loop_point(a)+vec2f(0,s.id.y),0.775+0.225*cos(a),0);
@@ -87,10 +89,14 @@ fn spring(i: u32, s: Seed) -> Particle {
     if i < 640u && loop_style() == 6u {
         let styled = lit_loop(i, s, now);
         loop_goal = styled.goal;
-        size = styled.size*select(0.0, 1.0, icon.mode.y == 0.0);
+        size = styled.size*select(0.0, 1.0, icon.mode.y == 0.0 || boom);
     }
     var goal = loop_goal;
     if icon.mode.y > 0.0 { goal = goals[i]; goal.y += icon.form_y; }
+    if boom {
+        // Keep the lit loop moving at the dispatch anchor throughout the burst.
+        goal = mix(loop_goal+vec4f(0,icon.form_y-icon.rest_y,0,0),goal,blend);
+    }
     if i<640u && icon.mode.y>0.0 {
         let gate = goals[32768u+i/4u][i%4u];
         if gate>0.0 {
@@ -106,7 +112,7 @@ fn spring(i: u32, s: Seed) -> Particle {
         if icon.mode.z == 2.0 { old = goals[16384u+i]; old.y += icon.held_y; }
         let u = max(0.0,since)/max(icon.motion.z,0.00001);
         let e = 1.0-pow(1.0-u,3.0);
-        let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5);
+        let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5 && !boom);
         goal = mix(old,goal,e)+vec4f(rotate(vec2f(scatter,0),f32(i)*2.39996),0,0);
     }
     if icon.carry.x != 0.0 || icon.carry.y != 0.0 { xy = carried(hash, xy, goal.xy); }
@@ -133,7 +139,7 @@ fn spring(i: u32, s: Seed) -> Particle {
     let d = goal.xy-xy;
     let phase = now*s.id.w+s.geometry.x;
     let jitter = icon.spring.y*vec2f(sin(phase),cos(2.0*phase));
-    let bend = select(0.0,s.color.w*k*0.5*(1.0-since*2.0*pace),since>0.0 && since<0.5/pace);
+    let bend = select(0.0,s.color.w*k*0.5*(1.0-since*2.0*pace),!boom && since>0.0 && since<0.5/pace);
     // Swirl turns each grain about its goal, some one way and some the other.
     let curl = 0.7*icon.carry.z*s.color.w*k*vec2f(-d.y,d.x);
     velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
@@ -323,7 +329,7 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         let wave_grains = u32(bodies[ORBIT].motion.z);
         if slot < wave_grains {
-            rows[i] = genesis_wave(i,slot,lane.wave_age+0.40);
+            rows[i] = genesis_wave(i,slot,lane.wave_age);
         } else {
             rows[i] = comet(i,slot-wave_grains);
         }

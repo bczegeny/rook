@@ -14,7 +14,15 @@ const BACK: f64 = 0.45;
 const FALL: f64 = 0.8;
 const PULSE: f64 = 0.12;
 pub const SEND_FIRE: f32 = 2.43;
-pub const SEND_END: f32 = SEND_FIRE + (BACK + FALL) as f32;
+// Sonic Boom keeps the original paths. Only the gather, burst and birth clocks run faster.
+pub const BOOM_FIRE: f32 = 0.58;
+pub const BIRTH: f32 = 0.93;
+pub const SEND_END: f32 = 1.47;
+const RETURN_RATE: f32 = 1.62;
+
+pub fn gather_time(breath_age: f32) -> f32 {
+    (breath_age - MORPH as f32).max(0.) * BOOM_FIRE / (SEND_FIRE - MORPH as f32)
+}
 
 struct Grain {
     along: f64,
@@ -59,8 +67,9 @@ fn smoother(x: f64) -> f64 {
     x * x * x * (x * (6.0 * x - 15.0) + 10.0)
 }
 
-fn bearings(grains: &[Grain; GRAINS], fire: f64) -> [f64; GRAINS] {
-    let flow = (fire + BACK + 0.5 * FALL) * TAU / LOOP_PERIOD;
+fn bearings(grains: &[Grain; GRAINS]) -> [f64; GRAINS] {
+    let landing = f64::from(BOOM_FIRE) + (BACK + 0.5 * FALL) / f64::from(RETURN_RATE);
+    let flow = landing * TAU / LOOP_PERIOD;
     let mut order: [(usize, f64); GRAINS] = array::from_fn(|i| {
         let (sin, cos) = (grains[i].along + flow).sin_cos();
         (i, (1.8 * 52.0 * sin * cos).atan2(60.0 * sin))
@@ -73,33 +82,33 @@ fn bearings(grains: &[Grain; GRAINS], fire: f64) -> [f64; GRAINS] {
     bearings
 }
 
-/// Write 640 pre-spring targets for a new thread. `now` follows the resting loop's clock.
-/// `age` measures seconds since the form began. Pass `-1` for `fire_age` until it fires.
-pub fn targets(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]]) {
-    evaluate(now, age, fire_age, out, true);
+/// Keep the seed assignments and loop in real time while the ball gathers and bursts.
+pub fn targets(now: f32, age: f32, out: &mut [[f32; 4]]) {
+    let path = if age < BOOM_FIRE {
+        MORPH as f32 + (SEND_FIRE - MORPH as f32) * age / BOOM_FIRE
+    } else {
+        SEND_FIRE + (age - BOOM_FIRE) * RETURN_RATE
+    };
+    evaluate(now, age, path, out, true);
 }
 
-/// Write the Genesis targets for a send to a thread that already exists:
-/// the loop closes into the centre ball, flashes at the fire, and unwinds back into the loop.
-pub fn breath_targets(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]]) {
-    evaluate(now, age, fire_age, out, false);
+/// A send to a planet already in orbit keeps the original pulse and comet timing.
+pub fn breath_targets(now: f32, age: f32, out: &mut [[f32; 4]]) {
+    evaluate(now, age, age, out, false);
 }
 
-fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool) {
+fn evaluate(now: f32, loop_age: f32, age: f32, out: &mut [[f32; 4]], burst: bool) {
     let Seeds {
         grains,
         phase_order,
     } = seeds();
     let age = f64::from(age);
-    let fire_age = f64::from(fire_age);
-    let fire = if fire_age < 0.0 {
-        f64::from(SEND_FIRE)
-    } else {
-        (age - fire_age).max(MORPH + 0.8)
-    };
-    let flow = age * TAU / LOOP_PERIOD;
+    let fire = f64::from(SEND_FIRE);
+    let fire_age = age - fire;
+    let loop_age = f64::from(loop_age);
+    let flow = loop_age * TAU / LOOP_PERIOD;
     // Move seed assignments by the loop's phase when the form began.
-    let shift = ((f64::from(now) - age).rem_euclid(LOOP_PERIOD) * GRAINS as f64 / LOOP_PERIOD)
+    let shift = ((f64::from(now) - loop_age).rem_euclid(LOOP_PERIOD) * GRAINS as f64 / LOOP_PERIOD)
         .round_ties_even() as usize
         % GRAINS;
     let charge = smoother((age.min(fire) - (fire - CHARGE)) / CHARGE);
@@ -108,8 +117,7 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
     let (spin_sin, spin_cos) = spin.sin_cos();
     let (tilt_sin, tilt_cos) = 0.45_f64.sin_cos();
     let radius = 13.0 * (1.0 - 0.32 * charge);
-    let bearings =
-        (burst && (0.0..BACK + FALL).contains(&fire_age)).then(|| bearings(grains, fire));
+    let bearings = (burst && (0.0..BACK + FALL).contains(&fire_age)).then(|| bearings(grains));
     let pulse = !burst && fire_age >= 0.0;
     let done = if burst {
         BACK + FALL

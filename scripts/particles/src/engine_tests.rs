@@ -622,7 +622,9 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
         for genesis in [false, true] {
             if genesis {
                 h.command(br#"{"cmd":"bang","index":0}"#).unwrap();
-                let delay = -h.gpu.time.orbit.bodies()[SYSTEMS][5] - 0.40;
+                let birth = -h.gpu.time.orbit.bodies()[SYSTEMS][5];
+                assert!((birth - DT - 0.93).abs() < 1e-5);
+                let delay = birth - 0.29;
                 assert!(h.tick((delay / DT).floor() * DT, None, 1., 0., 0.));
             }
             let mut waves = 0;
@@ -656,11 +658,11 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                     }
                 }
                 let wave = &rows[end..end + 480];
+                let wave_age = h.gpu.presence.wave(h.gpu.time.tick);
                 if !genesis {
-                    assert!(orbit.wave().is_none());
+                    assert!(wave_age.is_none());
                     assert!(wave.iter().all(|p| p[2] == 0.), "opening ring at {frame}");
-                } else if let Some(birth) = orbit.wave() {
-                    let age = birth + 0.40;
+                } else if let Some(age) = wave_age {
                     let w_u = (age / 0.40).clamp(0., 1.);
                     let spread = 1. - 0.94 * (1. - w_u).powf(1.6);
                     max_spread = max_spread.max(spread);
@@ -685,12 +687,12 @@ fn peek_opening_and_genesis_follow_the_ellipse() {
                         inside(p[0], p[1], p[6] + p[4].hypot(p[5]));
                     }
                 } else if frame >= 30 {
-                    // Once the shockwave reaches the planets (birth >= 0.02), no persistent orbit ring remains.
-                    assert!(orbit.wave().is_none(), "lingering ring at {frame}");
+                    // The wave fades as the planet appears.
+                    assert!(wave_age.is_none(), "lingering ring at {frame}");
                 }
             }
             if genesis {
-                assert!((24..=26).contains(&waves), "roster {n} waves={waves}");
+                assert!((20..=21).contains(&waves), "roster {n} waves={waves}");
                 assert!(max_spread > 0.99, "shockwave must reach planet radius, got {max_spread}");
             } else {
                 assert_eq!(waves, 0, "roster {n}");
@@ -1006,7 +1008,7 @@ fn offscreen_abi() {
             bytemuck::cast_slice::<_, [f32; 12]>(&landed)[bodies[SYSTEMS + 1][0] as usize][2] > 1.5
         );
         assert!(command(r#"{"cmd":"bang","index":2}"#));
-        assert_eq!(frame(2.7, 768).0["form"].text(), Some("send_genesis"));
+        assert_eq!(frame(0.8, 768).0["form"].text(), Some("send_genesis"));
         let wave = read(&(*h).gpu, &(*h).gpu.rows);
         let wave = bytemuck::cast_slice::<_, [f32; 12]>(&wave);
         assert!(wave[end + 72..end + 480].iter().any(|p| p[2] > 0.1));
@@ -1074,25 +1076,27 @@ fn genesis_pulse_skips_bang() {
     let fire = genesis::SEND_FIRE;
 
     // Right before fire: both close into the tight centre ball (radius <= 13px).
-    genesis::breath_targets(10.0, fire - 0.01, -1.0, &mut pre);
+    genesis::targets(10.0, 0.57, &mut pre);
+    assert!(pre.iter().all(|p| p[0].hypot(p[1]) < 10.0));
+    genesis::breath_targets(10.0, fire - 0.01, &mut pre);
     let max_pre = pre.iter().map(|p| p[0].hypot(p[1])).fold(0.0_f32, f32::max);
     assert!(max_pre < 10.0, "expected tight charged ball, max_r={max_pre}");
 
     // Right at fire: pulse flashes bright while staying in the ball.
-    genesis::breath_targets(10.02, fire + 0.01, 0.01, &mut flash);
+    genesis::breath_targets(10.02, fire + 0.01, &mut flash);
     let pre_b: f32 = pre.iter().map(|p| p[2]).sum::<f32>() / 640.;
     let flash_b: f32 = flash.iter().map(|p| p[2]).sum::<f32>() / 640.;
     assert!(flash_b > pre_b + 0.4, "expected flash lift: {pre_b} -> {flash_b}");
 
     // At fire + 0.25s: Big Bang detonates outward, while pulse stays compact and begins unwinding.
-    genesis::breath_targets(10.25, fire + 0.25, 0.25, &mut mid_pulse);
-    genesis::targets(10.25, fire + 0.25, 0.25, &mut mid_bang);
+    genesis::breath_targets(10.25, fire + 0.25, &mut mid_pulse);
+    genesis::targets(10.25, 0.58 + 0.25, &mut mid_bang);
     let mean_pulse = mid_pulse.iter().map(|p| p[0].hypot(p[1])).sum::<f32>() / 640.;
     let mean_bang = mid_bang.iter().map(|p| p[0].hypot(p[1])).sum::<f32>() / 640.;
     assert!(mean_pulse < 15.0 && mean_bang > 28.0, "pulse={mean_pulse} bang={mean_bang}");
 
     // After PULSE + 0.35 + FALL (1.27s): fully unwound back onto the resting loop (width ~120px, z == 0).
-    genesis::breath_targets(11.35, fire + 1.35, 1.35, &mut done);
+    genesis::breath_targets(11.35, fire + 1.35, &mut done);
     let max_x = done.iter().map(|p| p[0].abs()).fold(0.0_f32, f32::max);
     let max_z = done.iter().map(|p| p[3].abs()).fold(0.0_f32, f32::max);
     assert!(max_x > 58.0 && max_z < 1e-6, "expected loop: max_x={max_x} max_z={max_z}");
@@ -1103,10 +1107,10 @@ fn genesis_pulse_skips_bang() {
     assert_eq!(p.name, "breath");
     p.select("send_genesis", 50);
     assert_eq!(p.name, "send_genesis");
-    assert!((p.age(50) - 40. * DT).abs() < 1e-5);
+    assert!((p.age(50) - DT).abs() < 1e-5);
     // A planet's bang selects genesis again mid-gather: the gather clock keeps running.
     p.select("genesis", 70);
-    assert!((p.age(70) - 60. * DT).abs() < 1e-5);
+    assert!((p.age(70) - 21. * DT).abs() < 1e-5);
 }
 
 #[test]
@@ -1161,7 +1165,8 @@ fn crescent_hover_fades_out() {
     assert!(h.tick(1.0, None, 1., 0., 0.));
     h.command(br#"{"cmd":"bang","index":0}"#).unwrap();
     let birth_age = h.gpu.time.orbit.bodies()[SYSTEMS][5];
-    let expected = -(crate::genesis::SEND_FIRE - 1.0) - 0.4 - DT;
+    // One second into breath is 0.4 s into its 1.83 s gather.
+    let expected = -(0.93 - 0.58 * 0.4 / 1.83) - DT;
     assert!(
         (birth_age - expected).abs() < 0.05,
         "birth_age={birth_age} expected={expected}"
@@ -1449,7 +1454,7 @@ fn track_free_orbits_and_panel_header() {
         let birth = h.gpu.time.orbit.bodies()[SYSTEMS + 1][5];
         assert!(birth < 0.);
         assert!(h.tick(-birth - 0.12, None, 1., 0., 0.));
-        assert!(h.gpu.time.orbit.wave().is_some());
+        assert!(h.gpu.presence.wave(h.gpu.time.tick).is_some());
         let data = read(&h.gpu, &h.gpu.rows);
         let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
         let wave = &rows[end..end + 480];
@@ -1462,9 +1467,9 @@ fn track_free_orbits_and_panel_header() {
         } else {
             assert!(wave[0][2] > 0.1 && wave[479][2] > 0.1);
         }
-        // Once the shockwave reaches the planet spawn radius (birth >= 0.02), it disappears completely (no ring).
-        assert!(h.tick(0.16, None, 1., 0., 0.));
-        assert!(h.gpu.time.orbit.wave().is_none());
+        // Once the shockwave reaches the planet, it disappears completely.
+        assert!(h.tick(0.20, None, 1., 0., 0.));
+        assert!(h.gpu.presence.wave(h.gpu.time.tick).is_none());
         scene(&mut h, mode, fit, "", true);
         assert!(h.tick(DT, None, 1., 0., 0.));
         let data = read(&h.gpu, &h.gpu.rows);
@@ -1591,11 +1596,11 @@ fn scene_snapshot_and_idempotent_effects() {
     assert_eq!(events[SYSTEMS + 2][4], -1.);
     for _ in 0..240 {
         h.tick(DT, None, 1., 0., 0.);
-        if h.gpu.time.orbit.wave().is_some() {
+        if h.gpu.presence.wave(h.gpu.time.tick).is_some() {
             break;
         }
     }
-    assert!(h.gpu.time.orbit.wave().is_some());
+    assert!(h.gpu.presence.wave(h.gpu.time.tick).is_some());
     let before = h.layout();
     h.command(launch).unwrap();
     h.command(
@@ -1603,7 +1608,7 @@ fn scene_snapshot_and_idempotent_effects() {
     )
     .unwrap();
     assert_eq!(before, h.layout());
-    assert!(h.gpu.time.orbit.wave().is_some());
+    assert!(h.gpu.presence.wave(h.gpu.time.tick).is_some());
     h.command(br#"{"cmd":"effect","event_id":4,"effect":"complete","thread_id":"b"}"#)
         .unwrap();
     h.tick(0.25, None, 1., 0., 0.);

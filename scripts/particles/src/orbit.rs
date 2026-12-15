@@ -753,13 +753,6 @@ impl Orbit {
         self.planets[i].event = [1., birth, return_age, entry];
     }
 
-    pub(crate) fn wave(&self) -> Option<f32> {
-        self.planets
-            .iter()
-            .map(|p| p.event[1])
-            .find(|age| (-0.40..0.02).contains(age))
-    }
-
     pub fn step(&mut self, dt: f32, hover: Option<usize>, closing: f32) {
         let dt = f64::from(dt).clamp(0.0, 0.1);
         for i in 0..2 {
@@ -780,7 +773,10 @@ impl Orbit {
             let lift = f64::from(u8::from(self.hover == Some(index)));
             planet.lift += (lift - planet.lift) * lift_ease;
             if planet.event[0] >= 0. {
-                planet.event[1] += dt as f32;
+                // Count down in seconds, then speed up the planet, moons, trail and label together.
+                let birth = &mut planet.event[1];
+                *birth += dt as f32;
+                *birth += 0.6 * birth.clamp(0., dt as f32);
                 if planet.event[2] >= 0. {
                     planet.event[2] += dt as f32;
                 }
