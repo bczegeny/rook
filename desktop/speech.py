@@ -1561,9 +1561,9 @@ def check_cloud():
         srv.shutdown()
 
 
-def encode_render(pcm, sample_rate, dest_path, stop):
-    """Encode s16le mono PCM to Ogg Opus (32 kbps) when ffmpeg is on PATH, else WAV, writing mode 0600 to dest_path.
-    Return (content_type, error). Never opens pw-play."""
+def encode_render(pcm, sample_rate, dest_path, stop, fmt="ogg"):
+    """Encode s16le mono PCM to Ogg Opus (32 kbps) or AAC-in-M4A (64 kbps) when ffmpeg is on PATH, else WAV,
+    writing mode 0600 to dest_path. Return (content_type, error). Never opens pw-play."""
     if stop.is_set():
         return None, "cancelled"
     if not pcm:
@@ -1573,10 +1573,42 @@ def encode_render(pcm, sample_rate, dest_path, stop):
     try:
         ffmpeg = desk.find_tool("ffmpeg")
         if ffmpeg:
+            if fmt == "m4a":
+                m4a_tmp = f"{tmp}.m4a"
+                cmd = [
+                    ffmpeg, "-v", "error", "-y", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                    "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", "-f", "ipod", m4a_tmp,
+                ]
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    **desk.subprocess_kwargs(),
+                )
+                try:
+                    proc.communicate(pcm, timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    try:
+                        os.unlink(m4a_tmp)
+                    except OSError:
+                        pass
+                    return None, "ffmpeg timed out while encoding audio."
+                if stop.is_set() or proc.returncode != 0 or not os.path.isfile(m4a_tmp):
+                    try:
+                        os.unlink(m4a_tmp)
+                    except OSError:
+                        pass
+                    return None, "cancelled" if stop.is_set() else "ffmpeg could not encode audio."
+                os.chmod(m4a_tmp, 0o600)
+                os.replace(m4a_tmp, dest)
+                return "audio/mp4", None
+            cmd = [
+                ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+                "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1",
+            ]
+            ctype = "audio/ogg"
             proc = subprocess.Popen(
-                [ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
-                 "-c:a", "libopus", "-b:a", "32k", "-application", "voip", "-f", "ogg", "pipe:1"],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 **desk.subprocess_kwargs(),
             )
             try:
@@ -1593,7 +1625,7 @@ def encode_render(pcm, sample_rate, dest_path, stop):
             with os.fdopen(fd, "wb") as handle:
                 handle.write(out)
             os.replace(tmp, dest)
-            return "audio/ogg", None
+            return ctype, None
         fd = desk.open_file(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
             with wave.open(handle, "wb") as wav:

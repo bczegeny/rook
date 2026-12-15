@@ -312,6 +312,44 @@ function drawBody(x, draft, steps) {
 
 // The conversation is keyed by request. Each exchange has three parts, the request, the trail and the answer, and
 // each is redrawn only when its own data changes, so a draft four times a second leaves the trail and the scroll alone.
+const HUMAN_SOURCES = new Set(["spoken", "typed"]);
+const INTERNAL_PROMPT_LABELS = {
+  startup: "Startup prompt",
+  watch: "Watcher context",
+  batch: "Queued updates prompt",
+  timer: "Timer prompt",
+};
+const openPrompts = new Set();
+
+function isHumanExchange(x) {
+  return Boolean(x.cmd || x.voice || !x.source || HUMAN_SOURCES.has(x.source));
+}
+
+function isSilentPass(x) {
+  return !isHumanExchange(x) && typeof x.answer === "string" && x.answer.trim().toUpperCase() === "PASS";
+}
+
+function drawAskHead(x) {
+  const shown = x.images ? ` · ${count(x.images, "photo")}` : "";
+  const meta = make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}${shown}`);
+  if (!x.text) return [meta, make("p", "ask ask-waiting", "Your words are on their way to Rook.")];
+  if (isHumanExchange(x)) return [meta, make("p", "ask", x.text)];
+  const fold = make("details", "ask-fold");
+  const foldKey = x.turn || x.key;
+  fold.open = openPrompts.has(foldKey);
+  fold.addEventListener("toggle", () => {
+    if (fold.open) openPrompts.add(foldKey);
+    else openPrompts.delete(foldKey);
+  });
+  const summary = make("summary", "ask-fold-summary");
+  const label = INTERNAL_PROMPT_LABELS[x.source] || "System prompt";
+  const chevron = icon("dot", "trail-chevron");
+  chevron.replaceChildren(chevronPath());
+  summary.append(make("span", "ask-fold-label", label), chevron);
+  fold.append(summary, make("p", "ask ask-internal", x.text));
+  return [meta, fold];
+}
+
 const drawn = new Map();  // key -> {el, head, trail, body, sigs}
 
 function drawExchange(x) {
@@ -331,9 +369,7 @@ function drawExchange(x) {
     body: JSON.stringify([x.state, x.answer, x.phase, x.error, draft, steps.length > 0]),
   };
   if (slot.sigs.head !== sigs.head) {
-    const ask = x.text ? make("p", "ask", x.text) : make("p", "ask ask-waiting", "Your words are on their way to Rook.");
-    const shown = x.images ? ` · ${count(x.images, "photo")}` : "";
-    slot.head.replaceChildren(make("p", "ask-meta label", `${clock(x.at)} · ${whereFrom(x)}${shown}`), ask);
+    slot.head.replaceChildren(...drawAskHead(x));
   }
   if (slot.sigs.trail !== sigs.trail) drawTrail(slot, x, steps, done);
   if (slot.sigs.body !== sigs.body) slot.body.replaceChildren(...drawBody(x, draft, steps));
@@ -346,15 +382,16 @@ function drawExchange(x) {
 // down. Growth at the top never moves what the owner scrolled to: the browser anchors the scroll to what they read.
 function render() {
   app.exchanges.sort((a, b) => b.at - a.at);
-  const keep = new Set(app.exchanges.map((x) => x.key));
+  const visible = app.exchanges.filter((x) => !isSilentPass(x));
+  const keep = new Set(visible.map((x) => x.key));
   for (const [key, slot] of drawn) if (!keep.has(key)) { slot.el.remove(); drawn.delete(key); }
   let last = $("empty");
-  for (const x of app.exchanges) {
+  for (const x of visible) {
     const el = drawExchange(x);
     if (last.nextElementSibling !== el) last.after(el);  // Moves only what is out of order.
     last = el;
   }
-  $("empty").hidden = app.exchanges.length > 0;
+  $("empty").hidden = visible.length > 0;
   renderPresence();
   renderCard();
   renderStop();
@@ -404,8 +441,16 @@ function renderPresence() {
     ?? (mood === "speaking" && app.collapsed && !app.card ? "Speaking" : "");  // With no text to read, speech says so too.
   $("presence-label").textContent = label;
   $("shell").dataset.mood = mood;
-  $("presence").setAttribute("aria-label", voice.phase === "recording" ? "Stop and send to Rook"
-    : voice.playing ? "Stop Rook speaking and talk" : "Talk to Rook");
+  const talkLabel = voice.phase === "recording" ? "Stop and send to Rook"
+    : voice.playing ? "Stop Rook speaking and talk" : "Talk to Rook";
+  $("presence").setAttribute("aria-label", talkLabel);
+  const mic = $("ask-mic");
+  if (mic) {
+    const active = voice.phase === "recording" || voice.phase === "asking";
+    mic.setAttribute("aria-pressed", String(active));
+    mic.setAttribute("aria-label", talkLabel);
+    mic.dataset.phase = voice.phase;
+  }
   if (typeof RookPresence !== "undefined") RookPresence.set(mood, doing?.kind ?? null, doing?.n ?? null);
   renderNote();
 }
@@ -449,11 +494,32 @@ function onPresenceTap() {
   startRecording();
 }
 
+// Minimal valid 44-byte silent PCM WAV data URI used to genuinely unlock <audio> elements inside iOS user gestures.
+const SILENT_WAV = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
 function unlockAudio() {
-  // The first tap lets the page play sound later without one; the elements load nothing until a piece arrives.
-  for (const el of voice.els) if (!el.dataset.unlocked) {
+  // Play a tiny silent clip inside a user gesture so iOS Safari / standalone PWA allows async el.play() seconds later.
+  for (const el of voice.els) {
+    if (el.dataset.unlocked === "1" || el.dataset.piece) continue;
     el.dataset.unlocked = "1";
-    el.load();
+    const prevMuted = el.muted;
+    el.muted = true;
+    el.src = SILENT_WAV;
+    const p = el.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        if (!el.dataset.piece) {
+          el.pause();
+          el.removeAttribute("src");
+        }
+        el.muted = prevMuted;
+      }).catch(() => {
+        el.muted = prevMuted;
+        delete el.dataset.unlocked;
+      });
+    } else {
+      el.muted = prevMuted;
+    }
   }
   try {  // The tap also starts the audio clock that measures Rook's speech for the globe.
     voice.audio ??= new AudioContext();
@@ -668,8 +734,13 @@ async function keepAwake(on) {
 
 // Voice out: each speech event names a piece of the answer. The pieces play in order on two audio elements that take
 // turns, so the next piece is loaded while one plays and starts the moment it ends.
+const PREFER_M4A = (() => {
+  try { return new Audio().canPlayType('audio/ogg; codecs="opus"') === ""; } catch { return false; }
+})();
+
 function speechUrl(piece) {
-  return `/speech/${encodeURIComponent(piece.id)}`;
+  const base = `/speech/${encodeURIComponent(piece.id)}`;
+  return PREFER_M4A ? `${base}?format=m4a` : base;
 }
 
 function isOlderTurn(turn) {
@@ -682,6 +753,14 @@ function hearSpeech(d) {
   const me = store.get("rook.device")?.id;
   if (!d.turn || !d.id || !me || d.device !== me || voice.muted.has(d.turn) || voice.failedTurn === d.turn
       || isOlderTurn(d.turn)) return;
+  const walkaway = window.RookWalkaway;
+  if (walkaway && !walkaway.shouldAcceptSpeechChunk(d.turn)) return;
+  if (walkaway) {
+    walkaway.markSpeechStreamTurn(d.turn);
+    if (document.visibilityState !== "visible" && walkaway.isEnabled() && d.text) {
+      walkaway.postLocalUpdate(d.turn, d.text, { silent: true });
+    }
+  }
   if (!voice.queue || voice.queue.turn !== d.turn) {
     if (voice.queue) voice.old.add(voice.queue.turn);
     stopSpeech(false);
@@ -706,7 +785,14 @@ function pumpSpeech() {
       voice.played.push(piece.id);
       speaking(true);
       if (typeof RookPresence !== "undefined") speechLevels(el);
-    }).catch(() => speechFailed(q.turn));
+    }).catch((err) => {
+      if (err && err.name === "NotAllowedError") {
+        voice.playing = false;
+        showAudioUnlockPrompt(el, piece, q.turn);
+      } else {
+        speechFailed(q.turn);
+      }
+    });
   }
   // The piece after this one waits, loaded, in the other element.
   const after = q.pieces.get(q.next + (voice.playing ? 1 : 0));
@@ -727,10 +813,49 @@ function pieceEnded() {
   voice.cur ^= 1;
   pumpSpeech();
   if (!voice.playing) {
-    // Speech may still be on its way; the sphere settles after a short pause with nothing to play.
+    // Speech may still be on its way; the sphere settles after a short pause with nothing to play,
+    // and we release finished <audio> sources so iOS drops the stale Now Playing lock-screen widget.
     clearTimeout(voice.quiet);
-    voice.quiet = setTimeout(() => { if (!voice.playing) speaking(false); }, 700);
+    voice.quiet = setTimeout(() => {
+      if (voice.playing) return;
+      speaking(false);
+      if (!voice.queue || voice.queue.pieces.size === 0) {
+        for (const el of voice.els) {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+          delete el.dataset.piece;
+        }
+      }
+    }, 700);
   }
+}
+
+function showAudioUnlockPrompt(el, piece, turn) {
+  let bar = document.getElementById("rook-audio-unlock");
+  if (bar) bar.remove();
+  bar = document.createElement("div");
+  bar.id = "rook-audio-unlock";
+  bar.className = "rook-pwa-banner";
+  const label = document.createElement("span");
+  label.textContent = "Rook has audio ready";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "rook-pwa-btn";
+  btn.textContent = "Play Voice";
+  btn.addEventListener("click", () => {
+    bar.remove();
+    unlockAudio();
+    if (!voice.queue || voice.queue.turn !== turn) return;
+    voice.playing = true;
+    el.play().then(() => {
+      voice.played.push(piece.id);
+      speaking(true);
+      if (typeof RookPresence !== "undefined") speechLevels(el);
+    }).catch(() => speechFailed(turn));
+  });
+  bar.append(label, btn);
+  document.body.prepend(bar);
 }
 
 function speechFailed(turn) {
@@ -776,6 +901,7 @@ function setupVoice() {
     }
   }
   $("presence").addEventListener("click", onPresenceTap);
+  $("ask-mic")?.addEventListener("click", onPresenceTap);
   const toggle = $("ask-voice");
   const aloud = () => toggle.getAttribute("aria-pressed") === "true";
   toggle.setAttribute("aria-pressed", String(store.get("rook.aloud") === true));
@@ -784,6 +910,57 @@ function setupVoice() {
     store.set("rook.aloud", aloud());
     if (aloud()) unlockAudio();
   });
+}
+
+async function playTurnAudio(turnId) {
+  const walkaway = window.RookWalkaway;
+  if (!turnId || !walkaway || !walkaway.beginTurnAudio(turnId)) return false;
+  const url = `/speech/turn/${encodeURIComponent(turnId)}${PREFER_M4A ? "?format=m4a" : ""}`;
+  let played = false;
+  try {
+    stopSpeech(false);
+    voice.queue = { turn: turnId, next: 0, pieces: new Map() };
+    const el = voice.els[voice.cur];
+    if (!el) return false;
+    el.src = url;
+    el.dataset.piece = `turn:${turnId}`;
+    voice.playing = true;
+    await el.play();
+    played = true;
+    speaking(true);
+    if (typeof RookPresence !== "undefined") speechLevels(el);
+    return true;
+  } catch (err) {
+    voice.playing = false;
+    voice.queue = null;
+    speaking(false);
+    const el = voice.els[voice.cur];
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+      delete el.dataset.piece;
+    }
+    if (err && err.name === "NotAllowedError") {
+      walkaway.showPlayAudioBanner(turnId, url);
+    }
+    return false;
+  } finally {
+    walkaway.finishTurnAudio(turnId, { played });
+  }
+}
+
+function deliverWalkawayUpdate(turnId, preview) {
+  const walkaway = window.RookWalkaway;
+  if (!walkaway || !turnId) return;
+  const isActive = document.visibilityState === "visible";
+  const aloud = $("ask-voice")?.getAttribute("aria-pressed") === "true";
+  const willPlayAudio = walkaway.isEnabled() || (isActive && aloud);
+  if (!isActive && walkaway.isEnabled() && preview) {
+    walkaway.postLocalUpdate(turnId, preview, { silent: willPlayAudio });
+  }
+  if (!willPlayAudio || !walkaway.canStartTurnAudio(turnId)) return;
+  playTurnAudio(turnId);
 }
 
 // Stop: while a turn runs and the field is empty, the send control's place offers Stop for that turn.
@@ -1333,6 +1510,25 @@ const APPLY = {
     if (d.answer !== undefined) x.answer = d.answer;
     if (x.answer || !IN_FLIGHT.has(x.state)) app.drafts.delete(d.turn);
     if (d.answer) captionFresh();
+    if (d.state === "answered" || d.state === "closed") {
+      const walkaway = window.RookWalkaway;
+      if (walkaway && walkaway.shouldAutoDeliverRequest(x, d.route)) {
+        const preview = walkaway.spokenPreview(x.answer);
+        if (preview) deliverWalkawayUpdate(d.turn, preview);
+      }
+    }
+  },
+  notice(d) {
+    const walkaway = window.RookWalkaway;
+    if (walkaway && !walkaway.shouldAutoDeliverNotice(d.route)) return;
+    const body = String(d.text || d.summary || "").trim();
+    if (!body) return;
+    note(body, 10);
+    if (d.turn) {
+      deliverWalkawayUpdate(d.turn, body);
+    } else if (walkaway && document.visibilityState !== "visible" && walkaway.isEnabled()) {
+      walkaway.postLocalUpdate(null, body, { silent: false });
+    }
   },
   activity(d) {
     if (!d.turn) return;
@@ -1528,6 +1724,7 @@ function showPairing() {
   app.stream?.close();
   $("shell").hidden = true;
   $("pair").hidden = false;
+  window.RookWalkaway?.syncVisibility?.();
   const name = $("pair-name");
   if (!name.value) {
     const ua = navigator.userAgent;
@@ -1541,6 +1738,7 @@ function showShell() {
   $("pair").hidden = true;
   $("pair-code").value = "";  // A code from an old link never comes back on a later pairing screen.
   $("shell").hidden = false;
+  window.RookWalkaway?.syncVisibility?.();
 }
 
 async function pair(event) {
@@ -1576,14 +1774,21 @@ async function pair(event) {
   button.disabled = false;
 }
 
-// The phone's keyboard: the app fills the visual viewport, so the field stays above the keys.
+// The phone's keyboard: the app fills 100dvh normally (avoiding iOS standalone PWA visualViewport double-insets)
+// and tracks visualViewport.height while the software keyboard is open so the field stays above the keys.
 function fitViewport() {
   const vv = window.visualViewport;
   if (!vv) return;
   const root = document.documentElement.style;
-  root.setProperty("--app-height", `${vv.height}px`);
-  root.setProperty("--app-top", `${vv.offsetTop}px`);
-  document.documentElement.classList.toggle("keyboard", window.innerHeight - vv.height > 120);
+  const keyboard = window.innerHeight - vv.height > 120;
+  document.documentElement.classList.toggle("keyboard", keyboard);
+  if (keyboard) {
+    root.setProperty("--app-height", `${vv.height}px`);
+    root.setProperty("--app-top", `${vv.offsetTop}px`);
+  } else {
+    root.removeProperty("--app-height");
+    root.removeProperty("--app-top");
+  }
 }
 
 function start() {
@@ -1607,6 +1812,20 @@ function start() {
   });
   $("ask-stop").addEventListener("click", stopTurn);
   setupVoice();
+  window.RookWalkaway?.registerAppHooks({
+    unlockAudio,
+    playTurn: playTurnAudio,
+    isPlaying: () => voice.playing,
+    refreshSnapshot: async () => {
+      try {
+        const { status, data } = await api("/snapshot");
+        if (status === 200) {
+          applySnapshot(data);
+          render();
+        }
+      } catch {}
+    },
+  });
   setupPhotos();
   setupCollapse();
   if (typeof RookPresence !== "undefined") RookPresence.load($("dust")).then(renderPresence).catch(() => {});
@@ -1620,6 +1839,7 @@ function start() {
     e.preventDefault();
     const words = text.value.trim();
     if (!words) return;
+    if ($("ask-voice")?.getAttribute("aria-pressed") === "true") unlockAudio();
     if (photos.busy) {  // The request waits for its photos, so none is left behind for the next one.
       note("A photo is still being prepared. Send again in a moment.");
       return;
@@ -1631,10 +1851,30 @@ function start() {
   $("work-open").addEventListener("click", openWork);
   $("work-close").addEventListener("click", () => history.back());
   window.addEventListener("popstate", () => { if (!$("work").hidden) closeWork(); });
-  window.addEventListener("online", () => { renderLink(); if (!app.connected) attach(); });
+  function reconnectOnWake() {
+    app.backoff = 1000;
+    renderLink();
+    // On iOS lock/wake, EventSource often stays stuck in CONNECTING or on a half-open dead socket: re-attach cleanly.
+    if (!app.connected || !app.stream || app.stream.readyState !== EventSource.OPEN) {
+      attach();
+    }
+  }
+  window.addEventListener("online", reconnectOnWake);
   window.addEventListener("offline", renderLink);
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted || !app.connected) reconnectOnWake();
+  });
+  let wasHidden = document.hidden;
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && app.stream?.readyState === EventSource.CLOSED) attach();
+    if (document.visibilityState === "visible") {
+      if (wasHidden || !app.connected || !app.stream || app.stream.readyState !== EventSource.OPEN) {
+        app.backoff = 1000;
+        attach();
+      }
+      wasHidden = false;
+    } else {
+      wasHidden = true;
+    }
   });
 
   for (const msg of app.outbox) {

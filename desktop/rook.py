@@ -5709,7 +5709,10 @@ class Companion:
                         answer = self.turn_spoken[-1]
                 # The diagram mark leaves the spoken text too, so it matches what the stream spoke.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
-                muted = self.latest_turn in completed and (self.dark_muted() or self.latest_turn in self.phone_turns)
+                away_routed = self.latest_turn in completed and self._away_routed_proactive()
+                muted = self.latest_turn in completed and (
+                    self.dark_muted() or self.latest_turn in self.phone_turns or away_routed
+                )
                 silent = bool(self.handsoff_turns & set(completed))  # Rook acted on its news: nothing is given back.
                 self.handsoff_turns = self.handsoff_turns - set(completed)
                 if self.phone:
@@ -5803,12 +5806,15 @@ class Companion:
                 # With no running voice, or a voice he silenced, the answer showed as text above: its news is used up.
                 voice = getattr(self, "voice", None)
                 no_voice = voice is None or voice.returncode is not None
-                if ((self.silenced_turn in completed or (no_voice and not message.get("is_error") and bool(answer)
-                                                         and not passed(spoken_lead(answer)) and not muted))
+                away_delivered = (away_routed and not message.get("is_error") and bool(answer)
+                                  and not passed(spoken_lead(answer)))
+                if ((self.silenced_turn in completed or away_delivered
+                     or (no_voice and not message.get("is_error") and bool(answer)
+                         and not passed(spoken_lead(answer)) and not muted))
                         and self.stamp and self.stamp["turn"] in completed and self.stamp.get("notices")):
                     self.notices_heard(self.stamp["notices"])
                 self.settle_stamp(completed, speaking and not no_voice,
-                                  quiet or no_voice or self.silenced_turn in completed,
+                                  quiet or no_voice or self.silenced_turn in completed or away_delivered,
                                   retry_cut_news)
                 self.settle_request(completed, answer, message.get("is_error"),
                                     speaking and not no_voice)
@@ -6729,6 +6735,8 @@ class Companion:
         """Queue an answer's spoken part, one speech item per step mark, so each step lights as its sentence plays.
         Without marks, a scene shown in this turn takes its steps in turn while the speech plays. answer is False for a
         line that is not the turn's answer, such as the microphone line: its sound never marks the turn's stamp."""
+        if answer and self.phone and self.latest_turn:
+            self.phone.mark_spoken_on_desktop(self.latest_turn)
         self.replay_note("say", (spoken, loop, packed))
         if self.diagram_names and not STEP_MARK.search(spoken):
             spoken = name_marks(spoken, self.diagram_names, self.diagram_seen)
@@ -7014,12 +7022,21 @@ class Companion:
         """Private runtime folder for uploaded phone recordings."""
         return AUDIO_DIR
 
+    def _away_routed_proactive(self):
+        """True when a proactive/unprompted turn should stay quiet on Mac speakers and play on a connected phone."""
+        return bool(
+            self.phone
+            and self.turn_source not in ("spoken", "typed", "test")
+            and self.phone.is_away_routed()
+        )
+
     def can_speak_stream(self):
         """Return whether the current text block may queue speech right now."""
         return not (self.warming or self.latest_turn not in self.pending_turns or not self.capture_finished.is_set()
                     or self.permission or not self.voice or self.voice.returncode is not None
                     or self.latest_turn == self.silenced_turn or self.dark_muted()
-                    or self.latest_turn in self.phone_turns)  # A device's answer belongs to it: never spoken here.
+                    or self.latest_turn in self.phone_turns  # A device's answer belongs to it: never spoken here.
+                    or self._away_routed_proactive())  # Owner is away with a paired phone connected: keep desk quiet.
 
     def can_phone_voice(self):
         """Return whether the current text block should queue rendered voice clips for a phone turn."""
@@ -7140,6 +7157,8 @@ class Companion:
                 self.finish_speech(ended, heard=False)
             return
         self.turn_spoken.append(text)
+        if desk and self.phone and self.latest_turn:
+            self.phone.mark_spoken_on_desktop(self.latest_turn)
         if self.first_speech is None:
             self.first_speech = round(time.monotonic() - self.turn_started, 1)
         if prefix is not None and (text == prefix or text.startswith(prefix + " ")):
@@ -8963,7 +8982,8 @@ class Companion:
 
     def _speak_timer_line(self, line):
         """Speak one timer announcement line, or show it as a caption when the voice is off. Return spoken bool."""
-        spoken = bool(self.voice) and self.voice.returncode is None
+        away_routed = bool(self.phone and self.phone.is_away_routed())
+        spoken = bool(self.voice) and self.voice.returncode is None and not away_routed
         if spoken:
             # Its own id, not voice_id, so the line queues behind any speech and leaves the turn's state alone.
             item = str(uuid4())

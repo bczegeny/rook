@@ -68,9 +68,12 @@
       "desktop/filament.py"
     ],
     "phone": [
+      "desktop/ble_proximity.py",
+      "desktop/local_tls.py",
       "desktop/server.py",
       "desktop/session.py",
       "desktop/surface.py",
+      "desktop/webpush.py",
       "phone/check.py",
       "phone/forms.py",
       "phone/standin.py"
