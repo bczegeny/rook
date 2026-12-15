@@ -179,10 +179,11 @@ function svgPathToLines(d, cx, cy, boxSize, strokeColor, groupId, idPrefix, stro
   };
 
   while (i < tokens.length && subpaths.length < 16) {
+    const before = i;
     let cmd = tokens[i];
     if (/^[a-zA-Z]$/.test(cmd)) {
       i++;
-    } else if (lastCmd) {
+    } else if (lastCmd && lastCmd !== "Z" && lastCmd !== "z") {
       cmd = lastCmd === "M" ? "L" : lastCmd === "m" ? "l" : lastCmd;
     } else {
       break;
@@ -303,9 +304,12 @@ function svgPathToLines(d, cx, cy, boxSize, strokeColor, groupId, idPrefix, stro
         x = sx; y = sy;
       }
       lastCtrl = null;
+      lastCmd = "";
+      continue;
     } else {
       break;
     }
+    if (i === before) break;
     lastCmd = cmd;
   }
   if (cur && cur.pts.length > 1) subpaths.push(cur);

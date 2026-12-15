@@ -3138,6 +3138,8 @@ class Companion:
     slide_held = None  # Desk speech that waits for the viewer to paint slide one; a list while it waits.
     slide_key = None  # The answer whose slide one the held speech waits for.
     viewer = viewer_closing = viewer_task = preview_viewer = None  # Visible viewer, closing viewer, start task, headless preview.
+    viewer_gen = preview_gen = 0  # Monotonic cancellation tokens for async visible/preview browser launches.
+    preview_lock = None  # Serializes ensure_preview_viewer() so concurrent draft_slide calls share one browser.
     mailbox_down = False  # Whether the last mailbox call failed, so an outage logs one line.
     stamp = None  # {"turn", "items", "release"}: the mailbox items of a turn, until the owner hears its answer.
     spoke_turn = None  # The turn whose last speech played to the end. A stop clears it.
@@ -6962,30 +6964,41 @@ class Companion:
         self.scene_at = time.monotonic()
         if self.viewer_task and not self.viewer_task.done() or self.viewer and self.viewer.poll() is None:
             return
-        self.viewer_task = self.loop.create_task(self.open_viewer())
+        self.viewer_gen += 1
+        self.viewer_task = self.loop.create_task(self.open_viewer(self.viewer_gen))
 
-    async def open_viewer(self):
+    async def open_viewer(self, gen=None):
         """Start the viewer's browser, then keep it while its scene holds, as the overlay holds a diagram: through the
         turn and SCENE_SECONDS after, until the owner talks, Stop, a clear, a diagram, the media viewer or dark mode
         ends it. A start that fails or hangs never holds the turn: the speech waiting for slide one goes, and the log
         says why."""
-        server, why = getattr(self.phone, "server", None), None
+        if gen is None:
+            gen = self.viewer_gen
+        server, why, proc = getattr(self.phone, "server", None), None, None
         if server is None:
             why = "Rook's local server is not running"
         else:
             if closing := self.viewer_closing:  # One browser per profile: a closing one would take the new window.
                 self.viewer_closing = None
                 await asyncio.to_thread(self.end_viewer, closing, True)
+            if gen != self.viewer_gen or self.exit.is_set() or self.gone_dark():
+                self.release_slide()
+                return
             try:
-                self.viewer = await asyncio.to_thread(_desk.open_draw, self.draw_browser,
-                                                      f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}",
-                                                      str(DRAW_PROFILE))
+                proc = await asyncio.to_thread(_desk.open_draw, self.draw_browser,
+                                               f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}",
+                                               str(DRAW_PROFILE))
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 why = str(error) or type(error).__name__
-        if why:
-            self.log("render", action="viewer", ok=False, why=why)
+        if proc is not None and (gen != self.viewer_gen or self.exit.is_set() or self.gone_dark()):
+            await asyncio.to_thread(self.end_viewer, proc, True)
             self.release_slide()
             return
+        if why or proc is None:
+            self.log("render", action="viewer", ok=False, why=why or "viewer did not start")
+            self.release_slide()
+            return
+        self.viewer = proc
         self.log("render", action="viewer", ok=True)
         viewer = self.viewer
         while self.viewer is viewer and viewer.poll() is None:
@@ -7002,26 +7015,52 @@ class Companion:
         server = getattr(self.phone, "server", None)
         if not self.draw_browser or server is None:
             return False, "Rook's local server or slide browser is not running."
-        proc = self.preview_viewer
-        if proc is None or proc.poll() is not None:
-            self.board.preview_connected.clear()
-            url = f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}&preview=1"
-            try:
-                self.preview_viewer = await asyncio.to_thread(
-                    _desk.open_draw_preview, self.draw_browser, url, str(DRAW_PREVIEW_PROFILE),
-                )
-            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-                return False, str(error) or type(error).__name__
-        if not self.board.preview_connected.is_set():
-            try:
-                await asyncio.wait_for(self.board.preview_connected.wait(), 10.0)
-            except TimeoutError:
-                self.close_preview_viewer()
-                return False, "The headless preview worker did not connect in time."
-        return True, None
+        lock = getattr(self, "preview_lock", None)
+        if lock is None:
+            lock = self.preview_lock = asyncio.Lock()
+        async with lock:
+            gen = self.preview_gen
+            proc = self.preview_viewer
+            if proc is None or proc.poll() is not None:
+                self.board.preview_connected.clear()
+                url = f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}&preview=1"
+                try:
+                    proc = await asyncio.to_thread(
+                        _desk.open_draw_preview, self.draw_browser, url, str(DRAW_PREVIEW_PROFILE),
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    return False, str(error) or type(error).__name__
+                if gen != self.preview_gen or self.exit.is_set():
+                    await asyncio.to_thread(self.end_viewer, proc, True)
+                    return False, "The preview worker was closed while starting."
+                self.preview_viewer = proc
+            if not self.board.preview_connected.is_set():
+                abort = self.preview_abort = asyncio.Event()
+                conn_wait = asyncio.create_task(self.board.preview_connected.wait())
+                abort_wait = asyncio.create_task(abort.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {conn_wait, abort_wait}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    if getattr(self, "preview_abort", None) is abort:
+                        self.preview_abort = None
+                if gen != self.preview_gen or self.preview_viewer is None:
+                    return False, "The preview worker was closed while connecting."
+                if not self.board.preview_connected.is_set():
+                    self.close_preview_viewer()
+                    return False, "The headless preview worker did not connect in time."
+            return True, None
 
     def close_preview_viewer(self):
         """Terminate the headless draft preview browser and wipe any temporary PNGs."""
+        self.preview_gen += 1
+        if abort := getattr(self, "preview_abort", None):
+            abort.set()
         proc, self.preview_viewer = self.preview_viewer, None
         if proc is not None:
             self.end_viewer(proc)
@@ -7029,11 +7068,21 @@ class Companion:
 
     def close_viewer(self, why):
         """Close the viewer: the page closes its window, and its browser ends if it is still there RENDER_SECONDS
-        later. Return whether it was open."""
+        later. Return whether it was open (or launching)."""
+        self.viewer_gen += 1
         self.close_preview_viewer()
         self.pending_slide_show = None
         viewer, self.viewer = self.viewer, None
+        task = self.viewer_task
+        launching = bool(task and not task.done())
+        if launching:
+            self.viewer_task = None
         if viewer is None:
+            if launching:
+                self.slide_shown = None
+                self.release_slide()
+                self.log("render", action="viewer_close", why=why)
+                return True
             return False
         self.board.send({"op": "close"})
         self.slide_shown = None

@@ -6052,6 +6052,7 @@ def check_speech():
         # (A) Slide 1 audio ending after show_slide(2) and before Slide 2 narration begins (finish_speech pans to 2), and
         # (B) Slide 3 narration queueing while Slide 2 audio is still playing (voice_shows pans to 3 on first word).
         c, sent, _, _, _, voice, _ = make_companion()
+        c.exit.set()
         drawn = []
         c.board = draw.Board()
         c.board.send = lambda cmd, send=c.board.send: (drawn.append(cmd), send(cmd))
