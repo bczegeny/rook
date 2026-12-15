@@ -1613,6 +1613,17 @@ class _Mac(_HelperDesktop):
         except (OSError, AttributeError):
             return None
 
+    def seconds_since_input(self):
+        """Seconds since any hardware HID input (keyboard, modifier keys, mouse, or trackpad) on this Mac."""
+        try:
+            import ctypes
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cg.CGEventSourceSecondsSinceLastEventType.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+            cg.CGEventSourceSecondsSinceLastEventType.restype = ctypes.c_double
+            return cg.CGEventSourceSecondsSinceLastEventType(1, 0xFFFFFFFF)  # kCGAnyInputEventType
+        except (OSError, AttributeError):
+            return None
+
     def desktop_capabilities(self, timeout=1.0):
         return {"hyprland": False, "overlay": False, "capture": False, "grim": False}
 

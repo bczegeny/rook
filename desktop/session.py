@@ -414,6 +414,7 @@ class PhoneSession:
                     self._phone_session_at = time.monotonic()
                 elif client_name == "desktop" and source_name in ("spoken", "typed"):
                     self._phone_session_at = None
+                    self.proximity.clear_stale_away()
             elif kind == "request" and data.get("state") == "answered" and turn:
                 route = self._event_route(turn, "request")
                 raw_answer = (data.get("answer") or data.get("spoken") or data.get("text") or "").strip()
@@ -505,17 +506,18 @@ class PhoneSession:
         return "phone" if self._desktop_away() else "desktop"
 
     def _desktop_idle_seconds(self):
-        """Return seconds since desktop input, preferring OS-wide HID idle time when available."""
+        """Return seconds since desktop input, preferring OS-wide HID input (keyboard, mouse, modifiers) when available."""
         candidates = []
         platform = getattr(desk, "PLATFORM", None)
-        hid_fn = getattr(platform, "seconds_since_key", None)
-        if callable(hid_fn):
-            try:
-                hid = hid_fn()
-                if isinstance(hid, (int, float)) and hid >= 0:
-                    candidates.append(float(hid))
-            except Exception:
-                pass
+        for attr in ("seconds_since_input", "seconds_since_key"):
+            fn = getattr(platform, attr, None)
+            if callable(fn):
+                try:
+                    hid = fn()
+                    if isinstance(hid, (int, float)) and hid >= 0:
+                        candidates.append(float(hid))
+                except Exception:
+                    pass
         last_key = getattr(self.c, "last_key", None)
         if isinstance(last_key, (int, float)) and last_key > 0:
             candidates.append(max(0.0, time.monotonic() - last_key))

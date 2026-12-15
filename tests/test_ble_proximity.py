@@ -478,7 +478,9 @@ class PhoneSessionProximityTests(unittest.TestCase):
             self.assertEqual(published[-1].data.get("route"), "desktop")
 
         with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=25.0, create=True):
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=25.0, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_input", return_value=25.0, create=True):
+            ps.proximity.observe(-84, now=time.monotonic())
             ps.stored(7, "request", {"turn": "t-watch-away", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(8, "request", {"turn": "t-watch-away", "state": "answered", "answer": "Away watcher update."})
             self.assertEqual(published[-1].data.get("route"), "phone")
@@ -501,7 +503,8 @@ class PhoneSessionProximityTests(unittest.TestCase):
         # Simulate phone turn happened 20s ago and Mac has been idle for 45s (no keypress since leaving desk).
         ps._phone_session_at = time.monotonic() - 20.0
         with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=45.0, create=True):
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=45.0, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_input", return_value=45.0, create=True):
             self.assertTrue(ps._phone_session_active())
             self.assertTrue(ps.is_away_routed())
             self.assertEqual(ps._event_route("t-watch", "request"), "phone")
@@ -509,7 +512,8 @@ class PhoneSessionProximityTests(unittest.TestCase):
         # Now Ben sits back down at the laptop and presses a key (idle=2s < since_phone=20s):
         # phone-session routing clears immediately and snaps back to desktop!
         with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0, create=True):
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_input", return_value=2.0, create=True):
             self.assertFalse(ps._phone_session_active())
             self.assertIsNone(ps._phone_session_at)
             self.assertFalse(ps.is_away_routed())
@@ -597,6 +601,29 @@ class PhoneSessionProximityTests(unittest.TestCase):
         with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             self.assertEqual(ps._event_route("t-watch-whole", "request"), "desktop")
             self.assertFalse(ps._should_send_web_push("t-watch-whole"))
+
+    def test_stale_ble_away_expires_and_clears_on_desktop_turn_and_any_hid_input(self):
+        import ble_proximity
+        import session
+
+        # 1. Stale "away" expires back to "unknown" after away_stale_seconds.
+        tracker = ble_proximity.ProximityTracker(away_rssi=-70.0, near_rssi=-60.0, lost_seconds=12.0, away_stale_seconds=300.0)
+        tracker.observe(-82.0, now=100.0)
+        self.assertTrue(tracker.is_away(now=150.0))
+        self.assertEqual(tracker.state(now=400.0), "unknown")
+        self.assertFalse(tracker.is_away(now=400.0))
+
+        # 2. Desktop spoken turn immediately clears a stale (>lost_seconds) BLE "away" state.
+        ps = session.PhoneSession(types.SimpleNamespace(last_key=0.0))
+        ps.proximity.observe(-82.0, now=time.monotonic() - 30.0)
+        self.assertTrue(ps.proximity.is_away())
+        ps.stored(1, "request", {"turn": "t-desk", "state": "accepted", "client": "desktop", "source": "spoken"})
+        self.assertFalse(ps.proximity.is_away())
+
+        # 3. Any HID input (mouse/trackpad/modifier key) keeps _desktop_idle_seconds() fresh even when seconds_since_key is huge!
+        with mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=700.0, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_input", return_value=1.2, create=True):
+            self.assertAlmostEqual(ps._desktop_idle_seconds(), 1.2, places=2)
 
 
 if __name__ == "__main__":

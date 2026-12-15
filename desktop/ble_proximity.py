@@ -105,11 +105,13 @@ class ProximityTracker:
         near_rssi: float | None = None,
         alpha: float = 0.35,
         lost_seconds: float = 12.0,
+        away_stale_seconds: float = 300.0,
     ) -> None:
         self.away_rssi = _env_float("ROOK_BLE_AWAY_RSSI", DEFAULT_AWAY_RSSI) if away_rssi is None else float(away_rssi)
         self.near_rssi = _env_float("ROOK_BLE_NEAR_RSSI", DEFAULT_NEAR_RSSI) if near_rssi is None else float(near_rssi)
         self.alpha = float(alpha)
         self.lost_seconds = float(lost_seconds)
+        self.away_stale_seconds = float(away_stale_seconds)
 
         self._lock = threading.Lock()
         self._smoothed: float | None = None
@@ -121,14 +123,25 @@ class ProximityTracker:
     def _effective_state_locked(self, stamp: float) -> str:
         if self._last_seen is None:
             return "unknown"
-        if self._state == "near" and (stamp - self._last_seen) >= self.lost_seconds:
+        age = stamp - self._last_seen
+        if self._state == "near" and age >= self.lost_seconds:
             # On iOS, locking a phone sitting right on the desk pauses BLE advertising while RSSI was still strong
             # (>= near_rssi). Only treat silence as "away" if RSSI had already weakened below near_rssi as the user
             # walked away; otherwise degrade to "unknown" so Rook stays on desktop speakers.
             if self._smoothed is not None and self._smoothed < self.near_rssi:
                 return "away"
             return "unknown"
+        if self._state == "away" and age >= self.away_stale_seconds:
+            # Never keep an hours-old walk-away sample stuck as "away" once the beacon has gone silent.
+            return "unknown"
         return self._state
+
+    def clear_stale_away(self, now: float | None = None) -> None:
+        """Reset a stale 'away' state back to 'unknown' when the owner actively uses the desktop."""
+        stamp = time.monotonic() if now is None else float(now)
+        with self._lock:
+            if self._state == "away" and (self._last_seen is None or (stamp - self._last_seen) >= self.lost_seconds):
+                self._state = "unknown"
 
     def observe(self, rssi, now: float | None = None) -> str:
         """Record one RSSI sample (dBm) and return the updated proximity state."""
