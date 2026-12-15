@@ -41,6 +41,17 @@ def check_steps():
     assert [bash_activity(f"/usr/bin/python desktop/relay.py clip {t}") for t in (
         "\"/wf way Un'Goro Crater 45.2 60.1\"", "/way 45 60", "/wf wayfarer", "hello")] == [
         "waypoint", "waypoint", "Bash", "Bash"]
+    # A slide mark is cut at its real end, past nested braces and a } in a JSON string, and never reaches any text.
+    slide = '{slide A {b} "c [{"id":"a","type":"rectangle","label":"x}]{y"},{"type":"arrow","label":"}"}]}'
+    assert unmarked(f"{slide} One. {slide}\n\nTwo.") == "One. \n\nTwo." == undiagrammed(f"{slide} One. {slide}\n\nTwo.")
+    assert draw.find_slide(slide, DIAGRAM_HOLD)[3:] == ('A {b} "c', [
+        {"id": "a", "type": "rectangle", "label": "x}]{y"}, {"type": "arrow", "label": "}"}])
+    assert unmarked("One. Two. {slide T [{\"label\":\"Three. Four\"}") == "One. Two. "  # Open: nothing after it.
+    assert first_sentence("One. {slide T [{\"label\":\"Two. Three") == "One."
+    assert [(n, t.strip()) for n, t in slide_parts("Lead. {show 1}One. {show 2} {show 3}Two.")] == [
+        (None, "Lead."), (1, "One."), (3, "Two.")]
+    assert draw.nodes([{"id": "a", "type": "ellipse", "label": {"text": "App"}}, {"id": "b", "type": "arrow",
+                        "label": "x"}, {"type": "rectangle", "label": "No id"}]) == [("a", "App")]
 
     async def run():
         global STEP_LOOP_SECONDS
@@ -5984,6 +5995,113 @@ def check_speech():
         for incomplete in ("It is 3.", "Running v2.", "Edit rook.", "Ask Dr.", "Pick e.g.", "Wait...",
                            'He said "Hello.', "One. ", "One. {st", "1. First", "PASS. ", "{step 1} PASS. "):
             assert first_sentence(incomplete) is None, (incomplete, first_sentence(incomplete))
+
+        # 2a. Slide marks: each slide goes to the viewer at once, the speech waits for the viewer's ack of slide one, a
+        # later mark still open holds back no earlier sentence, and each slide's names light only while it shows.
+        c, sent, _, _, _, voice, _ = make_companion()
+        c.exit.set()
+        drawn = []
+        c.board = draw.Board()
+        c.board.send = lambda cmd, send=c.board.send: (drawn.append(cmd), send(cmd))
+        c.board.on_ack = c.slide_acked
+        c.__dict__.update(draw_browser="browser", viewer_task=SimpleNamespace(done=lambda: False), render_count=0)
+        reader = asyncio.create_task(c.read_voice(c.voice))
+        await c.submit("Test request.", source="spoken")
+        one = ('{slide How it flows [{"id":"app","type":"rectangle","label":"App"},{"id":"db","type":"ellipse",'
+               '"label":"Database"},{"type":"arrow","from":"app","to":"db","label":"q}{x"}]} ')
+        two = '{slide Then [{"id":"cache","type":"diamond","label":"Cache"}]} '
+        answer = one + "The App starts. It asks the Database. " + two + "The Cache answers the App.\n\nDetails here."
+        seen = []
+
+        def said():
+            return [m["text"] for _, m in sent if m["type"] == "speak"]
+
+        async def read(_):
+            yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+            for piece in (one[:40], one[40:], "The App starts. It asks the Database. ", two[:20], two[20:],
+                          "The Cache answers the App.\n\nDetails here."):
+                yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                         "delta": {"type": "text_delta", "text": piece}}}
+                seen.append(said())
+                if piece.startswith("The App"):
+                    c.board.ack(1)
+                    seen.append(said())
+            yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns), "result": answer,
+                   "terminal_reason": "completed"}
+
+        c.harness.read = read
+        await c.read_stream()
+        assert seen[:4] == [[], [], [], ["The App starts."]], seen  # Held until the ack.
+        assert seen[4] == ["The App starts.", "It asks the Database."], seen  # The open second mark holds nothing.
+        assert said() == ["The App starts.", "It asks the Database.", "The Cache answers the App."], said()
+        assert [(d["op"], d["n"]) for d in drawn if d["op"] in ("slide", "show")] == [
+            ("slide", 1), ("show", 1), ("slide", 2)], drawn
+        drawn.clear()
+        for _, m in [(at, m) for at, m in sent if m["type"] == "speak"]:
+            voice.feed_data((json.dumps({"id": m["id"], "event": "start"}) + "\n").encode())
+            await asyncio.sleep(0)
+            voice.feed_data((json.dumps({"id": m["id"]}) + "\n").encode())
+            await asyncio.sleep(0)
+        voice.feed_eof()
+        await reader
+        assert [(d["op"], d["n"], d.get("ids")) for d in drawn if d["op"] in ("show", "light")] == [
+            ("show", 1, None), ("light", 1, ["app"]), ("light", 1, ["db"]), ("show", 2, None), ("light", 2, ["cache"]),
+            ("light", 2, [])], drawn
+        # Pipelined draft_slide/show_slide highlighting across Slides 1 -> 2 -> 3, covering both:
+        # (A) Slide 1 audio ending after show_slide(2) and before Slide 2 narration begins (finish_speech pans to 2), and
+        # (B) Slide 3 narration queueing while Slide 2 audio is still playing (voice_shows pans to 3 on first word).
+        c, sent, _, _, _, voice, _ = make_companion()
+        c.exit.set()
+        drawn = []
+        c.board = draw.Board()
+        c.board.send = lambda cmd, send=c.board.send: (drawn.append(cmd), send(cmd))
+        c.__dict__.update(draw_browser="browser", viewer_task=SimpleNamespace(done=lambda: False), render_count=0)
+        reader = asyncio.create_task(c.read_voice(c.voice))
+        await c.submit("Walk me through.", source="spoken")
+        assert (await c.slide_request({"title": "S1", "slide": 1, "elements": [
+            {"id": "mic", "type": "rectangle", "label": "Voice Input"},
+            {"id": "core", "type": "rectangle", "label": "Rook Core"},
+        ]}))["ok"]
+        c.say("Voice Input feeds Rook Core.", loop=False)
+        id1 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id1, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        # Stage Slide 2 while Slide 1 plays, then finish Slide 1 BEFORE Slide 2 narration starts (Timing A).
+        assert (await c.slide_request({"title": "S2", "slide": 2, "elements": [
+            {"id": "core2", "type": "rectangle", "label": "Rook Core"},
+            {"id": "ov", "type": "rectangle", "label": "Overlay Host"},
+        ]}))["ok"]
+        assert c.pending_slide_show == 2
+        voice.feed_data((json.dumps({"id": id1}) + "\n").encode())
+        await asyncio.sleep(0)
+        assert c.slide_shown == 2 and c.slide_said == 2 and c.pending_slide_show is None
+        c.say("Rook Core drives the Overlay Host.", loop=False)
+        id2 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id2, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        # Stage Slide 3 AND queue Slide 3 narration WHILE Slide 2 is still playing (Timing B).
+        assert (await c.slide_request({"title": "S3", "slide": 3, "elements": [
+            {"id": "mb", "type": "rectangle", "label": "Mailbox"},
+        ]}))["ok"]
+        c.say("Decisions land in the Mailbox.", loop=False)
+        id3 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id2}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_data((json.dumps({"id": id3, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_data((json.dumps({"id": id3}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_eof()
+        await reader
+        lights = [(d["n"], d.get("ids")) for d in drawn if d["op"] == "light" and d.get("ids")]
+        assert (1, ["mic"]) in lights and (1, ["core"]) in lights, lights
+        assert (2, ["core2"]) in lights and (2, ["ov"]) in lights, lights
+        assert (3, ["mb"]) in lights, lights
+        # A mark that never closes is never spoken, nor anything after it.
+        speaks, _, _, response = await stream_answer('One. Two. {slide T [{"id":"a","label":"Three. Four"}',
+                                                     ["One. Two. {sli", 'de T [{"id":"a","label":"Three. Four"}'])
+        assert " ".join(m["text"] for _, m in speaks) == "One. Two." and response["spoken"] == "One. Two.", (speaks, response)
 
         # 2b. A cut or a failure tells the owner's next turn what played: what was heard, the sentence in progress as
         # an estimate, and what was not heard. A turn with no cut carries none of it.

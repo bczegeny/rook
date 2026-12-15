@@ -365,6 +365,33 @@ class _Linux:
             return None
         return [self.python_exe(), str(Path(__file__).resolve().parent.parent / "stage" / "host.py")]
 
+    def draw_browser(self, draw_dir):
+        """The Chromium or Chrome that shows Rook's Excalidraw slides, or None. Hyprland places its window, so it needs
+        a Hyprland session, and the viewer page in draw_dir."""
+        if not (draw_dir / "index.html").is_file() or not self.hyprland_session():
+            return None
+        return next(filter(None, map(self.find_tool, DRAW_BROWSERS)), None)
+
+    def open_draw(self, browser, url, profile, timeout=0.5):
+        """Open the slide viewer: a Chromium app window that Hyprland floats, centred under Rook's loop on the focused
+        monitor, which never takes focus or moves the pointer. A runtime rule of Hyprland's places it; the owner's
+        config files are never touched. Return the browser's process, the leader of its own group. Raise
+        RuntimeError or OSError with why it did not open."""
+        import subprocess
+        monitor = next((m for m in self.hyprland_json("monitors", timeout) or () if isinstance(m, dict)
+                        and m.get("focused")), None)
+        if monitor is None:
+            raise RuntimeError("Hyprland named no focused monitor")
+        global _draw_rules
+        _draw_rules += 1
+        done = subprocess.run(["hyprctl", "eval", draw_rule(monitor, _draw_rules)], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout)
+        said = (done.stdout + done.stderr).strip()
+        if done.returncode or "error" in said.lower():
+            raise RuntimeError(f"Hyprland refused the window rule: {said[:200] or done.returncode}")
+        return subprocess.Popen(draw_command(browser, url, profile), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
     def _has_user_bus(self):
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return False
@@ -1304,6 +1331,9 @@ class _HelperDesktop(_Linux):
 
     def _helper_env(self):
         return None
+
+    def draw_browser(self, draw_dir):
+        return None  # The slide viewer needs Hyprland to place its window: Linux only, for now.
 
     async def capture_focused(self, max_width, timeout):
         """Return the focused window's name and JPEG, or None. Reap the helper on timeout or cancellation."""
@@ -3116,6 +3146,78 @@ def stage_command():
     return PLATFORM.stage_command()
 
 
+# Rook's Excalidraw slide viewer (draw/, desktop/draw.py): a Chromium app window that Hyprland places.
+DRAW_DIR = Path(__file__).resolve().parent.parent / "draw"
+DRAW_BROWSERS = ("chromium", "google-chrome-stable", "google-chrome", "chromium-browser")
+DRAW_CLASS = "rook-draw"
+# The window's class: --class sets it under X11. Under Wayland, Chromium names an --app window chrome-<host>_<path>-
+# <profile>, so the rule matches that name for the viewer's page too.
+DRAW_MATCH = rf"^({DRAW_CLASS}|chrome-127\.0\.0\.1__draw_-Default)$"
+# The window's size, at most, and its place: under Rook's loop, whose working forms start at 15% of the monitor's
+# height (overlay.TOP_SHARE) and stand about 200 px tall, with a margin round it. Calibration knobs.
+DRAW_SIZE, DRAW_TOP, DRAW_LOOP, DRAW_MARGIN = (1280, 760), 0.15, 200, 48
+_draw_rules = 0  # Each window gets a rule of its own name, and the rule before it is turned off.
+
+
+def draw_rule(monitor, n):
+    """The Lua that hyprctl eval runs to place the viewer's next window on this monitor of Hyprland's monitors list:
+    floating, without the focus on map, sized to fit, centred under Rook's loop."""
+    width, height, scale = monitor.get("width") or 0, monitor.get("height") or 0, monitor.get("scale") or 1
+    if (monitor.get("transform") or 0) % 2:  # Turned a quarter: its width and height swap.
+        width, height = height, width
+    width, height = int(width / scale), int(height / scale)
+    w = max(1, min(DRAW_SIZE[0], width - 2 * DRAW_MARGIN))
+    top = int(height * DRAW_TOP) + DRAW_LOOP
+    h = min(DRAW_SIZE[1], height - top - DRAW_MARGIN)
+    if h < DRAW_SIZE[1] // 2:  # A short monitor: the window rises over the loop rather than shrink to a strip.
+        h = max(1, min(DRAW_SIZE[1], height - 2 * DRAW_MARGIN))
+        top = height - h - DRAW_MARGIN
+    import json
+    return ("if rook_draw_rule then rook_draw_rule:set_enabled(false) end "
+            f"rook_draw_rule = hl.window_rule({{name = \"rook-draw-{n}\", match = {{class = {json.dumps(DRAW_MATCH)}}}, "
+            f"float = true, no_initial_focus = true, monitor = {json.dumps(str(monitor.get('name') or ''))}, "
+            f"size = {{{w}, {h}}}, move = {{{(width - w) // 2}, {max(0, top)}}}}})")
+
+
+def draw_command(browser, url, profile):
+    """The browser's command for the viewer's app window, with its own profile and no first-run prompts."""
+    return [browser, f"--app={url}", f"--class={DRAW_CLASS}", f"--user-data-dir={profile}", "--no-first-run",
+            "--no-default-browser-check", "--password-store=basic"]
+
+
+def draw_preview_command(browser, url, profile, width=1280, height=732):
+    """Headless Chromium command for off-screen Excalidraw draft previews (never steals focus or opens a window)."""
+    return [browser, "--headless=new", "--disable-gpu", f"--window-size={width},{height}",
+            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            "--password-store=basic", "--hide-scrollbars", url]
+
+
+def draw_browser(draw_dir=DRAW_DIR):
+    """Whether Rook's Excalidraw slide viewer can show here: the browser for it, or None."""
+    return PLATFORM.draw_browser(Path(draw_dir))
+
+
+def open_draw(browser, url, profile):
+    return PLATFORM.open_draw(browser, url, profile)
+
+
+def open_draw_preview(browser, url, profile, width=1280, height=732):
+    """Start a persistent headless Chromium preview worker for draft_slide screenshots."""
+    import subprocess
+    return subprocess.Popen(draw_preview_command(browser, url, profile, width, height),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
+def close_draw(process):
+    """End the slide viewer's browser and its children, if it still runs."""
+    if process.poll() is None:
+        try:
+            kill_tree(process)
+        except ProcessLookupError:
+            pass
+
+
 def has_media():
     return PLATFORM.has_media()
 
@@ -3673,6 +3775,41 @@ def _check():
                 release_hypr.set()
                 srv.close()
                 srv_thread.join(timeout=1.0)
+
+            # The slide viewer's launcher, against a stand-in hyprctl and browser: the exact rule and command, and a
+            # close that ends the browser's whole group. The socket is closed, so hyprland_json asks the CLI.
+            draw_bin, draw_log = base / "draw_bin", base / "draw.log"
+            draw_bin.mkdir()
+            (draw_bin / "hyprctl").write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                f"pathlib.Path({str(draw_log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "print(json.dumps([{'name': 'DP-9', 'focused': False}, {'name': 'DP-2', 'focused': True, "
+                "'width': 2560, 'height': 1440, 'scale': 1.25, 'transform': 0}]) if sys.argv[1] == 'monitors' else 'ok')\n")
+            (draw_bin / "browser").write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys, time\n"
+                f"pathlib.Path({str(draw_log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\ntime.sleep(30)\n")
+            for name in ("hyprctl", "browser"):
+                (draw_bin / name).chmod(0o755)
+            os.environ["PATH"] = str(draw_bin)
+            proc = linux.open_draw(str(draw_bin / "browser"), "http://127.0.0.1:9/draw/?token=t", str(base / "p"))
+            try:
+                for _ in range(200):
+                    if draw_log.exists() and len(draw_log.read_text().splitlines()) >= 3:
+                        break
+                    time.sleep(0.02)
+                calls = [json.loads(line) for line in draw_log.read_text().splitlines()]
+                assert calls[:2] == [["monitors", "-j"], ["eval", (
+                    'if rook_draw_rule then rook_draw_rule:set_enabled(false) end rook_draw_rule = hl.window_rule('
+                    '{name = "rook-draw-1", match = {class = "^(rook-draw|chrome-127\\\\.0\\\\.0\\\\.1__draw_-Default)$"}, '
+                    'float = true, no_initial_focus = true, monitor = "DP-2", size = {1280, 732}, move = {384, 372}})')]], calls
+                assert calls[2] == ["--app=http://127.0.0.1:9/draw/?token=t", "--class=rook-draw",
+                                    f"--user-data-dir={base / 'p'}", "--no-first-run", "--no-default-browser-check",
+                                    "--password-store=basic"], calls
+            finally:
+                close_draw(proc)
+                assert proc.wait(timeout=5) is not None and not group_alive(proc.pid), "the viewer's group must end"
+            small = draw_rule({"name": "eDP-1", "width": 1366, "height": 768, "scale": 1, "transform": 1}, 2)
+            assert small.endswith('size = {672, 760}, move = {48, 404}})') and draw_browser(base / "none") is None, small
 
             # Stand-in Wayland socket for desktop_capabilities() and total-deadline trickle bound.
             wl_globals = ["zwlr_layer_shell_v1", "ext_foreign_toplevel_list_v1"]

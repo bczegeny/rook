@@ -129,6 +129,7 @@ else:
 
 import baseline  # What fed the agent's instructions at its start: fixed inputs, and those a turn note replaces.
 import constellation  # The diagram mark's parser; the overlay draws the diagram.
+import draw  # The slide mark's parser, and the board of the Excalidraw slide viewer's page.
 import harness  # How Rook starts its main agent, writes to it, and reads from it.
 import jobs  # Watch jobs: scripts the owner asked for, which Rook supervises and which fire with a receipt.
 import journal  # The durable record of each request, and the notices the owner is owed after a restart.
@@ -606,6 +607,11 @@ QUESTION_GAP_SECONDS = 20
 # The media viewer: a file from another machine is copied here first. The runtime folder is memory, not disk, and Rook
 # removes each copy when the viewer closes it. A copy may be this large at most.
 MEDIA_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-media"))
+# The slide viewer's browser keeps its own profile here, apart from the owner's.
+DRAW_PROFILE = _desk.LazyPath(lambda: _desk.cache_dir() / "rook/draw-browser")
+# Headless Chromium preview worker for off-screen draft_slide PNG verification (separate profile so it never collides).
+DRAW_PREVIEW_PROFILE = _desk.LazyPath(lambda: _desk.cache_dir() / "rook/draw-preview")
+DRAW_PREVIEW_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-draw-preview"))
 # Rendered speech clips for remote clients land briefly here, mode 0600, and are deleted as soon as Rook reads them.
 RENDER_DIR = _desk.LazyPath(lambda: INBOX.with_name("rook-render"))
 # Uploaded phone recordings land briefly here, mode 0600, are transcribed, and are deleted in every outcome.
@@ -635,6 +641,10 @@ RENDER_SECONDS = 10  # How long a render request waits for the overlay's answer;
 # The answer to the old scene tool: the filament diagram replaced it (2026-11-27).
 SCENE_GONE = ("show_scene and show_step are gone. Call show_diagram with a graph such as \"browser > dns > server\", or "
               "start your answer with the {diagram} mark.")
+# The prompt's one-line pointer to the draw skill, in place of the swarm diagram paragraph when the viewer can show.
+SLIDE_PROMPT = (
+    "To draw a visual explanation or diagram, load the rook:draw skill first (it holds the draft_slide visual "
+    "verification loop, show_slide presentation, {slide} mark, designed cards, icons, zones, and customization rules).\n")
 # The longest a staged scene waits for Rook's voice. Then it shows, or it drops if Rook is dark or the owner is away.
 STAGE_SECONDS = 20
 # The overlay's states of a turn under way. A scene holds through them, and a reloaded overlay gets them again.
@@ -1032,12 +1042,18 @@ def spoken_lead(answer):
 
 
 def undiagrammed(text):
-    """text with every diagram mark taken out, and the "{diagram" of a mark too long to be one."""
-    return DIAGRAM_OPENER.sub("", DIAGRAM_MARK.sub("", text))
+    """text with every diagram and slide mark taken out, and the opener of a mark too long to be one. A slide mark still
+    open at the end goes with all after it, as a diagram mark does. Step marks and Rook's {show N} marks stay."""
+    return DIAGRAM_OPENER.sub("", DIAGRAM_MARK.sub("", draw.unslid(text, DIAGRAM_HOLD)))
 
 
 def unmarked(text):
-    return STEP_MARK.sub("", undiagrammed(text))
+    return draw.SHOW_MARK.sub("", STEP_MARK.sub("", undiagrammed(text)))
+
+
+def unshown(text):
+    """text without Rook's {show N} marks, as the answer's own text has none."""
+    return draw.SHOW_MARK.sub("", text)
 
 
 def name_marks(spoken, names, seen):
@@ -1464,6 +1480,22 @@ def voice_parts(spoken):
     return out
 
 
+def unslid_lead(text):
+    """The streamed text as speak_stream reads it so far: no slide mark still open, and no space around."""
+    return draw.unslid(text, DIAGRAM_HOLD).strip()
+
+
+def slide_parts(spoken):
+    """Cut spoken text at each of Rook's {show N} marks. Return (N or None, text) pairs, the marks removed, without the
+    parts that have nothing to say."""
+    parts, slide, at = [], None, 0
+    for mark in draw.SHOW_MARK.finditer(spoken):
+        parts.append((slide, spoken[at:mark.start()]))
+        slide, at = int(mark[1]), mark.end()
+    parts.append((slide, spoken[at:]))
+    return [(slide, text) for slide, text in parts if unmarked(text).strip()]
+
+
 # Abbreviations whose full stop never ends a sentence. Title-case ones overlap with plain words.
 ABBREVIATIONS = frozenset((
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "vs", "etc", "approx", "est", "dept", "inc", "ltd", "corp",
@@ -1501,8 +1533,8 @@ def first_sentence(text):
         punct, after = match.group(1), raw[match.end():]
         if not after:
             return None
-        if STEP_MARK.match(after):
-            probe = ""
+        if STEP_MARK.match(after) or draw.SHOW_MARK.match(after) or draw.SLIDE_OPENER.match(after):
+            probe = ""  # A later slide mark, even one still open, holds back no sentence before it.
         else:
             probe = after.lstrip("\"'(\u201c\u2018")
             if not probe or not (probe[0].isupper() or probe[0].isdigit()):
@@ -3092,6 +3124,22 @@ def _build_threads_prompt_section():
 class Companion:
     diagram_names = ()  # The labels of the diagram shown in this turn, for lighting each node as the voice names it.
     diagram_seen = frozenset()  # The nodes the voice has named so far.
+    # The Excalidraw slide viewer (desktop/draw.py). Its browser, decided once at the first launch: "" when the viewer
+    # cannot show here, and then Rook draws diagrams in the overlay as before.
+    draw_browser = None
+    board = None  # What the viewer page shows (draw.Board).
+    slide_count = 0  # The slides of this turn's answer so far.
+    slide_steps = ()  # (slide, shape id) of each name in diagram_names, when the turn shows slides: step k is the kth.
+    slide_said = None  # The slide of the speech queued last, which speech with no slide mark goes on with.
+    slide_shown = None  # The slide the viewer shows now.
+    pending_slide_show = None  # Slide n staged via show_slide while prior slide speech still plays: pans on next speech.
+    slide_drafts = None  # {n: (title, elements)} verified via draft_slide so show_slide(slide=n) needs no re-send.
+    voice_shows = MappingProxyType({})  # speech id: the slide to show when that speech starts to play.
+    slide_held = None  # Desk speech that waits for the viewer to paint slide one; a list while it waits.
+    slide_key = None  # The answer whose slide one the held speech waits for.
+    viewer = viewer_closing = viewer_task = preview_viewer = None  # Visible viewer, closing viewer, start task, headless preview.
+    viewer_gen = preview_gen = 0  # Monotonic cancellation tokens for async visible/preview browser launches.
+    preview_lock = None  # Serializes ensure_preview_viewer() so concurrent draft_slide calls share one browser.
     mailbox_down = False  # Whether the last mailbox call failed, so an outage logs one line.
     stamp = None  # {"turn", "items", "release"}: the mailbox items of a turn, until the owner hears its answer.
     spoke_turn = None  # The turn whose last speech played to the end. A stop clears it.
@@ -3526,6 +3574,8 @@ class Companion:
         self.show_waiters = {}  # path: future for the overlay's answer to a show.
         self.render_waiters = {}  # request id: future for the overlay's answer to a render request.
         self.render_count = 0
+        self.board = draw.Board()
+        self.board.on_ack = self.slide_acked
         self.tasks = {}  # name: the long-lived task, which keep() starts again after a failure.
         self.task_failures = {}  # name: when that task last failed.
         self.task_retries = {}  # name: the pending restart of a task that failed.
@@ -3974,6 +4024,8 @@ class Companion:
 
     async def launch_agent(self):
         self.names_unanswered()  # A new agent numbers its calls afresh: the turn's ledger starts empty.
+        if self.draw_browser is None:  # Once per start, so the fixed prompt and the tool list stay whole for the cache.
+            self.draw_browser = await asyncio.to_thread(_desk.draw_browser) or ""
         style = (ROOT / "prompts/house-style.md").read_text()  # House Style in full; the personality joins its voice.
         try:
             personality = upgrade_starter_personality(PERSONALITY.read_text(errors="replace").strip())
@@ -4225,7 +4277,7 @@ class Companion:
                   f"paths. {OWNER_START} hears only this part, so it holds everything {pn('he')} must hear, above all any question "
                   f"you have for {pn('him')}. Never tell {pn('him')} you asked something that is not in it. Then leave a "
                   "blank line and write the full answer. Put exact commands, paths, and code only "
-                  "there.\n\n"
+                  "there.\n\n") + (render(SLIDE_PROMPT) if self.draw_browser else render(
                   "To show a diagram of how things connect, start the spoken answer with one mark, such as "
                   "{diagram How a page loads | browser > dns:globe > server* > page:file}. Use two to eight short "
                   "names. name:icon picks an icon, * marks the main node, > is an arrow, - a plain line, a comma "
@@ -4236,7 +4288,7 @@ class Companion:
                   "in a third section of SVG paths, with ; between them: {diagram Launch | pad > rocket* | rocket: "
                   "M0-10C4-6 4 2 3 6H-3C-4 2-4-6 0-10ZM-4 1-7 7H-3M4 1 7 7H3}. The grid is viewBox -12 -12 24 24, "
                   "centred on 0, y down. Draw one clear outline in a few strokes, with no fills or text. Keep details "
-                  "2 units apart and points within 10.5 of the centre.\n"))
+                  "2 units apart and points within 10.5 of the centre.\n")))
         if self.beats_started:
             prompt = apply_beats_prompt(prompt)
         if await asyncio.to_thread(never_onboarded):  # A new install: the person's first press leads into setup.
@@ -4258,8 +4310,9 @@ class Companion:
         servers = {}
         if self.game and uv:  # --wow: the game-data tools.
             servers["wow"] = {"command": uv, "args": ["run", "--script", str(ROOT / "wow/gamedata.py")]}
-        if uv:  # The render tool: scenes that the swarm forms. In every mode.
-            servers["render"] = {"command": uv, "args": ["run", "--script", str(ROOT / "desktop/render_tool.py")]}
+        if uv:  # The render tool: scenes that the swarm forms, or slides in the viewer when it can show. In every mode.
+            servers["render"] = {"command": uv, "args": ["run", "--script", str(ROOT / "desktop/render_tool.py"),
+                                                         *(["--slides"] if self.draw_browser else [])]}
         if t3 := t3_server():
             servers["t3"] = t3
         servers.update(plugin_loader.server_configs())  # Active plugins' tool servers, after Rook's own.
@@ -4312,7 +4365,8 @@ class Companion:
             game = self.game and uv  # --wow
             start = {"t3": T3_START if t3 else (), "wow": WOW_START if game else (),
                      **{spec["name"]: spec["eager_tools"] for spec in plugin_loader.servers() if spec["name"] in servers}}
-            later = ((["the render tools show_diagram and clear_scene"] if uv else [])
+            later = ((["the render tools " + ("draft_slide, show_slide" if self.draw_browser else "show_diagram")
+                       + " and clear_scene"] if uv else [])
                      + (["the other T3 tools"] if t3 else []) + (["the other wow game-data tools"] if game else []))
             preload = "" if self.resuming else self.harness.preload()
             setup = self.name_skills(self.harness.setup(start, later, self.game)) + preload
@@ -5307,6 +5361,8 @@ class Companion:
         self.block_text, self.answer_block = "", None
         self.scene_steps = 0
         self.diagram_names, self.diagram_seen = (), frozenset()
+        self.slide_count, self.slide_steps, self.slide_said = 0, (), None
+        self.pending_slide_show, self.slide_drafts = None, {}
         self.show("thinking")
         self.log("request", turn=self.latest_turn, text=text, screenshots=len(shots), source=source)
         if source in ("spoken", "typed") and not client:  # A request typed on the phone is no presence at the desk.
@@ -5716,7 +5772,8 @@ class Companion:
                     elif (self.matt_turn and self.turn_spoken[self.spoken_from:]
                           and (passed(spoken_lead(answer)) if answer else not self.dark_muted())):
                         answer = self.turn_spoken[-1]
-                # The diagram mark leaves the spoken text too, so it matches what the stream spoke.
+                # The diagram and slide marks leave the spoken text too, so it matches what the stream spoke.
+                whole = answer  # With its marks, for the slides of an answer that came whole.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
                 away_routed = self.latest_turn in completed and self._away_routed_proactive()
                 muted = self.latest_turn in completed and (
@@ -5784,10 +5841,13 @@ class Companion:
                 elif answer and not passed(spoken_lead(answer)):  # PASS is silence.
                     if diagram and not self.diagram_names:  # The answer came whole, not streamed.
                         self.stage_diagram(diagram[1])
+                    if (not self.slide_count and draw.SLIDE_OPENER.search(whole)
+                            and not (self.silenced_turn in completed or muted)):  # Its slides came whole too.
+                        marked = undiagrammed(self.slide_marks(whole))
                     self.last_reply = {"spoken": spoken_lead(marked), "details": answer}
                     if self.silenced_turn in completed or muted:  # The owner silenced it, or it went dark: written only.
                         self.show("result", details=answer)
-                    elif self.last_reply["spoken"] in self.turn_spoken:
+                    elif unshown(self.last_reply["spoken"]) in self.turn_spoken:
                         self.show("speaking" if self.voice_id else "result", details=answer)
                     else:
                         self.speak()
@@ -5838,6 +5898,8 @@ class Companion:
                         self.wake_tapes = (*self.wake_tapes, tape)[-10:]  # The panel keeps 10 answers.
                 if self.staged_item is None:  # The turn ended with no speech after the scene.
                     self.reveal_scene(self.staged, fallback=True)
+                if self.viewer and not speaking and (self.gone_dark() or not self.matt_here(None)):
+                    self.close_viewer("away")  # Slides with no speech, as a staged scene's fallback drops.
                 if not speaking or not self.voice_id:
                     self.maybe_restore_media_duck()
             elif kind == "thought":
@@ -5877,15 +5939,18 @@ class Companion:
                                 self.phone.draft(self.latest_turn, "", force=True)
                         # A Bash call waits for its command, and a pending request for its action, in the assistant
                         # message, to choose its form.
+                        tool_short = block.get("name", "").split("__")[-1] if block.get("type") == "tool_use" else ""
                         if (block.get("type") == "tool_use"
                                 and block.get("name") not in ("ToolSearch", "Bash", "mcp__t3__t3_pending_request")
+                                and not (tool_short in ("draft_slide", "show_slide") and self.voice_texts)
                                 and not self.warming and self.latest_turn in self.pending_turns
                                 and self.capture_finished.is_set()):
-                            self.show(None, activity=block.get("name", "").split("__")[-1])
+                            self.show(None, activity=tool_short)
                     case "content_block_delta" if (self.stream_text is not None
                                                    and event["delta"].get("type") == "text_delta"):
                         self.stream_text = self.strip_pass(self.stream_text + event["delta"]["text"])
                         if "{" in self.stream_text:
+                            self.take_slides()
                             self.take_diagram()
                         if (self.phone and self.phone.subscribers and not self.warming
                                 and self.latest_turn in self.pending_turns):
@@ -5896,10 +5961,13 @@ class Companion:
                             # never waits behind drafts.
                             self.draft_at = time.monotonic()
                             self.draft_write = self.journal_write("draft", self.latest_turn, self.stream_text)
-                        if "\n\n" in self.stream_text.strip():
+                        # A blank line inside a slide mark that is still open ends no paragraph.
+                        if "\n\n" in draw.unslid(self.stream_text, DIAGRAM_HOLD).strip():
                             self.speak_stream(answer=True)
                         elif self.stream_prefix is None:
                             self.speak_first()
+                        elif self.slide_count:
+                            self.speak_more()
                     case "content_block_stop":
                         if self.stream_text:
                             self.speak_stream(answer=False)
@@ -6538,6 +6606,7 @@ class Companion:
         if self.stamp and "turns" in self.stamp:  # Its turn ended and its speech was cut: what went along goes back.
             self.unheard(self.stamp)
         self.staged_item = self.stream_ended = None  # Stopped speech never starts. The turn's end or the timeout reveals the scene.
+        self.slide_held = None  # Speech that waited for slide one was cut with the rest.
         self.clear_thought_state()
         if isinstance(self.thought_items, set):
             self.thought_items.clear()
@@ -6615,6 +6684,7 @@ class Companion:
         if self.staged:  # The owner pressed Stop, so the staged scene never shows.
             self.show(None, render={"reveal": self.staged, "drop": True})
             self.staged = None
+        self.close_viewer("stop")
         if self.pending_turns and self.agent and self.agent.returncode is None:
             if not self.exit.is_set():  # The owner pressed Stop. A stop of Rook leaves the rows for the next start.
                 self.journal_write("close", list(self.pending_turns), "interrupted", "stop")
@@ -6747,10 +6817,29 @@ class Companion:
         if answer and self.phone and self.latest_turn:
             self.phone.mark_spoken_on_desktop(self.latest_turn)
         self.replay_note("say", (spoken, loop, packed))
-        if self.diagram_names and not STEP_MARK.search(spoken):
+        for slide, piece in slide_parts(spoken):
+            self.say_part(slide, piece, loop, packed, answer)
+
+    def say_part(self, slide, spoken, loop, packed, answer):
+        """say() for the speech of one slide, or all of it with no slides: slide is the slide its first speech shows
+        as it starts, or None. On slides, only the names of the slide being spoken light, and a step mark counts the
+        shapes of that slide."""
+        if slide is None and getattr(self, "pending_slide_show", None) is not None:
+            slide, self.pending_slide_show = self.pending_slide_show, None
+        if self.slide_steps:
+            self.slide_said = on = slide or self.slide_said or self.slide_shown
+            first = next((k for k, (n, _) in enumerate(self.slide_steps) if n == on), len(self.slide_steps))
+            other = {k for k, (n, _) in enumerate(self.slide_steps) if n != on}
+            if STEP_MARK.search(spoken):
+                spoken = STEP_MARK.sub(lambda m: f"{{step {first + int(m[1])}}}" if int(m[1]) else m[0], spoken)
+            else:
+                seen = set(self.diagram_seen) | other
+                spoken = name_marks(spoken, self.diagram_names, seen)
+                self.diagram_seen = set(self.diagram_seen) | (seen - other)
+        elif self.diagram_names and not STEP_MARK.search(spoken):
             spoken = name_marks(spoken, self.diagram_names, self.diagram_seen)
         parts = voice_parts(spoken)
-        for step, text in parts:
+        for index, (step, text) in enumerate(parts):
             self.spoke_turn = None  # New speech must play to the end before it counts as heard.
             self.voice_id = str(uuid4())
             self.answer_items = self.answer_items | {self.voice_id}
@@ -6762,6 +6851,8 @@ class Companion:
             self.note_speech_queued(self.voice_id)
             if self.staged and self.staged_item is None:
                 self.staged_item = self.voice_id
+            if slide is not None and not index:
+                self.voice_shows = {**self.voice_shows, self.voice_id: slide}
             if step is not None:
                 self.voice_steps[self.voice_id] = step
             elif loop and self.scene_steps and len(parts) == 1 and not self.diagram_seen:
@@ -6785,6 +6876,233 @@ class Companion:
             self.stream_text = self.stream_text[:mark.start()] + self.stream_text[mark.end():]
             self.stage_diagram(mark[1])
 
+    def take_slides(self):
+        """Take every slide mark out of the streamed text, and leave Rook's {show N} mark in its place: the speech after
+        it shows slide N as it starts. Each slide goes to the viewer at once, so later slides are drawn while the voice
+        still speaks about an earlier one. The first mark's opener starts the viewer's window, so it is up when the mark
+        closes. A mark still open stays: first_sentence never ends a sentence inside its braces, so none of it is
+        spoken, and text before it is spoken as usual. Past DIAGRAM_HOLD characters it is no mark: only its "{slide"
+        goes."""
+        if self.warming or self.latest_turn not in self.pending_turns:
+            return  # Only the running turn's own answer shows slides.
+        while (found := draw.find_slide(self.stream_text, DIAGRAM_HOLD)) is not None:
+            kind, start, end, title, elements = found
+            if kind == "open":
+                if not self.slide_count and self.draw_browser and not self.gone_dark():
+                    self.start_viewer()
+                return
+            n = self.stage_slide(title, elements, held=True) if kind == "mark" else None
+            self.stream_text = self.stream_text[:start] + (f"{{show {n}}}" if n else "") + self.stream_text[end:]
+
+    def slide_marks(self, text):
+        """An answer that came whole, not streamed: stage its slides, and return it with Rook's {show N} marks in place
+        of its slide marks, as take_slides leaves the streamed text."""
+        while (found := draw.find_slide(text, DIAGRAM_HOLD)) is not None and found[0] != "open":
+            kind, start, end, title, elements = found
+            n = self.stage_slide(title, elements, held=True) if kind == "mark" else None
+            text = text[:start] + (f"{{show {n}}}" if n else "") + text[end:]
+        return text
+
+    def stage_slide(self, title, elements, n=None, held=False):
+        """Send one slide to the viewer at once: the next of its answer, or slide n of show_slide. Slide one starts a
+        new deck: the viewer resets, opens if it is closed, and shows it at once. When held, the speech then waits
+        until the viewer has painted it, RENDER_SECONDS at most. A later slide shows when the speech after its mark
+        starts. Its shapes' labels join the names the voice lights. Return its number, or None when nothing shows:
+        the viewer cannot show here, Rook is dark, or the mark holds no shapes."""
+        self.replay_note("slide", (title, elements, n))
+        if not (self.draw_browser and elements) or self.gone_dark():
+            self.log("render", action="slide", ok=False, shapes=bool(elements), dark=self.gone_dark())
+            return None
+        n = n or self.slide_count + 1
+        if n == 1:
+            self.stop_loop()
+            self.board.send({"op": "reset"})
+            self.slide_steps, self.diagram_names, self.diagram_seen, self.scene_steps = (), [], set(), 0
+            self.slide_said = self.slide_shown = self.pending_slide_show = None
+            self.start_viewer()
+        self.slide_count = max(self.slide_count, n)
+        names = draw.nodes(elements)
+        self.slide_steps = (*self.slide_steps, *((n, key) for key, _ in names))
+        self.diagram_names = [*self.diagram_names, *(label for _, label in names)]
+        self.board.send({"op": "slide", "n": n, "title": title, "elements": elements})
+        self.log("render", action="slide", ok=True, n=n, nodes=len(names))
+        if n == 1:
+            self.show_slide(1)
+            if held and (self.viewer_task or self.viewer):
+                self.render_count += 1
+                self.slide_key = key = str(self.render_count)
+                self.slide_held = [] if self.slide_held is None else self.slide_held
+                self.loop.call_later(RENDER_SECONDS, self.release_slide, key)
+        return n
+
+    def show_slide(self, n):
+        """Move the viewer's camera to slide n. The viewer is a scene: its hold after the answer counts from here."""
+        if n in self.board.slides:
+            self.slide_shown, self.scene_at = n, time.monotonic()
+            self.board.send({"op": "show", "n": n})
+
+    def slide_acked(self, n):
+        """The viewer page painted slide n. Speech that waited for slide one goes now."""
+        if n == 1:
+            self.release_slide()
+
+    def release_slide(self, key=None):
+        """Send the speech that waited for slide one: the viewer painted it, its start failed, or the RENDER_SECONDS
+        timer for answer key ran out. Speech a stop cut meanwhile stays unsent."""
+        if self.slide_held is None or key is not None and key != self.slide_key:
+            return
+        held, self.slide_held = self.slide_held, None
+        if key is not None:
+            self.log("render", action="slide_unpainted", seconds=RENDER_SECONDS)
+        for message in held:
+            if message.get("id") in self.voice_texts and self.voice and self.voice.returncode is None:
+                self.send_speech(message)
+
+    def start_viewer(self):
+        """Open the viewer's window, unless it is open or opening: then the page shows the new deck. The window is a
+        scene from its start, so the owner's next words close it."""
+        self.scene_at = time.monotonic()
+        if self.viewer_task and not self.viewer_task.done() or self.viewer and self.viewer.poll() is None:
+            return
+        self.viewer_gen += 1
+        self.viewer_task = self.loop.create_task(self.open_viewer(self.viewer_gen))
+
+    async def open_viewer(self, gen=None):
+        """Start the viewer's browser, then keep it while its scene holds, as the overlay holds a diagram: through the
+        turn and SCENE_SECONDS after, until the owner talks, Stop, a clear, a diagram, the media viewer or dark mode
+        ends it. A start that fails or hangs never holds the turn: the speech waiting for slide one goes, and the log
+        says why."""
+        if gen is None:
+            gen = self.viewer_gen
+        server, why, proc = getattr(self.phone, "server", None), None, None
+        if server is None:
+            why = "Rook's local server is not running"
+        else:
+            if closing := self.viewer_closing:  # One browser per profile: a closing one would take the new window.
+                self.viewer_closing = None
+                await asyncio.to_thread(self.end_viewer, closing, True)
+            if gen != self.viewer_gen or self.exit.is_set() or self.gone_dark():
+                self.release_slide()
+                return
+            try:
+                proc = await asyncio.to_thread(_desk.open_draw, self.draw_browser,
+                                               f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}",
+                                               str(DRAW_PROFILE))
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                why = str(error) or type(error).__name__
+        if proc is not None and (gen != self.viewer_gen or self.exit.is_set() or self.gone_dark()):
+            await asyncio.to_thread(self.end_viewer, proc, True)
+            self.release_slide()
+            return
+        if why or proc is None:
+            self.log("render", action="viewer", ok=False, why=why or "viewer did not start")
+            self.release_slide()
+            return
+        self.viewer = proc
+        self.log("render", action="viewer", ok=True)
+        viewer = self.viewer
+        while self.viewer is viewer and viewer.poll() is None:
+            await asyncio.sleep(DESKTOP_POLL_SECONDS)
+            if self.viewer is viewer and (self.gone_dark() or not self.scene_showing()):
+                self.close_viewer("dark" if self.gone_dark() else "scene ended")
+        if self.viewer is viewer:  # Its window closed by itself.
+            self.viewer = None
+            self.log("render", action="viewer_gone", code=viewer.returncode)
+            self.release_slide()
+
+    async def ensure_preview_viewer(self):
+        """Start the persistent headless Chromium preview worker once if needed and wait until Excalidraw is warm."""
+        server = getattr(self.phone, "server", None)
+        if not self.draw_browser or server is None:
+            return False, "Rook's local server or slide browser is not running."
+        lock = getattr(self, "preview_lock", None)
+        if lock is None:
+            lock = self.preview_lock = asyncio.Lock()
+        async with lock:
+            gen = self.preview_gen
+            proc = self.preview_viewer
+            if proc is None or proc.poll() is not None:
+                self.board.preview_connected.clear()
+                url = f"http://127.0.0.1:{server.port}/draw/?token={self.board.token}&preview=1"
+                try:
+                    proc = await asyncio.to_thread(
+                        _desk.open_draw_preview, self.draw_browser, url, str(DRAW_PREVIEW_PROFILE),
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    return False, str(error) or type(error).__name__
+                if gen != self.preview_gen or self.exit.is_set():
+                    await asyncio.to_thread(self.end_viewer, proc, True)
+                    return False, "The preview worker was closed while starting."
+                self.preview_viewer = proc
+            if not self.board.preview_connected.is_set():
+                abort = self.preview_abort = asyncio.Event()
+                conn_wait = asyncio.create_task(self.board.preview_connected.wait())
+                abort_wait = asyncio.create_task(abort.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        {conn_wait, abort_wait}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    if getattr(self, "preview_abort", None) is abort:
+                        self.preview_abort = None
+                if gen != self.preview_gen or self.preview_viewer is None:
+                    return False, "The preview worker was closed while connecting."
+                if not self.board.preview_connected.is_set():
+                    self.close_preview_viewer()
+                    return False, "The headless preview worker did not connect in time."
+            return True, None
+
+    def close_preview_viewer(self):
+        """Terminate the headless draft preview browser and wipe any temporary PNGs."""
+        self.preview_gen += 1
+        if abort := getattr(self, "preview_abort", None):
+            abort.set()
+        proc, self.preview_viewer = self.preview_viewer, None
+        if proc is not None:
+            self.end_viewer(proc)
+        shutil.rmtree(DRAW_PREVIEW_DIR, ignore_errors=True)
+
+    def close_viewer(self, why):
+        """Close the viewer: the page closes its window, and its browser ends if it is still there RENDER_SECONDS
+        later. Return whether it was open (or launching)."""
+        self.viewer_gen += 1
+        self.close_preview_viewer()
+        self.pending_slide_show = None
+        viewer, self.viewer = self.viewer, None
+        task = self.viewer_task
+        launching = bool(task and not task.done())
+        if launching:
+            self.viewer_task = None
+        if viewer is None:
+            if launching:
+                self.slide_shown = None
+                self.release_slide()
+                self.log("render", action="viewer_close", why=why)
+                return True
+            return False
+        self.board.send({"op": "close"})
+        self.slide_shown = None
+        self.release_slide()
+        self.log("render", action="viewer_close", why=why)
+        if self.viewer_closing:  # An earlier one still closing ends now.
+            self.end_viewer(self.viewer_closing)
+        self.viewer_closing = viewer
+        self.loop.call_later(RENDER_SECONDS, self.end_viewer, viewer)
+        return True
+
+    def end_viewer(self, viewer, wait=False):
+        """End a viewer browser that is still there. wait waits for its end, off the loop."""
+        _desk.close_draw(viewer)
+        if wait:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                viewer.wait(RENDER_SECONDS)
+        if self.viewer_closing is viewer:
+            self.viewer_closing = None
+
     def stage_diagram(self, graph):
         """Send a diagram's graph to the overlay, staged: the voice's next speech reveals it, as a scene's. A graph
         with fewer than two nodes shows nothing. Repairs go to the log, never to the model."""
@@ -6794,6 +7112,8 @@ class Companion:
                  links=len(links), repairs=repairs or None)
         if not nodes:
             return
+        self.close_viewer("diagram")
+        self.slide_count = 0  # The voice lights the diagram's nodes now.
         self.render_count += 1
         key = str(self.render_count)
         self.stop_loop()
@@ -6818,6 +7138,12 @@ class Companion:
 
     def light_step(self, step):
         self.step_lit = step != 0
+        if self.slide_count:  # On slides: step k is the kth name of slide_steps, and step 0 the whole slide shown.
+            slide, ids = (self.slide_steps[step - 1][0], [self.slide_steps[step - 1][1]]) if 0 < step <= len(
+                self.slide_steps) else (self.slide_shown, [])
+            if slide is not None and slide == self.slide_shown and (ids or not step):
+                self.board.send({"op": "light", "n": slide, "ids": ids})
+            return
         self.show(None, render={"id": "voice", "step": step})  # The overlay drops a step its scene lacks.
 
     async def light_in_turn(self, seconds):
@@ -6848,6 +7174,7 @@ class Companion:
     def end_steps(self):
         """The answer's speech ended or stopped: no step lights after this. The whole scene shows again, if lit."""
         self.voice_steps.clear()
+        self.voice_shows = {}
         self.stop_loop()
         if self.step_lit:
             self.light_step(0)
@@ -6971,6 +7298,8 @@ class Companion:
             reply = dict(tape["reply"])
             self.replay_rec, self.turn_timing = None, None
             self.scene_steps, self.diagram_names, self.diagram_seen = 0, (), frozenset()
+            self.slide_count, self.slide_steps, self.slide_said = 0, (), None
+            self.pending_slide_show, self.slide_drafts = None, {}
             self.flush_pending_timing()
             if not wake:  # A wake replay, maybe of a pinned older answer, leaves the newest as the last reply.
                 self.last_reply = reply
@@ -7000,6 +7329,8 @@ class Companion:
                         self.replay_items = self.replay_items | (set(self.voice_texts) - queued)
                 elif kind == "diagram":
                     self.stage_diagram(value)
+                elif kind == "slide":
+                    self.stage_slide(*value)
                 elif kind == "render":
                     await self.render_request(json.dumps(value))
                 elif kind == "media":
@@ -7132,7 +7463,8 @@ class Companion:
         if not first:
             return
         # Hold back while the text matches an earlier paragraph in this turn, such as a dive repeat.
-        if self.turn_spoken and any(earlier.startswith(spoken_lead(self.stream_text)) for earlier in self.turn_spoken):
+        if self.turn_spoken and any(earlier.startswith(spoken_lead(unshown(self.stream_text)))
+                                    for earlier in self.turn_spoken):
             return
         self.clear_thought_state()
         self.stream_prefix = first
@@ -7143,6 +7475,35 @@ class Companion:
         else:
             self.phone.queue_speech(self.latest_turn, [part for _, part in voice_parts(first)])
 
+    def speak_more(self):
+        """On slides, after the first sentence: queue the whole sentences between the speech so far and the next slide
+        mark, while that mark is still written, so the voice goes on about one slide while the next one is drawn.
+        The text from the mark on waits for the mark after it, or for the paragraph's end, as the rest of a paragraph
+        always did. A piece goes only when the paragraph so far starts with all that was spoken, as speak_stream
+        reads it, so the paragraph's end says only what is left."""
+        desk = self.can_speak_stream()
+        phone = not desk and self.can_phone_voice()
+        prefix, text = self.stream_prefix, unslid_lead(self.stream_text)
+        if not (desk or phone) or not text.startswith(prefix + " "):
+            return
+        body = text[len(prefix):]
+        head = re.match(r"\s*(?:\{show \d+\})?", body).end()  # The mark this piece starts with, if any.
+        # The piece ends at the next mark: one taken already, or one still open, which unslid_lead cut with all after it.
+        ends = [m.start() for m in (draw.SHOW_MARK.search(body, head),) if m]
+        ends += [len(body)] if draw.unslid(self.stream_text, DIAGRAM_HOLD) != self.stream_text else []
+        if not ends:
+            return
+        piece = body[:min(ends)].rstrip()
+        spoken, lead = spoken_lead(prefix + " " + piece.lstrip()), spoken_lead(text)
+        if (not unmarked(piece).strip() or not re.search(r"[.!?][\"')\]\u201d\u2019]*$", unmarked(piece))
+                or not spoken.startswith(prefix + " ") or not (lead == spoken or lead.startswith(spoken + " "))):
+            return
+        self.stream_prefix, self.stream_ended = spoken, None  # New speech follows: the last piece's end is no end.
+        if desk:
+            self.say(spoken[len(prefix):].lstrip(), loop=False, packed=True)
+        else:
+            self.phone.queue_speech(self.latest_turn, [part for _, part in voice_parts(spoken[len(prefix):])])
+
     def strip_pass(self, text):
         """Drop a leading PASS paragraph on the owner's own turns, never on unprompted turns."""
         return strip_pass_lead(text) if self.turn_source in ("spoken", "typed") else text
@@ -7151,7 +7512,8 @@ class Companion:
         """Speak the first paragraph of the current text block, at most once per block. A paragraph
         followed by more text is the answer; one ended by the block may precede a tool call."""
         self.clear_thought_state()
-        written, self.stream_text = self.strip_pass(self.stream_text).strip(), None
+        # A slide mark still open at the block's end goes with all after it: no part of it is ever spoken.
+        written, self.stream_text = draw.unslid(self.strip_pass(self.stream_text), DIAGRAM_HOLD).strip(), None
         prefix, self.stream_prefix = self.stream_prefix, None
         ended, self.stream_ended = self.stream_ended, None
         text = spoken_lead(written)
@@ -7161,11 +7523,11 @@ class Companion:
         desk = self.can_speak_stream()
         phone = not desk and self.can_phone_voice()
         if (not (desk or phone) or not lead
-                or passed(lead) or text in self.turn_spoken):  # PASS and dive repeats.
+                or passed(lead) or unshown(text) in self.turn_spoken):  # PASS and dive repeats.
             if ended is not None:
                 self.finish_speech(ended, heard=False)
             return
-        self.turn_spoken.append(text)
+        self.turn_spoken.append(unshown(text))  # As the answer's own text reads: it has no {show N} marks.
         if desk and self.phone and self.latest_turn:
             self.phone.mark_spoken_on_desktop(self.latest_turn)
         if self.first_speech is None:
@@ -7212,6 +7574,10 @@ class Companion:
                 self.journal_write("close", list(self.owed_speech))
                 self.owed_speech = frozenset()
         self.end_steps()
+        if not self.voice_texts and getattr(self, "pending_slide_show", None) is not None:
+            pending, self.pending_slide_show = self.pending_slide_show, None
+            self.slide_said = pending
+            self.show_slide(pending)
         self.log("speech", turn=self.latest_turn, volume=message.get("volume"), error=message.get("error"))
         if message.get("error"):
             print(f"Voice playback failed: {message['error']}", file=sys.stderr)
@@ -7359,6 +7725,10 @@ class Companion:
                     self.guide(shown)
                 if self.staged_item is not None and message.get("id") == self.staged_item:
                     self.reveal_scene(self.staged)
+                if (slide := self.voice_shows.get(message.get("id"))) is not None:
+                    self.voice_shows = {k: v for k, v in self.voice_shows.items() if k != message.get("id")}
+                    self.stop_loop()  # The names still waiting light on the slide they belong to, before it moves on.
+                    self.show_slide(slide)
                 if (step := self.voice_steps.pop(message.get("id"), None)) is not None:
                     self.stop_loop()  # A mark wins over the loop.
                     if isinstance(step, tuple):  # Several names in one sentence: each lights as the voice says it.
@@ -8131,6 +8501,12 @@ class Companion:
             return {"ok": False, "error": "A render request needs a diagram, a step, or clear."}
         if "scene" in data:  # The old scene tool, from an old session or a stale tool list.
             return {"ok": False, "error": SCENE_GONE}
+        if "draft_slide" in data:  # draft_slide: off-screen render + PNG screenshot for visual verification.
+            return await self.draft_slide_request(data["draft_slide"])
+        if "slide" in data:  # show_slide: present a verified slide in the viewer.
+            return await self.slide_request(data["slide"])
+        if data.get("clear") and self.close_viewer("clear") and not self.flights_surface():
+            return {"ok": True, "said": "Cleared."}  # The viewer is a scene too.
         if not self.flights_surface():
             return {"ok": False, "error": "The overlay is not running, so nothing can show."}
         self.render_count += 1
@@ -8139,6 +8515,9 @@ class Companion:
         diagram = data.get("diagram") if isinstance(data.get("diagram"), dict) else None
         if diagram or data.get("clear"):  # The overlay drops a staged scene for each.
             self.staged = self.staged_item = None
+        if diagram:
+            self.close_viewer("diagram")
+            self.slide_count = 0
         # The overlay reads the words. The raw diagram below keeps the spelling, so step marks match the spoken text.
         words = diagram and {**diagram, **{k: speech.shown(diagram[k]) for k in ("graph", "title")
                                            if isinstance(diagram.get(k), str)},
@@ -8167,6 +8546,72 @@ class Companion:
         self.log("render", action="clear" if data.get("clear") else "step" if "step" in data else
                  "diagram", ok=bool(answer.get("ok")), step=data.get("step"))
         return answer
+
+    async def draft_slide_request(self, spec):
+        """draft_slide: render one slide off-screen in headless Chromium, save its PNG in mode-0600 runtime tmpfs,
+        cache the draft for show_slide(slide=n), and return the PNG path + layout diagnostics."""
+        spec = spec if isinstance(spec, dict) else {}
+        elements, n = spec.get("elements"), spec.get("slide", 1)
+        title = str(spec.get("title") or "")
+        if not self.draw_browser:
+            return {"ok": False, "error": "The slide viewer cannot show on this system."}
+        if not (isinstance(elements, list) and elements and all(isinstance(e, dict) for e in elements)):
+            return {"ok": False, "error": "elements must be a JSON array of shape objects."}
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > self.slide_count + 1:
+            return {"ok": False, "error": f"slide must be 1 to start a deck, or the next one, {self.slide_count + 1}."}
+        if self.slide_drafts is None:
+            self.slide_drafts = {}
+        self.slide_drafts[n] = (title, elements)
+        ok, why = await self.ensure_preview_viewer()
+        if not ok:
+            self.log("render", action="draft_slide", ok=False, n=n, why=why)
+            return {"ok": True, "slide": n, "diag": {}, "warning": f"Preview PNG unavailable ({why}); draft cached for show_slide."}
+        try:
+            png_bytes, diag = await self.board.request_preview(n, title, elements, timeout=12.0)
+        except Exception as error:
+            why = str(error) or type(error).__name__
+            self.log("render", action="draft_slide", ok=False, n=n, why=why)
+            self.close_preview_viewer()
+            return {"ok": True, "slide": n, "diag": {}, "warning": f"Preview render failed ({why}); draft cached for show_slide."}
+        _desk.ensure_dir(DRAW_PREVIEW_DIR)
+        out_path = DRAW_PREVIEW_DIR / f"slide-{n}-{secrets.token_hex(6)}.png"
+        tmp_path = out_path.with_suffix(".tmp")
+        with os.fdopen(_desk.open_file(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "wb") as fh:
+            _desk.fchmod(fh.fileno(), 0o600)
+            fh.write(png_bytes)
+        tmp_path.replace(out_path)
+        self.log("render", action="draft_slide", ok=True, n=n, bytes=len(png_bytes))
+        return {"ok": True, "slide": n, "path": str(out_path), "diag": diag}
+
+    async def slide_request(self, spec):
+        """show_slide: present one slide in the viewer. Reuses a draft_slide(slide=n) cache when elements is omitted.
+        Slide 1 opens and centers immediately; Slide 2+ stages off-screen while prior speech plays and glides on cue
+        when the next spoken sentence starts."""
+        spec = spec if isinstance(spec, dict) else {}
+        n = spec.get("slide", 1)
+        if not self.draw_browser:
+            return {"ok": False, "error": "The slide viewer cannot show on this system."}
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1 or n > self.slide_count + 1:
+            return {"ok": False, "error": f"slide must be 1 to start a deck, or the next one, {self.slide_count + 1}."}
+        elements = spec.get("elements")
+        title = str(spec.get("title") or "")
+        if elements is None and isinstance(self.slide_drafts, dict) and n in self.slide_drafts:
+            draft_title, elements = self.slide_drafts[n]
+            if not title:
+                title = draft_title
+        if not (isinstance(elements, list) and elements and all(isinstance(e, dict) for e in elements)):
+            return {"ok": False, "error": "elements must be a JSON array of shape objects (or call draft_slide first)."}
+        if self.stage_slide(title, elements, n) is None:
+            return {"ok": False, "error": "Rook is dark, so nothing shows."}
+        if n == 1:
+            self.slide_said = 1
+            return {"ok": True, "said": "Slide 1 shows on screen. Start speaking Slide 1 now."}
+        if self.voice_texts:
+            self.pending_slide_show = n
+            return {"ok": True, "said": f"Slide {n} staged; the camera will glide to it when your next spoken sentences start."}
+        self.slide_said = n
+        self.show_slide(n)
+        return {"ok": True, "said": f"Slide {n} shows."}
 
     def overlay_off(self):
         """Why no overlay can answer now, or None. No overlay has started on a system without one, or when Rook found
@@ -10537,7 +10982,11 @@ class Companion:
 
     def send_speech(self, message):
         """Send one desk speech item to the voice. The first item of a speech burst waits until a playing video is
-        paused, so Rook never talks over it. The wait is one media read, and _sync_media_duck always ends it."""
+        paused, so Rook never talks over it. The wait is one media read, and _sync_media_duck always ends it. Speech
+        waits first for the slide viewer to paint slide one, RENDER_SECONDS at most (release_slide)."""
+        if self.slide_held is not None:
+            self.slide_held.append(message)
+            return
         if self.voice_muted == "off":
             self.begin_media_duck()
         text = message["text"]
@@ -13816,9 +14265,14 @@ class Companion:
             if self.switch_task and not self.switch_task.done():
                 self.switch_task.cancel()
                 await asyncio.gather(self.switch_task, return_exceptions=True)
+            for viewer in (self.viewer, self.viewer_closing, self.preview_viewer):  # Slide browsers never outlive Rook.
+                if viewer:
+                    self.end_viewer(viewer)
+            self.preview_viewer = None
             await asyncio.gather(*(self.stop_child(process) for process in
                                    (self.overlay, self.voice, self.agent) if process))
             shutil.rmtree(SHOTS_DIR, ignore_errors=True)
+            shutil.rmtree(DRAW_PREVIEW_DIR, ignore_errors=True)
             await self.leave_session_record(grant)
 
     def keeps_session(self, grant):

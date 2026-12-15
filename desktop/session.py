@@ -1352,6 +1352,8 @@ class PhoneSession:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
             self.registered = {row.device_id: row for row in await asyncio.to_thread(store.surfaces)}
             extra = {"local_token": self.local_presence_token} if self.local_presence_token else {}
+            if getattr(self.c, "board", None) is not None:  # The slide viewer's page and its events.
+                extra["draw"] = self.c.board
             lan = lan_listen()
             tls_extra = {}
             tls_flag = os.environ.get(TLS_ENV, "").strip().lower()

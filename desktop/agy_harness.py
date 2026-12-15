@@ -644,7 +644,9 @@ class Antigravity(Harness):
         # Rook's servers go in the private mcp_config.json, the one place where agy takes which tools it declares
         # up front (eager) and which it allows: in session/new, agy decides that itself.
         entries = {name: {"command": server["command"], "args": server.get("args", []),
-                          "tools": {tool: {"eager": True} for tool in antigravity_home.EAGER_TOOLS.get(name, eager.get(name, ()))}}
+                          "tools": {tool: {"eager": True} for tool in (
+                              antigravity_home.SLIDE_TOOLS if name == "render" and "--slides" in server.get("args", [])
+                              else antigravity_home.EAGER_TOOLS.get(name, eager.get(name, ())))}}
                    for name, server in self.servers.items()}
         credentials = []
         if self.t3_url:

@@ -39,6 +39,7 @@ MARK = ".rook-check-scratch"  # desk.CHECK_SCRATCH_MARK: the file a check run le
 SKIP = {"render_tool": "it needs the mcp package, which only a Rook venv has"}
 # Check entry points the guard check leaves alone, each with its reason.
 EXEMPT = {"desktop/constellation.py": "its check is layout maths: it reads no file and no environment",
+          "desktop/draw.py": "its check is pure in-memory slide parsing and Board queues: it reads no file and no environment",
           "desktop/filament.py": "its check is drawing maths: it reads no file and no environment",
           "desktop/mac_host.py": "--check-access is a runtime macOS TCC query and --self-check only uses a temp dir"}
 

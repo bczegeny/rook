@@ -475,18 +475,23 @@ def check():
     # The eager render and wow tools stay within the room a real session had (see EAGER_BYTES_LIMIT).
     # Read the generated mcp_config.json entries back and run their exact launch commands from outside the repo.
     if uv := shutil.which("uv"):
-        mcp_servers = {name: {"command": uv, "args": ["run", "--script", str(ROOT / source)]}
-                       for name, source in antigravity_home.SERVER_SOURCES.items()}
-        Antigravity(None, "max").command("PROMPT", mcp_servers, "s", None, ("t3_project_delete",))
-        written = json.loads((home / "config/mcp_config.json").read_text())["mcpServers"]
-        eager = 0
-        for server in antigravity_home.SERVER_SOURCES:
-            entry = written[server]
-            sizes = declared_sizes([entry["command"], *entry["args"]], entry.get("env", {}))
-            assert sizes is not None, f"the {server} server did not list its tools"
-            eager += sum(sizes[tool] for tool in antigravity_home.EAGER_TOOLS[server])
-        assert eager <= EAGER_BYTES_LIMIT, (f"eager render and wow tools declare {eager} bytes; a real session had "
-                                            f"room for about {EAGER_BYTES_LIMIT}")
+        for slides in ((), ("--slides",)):  # With the slide viewer, render's show_slide takes show_diagram's place.
+            mcp_servers = {name: {"command": uv, "args": ["run", "--script", str(ROOT / source),
+                                                          *(slides if name == "render" else ())]}
+                           for name, source in antigravity_home.SERVER_SOURCES.items()}
+            Antigravity(None, "max").command("PROMPT", mcp_servers, "s", None, ("t3_project_delete",))
+            written = json.loads((home / "config/mcp_config.json").read_text())["mcpServers"]
+            eager = 0
+            for server in antigravity_home.SERVER_SOURCES:
+                entry = written[server]
+                tools = (antigravity_home.SLIDE_TOOLS if slides and server == "render"
+                         else antigravity_home.EAGER_TOOLS[server])
+                sizes = declared_sizes([entry["command"], *entry["args"]], entry.get("env", {}))
+                assert sizes is not None, f"the {server} server did not list its tools"
+                assert sorted(entry["tools"]) == sorted(sizes) == sorted(tools), (server, slides, sizes, entry["tools"])
+                eager += sum(sizes[tool] for tool in tools)
+            assert eager <= EAGER_BYTES_LIMIT, (f"eager render and wow tools declare {eager} bytes; a real session "
+                                                f"had room for about {EAGER_BYTES_LIMIT}")
     else:
         print("agy_harness check: uv is missing, so the declared size of the eager tools was not measured.")
     init = out({"id": 2, "result": {"sessionId": "sid"}})
