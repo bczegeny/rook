@@ -197,7 +197,7 @@ T3_QUEUE_ACTIONS = ("list", "read")
 # its tools by name. check() compares them with the @mcp.tool functions in each server's source.
 EAGER_TOOLS = {"render": ("show_diagram", "clear_scene"),
                **{name: tools for name, (_, tools) in _ACTIVE_OPTIONAL_SERVERS.items()}}
-SLIDE_TOOLS = ("show_slide", "clear_scene")  # The render tools in place of EAGER_TOOLS["render"], with --slides.
+SLIDE_TOOLS = ("draft_slide", "show_slide", "clear_scene")  # The render tools in place of EAGER_TOOLS["render"], with --slides.
 SERVER_SOURCES = {"render": "desktop/render_tool.py",
                   **{name: src for name, (src, _) in _ACTIVE_OPTIONAL_SERVERS.items()}}
 # T3 tools that start or feed thread work. A refused one is told the route Rook follows; any other refused T3 tool,

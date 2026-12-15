@@ -6,13 +6,16 @@
 to the running Rook over its socket, and Rook passes it to the overlay. With --slides, which Rook passes when its
 Excalidraw slide viewer can show, show_slide takes show_diagram's place."""
 
+import base64
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import desk  # noqa: E402
 import relay  # noqa: E402
 
+import mcp.types as mcp_types  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 
@@ -47,14 +50,75 @@ def _call(request):
     return answer.get("error") or "The diagram did not show."
 
 
+def _format_diag(slide: int, diag: dict, warning: str = "") -> str:
+    """Summarize off-screen layout diagnostics cleanly alongside the rendered PNG."""
+    lines = [f"Drafted slide {slide} off-screen (not shown yet)."]
+    if isinstance(diag, dict) and diag:
+        sz = diag.get("size") or {}
+        if sz.get("w") and sz.get("h"):
+            lines.append(f"Size: {sz['w']}x{sz['h']} (aspect {diag.get('aspectRatio', '?')}), "
+                         f"{diag.get('nodeCount', 0)} cards, {diag.get('zoneCount', 0)} zones, "
+                         f"{diag.get('arrowCount', 0)} arrows.")
+        issues = []
+        if diag.get("zoneOverlaps"):
+            issues.append(f"Overlapping zones: {diag['zoneOverlaps']}")
+        if diag.get("cardOverlaps"):
+            issues.append(f"Overlapping cards: {diag['cardOverlaps']}")
+        if diag.get("tightArrows"):
+            issues.append(f"Tight arrow labels: {diag['tightArrows']}")
+        if diag.get("diamondWarnings"):
+            issues.append(f"Diamonds with subtitle/badge (prefer rectangle cards): {diag['diamondWarnings']}")
+        if issues:
+            lines.append("Layout warnings: " + "; ".join(issues) + ".")
+        else:
+            lines.append("Layout diagnostics: clean (zero overlaps, centered).")
+    if warning:
+        lines.append(f"Note: {warning}")
+    lines.append(f"Inspect the image carefully. Fix with draft_slide(..., slide={slide}) if anything looks off, "
+                 f"or call show_slide(slide={slide}) to present this verified slide.")
+    return " ".join(lines)
+
+
 if SLIDES:
     @mcp.tool(structured_output=False)
-    def show_slide(title: str, elements: list[dict], slide: int = 1) -> str:
-        """Show an Excalidraw slide when you cannot put a {slide} mark in your spoken answer: outside speech, or
-        after a tool call. elements is the JSON array defined in the draw skill (designed cards with subtitle, badge,
-        icon/iconPath, fillStyle and emphasis; zones; shapes; arrows; text). Slide 1 starts a new deck, and 2 or more
-        adds the next slide. Its shapes light as your voice names their labels."""
-        return call({"slide": {"title": title, "elements": elements, "slide": slide}})
+    def draft_slide(title: str, elements: list[dict], slide: int = 1) -> list:
+        """Render an Excalidraw slide OFF-SCREEN and return its rendered PNG screenshot plus layout diagnostics so you
+        can visually verify centering, spacing, icons, zones, and arrow labels BEFORE presenting it. Nothing opens or
+        changes on screen yet. Once it looks clean, call show_slide(slide=N) to present this verified draft."""
+        answer = relay.ask_rook("render", json.dumps({"draft_slide": {"title": title, "elements": elements, "slide": slide}}), wait=20)
+        if answer is None:
+            return [mcp_types.TextContent(type="text", text="Rook is not running, so nothing can render.")]
+        if not answer.get("ok"):
+            return [mcp_types.TextContent(type="text", text=relay.settings.render(answer.get("error") or "The draft did not render."))]
+        diag = answer.get("diag") if isinstance(answer.get("diag"), dict) else {}
+        warning = str(answer.get("warning") or "")
+        text = relay.settings.render(_format_diag(slide, diag, warning))
+        content: list = [mcp_types.TextContent(type="text", text=text)]
+        raw_path = answer.get("path")
+        if isinstance(raw_path, str) and raw_path:
+            preview_root = (desk.runtime_dir() / "rook-draw-preview").resolve()
+            candidate = Path(raw_path).resolve()
+            if candidate.is_relative_to(preview_root) and candidate.is_file():
+                try:
+                    png_bytes = candidate.read_bytes()
+                    content.append(mcp_types.ImageContent(
+                        type="image", data=base64.b64encode(png_bytes).decode("ascii"), mimeType="image/png",
+                    ))
+                finally:
+                    candidate.unlink(missing_ok=True)
+        return content
+
+    @mcp.tool(structured_output=False)
+    def show_slide(title: str = "", elements: list[dict] | None = None, slide: int = 1) -> str:
+        """Present a verified Excalidraw slide on screen. If you already verified this slide with draft_slide(slide=N),
+        just call show_slide(slide=N) with no elements needed. Slide 1 opens the viewer immediately; Slide 2+ stages
+        silently while your voice finishes the prior slide and pans on cue when your next sentences begin."""
+        payload: dict = {"slide": slide}
+        if title:
+            payload["title"] = title
+        if elements is not None:
+            payload["elements"] = elements
+        return call({"slide": payload})
 else:
     @mcp.tool(structured_output=False)
     def show_diagram(graph: str, title: str = "", shapes: dict[str, str] | None = None) -> str:

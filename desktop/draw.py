@@ -98,6 +98,9 @@ class Board:
         self.token = secrets.token_urlsafe(24)  # The viewer page's URL carries it: the /draw/ routes refuse any other.
         self.slides, self.shown, self.lit = {}, None, None
         self.listeners = set()
+        self.preview_listeners = set()
+        self.preview_pending = {}
+        self.preview_connected = asyncio.Event()
         self.on_ack = None
 
     def send(self, command):
@@ -113,14 +116,46 @@ class Board:
         for queue in list(self.listeners):
             queue.put_nowait(command)
 
-    def listen(self):
-        """A queue for one page, filled with the board as it is now."""
+    def listen(self, preview=False):
+        """A queue for one page. Visible viewers get the board as it is now; preview workers wait only for drafts."""
         queue = asyncio.Queue()
+        if preview:
+            self.preview_listeners.add(queue)
+            self.preview_connected.set()
+            return queue
         for command in ({"op": "reset"}, *(self.slides[n] for n in sorted(self.slides)), self.shown, self.lit):
             if command:
                 queue.put_nowait(command)
         self.listeners.add(queue)
         return queue
+
+    def unlisten(self, queue, preview=False):
+        if preview:
+            self.preview_listeners.discard(queue)
+            if not self.preview_listeners:
+                self.preview_connected.clear()
+        else:
+            self.listeners.discard(queue)
+
+    async def request_preview(self, n, title, elements, timeout=12.0):
+        """Render a slide off-screen in the headless preview worker and return (png_bytes, diag)."""
+        if not self.preview_listeners:
+            raise RuntimeError("No preview worker connected.")
+        req = secrets.token_urlsafe(12)
+        fut = asyncio.get_running_loop().create_future()
+        self.preview_pending[req] = fut
+        cmd = {"op": "preview", "req": req, "n": n, "title": title, "elements": elements}
+        for queue in list(self.preview_listeners):
+            queue.put_nowait(cmd)
+        try:
+            return await asyncio.wait_for(fut, timeout)
+        finally:
+            self.preview_pending.pop(req, None)
+
+    def deliver_preview(self, req, png_bytes, diag):
+        fut = self.preview_pending.pop(req, None)
+        if fut is not None and not fut.done():
+            fut.set_result((png_bytes, diag))
 
     def ack(self, n):
         if self.on_ack:
@@ -155,6 +190,19 @@ def _check():
     assert [queue.get_nowait()["op"] for _ in range(4)] == ["reset", "slide", "show", "light"] and queue.empty()
     board.send({"op": "close"})
     assert queue.get_nowait() == {"op": "close"} and not board.slides and board.shown is None
+    # Preview listeners are isolated from visible deck events and resolve request_preview cleanly.
+    async def check_preview():
+        pq = board.listen(preview=True)
+        assert pq.empty() and board.preview_connected.is_set()
+        task = asyncio.create_task(board.request_preview(1, "Draft", [{"id": "a", "type": "rectangle", "label": "A"}]))
+        cmd = await pq.get()
+        assert cmd["op"] == "preview" and cmd["n"] == 1 and cmd["req"]
+        board.deliver_preview(cmd["req"], b"\x89PNG\r\n\x1a\nfake", {"nodeCount": 1})
+        png, diag = await task
+        assert png.startswith(b"\x89PNG") and diag == {"nodeCount": 1}
+        board.unlisten(pq, preview=True)
+        assert not board.preview_connected.is_set()
+    asyncio.run(check_preview())
     print("draw: all checks passed.")
 
 

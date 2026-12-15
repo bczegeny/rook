@@ -3185,6 +3185,13 @@ def draw_command(browser, url, profile):
             "--no-default-browser-check", "--password-store=basic"]
 
 
+def draw_preview_command(browser, url, profile, width=1280, height=732):
+    """Headless Chromium command for off-screen Excalidraw draft previews (never steals focus or opens a window)."""
+    return [browser, "--headless=new", "--disable-gpu", f"--window-size={width},{height}",
+            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            "--password-store=basic", "--hide-scrollbars", url]
+
+
 def draw_browser(draw_dir=DRAW_DIR):
     """Whether Rook's Excalidraw slide viewer can show here: the browser for it, or None."""
     return PLATFORM.draw_browser(Path(draw_dir))
@@ -3192,6 +3199,14 @@ def draw_browser(draw_dir=DRAW_DIR):
 
 def open_draw(browser, url, profile):
     return PLATFORM.open_draw(browser, url, profile)
+
+
+def open_draw_preview(browser, url, profile, width=1280, height=732):
+    """Start a persistent headless Chromium preview worker for draft_slide screenshots."""
+    import subprocess
+    return subprocess.Popen(draw_preview_command(browser, url, profile, width, height),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
 
 
 def close_draw(process):

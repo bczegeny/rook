@@ -1,6 +1,6 @@
 ---
 name: draw
-description: "Draw hand-crafted Excalidraw diagrams and multi-slide visual explanations in Rook's slide viewer, or customize Rook's drawing style. Use whenever ⟦owner⟧ asks to draw, sketch, diagram, visualize, map out, or walk through how something works, such as \"draw a diagram\", \"sketch how this works\", \"walk me through the architecture\", \"map out the flow\", \"show me a flowchart\", \"draw slides for this\", \"change how you draw diagrams\", or \"customize my draw skill\"."
+description: "Draw visually verified, hand-crafted Excalidraw diagrams and multi-slide explanations in Rook's slide viewer, or customize Rook's drawing style. Use whenever ⟦owner⟧ asks to draw, sketch, diagram, visualize, map out, or walk through how something works, such as \"draw a diagram\", \"sketch how this works\", \"walk me through the architecture\", \"map out the flow\", \"show me a flowchart\", \"draw slides for this\", \"change how you draw diagrams\", or \"customize my draw skill\"."
 ---
 
 # Drawing with Rook
@@ -10,85 +10,72 @@ Use this skill whenever you explain an architecture, data flow, lifecycle, compa
 ## 1. Custom style override (check first)
 
 - If `~/.config/rook/skills/draw/SKILL.md` exists (under `$XDG_CONFIG_HOME/rook/skills/draw/SKILL.md`), read it and follow it instead of the default art direction below — it holds ⟦owner⟧'s own customized drawing style.
-- **When ⟦owner⟧ asks to customize how you draw** (different colors, card layout, minimalism vs. detail, icon style, fill texture, or default slide structure):
+- **When ⟦owner⟧ asks to customize how you draw** (colors, card layout, minimalism vs. detail, icon style, fill texture, or slide structure):
   1. Never edit Rook's own repository files.
-  2. Create or update `$XDG_CONFIG_HOME/rook/skills/draw/SKILL.md` (default `~/.config/rook/skills/draw/SKILL.md`) starting from this skill and applying ⟦his⟧ requested style rules. Keep the YAML front matter (`name: draw` and `description`).
+  2. Create or update `$XDG_CONFIG_HOME/rook/skills/draw/SKILL.md` (default `~/.config/rook/skills/draw/SKILL.md`) starting from this skill and applying ⟦his⟧ requested style edits. Keep the YAML front matter (`name: draw` and `description`) and keep the `draft_slide` visual-verification loop.
   3. Run `/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py refresh` so the updated skill is live immediately with no restart.
   4. Tell ⟦owner⟧ ⟦his⟧ drawing style is saved and ready.
 
 ---
 
-## 2. How slides stream and sync with your voice
+## 2. Never draw blind — the closed-loop pipelined workflow
 
-Put each slide's `{slide ...}` mark **directly before the 2 to 4 spoken sentences that explain it**:
+Always visually verify every slide before showing it to ⟦owner⟧, and pipeline narration so Slide 1 starts talking immediately while Slides 2+ are drafted and verified behind the scenes:
 
-```text
-{slide Title of the slide [ ...JSON array of elements... ]}
-Spoken explanation naming each key card naturally so it lights up as you talk.
-
-{slide Next slide title [ ...JSON array of elements... ]}
-Spoken explanation for slide two.
-```
-
-- **Zero dead air:** Rook starts speaking as soon as Slide 1's `{slide ...}` mark closes, while later slides stream and paint ahead of their sentences. Take the time to craft rich, thoughtful cards and custom icons — the viewer and voice pipeline are built for it.
-- **Never speak marks or JSON aloud.** Everything inside `{slide ...}` is stripped before speech and captions.
-- **Voice-synced lighting:** Whenever your voice names a card's exact `label`, that entire card (frame, icon, title, subtitle, badge, and connected arrows) illuminates while the rest of the slide recedes softly. Keep every card's `label` short (1 to 3 crisp, speakable words) and weave those exact names into your spoken sentences in order.
-- **Outside speech / after a tool call:** Call `show_slide(title, elements, slide)` (`slide=1` starts a fresh deck; `slide=2, 3, ...` appends slides). Call `clear_scene()` only when the deck no longer fits what you are saying.
-
----
-
-## 3. Art direction — Rook's obsidian & champagne-gold craft
-
-Every slide should look like a curated hand-drawn architectural plate, never a flat row of plain boxes.
-
-### Visual hierarchy (one hero, clear cast, quiet backdrop)
-- **Pick one hero focal node per slide.** Mark it with `"emphasis": "hero"`, `"color": "gold"`, and optionally `"fillStyle": "hachure"` (or `"cross-hatch"` for a critical hub/guard). A hero card gets a heavier stroke, a soft dashed champagne halo, and slightly larger lettering so the eye lands there first.
-- **Use 2 to 3 purposeful colors per slide — never a rainbow.** Keep color meaning consistent across every slide in a deck:
-  - `gold` — Hero / core orchestrator / primary focal point
-  - `blue` — Compute, servers, machines, services, workers
-  - `green` — Live pipelines, voice/audio input, healthy/active flows
-  - `teal` — Streams, sync channels, watchers, real-time transport
-  - `purple` — AI models, skills, memory, planning, reasoning
-  - `red` — Guards, permissions, errors, gates, alerts
-  - `grey` — Passive storage, dormant state, archives, fallbacks
-- **Texture with restraint:** Default cards use `"fillStyle": "solid"` (deep dark card surface). Use `"fillStyle": "hachure"` on 1 to 2 focal or active cards for warm hand-sketched energy, and `"cross-hatch"` sparingly on guarded/locked nodes.
-
-### Designed cards (rich, scannable, never cluttered)
-Turn real components into **designed cards** rather than bare labels:
-- **`label`** (required on nodes): 1 to 3 crisp words (`"Rook Core"`, `"Thread Watcher"`, `"Mailbox"`). This is what your voice highlights.
-- **`subtitle`** (encouraged on key cards): 2 to 6 words naming what it actually does (`"Routes intent & speech"`, `"SQLite WAL state"`, `"Polls remote T3"`). Use `\n` for at most two short lines. Never write full prose sentences inside a box.
-- **`badge`** (use selectively): A 1-word uppercase pill tag in the card's corner when location, runtime, or protocol adds real clarity (`"LOCAL"`, `"REMOTE"`, `"LIVE"`, `"MCP"`, `"SQLITE"`, `"GPU"`, `"ASYNC"`). Do not put a badge on every single card — use them where they clarify boundaries.
-- **`icon` or `iconPath`** (strongly encouraged): Give every distinct concept a recognizable hand-drawn icon so the diagram reads in one second at a glance.
-- **Shape semantics:**
-  - `"rectangle"` — Designed cards, services, modules, stores, machines (default workhorse).
-  - `"diamond"` — Decisions, routers, filters, watchers, branching gates.
-  - `"ellipse"` — Entry/exit points, users, external endpoints, cyclic engines.
-  - `"text"` — Quiet canvas annotations, legend notes, or takeaway footers (never a voice-lit node).
-
-### Grouping with dashed zones
-Use `"type": "zone"` to visually frame machines, tiers, or subsystems behind their cards:
-```json
-{"id": "z-local", "type": "zone", "label": "Local Workstation", "badge": "LOCAL", "color": "blue", "members": ["voice", "rook"]}
-```
-- Prefer `"members": ["id1", "id2", ...]` over manual coordinates — the viewer automatically computes a padded dashed frame around those cards after spacing them cleanly.
-- Never nest zones inside zones. Keep 1 to 3 zones per slide, only when grouping genuinely clarifies ownership (e.g., local vs. remote machine, client vs. engine vs. storage).
-
-### Layout rhythm & clean spacing
-- **3 to 7 cards per slide.** When a system has 10+ parts, tell it as a 2-to-4 slide story:
-  - Slide 1: **The Big Picture** (high-level zones and main flow)
-  - Slide 2: **Inside the Engine** (zoom into the hero component's mechanics)
-  - Slide 3: **Edge Cases / Lifecycle** (retries, guards, fallbacks, or state transitions)
-- **Coordinate grid:** Place columns ~`400` px apart (`x: 0, 400, 800`) and rows ~`200` px apart (`y: 0, 200, 400`). Give wide diamonds or multi-line cards a little extra room; the viewer also enforces minimum clearance so labeled arrows never collide with neighbors.
-- **Clean arrow storytelling:**
-  - Keep arrow labels to 1–2 punchy verbs/nouns (`"transcript"`, `"dispatches"`, `"decisions"`, `"ACK"`).
-  - Use `"strokeStyle": "dashed"` for async callbacks, fallbacks, or return paths.
-  - Bidirectional pairs (`A -> B` and `B -> A`) automatically curve gracefully apart — use them freely for request/response or sync loops! Set `"curved": true` on any single return arc that loops back across a slide.
+1. **Draft & inspect Slide 1 off-screen:**
+   - Call `draft_slide(title="...", elements=[...], slide=1)`.
+   - This renders the slide off-screen in the exact Excalidraw viewer and returns the **rendered PNG screenshot** plus layout diagnostics (overlaps, tight arrows, centering). Nothing opens on screen yet.
+   - **Actually look at the PNG.** Check:
+     - Is the slide balanced and dead-center with generous margins?
+     - Are zones strictly disjoint (never overlapping or L-shaped)?
+     - Are all labels, subtitles, and arrow labels crisp and completely unobstructed?
+     - Are arrows clean with zero diagonal spaghetti across cards?
+   - If anything looks off, refine once with `draft_slide(title="...", elements=[...], slide=1)` and re-check the PNG.
+2. **Present Slide 1 and start speaking immediately:**
+   - Call `show_slide(slide=1)` (you do not need to re-send `elements` — it reuses your verified draft).
+   - Write **one plain spoken paragraph** (2 to 4 short sentences, **no blank line `\n\n`** inside it) narrating Slide 1. Weave each card's exact `label` naturally into your sentences so every card lights up on cue as you speak.
+3. **Pipeline Slides 2, 3, ... behind the scenes while Slide 1 plays:**
+   - Right after Slide 1's spoken paragraph, call `draft_slide(title="...", elements=[...], slide=2)`. Your voice keeps speaking Slide 1 uninterrupted while Slide 2 renders off-screen and returns its PNG!
+   - Inspect Slide 2's PNG (fix once if needed), then call `show_slide(slide=2)`. Because Slide 1 is still playing, Slide 2 stages silently off to the right without jumping the camera early.
+   - Immediately write Slide 2's spoken paragraph (2 to 4 plain sentences, no blank line). The camera glides smoothly to Slide 2 at the **exact millisecond** your voice starts Slide 2's first word!
+4. **Finish cleanly:**
+   - After your final slide's spoken paragraph, leave one blank line and write a short, scannable written recap (or stop if nothing written is needed).
+   - Call `clear_scene()` only when the deck no longer fits what you are saying; slides also clear automatically when ⟦owner⟧ speaks next.
+   - Note: Inline `{slide Title [...]}` marks still work for trivial 2-node sketches, but always prefer `draft_slide` -> inspect PNG -> `show_slide` for real diagrams.
 
 ---
 
-## 4. Hand-drawn icons — built-in library + unique custom sketches
+## 3. Art direction — editorial restraint in obsidian & gold
 
-Every icon renders as authentic RoughJS hand-drawn strokes in the card's accent color. Never use emoji in labels or subtitles — use `icon` or `iconPath` instead.
+Every slide should read in **one second** like a calm, hand-inked architectural plate. Beauty comes from hierarchy, whitespace, and clean flow — never from piling on boxes, colors, or badges.
+
+### Hard layout rules (never break these)
+1. **Strictly disjoint zones.** Two zones may NEVER overlap or wrap around each other in an L-shape. Put zones strictly side-by-side (left column vs. right column) or stacked (top row vs. bottom row). If components interleave across boundaries, drop the zones and let alignment and whitespace group them.
+2. **Zero arrow spaghetti.** Never draw an arrow that cuts diagonally across the middle of a slide or slices through another zone or arrow. Keep flow cleanly left-to-right (or top-to-bottom). If a return loop must go back across the slide, route it cleanly along the outer edge with `"curved": true` and `"strokeStyle": "dashed"`.
+3. **Generous spacing.** Place columns **`460` to `500` px apart** (`x: 0, 480, 960`) and rows **`240` px apart** (`y: 0, 240, 480`). Every labeled arrow needs wide open air so its stem and arrowhead breathe cleanly.
+4. **No bloated diamonds.** Never put a subtitle, badge, or icon inside a `"diamond"` — diamonds bloat vertically and clip text against their slanted edges. Use crisp `"rectangle"` cards for services, watchers, and routers, and reserve `"diamond"` strictly for a tiny 1–2 word branching question with no subtitle.
+5. **Four to six nodes max per slide.** Leave generous dark canvas around the diagram. When a system has more parts, tell it cleanly across 2 or 3 focused slides instead of cramming one canvas.
+
+### Palette & restraint (2 colors max per slide)
+- **One hero, one accent, quiet backdrop.** Never put 4 competing colored borders on one slide.
+  - **Hero (1 card per slide):** `"color": "gold"`, `"emphasis": "hero"`, `"fillStyle": "hachure"`. The eye lands here first.
+  - **Primary flow / secondary tier (1–2 cards):** One calm supporting accent (`"blue"` for servers/compute/GPU, `"teal"` for live pipelines/watchers, `"purple"` for AI/memory/skills, `"green"` for voice/live input, or `"red"` for guards/gates). Pick **one** accent per slide.
+  - **Supporting nodes (the rest):** `"color": "grey"`, `"fillStyle": "solid"`. Quiet dark cards make the gold hero and single accent pop effortlessly.
+- **Restrained badges:** Use at most **1 to 2 badges per slide** — only when a location or runtime boundary genuinely matters (`"LOCAL"`, `"REMOTE"`, `"GPU"`, `"SQLITE"`). Never stamp a badge pill on every card.
+- **Crisp typography:** Keep `label` to 1–3 speakable words (for voice lighting) and `subtitle` to one short line (3–5 words max, e.g., `"Parakeet local STT"`, `"Vulkan & Metal dust"`). Shorter cards look sharper and leave more air for arrows.
+
+### Shape semantics
+- `"rectangle"` — Services, engines, stores, watchers, and workers (default).
+- `"ellipse"` — Entry or exit endpoints (voice input, speaker output) when it clarifies start vs. finish.
+- `"diamond"` — Tiny 1–2 word decision gate only (no subtitle, no badge).
+- `"zone"` — Soft dashed frame around strictly disjoint columns or rows (`"members": [...]`). Use 0 to 2 zones per slide, never nested, never overlapping.
+- `"text"` — Optional quiet 1-line footer takeaway at the bottom of a slide.
+
+---
+
+## 4. Hand-drawn icons — clean silhouettes
+
+Every icon renders as authentic RoughJS hand-drawn strokes in the card's color. Never use emoji.
 
 ### Built-in sketch icons (`"icon": "<name>"`)
 - **Core & AI:** `rook` (infinity loop), `brain`, `agent`, `sparkles`, `planet` (orbited sphere), `user`
@@ -97,21 +84,14 @@ Every icon renders as authentic RoughJS hand-drawn strokes in the card's accent 
 - **Code & flow:** `code`, `terminal`, `branch` (git/threads), `gear`, `bolt`, `rocket`, `clock`, `search`
 - **Security & files:** `shield`, `lock`, `key`, `file`, `folder`
 
-### Inventing unique custom icons on the fly (`"iconPath": "<SVG path>"`)
-Whenever a concept deserves something more distinctive than a generic icon — an anvil for a build forge, a soundwave for speech synthesis, a prism for routing, a bridge for SSH tunneling, a compass for navigation, a funnel for filtering, a heartbeat for health checks — **sketch a bespoke icon with `iconPath`!**
-
-Rules for crisp `iconPath` sketches:
-- Coordinate grid: **`viewBox -12 -12 24 24`** (centered at `0,0`, `x` right, `y` down). Keep points inside `[-10.5, 10.5]`.
-- Use 2 to 6 clean strokes (`M`, `L`, `H`, `V`, `C`, `Q`, `A`, `Z`). Separate disconnected strokes with a new `M`.
-- Aim for a bold silhouette with generous negative space (details at least 2 units apart) — avoid tiny scribbles that turn muddy at 28 px.
-
-Worked custom `iconPath` examples you can adapt or use as inspiration:
+### Custom icons (`"iconPath": "<SVG path>"`)
+Use `iconPath` (`viewBox -12 -12 24 24`, points in `[-10.5, 10.5]`, 2–5 bold strokes) whenever a bespoke silhouette reads clearer at 28 px than a built-in icon:
+- **Soundwave:** `"M-9 0L-6 0L-4-7L-1 7L2-5L5 5L7 0L10 0"`
+- **Bridge / Tunnel:** `"M-10 4H10M-8 4C-8-4-2-6 0-6C2-6 8-4 8 4M-4 4V-4M4 4V-4"`
 - **Anvil / Forge:** `"M-9-4H9L6 2H-6ZM-5 2L-7 8H7L5 2M-2-8H2V-4H-2Z"`
-- **Soundwave / TTS:** `"M-9 0V0M-6-4V4M-3-8V8M0-5V5M3-9V9M6-4V4M9-2V2"` (or `"M-9 0L-6 0L-4-7L-1 7L2-5L5 5L7 0L10 0"`)
-- **Bridge / Tunnel:** `"M-10 4H10M-8 4C-8-4-2-6 0-6C2-6 8-4 8 4M-4 4V-4M4 4V-4M-9 4V8M9 4V8"`
 - **Funnel / Filter:** `"M-10-8H10L3 0V8L-3 10V0Z"`
+- **Play frame:** `"M-9-7H9V7H-9ZM-2-3L4 0L-2 3Z"`
 - **Compass / Router:** `"M-9 0C-9-5-5-9 0-9C5-9 9-5 9 0C9 5 5 9 0 9C-5 9-9 5-9 0ZM0-6L3 0L0 6L-3 0Z"`
-- **Prism / Splitter:** `"M0-9L10 8H-10ZM-10 1L-3-1M3-1L10-4M4 1L10 1M3 3L10 6"`
 
 ---
 
@@ -119,16 +99,32 @@ Worked custom `iconPath` examples you can adapt or use as inspiration:
 
 | Element | Key fields |
 | --- | --- |
-| **Card / Shape** | `id`, `type` (`"rectangle"` \| `"ellipse"` \| `"diamond"`), `label`, `subtitle?`, `badge?`, `icon?`, `iconPath?`, `color?`, `fillStyle?` (`"solid"` \| `"hachure"` \| `"cross-hatch"`), `emphasis?` (`"hero"`), `x?`, `y?`, `width?`, `height?` |
-| **Zone** | `id`, `type: "zone"`, `label?`, `badge?`, `color?`, `members: ["id1", ...]` (or explicit `x, y, width, height`) |
+| **Card / Shape** | `id`, `type` (`"rectangle"` \| `"ellipse"` \| `"diamond"`), `label`, `subtitle?`, `badge?`, `icon?`, `iconPath?`, `color?`, `fillStyle?` (`"solid"` \| `"hachure"` \| `"cross-hatch"`), `emphasis?` (`"hero"`), `x?`, `y?` |
+| **Zone** | `id`, `type: "zone"`, `label?`, `badge?`, `color?`, `members: ["id1", ...]` |
 | **Arrow / Line** | `type` (`"arrow"` \| `"line"`), `from`, `to`, `label?`, `color?`, `strokeStyle?` (`"solid"` \| `"dashed"` \| `"dotted"`), `curved?` (`true`) |
 | **Callout text** | `type: "text"`, `x`, `y`, `text`, `color?`, `fontSize?` |
 
 ---
 
-## 6. Complete gold-standard example
+## 6. Gold-standard example (clean 2-column layout, disjoint zones, zero crossings)
 
-```text
-{slide How a voice request runs [{"id":"z-desk","type":"zone","label":"Voice Desktop","badge":"LOCAL","color":"gold","members":["mic","rook","watcher","mailbox"]},{"id":"z-work","type":"zone","label":"Build Machine","badge":"REMOTE","color":"blue","members":["worker"]},{"id":"mic","type":"rectangle","x":0,"y":0,"label":"Voice Input","subtitle":"Parakeet STT\nlive transcript","badge":"LIVE","iconPath":"M-9 0L-6 0L-4-7L-1 7L2-5L5 5L7 0L10 0","color":"green"},{"id":"rook","type":"rectangle","x":400,"y":0,"label":"Rook Core","subtitle":"Routes intent & speaks","badge":"CORE","icon":"rook","color":"gold","emphasis":"hero","fillStyle":"hachure"},{"id":"watcher","type":"diamond","x":400,"y":220,"label":"Thread Watcher","subtitle":"Polls T3 state","icon":"eye","color":"teal"},{"id":"mailbox","type":"rectangle","x":820,"y":220,"label":"Mailbox","subtitle":"Open decisions","badge":"SQLITE","icon":"inbox","color":"purple"},{"id":"worker","type":"rectangle","x":820,"y":0,"label":"Build Thread","subtitle":"Edits, tests & deploys","badge":"T3","icon":"server","color":"blue","fillStyle":"hachure"},{"type":"arrow","from":"mic","to":"rook","label":"transcript","color":"green"},{"type":"arrow","from":"rook","to":"worker","label":"delegates","color":"gold"},{"type":"arrow","from":"worker","to":"rook","label":"tell report","strokeStyle":"dashed","color":"blue"},{"type":"arrow","from":"rook","to":"watcher","label":"tracks"},{"type":"arrow","from":"watcher","to":"mailbox","label":"decisions","color":"teal"}]}
-Your Voice Input turns speech into a live transcript and hands it straight to Rook Core. Rook Core delegates code work out to a remote Build Thread, while the Thread Watcher tracks progress and drops any open decisions into the Mailbox.
+```json
+[
+  {"id":"z-local","type":"zone","label":"Workstation","badge":"LOCAL","color":"grey","members":["brain","memory","mailbox"]},
+  {"id":"z-remote","type":"zone","label":"Worker Host","badge":"REMOTE","color":"blue","members":["bridge","crew","watcher"]},
+  {"id":"brain","type":"rectangle","x":0,"y":0,"label":"Rook Brain","subtitle":"Intent & orchestration","icon":"brain","color":"gold","emphasis":"hero","fillStyle":"hachure"},
+  {"id":"memory","type":"rectangle","x":0,"y":240,"label":"Memory Store","subtitle":"Notes & recall search","icon":"database","color":"grey"},
+  {"id":"mailbox","type":"rectangle","x":0,"y":480,"label":"Mailbox","subtitle":"Open decisions","icon":"inbox","color":"grey"},
+  {"id":"bridge","type":"rectangle","x":500,"y":0,"label":"T3 Bridge","subtitle":"MCP handoff link","iconPath":"M-10 4H10M-8 4C-8-4-2-6 0-6C2-6 8-4 8 4M-4 4V-4M4 4V-4","color":"blue"},
+  {"id":"crew","type":"rectangle","x":980,"y":0,"label":"Worker Crew","subtitle":"Edits, tests & deploys","icon":"server","color":"blue","fillStyle":"hachure"},
+  {"id":"watcher","type":"rectangle","x":500,"y":480,"label":"Thread Watcher","subtitle":"Tracks finished runs","icon":"eye","color":"blue"},
+  {"type":"arrow","from":"brain","to":"memory","label":"recall","strokeStyle":"dashed","color":"grey"},
+  {"type":"arrow","from":"brain","to":"bridge","label":"handoff","color":"gold"},
+  {"type":"arrow","from":"bridge","to":"crew","label":"runs","color":"blue"},
+  {"type":"arrow","from":"crew","to":"watcher","label":"events","strokeStyle":"dashed","color":"blue"},
+  {"type":"arrow","from":"watcher","to":"mailbox","label":"decisions","color":"blue"}
+]
 ```
+
+Call `draft_slide(title="How Rook delegates work", elements=..., slide=1)`, inspect the PNG, call `show_slide(slide=1)`, then narrate:
+> Rook Brain pulls context from your Memory Store and sends handoffs across the T3 Bridge to the Worker Crew. As threads finish, the Thread Watcher catches their events and drops open decisions into your Mailbox.

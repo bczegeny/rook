@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -1603,11 +1604,12 @@ class Server:
 
     async def _handle_draw(self, request: _Request, loopback: bool, reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter) -> None:
-        """The slide viewer's page and files, its event stream, and its ack that a slide is painted."""
+        """The slide viewer's page and files, its event stream, its ack, and headless draft preview uploads."""
         board = self.draw
         name = request.path.removeprefix("/draw/") or "index.html"
-        given = parse_qs(request.query).get("token", [])
-        if not (loopback and (name not in ("index.html", "events", "ack") or len(given) == 1
+        query = parse_qs(request.query)
+        given = query.get("token", [])
+        if not (loopback and (name not in ("index.html", "events", "ack", "preview") or len(given) == 1
                               and secrets.compare_digest(given[0], board.token))):
             raise _HttpError(403, "Only Rook's own viewer window can read this.")
         if name == "ack":
@@ -1619,10 +1621,38 @@ class Server:
             board.ack(n)
             await self._send_json(writer, 200, {"ok": True})
             return
+        if name == "preview":
+            if request.method != "POST":
+                raise _HttpError(405, "Use POST to upload a preview.", headers=(("Allow", "POST"),))
+            self._check_origin(request)
+            assert request.content_length is not None
+            if request.content_length > 4 * 1024 * 1024:
+                raise _HttpError(413, "The preview payload is too large.")
+            loop = asyncio.get_running_loop()
+            deadline = min(request.start + self.total_read_timeout, loop.time() + self.body_timeout)
+            raw_body = await self._read_body(reader, request.extra, request.content_length, deadline)
+            try:
+                payload = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise _HttpError(400, "Preview body must be valid UTF-8 JSON.") from exc
+            req_id = payload.get("req") if isinstance(payload, dict) else None
+            png_b64 = payload.get("png") if isinstance(payload, dict) else None
+            diag = payload.get("diag") if isinstance(payload, dict) and isinstance(payload.get("diag"), dict) else {}
+            if not isinstance(req_id, str) or not req_id or not isinstance(png_b64, str) or not png_b64:
+                raise _HttpError(400, "Preview needs req and png.")
+            try:
+                png_bytes = base64.b64decode(png_b64, validate=True)
+            except (ValueError, TypeError) as exc:
+                raise _HttpError(400, "Preview png is not valid base64.") from exc
+            if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise _HttpError(400, "Preview payload is not a PNG image.")
+            board.deliver_preview(req_id, png_bytes, diag)
+            await self._send_json(writer, 200, {"ok": True})
+            return
         if request.method != "GET":
             raise _HttpError(405, "Use GET here.", headers=(("Allow", "GET"),))
         if name == "events":
-            await self._handle_draw_events(reader, writer)
+            await self._handle_draw_events(reader, writer, preview=query.get("preview", [""])[0] == "1")
             return
         root = self.draw_dir.resolve()
         candidate = (root / name).resolve()
@@ -1636,12 +1666,14 @@ class Server:
             raise _HttpError(503, "That viewer file is missing.") from exc
         await self._send_bytes(writer, 200, body, content_type, csp=DRAW_CSP)
 
-    async def _handle_draw_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _handle_draw_events(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+                                  preview: bool = False) -> None:
         """Server-sent events for the viewer page: the board as it is, then each command as Rook sends it."""
         board = self.draw
-        if len(board.listeners) >= self.max_device_streams:
+        active = board.preview_listeners if preview else board.listeners
+        if len(active) >= self.max_device_streams:
             raise _HttpError(429, "The viewer has too many open streams.")
-        queue = board.listen()
+        queue = board.listen(preview=preview)
         gone = asyncio.ensure_future(reader.read(1))  # The page closed its end.
         try:
             await self._write_sse_headers(writer)
@@ -1657,7 +1689,7 @@ class Server:
         except (ConnectionError, BrokenPipeError, TimeoutError, asyncio.TimeoutError, OSError):
             return
         finally:
-            board.listeners.discard(queue)
+            board.unlisten(queue, preview=preview)
             gone.cancel()
 
     async def _handle_theme_static(self, route: str, writer: asyncio.StreamWriter) -> None:

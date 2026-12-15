@@ -365,7 +365,7 @@ function measureNode(raw, nsId, index) {
     const fontSize = raw.fontSize ?? 19;
     const m = measure(text, fontSize);
     return {
-      kind: "text", raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
+      kind: "text", type: "text", raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
       x: raw.x, y: raw.y, width: Math.max(24, m.w + 8), height: Math.max(24, m.h + 4),
       text, fontSize, strokeColor: raw.strokeColor ?? (raw.color ? effectiveTheme.stroke : INK.text),
     };
@@ -374,13 +374,17 @@ function measureNode(raw, nsId, index) {
   if (!rich) {
     const fontSize = (raw.label && typeof raw.label === "object" ? raw.label.fontSize : null) ?? 20;
     const t = labelText ? measure(labelText, fontSize) : { w: 60, h: 20 };
-    const grow = raw.type === "diamond" ? 1.72 : raw.type === "ellipse" ? 1.36 : 1;
+    const isDia = raw.type === "diamond", isEll = raw.type === "ellipse";
+    const width = raw.width ?? (isDia
+      ? Math.max(172, Math.ceil((t.w + 28) * 2.05))
+      : isEll ? Math.max(156, Math.ceil((t.w + 54) * 1.38)) : Math.max(156, Math.ceil(t.w + 54)));
+    const height = raw.height ?? (isDia
+      ? Math.max(96, Math.ceil((t.h + 24) * 2.05))
+      : isEll ? Math.max(76, Math.ceil((t.h + 40) * 1.38)) : Math.max(70, Math.ceil(t.h + 40)));
     return {
-      kind: "shape", raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
+      kind: "shape", type: raw.type, raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
       rich: false, labelText, fontSize, fillStyle, isHero: false,
-      x: raw.x, y: raw.y,
-      width: raw.width ?? Math.max(156, Math.ceil((t.w + 54) * grow)),
-      height: raw.height ?? Math.max(70, Math.ceil((t.h + 40) * grow)),
+      x: raw.x, y: raw.y, width, height,
     };
   }
 
@@ -398,14 +402,19 @@ function measureNode(raw, nsId, index) {
   if (raw.type === "diamond" || raw.type === "ellipse") {
     const stackW = Math.max(titleM.w, subM.w, badgeW, iconSize);
     const stackH = (iconSize ? iconSize + 8 : 0) + titleM.h + (subtitle ? 6 + subM.h : 0) + (badge ? 8 + badgeH : 0);
-    const grow = raw.type === "diamond" ? 1.82 : 1.42;
+    const isDia = raw.type === "diamond";
+    // Diamonds satisfy |dx|/(W/2) + |dy|/(H/2) <= 1, so inscribed box (stackW, stackH) needs >= 2x clearance.
+    const width = raw.width ?? (isDia
+      ? Math.max(204, Math.ceil(stackW * 2.15 + 44))
+      : Math.max(188, Math.ceil((stackW + 56) * 1.42)));
+    const height = raw.height ?? (isDia
+      ? Math.max(116, Math.ceil(stackH * 2.15 + 36))
+      : Math.max(96, Math.ceil((stackH + 42) * 1.42)));
     return {
-      kind: "shape", raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
+      kind: "shape", type: raw.type, raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
       rich: true, centered: true, labelText, subtitle, badge, badgeW, badgeH, iconD, iconSize,
       titleSize, subSize, badgeSize, titleM, subM, badgeM, fillStyle, isHero,
-      x: raw.x, y: raw.y,
-      width: raw.width ?? Math.max(188, Math.ceil((stackW + 56) * grow)),
-      height: raw.height ?? Math.max(96, Math.ceil((stackH + 42) * grow)),
+      x: raw.x, y: raw.y, width, height,
     };
   }
 
@@ -419,7 +428,7 @@ function measureNode(raw, nsId, index) {
   const width = raw.width ?? Math.max(188, Math.ceil(padX * 2 + iconCol + contentW));
   const height = raw.height ?? Math.max(isHero ? 80 : 68, Math.ceil(padY * 2 + contentH));
   return {
-    kind: "shape", raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
+    kind: "shape", type: raw.type, raw, id: nsId, rawId: raw.id ?? `#${index}`, theme: effectiveTheme,
     rich: true, centered: false, labelText, subtitle, badge, badgeW, badgeH, iconD, iconSize,
     titleSize, subSize, badgeSize, titleM, subM, badgeM, padX, padY, iconCol, topH, fillStyle, isHero,
     x: raw.x, y: raw.y, width, height,
@@ -571,9 +580,10 @@ function emitNode(node, partOwner) {
     }
     if (node.labelText) {
       const tid = `${id}:lbl`;
+      const tw = Math.ceil(node.titleM.w + 16);
       partOwner.set(tid, id);
       out.push({
-        type: "text", id: tid, x: cx - node.titleM.w / 2, y: cy,
+        type: "text", id: tid, x: cx - tw / 2, y: cy, width: tw,
         text: node.labelText, fontSize: node.titleSize, fontFamily: FONT,
         strokeColor: theme.text, textAlign: "center", groupIds: [groupId],
       });
@@ -582,9 +592,10 @@ function emitNode(node, partOwner) {
     if (node.subtitle) {
       cy += 6;
       const sid = `${id}:sub`;
+      const sw = Math.ceil(node.subM.w + 16);
       partOwner.set(sid, id);
       out.push({
-        type: "text", id: sid, x: cx - node.subM.w / 2, y: cy,
+        type: "text", id: sid, x: cx - sw / 2, y: cy, width: sw,
         text: node.subtitle, fontSize: node.subSize, fontFamily: FONT,
         strokeColor: theme.muted, textAlign: "center", groupIds: [groupId],
       });
@@ -840,8 +851,8 @@ function build(n, title, list) {
       const cb = [b.x + b.width / 2, b.y + b.height / 2];
       const d = [cb[0] - ca[0], cb[1] - ca[1]];
       const len = Math.hypot(d[0], d[1]) || 1;
-      const ta = edge(a, d) + 12 / len;
-      const tb = edge(b, d) + 12 / len;
+      const ta = edge(a, d) + 8 / len;
+      const tb = edge(b, d) + 8 / len;
       el.x = ca[0] + d[0] * ta;
       el.y = ca[1] + d[1] * ta;
       const ex = d[0] * Math.max(0.05, 1 - ta - tb);
@@ -886,23 +897,79 @@ function build(n, title, list) {
   }], { regenerateIds: false });
   els = title ? [...titleEl, ...els] : els;
   const all = bounds(els);
-  // Shift zone rects into normalized slide space so paint() can check containment if needed.
+  // Shift zone rects into normalized slide space so paint() and inspectSlide() share one coordinate frame.
   for (const z of zoneMembers.values()) {
     z.rect.x -= all.x;
     z.rect.y -= all.y;
   }
+  const base = els.map((e) => ({ ...e, x: e.x - all.x, y: e.y - all.y }));
+  const diag = inspectSlide(all, nodes, arrows, zoneMembers, byId);
   return {
-    base: els.map((e) => ({ ...e, x: e.x - all.x, y: e.y - all.y })),
+    base,
     width: all.w,
+    height: all.h,
     partOwner,
     zoneMembers,
+    diag,
+  };
+}
+
+// Compute deterministic layout & geometry diagnostics for draft_slide verification.
+function inspectSlide(all, nodes, arrows, zoneMembers, byId) {
+  const shapes = nodes.filter((nd) => nd.kind === "shape");
+  const cardOverlaps = [];
+  for (let i = 0; i < shapes.length; i++) {
+    for (let j = i + 1; j < shapes.length; j++) {
+      const a = shapes[i], b = shapes[j];
+      const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+      if (ox > 1 && oy > 1) cardOverlaps.push([a.rawId, b.rawId]);
+    }
+  }
+  const zoneEntries = [...zoneMembers.entries()];
+  const zoneOverlaps = [];
+  for (let i = 0; i < zoneEntries.length; i++) {
+    for (let j = i + 1; j < zoneEntries.length; j++) {
+      const [idA, zA] = zoneEntries[i], [idB, zB] = zoneEntries[j];
+      const a = zA.rect, b = zB.rect;
+      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+      if (ox > 1 && oy > 1) zoneOverlaps.push([idA.replace(/^s\d+-/, ""), idB.replace(/^s\d+-/, "")]);
+    }
+  }
+  const tightArrows = [];
+  for (const ar of arrows) {
+    if (!ar.labelText) continue;
+    const a = byId.get(ar.startId), b = byId.get(ar.endId);
+    if (!a || !b || a === b) continue;
+    const d = [(b.x + b.width / 2) - (a.x + a.width / 2), (b.y + b.height / 2) - (a.y + a.height / 2)];
+    const len = Math.hypot(d[0], d[1]) || 1;
+    const span = len * Math.max(0, 1 - edge(a, d) - edge(b, d));
+    const lm = measure(ar.labelText, ar.labelSize);
+    const need = Math.abs(d[0]) >= Math.abs(d[1]) ? lm.w + 24 : lm.h + 24;
+    if (span < need) tightArrows.push(`${a.rawId}->${b.rawId} (${ar.labelText})`);
+  }
+  const diamondWarnings = shapes
+    .filter((s) => s.type === "diamond" && (s.subtitle || s.badge))
+    .map((s) => s.rawId);
+  return {
+    size: { w: Math.round(all.w), h: Math.round(all.h) },
+    aspectRatio: Number((all.w / (all.h || 1)).toFixed(2)),
+    nodeCount: shapes.length,
+    zoneCount: zoneEntries.length,
+    arrowCount: arrows.length,
+    cardOverlaps,
+    zoneOverlaps,
+    tightArrows,
+    diamondWarnings,
   };
 }
 
 // Fraction of the centre-to-centre vector d that lies inside shape s.
 function edge(s, d) {
+  const t = s.type || s.raw?.type;
   const x = Math.abs(d[0]) / (s.width / 2 || 1), y = Math.abs(d[1]) / (s.height / 2 || 1);
-  const k = s.type === "ellipse" ? Math.hypot(x, y) : s.type === "diamond" ? x + y : Math.max(x, y);
+  const k = t === "ellipse" ? Math.hypot(x, y) : t === "diamond" ? x + y : Math.max(x, y);
   return k ? 1 / k : 0;
 }
 
@@ -987,20 +1054,107 @@ function sync() {
 // Resolves after the next frame, Excalidraw's canvas draw included.
 const frame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
 
+// Viewport dimensions of the Excalidraw canvas container (tracks Hyprland floating resize accurately).
+function viewportSize() {
+  const app = document.getElementById("app");
+  const r = app && app.getBoundingClientRect ? app.getBoundingClientRect() : null;
+  return {
+    vw: (r && r.width > 10 ? r.width : innerWidth) || 1280,
+    vh: (r && r.height > 10 ? r.height : innerHeight) || 732,
+  };
+}
+
+// Compute exact Excalidraw camera state (scrollX, scrollY, zoom) that centres elements dead-center in viewport.
+function centerCamera(els) {
+  const b = bounds(els);
+  const { vw, vh } = viewportSize();
+  const zoom = Math.max(0.15, Math.min(MAX_ZOOM, Math.min((vw * 0.86) / (b.w || 1), (vh * 0.84) / (b.h || 1))));
+  const scrollX = vw / (2 * zoom) - (b.x + b.w / 2);
+  const scrollY = vh / (2 * zoom) - (b.y + b.h / 2);
+  return { b, vw, vh, zoom, scrollX, scrollY };
+}
+
+let settleTimer = null;
 function show(n, animate) {
   const s = slides.get(n);
-  if (!s) return;
+  if (!s || !s.out?.length) return;
   shown = n;
-  // Fit with a margin, but never past MAX_ZOOM, so a small slide keeps fine lines.
-  const b = bounds(s.out);
-  const fit = Math.min(innerWidth / (b.w || 1), innerHeight / (b.h || 1)) * 0.82;
-  const factor = Math.max(0.1, 0.82 * Math.min(1, MAX_ZOOM / fit));
-  api.scrollToContent(s.out, { fitToViewport: true, viewportZoomFactor: factor, animate: animate && !reducedMotion.matches, duration: 600 });
+  clearTimeout(settleTimer);
+  const { b, vw, vh, zoom, scrollX, scrollY } = centerCamera(s.out);
+  if (!animate || reducedMotion.matches) {
+    api.updateScene({ appState: { scrollX, scrollY, zoom: { value: zoom } }, captureUpdate: "NEVER" });
+    return;
+  }
+  const fit = Math.min(vw / (b.w || 1), vh / (b.h || 1)) * 0.84;
+  const factor = Math.max(0.1, 0.84 * Math.min(1, MAX_ZOOM / fit));
+  api.scrollToContent(s.out, { fitToViewport: true, viewportZoomFactor: factor, animate: true, duration: 550 });
+  // Snap dead-center once the glide finishes so scrollToContent never leaves a slight horizontal bias.
+  settleTimer = setTimeout(() => { if (shown === n) show(n, false); }, 610);
 }
+
+// Re-center the visible slide automatically when Hyprland finishes mapping/resizing the floating app window.
+let resizeTimer = null;
+const recenterOnResize = () => {
+  if (!shown || previewMode) return;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (shown) show(shown, false); }, 50);
+};
+if (typeof addEventListener === "function") addEventListener("resize", recenterOnResize);
+if (typeof ResizeObserver === "function") {
+  ready.then(() => {
+    const app = document.getElementById("app");
+    if (app && !previewMode) new ResizeObserver(recenterOnResize).observe(app);
+  });
+}
+
+// Capture the rendered Excalidraw canvases as a PNG data URL on the viewer's exact dark background.
+function capturePng() {
+  const bg = getComputedStyle(document.documentElement).getPropertyValue("--draw-bg").trim() || "#0c0b0a";
+  const canvases = [...document.querySelectorAll(".excalidraw canvas")].filter((c) => c.width > 0 && c.height > 0);
+  const { vw, vh } = viewportSize();
+  const outW = Math.min(1280, Math.max(320, Math.round(vw)));
+  const outH = Math.min(760, Math.max(240, Math.round(vh)));
+  const out = document.createElement("canvas");
+  out.width = outW;
+  out.height = outH;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, outW, outH);
+  for (const c of canvases) {
+    try { ctx.drawImage(c, 0, 0, outW, outH); } catch {}
+  }
+  return out.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
+}
+
+const params = new URLSearchParams(location.search);
+const demo = params.has("demo");
+const previewMode = params.get("preview") === "1";
 
 async function handle(cmd) {
   await ready;
   if (!cmd || typeof cmd !== "object") return;
+  if (cmd.op === "preview") {
+    if (!previewMode || !cmd.req || !Array.isArray(cmd.elements)) return;
+    const n = Number(cmd.n) || 1;
+    const built = build(n, cmd.title, cmd.elements);
+    const cam = centerCamera(built.base);
+    api.updateScene({
+      elements: built.base,
+      appState: { scrollX: cam.scrollX, scrollY: cam.scrollY, zoom: { value: cam.zoom } },
+      captureUpdate: "NEVER",
+    });
+    await frame();
+    await frame();
+    const png = capturePng();
+    const diag = { ...built.diag, centered: true, viewport: { w: Math.round(cam.vw), h: Math.round(cam.vh) } };
+    fetch("preview" + location.search, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ req: cmd.req, png, diag }),
+    }).catch((err) => console.warn("draw preview post:", err));
+    return;
+  }
+  if (previewMode) return;
   const n = Number(cmd.n);
   if (cmd.op === "reset") {
     slides.clear();
@@ -1017,7 +1171,11 @@ async function handle(cmd) {
       x += s.width + GAP;
     }
     sync();
-    if (!shown || !slides.has(shown)) show(n, false);
+    await frame();
+    if (!shown || !slides.has(shown)) {
+      show(n, false);
+      setTimeout(() => { if (shown === n) show(n, false); }, 120);
+    }
     await frame();
     if (!demo) fetch("ack" + location.search, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ n }) }).catch(() => {});
   } else if (cmd.op === "show") {
@@ -1039,7 +1197,6 @@ let queue = Promise.resolve();
 const run = (cmd) => (queue = queue.then(() => handle(cmd)).catch((err) => console.warn("draw:", err)));
 window.rookDraw = run;
 
-const demo = new URLSearchParams(location.search).has("demo");
 if (demo) {
   playDemo();
 } else {
@@ -1048,7 +1205,9 @@ if (demo) {
     es.onmessage = (e) => { try { run(JSON.parse(e.data)); } catch {} };
     es.onerror = () => { if (es.readyState === EventSource.CLOSED) setTimeout(connect, 2000); };
   };
-  connect();
+  // In preview mode, wait until Excalidraw and Excalifont are ready before opening SSE so Rook knows preview is warm.
+  if (previewMode) ready.then(connect);
+  else connect();
 }
 
 // A scripted three-slide explanation showcasing designed cards, icons, zones, custom iconPath, and voice lighting.
