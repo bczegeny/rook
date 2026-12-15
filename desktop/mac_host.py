@@ -1303,6 +1303,8 @@ class Host:
 
     def update_planet(self, event):
         if not self.dust.interactive and not self.dust.planet_hit:
+            if not self.drag.token:
+                self.update_mouse()
             return
         point = self.panel.convertPointFromScreen_(screen_point(event))
         hit = self.planet_hit(point)
