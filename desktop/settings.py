@@ -71,7 +71,7 @@ WINDOWS_TALK_KEY_NAMES = ("RightCtrl", "RightAlt", "RightShift", "RightMeta", *(
 if desk.IS_WINDOWS:
     TALK_KEY_NAMES = WINDOWS_TALK_KEY_NAMES
 HOLD_KEYS = MAC_TALK_KEY if desk.IS_MAC else WINDOWS_TALK_KEY if desk.IS_WINDOWS else "RightCtrl,F15,F14"
-# The talk keys RookHelper hears on a Mac. Right Shift works, but onboarding does not offer it.
+# The talk keys RookHelper hears on a Mac.
 MAC_TALK_KEY_NAMES = ("RightAlt", "RightMeta", "RightCtrl", "RightShift", *(f"F{n}" for n in range(13, 21)))
 # Where Rook hands coding work: T3 Code (the default), Herdr, Pi, or none yet.
 ORCHESTRATORS = ("t3", "herdr", "pi", "none")
@@ -271,6 +271,16 @@ def chord_words(chord) -> str:
     return chord.replace("Meta", "Windows" if desk.IS_WINDOWS else "Super")
 
 
+_TALK_KEYS = {k.casefold(): k for k in TALK_KEY_NAMES}
+_TALK_KEYS.update(rightcmd="RightMeta", rightcommand="RightMeta", rightopt="RightAlt",
+                  rightoption="RightAlt", rightcontrol="RightCtrl")
+
+
+def talk_key_name(name):
+    """Match a spoken or CLI key name to the key Rook stores."""
+    return _TALK_KEYS.get("".join(fold(name).split()))
+
+
 def valid(data):
     """The allowed settings in data with values Rook can use. Anything else is ignored."""
     found = {}
@@ -330,9 +340,10 @@ def valid(data):
             found[key] = value.strip()
         elif key == AGENT_FALLBACKS and isinstance(value, list) and all(isinstance(name, str) and name in AGENTS for name in value):
             found[key] = list(dict.fromkeys(value))
-        elif key in ("talk_keys", "side_keys") and isinstance(value, list) and all(
-                isinstance(name, str) and name in TALK_KEY_NAMES for name in value):
-            found[key] = list(dict.fromkeys(value))
+        elif key in ("talk_keys", "side_keys") and isinstance(value, list) and all(isinstance(k, str) for k in value):
+            keys = [talk_key_name(k) for k in value]
+            if None not in keys:
+                found[key] = list(dict.fromkeys(keys))
         elif key == "side_chat" and isinstance(value, str) and value.strip().lower() in SIDE_CHAT_MODES:
             found[key] = value.strip().lower()
         elif (key == "orchestrator" and value in ORCHESTRATORS or key == "screenshots" and value in SCREENSHOTS
@@ -833,8 +844,8 @@ def pair_on_loopback_in_force(saved):
 def side_keys_in_force(saved):
     """Return (side key names, source): the saved list while valid, else none. A side key works as a talk key, and
     its words go to a side question while a turn runs. A key that is also a talk key stays a talk key."""
-    if "side_keys" in valid({"side_keys": saved.get("side_keys")}):
-        return list(saved["side_keys"]), "settings file"
+    if "side_keys" in (found := valid({"side_keys": saved.get("side_keys")})):
+        return found["side_keys"], "settings file"
     return [], "default"
 
 
@@ -967,9 +978,9 @@ def render(text, owner=None, pronouns=None):
 
 def talk_keys_in_force(saved, flag):
     """Return (talk key names, source): the saved list while valid, else the --hold-key flag's comma list."""
-    if "talk_keys" in valid({"talk_keys": saved.get("talk_keys")}):
-        return list(saved["talk_keys"]), "settings file"
-    return [name.strip() for name in (flag or "").split(",") if name.strip()], "--hold-key"
+    if "talk_keys" in (found := valid({"talk_keys": saved.get("talk_keys")})):
+        return found["talk_keys"], "settings file"
+    return [talk_key_name(k) or k.strip() for k in (flag or "").split(",") if k.strip()], "--hold-key"
 
 
 def helper_talk_keys(names):

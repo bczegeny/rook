@@ -12,6 +12,7 @@ set -eu
 
 # Rook's public repository. Tests name a stand-in.
 ROOK_PUBLIC_SOURCE="${ROOK_PUBLIC_SOURCE:-https://github.com/topmass/rook.git}"
+MIN_CLAUDE_VERSION="2.1.280"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
@@ -77,6 +78,7 @@ main() {
   named="" prev=""
   for arg in "$@"; do
     [ "$prev" != "--agent" ] || named="$arg"
+    case "$arg" in --agent=*) named="${arg#*=}" ;; esac
     prev="$arg"
   done
   agent="" agent_cmd="" label=""
@@ -84,7 +86,7 @@ main() {
     cmd="${entry%%:*}" rest="${entry#*:}"
     name="${rest%%:*}"
     [ -z "$named" ] || [ "$named" = "$name" ] || continue
-    if command -v "$cmd" >/dev/null 2>&1 && bounded 10 /dev/null "$cmd" --version; then
+    if command -v "$cmd" >/dev/null 2>&1 && version=$(bounded 10 /dev/stdout "$cmd" --version); then
       agent="$name" agent_cmd="$cmd" label="${rest#*:}"
       break
     fi
@@ -97,6 +99,18 @@ main() {
     die "Rook is set to run on $named with --agent, but that agent is missing or does not run. Install it and sign in (see $guide), or pick another with --agent claude, codex, antigravity or pi."
   elif [ "$dry" -eq 0 ]; then
     die "No coding agent found. Rook runs on Claude Code, Codex, Antigravity or Pi. Install one and sign in, then run this again. Claude Code installs with: curl -fsSL https://claude.ai/install.sh | bash. More in $guide"
+  fi
+
+  if [ "$agent" = claude ]; then
+    printf '%s\n' "$version" | awk -v min="$MIN_CLAUDE_VERSION" '
+      /^[0-9]+\.[0-9]+\.[0-9]+/ {
+        split($1, v, "[.]"); split(min, m, "[.]")
+        for (i = 1; i <= 3; i++) {
+          if (v[i]+0 < m[i]+0) print "WARNING: Claude Code " $1 " is older than " min ". Run claude update or brew upgrade --cask claude-code."
+          if (v[i]+0 != m[i]+0) break
+        }
+        exit
+      }' >&2
   fi
 
   # 1. uv, the tool that builds Rook's Python environments.
@@ -244,11 +258,15 @@ print(re.sub(r"(?<=[a-z])(?=[A-Z0-9])", " ", key).replace("Ctrl", "Control"))' \
   # Only a status command that runs and says plainly that it is signed out: an old tool without one says nothing.
   status="$work/agent-status.txt"
   case "$agent_cmd" in
-    claude) bounded 15 "$status" "$agent_cmd" auth status --text && : > "$status"; login="auth login" ;;
+    claude) bounded 15 "$status" "$agent_cmd" auth status || true; login="auth login" ;;
     codex) bounded 15 "$status" "$agent_cmd" login status && : > "$status"; login="login" ;;
     *) : > "$status" 2>/dev/null || true ;;
   esac
-  if [ -s "$status" ] && grep -qi -E 'not (logged|signed) in|logged out|signed out' "$status"; then
+  if [ -s "$status" ] && grep -qi -E 'not (logged|signed) in|logged out|signed out|"loggedIn":[[:space:]]*false' "$status"; then
+    if [ "$agent" = claude ] && [ "$(uname -s)" = Darwin ] && [ -n "${SSH_CONNECTION:-}" ]; then
+      say "SSH may hide the macOS Keychain. Check claude auth status in Terminal on the Mac before signing in again."
+      return
+    fi
     signin="$(command -v "$agent_cmd") $login"
   fi
   if [ -n "${signin:-}" ]; then

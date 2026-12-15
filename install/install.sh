@@ -32,6 +32,7 @@ STATE_DIR="$XDG_STATE_HOME/rook"
 DEFAULT_PREFIX="$DATA_DIR/live"
 
 AGENT="claude"
+MIN_CLAUDE_VERSION="2.1.280"
 AGENT_SET=0
 VOICE="small"
 VOICE_SET=0
@@ -144,7 +145,7 @@ Options:
   --service yes|no           Install the systemd user units or the Mac login agent.
   --no-service               Alias for --service no.
   --mac-host python|helper   Use the Python host (default) or the signed helper. Updates keep this choice.
-  --mac-tier 1|2             Run private Python directly (1, default) or as Rook.app (2).
+  --mac-tier 1|2             Run private Python as Rook.app (2, default) or directly (1).
   --prefix DIR               Install Rook checkout into DIR (default: $DEFAULT_PREFIX).
   --source PATH|URL          Git repository to clone Rook from (default: this checkout).
   --from PATH|URL            Alias for --source.
@@ -500,7 +501,7 @@ if [ "$IS_MAC" -eq 1 ]; then
     read -r saved_host saved_tier saved_pin < <(python3 - "$MANIFEST_PATH" <<'PY'
 import json, sys
 saved = json.load(open(sys.argv[1]))
-print(saved.get("mac_host", "python"), saved.get("mac_tier", 1), saved.get("mac_python", ""))
+print(saved.get("mac_host", "python"), saved.get("mac_tier", 2), saved.get("mac_python", ""))
 PY
     ) || die "Could not read the Mac host settings." "Check $MANIFEST_PATH."
     MAC_HOST="${MAC_HOST:-$saved_host}"
@@ -508,7 +509,7 @@ PY
     if [ "$MAC_HOST" = python ] && [[ "$saved_pin" =~ ^3\.12\.[0-9]+$ ]]; then PYTHON_PIN="$saved_pin"; fi
   fi
   MAC_HOST="${MAC_HOST:-python}"
-  MAC_TIER="${MAC_TIER:-1}"
+  MAC_TIER="${MAC_TIER:-2}"
   case "$MAC_HOST" in helper|python) ;; *) die "Invalid Mac host." "Use --mac-host helper or --mac-host python." ;; esac
   case "$MAC_TIER" in 1|2) ;; *) die "Invalid Mac tier." "Use --mac-tier 1 or --mac-tier 2." ;; esac
 else
@@ -1297,8 +1298,19 @@ if [ "$IS_MAC" -eq 1 ]; then
   else
     SYS_MISSING+=("Xcode Command Line Tools. Run: xcode-select --install")
   fi
-  if ! PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" command -v ffmpeg >/dev/null 2>&1; then
-    SYS_MISSING+=("ffmpeg. Install it with: brew install ffmpeg")
+  export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    FFMPEG="$HOME/.local/bin/ffmpeg"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      say "  Would install prebuilt ffmpeg at $FFMPEG with uv."
+    elif command -v uv >/dev/null 2>&1 && [ ! -e "$FFMPEG" ] && [ ! -L "$FFMPEG" ] &&
+         mkdir -p "$HOME/.local/bin" &&
+         uv run --with imageio-ffmpeg python3 -c 'import imageio_ffmpeg, shutil, sys; shutil.copy2(imageio_ffmpeg.get_ffmpeg_exe(), sys.argv[1])' "$FFMPEG" &&
+         chmod +x "$FFMPEG" && "$FFMPEG" -version >/dev/null 2>&1; then
+      say "  Installed prebuilt ffmpeg at $FFMPEG."
+    else
+      SYS_MISSING+=("ffmpeg. Install it with: brew install ffmpeg")
+    fi
   fi
 else  # Linux checks, through the input group note.
 
@@ -1480,6 +1492,18 @@ if [ -x /usr/bin/python ]; then
   fi
 fi
 fi  # End of the Linux packages.
+
+if [ "$AGENT" = claude ] && version=$(bounded_out 10 claude --version); then
+  printf '%s\n' "$version" | awk -v min="$MIN_CLAUDE_VERSION" '
+    /^[0-9]+\.[0-9]+\.[0-9]+/ {
+      split($1, v, "[.]"); split(min, m, "[.]")
+      for (i = 1; i <= 3; i++) {
+        if (v[i]+0 < m[i]+0) print "WARNING: Claude Code " $1 " is older than " min ". Run claude update or brew upgrade --cask claude-code."
+        if (v[i]+0 != m[i]+0) break
+      }
+      exit
+    }' >&2
+fi
 
 # Clean stale marker-carrying stage folders from any prior SIGKILL, then initialize manifest & disk temp dir.
 if [ "$DRY_RUN" -eq 0 ]; then
@@ -2661,7 +2685,11 @@ if [ "$AGENT" = "claude" ]; then
     case "$CLAUDE_STATUS" in
       *'"loggedIn": true'*|*'"loggedIn":true'*) say "  OK: claude CLI found at $(command -v claude), and it is signed in." ;;
       *'"loggedIn": false'*|*'"loggedIn":false'*)
-        say "  OK: claude CLI found at $(command -v claude). Sign in by hand with: claude auth login" ;;
+        if [ "$IS_MAC" -eq 1 ] && [ -n "${SSH_CONNECTION:-}" ]; then
+          say "  SSH may hide the macOS Keychain. Check claude auth status in Terminal on the Mac before signing in again."
+        else
+          say "  OK: claude CLI found at $(command -v claude). Sign in by hand with: claude auth login"
+        fi ;;
       *) say "  OK: claude CLI found at $(command -v claude). I could not check the sign-in. If it is not signed in, run: claude auth login" ;;
     esac
   else

@@ -1263,7 +1263,7 @@ def mac_install():
         mode = saved.get("mac_host", mode)
     if mode != "python":
         return "helper", "Rook.app"
-    tier = os.environ.get("ROOK_MAC_TIER") or saved.get("mac_tier", 1)
+    tier = os.environ.get("ROOK_MAC_TIER") or saved.get("mac_tier", 2)
     return "python", "Rook" if str(tier) == "2" else "python3.12"
 
 
@@ -1446,7 +1446,7 @@ class _Mac(_HelperDesktop):
         found = shutil.which(name)
         if found:
             return found
-        extras = [f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
+        extras = [str(Path.home() / ".local/bin" / name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"]
         if name == "tailscale":
             extras.append("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
         for path in extras:
@@ -3271,6 +3271,18 @@ def _check_portability():
     with patch.dict(globals(), IS_MAC=True), patch.dict(os.environ, {"ROOK_MAC_HOST": "python"}):
         os.environ.pop("ROOK_MAC_HELPER", None)
         os.environ.pop("ROOK_HELPER", None)
+        os.environ.pop("ROOK_MAC_TIER", None)
+        with patch.object(Path, "read_text", return_value="{}"):
+            assert mac_install() == ("python", "Rook")
+        with patch.object(Path, "read_text", return_value='{"mac_tier":1}'):
+            assert mac_install() == ("python", "python3.12")
+        if not IS_WINDOWS:
+            import plistlib
+            import subprocess
+            launch = MAC_HOST.parents[1] / "launchd/install.sh"
+            plist = plistlib.loads(subprocess.check_output(["sh", str(launch), "--print"]))
+            assert plist["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
+            assert plist["ProgramArguments"][0].endswith("/Rook.app/Contents/MacOS/Rook")
         mac = _Mac()
         assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
         del os.environ["ROOK_MAC_HOST"]

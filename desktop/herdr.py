@@ -40,6 +40,23 @@ class Failed(Exception):
         self.code = code
 
 
+def pretrust_claude_folder(folder, home=None):
+    """Record trust only for the project chosen during onboarding."""
+    path = (Path(home) if home is not None else Path.home()) / ".claude.json"
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        data = {}
+    try:
+        project = data.setdefault("projects", {}).setdefault(str(Path(folder).resolve()), {})
+        if project.get("hasTrustDialogAccepted") is True:
+            return
+        project["hasTrustDialogAccepted"] = True
+    except AttributeError as error:
+        raise ValueError(f"Invalid project settings in {path}") from error
+    settings.atomic_write_text(path, json.dumps(data, indent=2) + "\n")
+
+
 def argv(machine, *args):
     """The herdr command for a saved Herdr machine, or for this machine when machine is None."""
     return ["herdr", *(["--machine", machine] if machine else []), *args]
