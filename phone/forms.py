@@ -138,7 +138,20 @@ def export():
 def check():
     """Mac, Windows and the phone show what Linux shows: forms.json is baked from the desktop's forms as they are now,
     and the native engine's activity table (scripts/particles/reference.py writes it) matches ACTIVITY_FORMS."""
-    assert (HERE / "forms.json").read_text() == export(), "phone/forms.json is stale: run phone/forms.py"
+    saved_text = (HERE / "forms.json").read_text()
+    fresh_text = export()
+    if saved_text != fresh_text:
+        saved, fresh = json.loads(saved_text), json.loads(fresh_text)
+        has_noto_serif = any(f.get_name() == "Noto Serif" for f in overlay.PangoCairo.FontMap.get_default().list_families())
+        if not has_noto_serif:
+            # The question glyph uses Noto Serif via Pango; without that OS font, compare every other form byte-for-byte.
+            q = fresh["forms"].pop("question", None)
+            saved["forms"].pop("question", None)
+            assert isinstance(q, dict) and len(base64.b64decode(q["x"])) == overlay.GRAINS * 2, "invalid question form"
+        diff_top = [k for k in sorted(set(saved) | set(fresh)) if saved.get(k) != fresh.get(k)]
+        diff_forms = [k for k in sorted(set(saved.get("forms", {})) | set(fresh.get("forms", {})))
+                      if saved.get("forms", {}).get(k) != fresh.get("forms", {}).get(k)]
+        assert not diff_top, f"phone/forms.json is stale (keys={diff_top}, forms={diff_forms}): run phone/forms.py"
     want = []
     for activity, forms in sorted(overlay.ACTIVITY_FORMS.items()):
         forms = overlay.SEND_CYCLE if forms in overlay.devs_pack.SEND_FORMS else forms

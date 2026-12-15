@@ -1571,6 +1571,12 @@ def _word_sprite(cr, word, scale, font=CAPTION_FONT, color=IVORY, spacing=0.0,
     sprite = cairo.ImageSurface(cairo.FORMAT_ARGB32, math.ceil(w * scale), math.ceil(h * scale))
     sprite.set_device_scale(scale, scale)
     c = cairo.Context(sprite)
+    # Grayscale antialiasing keeps transparent ARGB32 sprites valid premultiplied alpha (max(r, g, b) <= a)
+    # even on Linux desktops whose fontconfig defaults to subpixel LCD antialiasing.
+    font_opts = cairo.FontOptions()
+    font_opts.set_antialias(cairo.ANTIALIAS_GRAY)
+    c.set_font_options(font_opts)
+    PangoCairo.update_layout(c, layout)
     # The ink halo is the text drawn at low resolution and scaled up, which blurs it softly. A wide
     # faint pass and a tight dense pass keep ivory legible over bright scenes without a panel.
     for shrink, passes in halos:
@@ -1578,6 +1584,7 @@ def _word_sprite(cr, word, scale, font=CAPTION_FONT, color=IVORY, spacing=0.0,
                                   max(1, math.ceil(h * scale / shrink)))
         halo.set_device_scale(scale / shrink, scale / shrink)
         hc = cairo.Context(halo)
+        hc.set_font_options(font_opts)
         hc.move_to(pad - logical.x, pad - logical.y + 1)
         hc.set_source_rgba(*halo_color, 1.0)
         PangoCairo.show_layout(hc, layout)
@@ -3390,6 +3397,18 @@ class _WebPAnimInfo(ctypes.Structure):
                 ("background", ctypes.c_uint32), ("frames", ctypes.c_uint32), ("pad", ctypes.c_uint32 * 4)]
 
 
+def _webp_anmf_info(raw):
+    """Return (frame_count, total_seconds_or_None) from WebP ANMF chunks."""
+    at, count, total = 12, 0, 0
+    while at + 8 <= len(raw):
+        size = int.from_bytes(raw[at + 4:at + 8], "little")
+        if raw[at:at + 4] == b"ANMF":
+            count += 1
+            total += int.from_bytes(raw[at + 20:at + 23], "little")
+        at += 8 + size + (size & 1)
+    return count, (total / 1000 or None)
+
+
 def _load_webp(path, bounds, scale):
     """An animated WebP through libwebp's own decoder, which GdkPixbuf's loader uses too: every frame the file holds,
     each for its own time, as textures at the box's device pixels. The first frame is decoded here and the rest in a
@@ -3453,13 +3472,7 @@ def _load_webp(path, bounds, scale):
 
     rest = frames()
     pic = _Picture([next(rest)], (w, h), "animation", done=False)
-    at, total = 12, 0  # Each ANMF chunk holds its frame's duration in milliseconds, 24 bits at byte 12.
-    while at + 8 <= len(raw):
-        size = int.from_bytes(raw[at + 4:at + 8], "little")
-        if raw[at:at + 4] == b"ANMF":
-            total += int.from_bytes(raw[at + 20:at + 23], "little")
-        at += 8 + size + (size & 1)
-    pic.total = total / 1000 or None
+    _, pic.total = _webp_anmf_info(raw)
 
     def decode():
         try:
@@ -3499,22 +3512,29 @@ def _load_picture(path, info, bounds, scale):
             first = it.get_pixbuf()
             box, media, (pw, ph), nearest = _view_layout(bounds, (first.get_width(), first.get_height()), scale)
             interp = GdkPixbuf.InterpType.NEAREST if nearest else GdkPixbuf.InterpType.HYPER
-            # One loop is enough: stop when the first frame comes back, when a play-once animation ends, or at the
-            # caps on frames, length and memory.
+            # One loop is enough: stop at the WebP ANMF frame count when known, otherwise when the first frame
+            # comes back, when a play-once animation ends, or at the caps on frames, length and memory.
+            anmf_count, anmf_total = (0, None)
+            if fmt.get_name() == "webp":
+                with open(path, "rb") as f:
+                    anmf_count, anmf_total = _webp_anmf_info(f.read())
             frames, ms, seen = [], 0, first.get_pixels()
             while len(frames) < _Picture.MAX_FRAMES and ms < 20000 and len(frames) * pw * ph * 4 < 160e6:
                 delay = it.get_delay_time()
                 frames.append((_pixbuf_surface(it.get_pixbuf().scale_simple(pw, ph, interp), scale),
                                max(0.02, (delay if delay > 0 else 100) / 1000)))
-                if delay < 0:
+                if delay < 0 or (anmf_count > 1 and len(frames) >= anmf_count):
                     break
                 ms += max(20, delay)
                 at = GLib.TimeVal()
                 at.tv_sec, at.tv_usec = ms // 1000, ms % 1000 * 1000
                 it.advance(at)
-                if it.get_pixbuf().get_pixels() == seen:
+                if anmf_count <= 1 and it.get_pixbuf().get_pixels() == seen:
                     break
-            return box, media, _Picture(frames, (first.get_width(), first.get_height()), "animation")
+            pic = _Picture(frames, (first.get_width(), first.get_height()), "animation")
+            if anmf_total is not None:
+                pic.total = anmf_total
+            return box, media, pic
         # A still: decode near the size it shows at, turn it as the camera said, then scale it to the exact pixels.
         box, media, (pw, ph), nearest = _view_layout(bounds, (nw, nh), scale)
         side = max(pw, ph)
@@ -3594,11 +3614,18 @@ def _check_viewer():
         pic.seek(0.05, 6.0)
         assert pic.frame(6.0)[1] == 1
         pic.close()
-        with patch.object(os, "getpriority", return_value=0), patch.object(
-            os, "setpriority", side_effect=PermissionError
-        ) as denied:
-            load_animation().close()
-            denied.assert_called_once()
+        has_webp_demux = False
+        try:
+            CDLL("libwebpdemux.so.2")
+            has_webp_demux = True
+        except OSError:
+            pass
+        if has_webp_demux:
+            with patch.object(os, "getpriority", return_value=0), patch.object(
+                os, "setpriority", side_effect=PermissionError
+            ) as denied:
+                load_animation().close()
+                denied.assert_called_once()
         # While the decoder is behind, the clip holds its newest frame and then goes on from there, never skipping.
         live = _Picture([("a", 0.1)], (2, 2), "animation", done=False)
         assert live.frame(0.5) == ("a", 0)

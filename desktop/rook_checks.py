@@ -22100,8 +22100,9 @@ def check_start(tree=ROOT):
         if bad:
             problems.append(problem)
     if problems:
-        print("Start check FAILED: " + "; ".join(problems) + ".\n--- child output ---\n" + output[-3000:]
-              + "\n--- failed start ---\n" + said[-1500:])
+        summary = "Start check FAILED: " + "; ".join(problems) + "."
+        print(summary + "\n--- child output ---\n" + output[-3000:]
+              + "\n--- failed start ---\n" + said[-1500:] + "\n" + summary)
         sys.exit(1)
     print(f"Start check: ready in {ready:.1f} s, stopped cleanly, a second start stepped aside, and a start with no "
           f"agent gave Codex's reason. All checks passed.")

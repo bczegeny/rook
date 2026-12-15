@@ -190,7 +190,10 @@ class _Linux:
         return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
 
     def python_exe(self):
-        return "/usr/bin/python" if os.path.exists("/usr/bin/python") else sys.executable
+        for path in ("/usr/bin/python", "/usr/bin/python3"):
+            if os.path.exists(path):
+                return path
+        return sys.executable
 
     def python3_exe(self):
         return "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
