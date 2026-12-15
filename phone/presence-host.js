@@ -131,6 +131,7 @@
     if (revision < peek?.revision) return;
     if (host.spatial) rrev = Math.max(rrev, revision);
     peek = { on, revision, cx, cy, area, monitor, monitorName };
+    lastHits = "";
     park();
     render();
   }

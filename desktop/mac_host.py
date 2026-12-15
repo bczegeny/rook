@@ -868,8 +868,8 @@ class SpatialDrag:
         self.token = self.origin = None
         h = self.host
         if h.dust:
-            h.dust.set_dragging(False)
             h.dust.set_peek(h.peek_visible)
+            h.dust.set_dragging(False)
             h.dust.set_idle(h.at_rest)
             h.sync_hero()
         if not h.panel.takes_keys and h.panel.isKeyWindow():

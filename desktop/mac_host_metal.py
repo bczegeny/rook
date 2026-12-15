@@ -439,7 +439,8 @@ class MetalDust:
         self.wake()
         if self.peek != peek:
             self.peek = peek
-            self.surface = self.origin = None
+            if not (peek and self.spatialDragging):
+                self.surface = self.origin = None
             self.dirty = True
 
     def set_dragging(self, active):
@@ -447,7 +448,9 @@ class MetalDust:
         self.spatialDragging = active
         self.dirty = True
         if not active:
-            self.stage = self.surface = self.origin = None
+            self.stage = None
+            if not self.peek:
+                self.surface = self.origin = None
 
     def place(self, x, y, w, h, scale, top):
         if not (numbers([x, y, w, h, scale, top], 6) and 0 < w <= 1480 and 0 < h <= 960 and 0 < scale <= 4
@@ -492,6 +495,10 @@ class MetalDust:
             left = A.NSMidX(bounds) - tw / 2
             frame = A.NSMakeRect(left, bounds.size.height - h - dy, tw, th)
             ax, ay = w / 2, 110
+        elif self.peek:
+            left = x - dx
+            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
+            ax, ay = self.origin or (w / 2, self.logical_top)
         else:
             left = A.NSMidX(bounds) - tw / 2
             frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
