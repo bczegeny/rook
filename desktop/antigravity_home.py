@@ -1085,15 +1085,16 @@ def check():
     with tempfile.TemporaryDirectory() as scratch:
         plain = Path(scratch) / "plain"
         skills(plain, wow=False)
-        for name in ("about", "dark", "delegate", "extend", "forge", "media", "onboarding", "settings", "show"):
+        for name in ("dark", "delegate", "extend", "forge", "media", "onboarding", "rook", "show"):
             assert (plain / name / "SKILL.md").read_text().startswith(f"---\nname: {name}\n")
         # agy lists Rook's skills by bare name, so the rendered skills name each other that way too.
         left = [str(f) for f in plain.rglob("*.md") if re.search(r"\brook:[a-z]", f.read_text())]
-        assert not left and "the delegate skill" in (plain / "settings/SKILL.md").read_text(), left
+        assert not left and "the delegate skill" in (plain / "rook/SKILL.md").read_text(), left
+        assert "the delegate skill" in (plain / "rook/references/settings.md").read_text()
         assert not (plain / "wow").exists()
         with_wow = Path(scratch) / "wow"
         skills(with_wow, wow=True)
-        expected = ("about", "dark", "delegate", "extend", "forge", "media", "onboarding", "settings", "show") + (("wow",) if has_wow_skill else ())
+        expected = ("dark", "delegate", "extend", "forge", "media", "onboarding", "rook", "show") + (("wow",) if has_wow_skill else ())
         for name in expected:
             assert (with_wow / name / "SKILL.md").read_text().startswith(f"---\nname: {name}\n")
         if not has_wow_skill:
