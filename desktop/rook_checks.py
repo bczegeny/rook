@@ -3619,9 +3619,9 @@ def check_agent():
                     await c.read_stream()
                     f1, f2, f3 = (f"call:{c.session}:{target}:{uid}" for target, uid in (
                         (relay.BUILD_THREAD, "f1"), ("t2", "f2"), ("rook", "f3")))
-                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m, "launch": False,
+                    fan = [{"id": f1, "name": "Fable", "outcome": "pending", "machine": local_m, "launch": True,
                             "flight": f"{local_m}/{relay.BUILD_THREAD}"},
-                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m, "launch": False,
+                           {"id": f2, "name": "Fix the halo", "outcome": "pending", "machine": local_m, "launch": True,
                             "flight": f"{local_m}/t2"},
                            {"id": f3, "name": "New look study", "outcome": "pending", "machine": local_m,
                             "launch": True, "project": "rook"}]
@@ -3640,7 +3640,7 @@ def check_agent():
                     c.harness.read = stream_of({"type": "assistant", "message": {"content": [send_call("g1", "t2")]}})
                     await c.read_stream()
                     assert shown[5] == {"send": [{"id": f"call:{c.session}:t2:g1", "name": "Fix the halo", "outcome": "pending",
-                                                   "machine": local_m, "launch": False, "flight": f"{local_m}/t2"}]}
+                                                   "machine": local_m, "launch": True, "flight": f"{local_m}/t2"}]}
                     assert len(shown) == 6
                     # An answer to a thread's question is a send: its fan names the thread. Listing or reading the
                     # questions sends nothing, and the overlay shows them as reading.
@@ -7708,7 +7708,7 @@ def check_speech():
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"
                 Companion.send_font(c)
-                colors = {"planet_colors": False}
+                colors = {"planet_colors": False, "companion_home": None}
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover", **colors}},
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
