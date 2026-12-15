@@ -107,10 +107,7 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
     let spin = 2.6 * (age.min(fire) - MORPH).max(0.0) + 1.2 * charge;
     let (spin_sin, spin_cos) = spin.sin_cos();
     let (tilt_sin, tilt_cos) = 0.45_f64.sin_cos();
-    let (compression, lift) = if burst { (0.14, -0.28) } else { (0.32, 0.55) };
-    let radius = 13.0 * (1.0 - compression * charge);
-    let gain = 1.0 + lift * charge;
-    let spread = smoother(fire_age / 0.30);
+    let radius = 13.0 * (1.0 - 0.32 * charge);
     let bearings =
         (burst && (0.0..BACK + FALL).contains(&fire_age)).then(|| bearings(grains, fire));
     let pulse = !burst && fire_age >= 0.0;
@@ -136,7 +133,7 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
             let bz = -spin_sin * sx + spin_cos * sz;
             let by = tilt_cos * sy - tilt_sin * bz;
             let depth = tilt_sin * sy + tilt_cos * bz;
-            let mut ball_light = (0.24 + 0.3 * (0.5 + 0.5 * depth)) * gain;
+            let mut ball_light = (0.24 + 0.3 * (0.5 + 0.5 * depth)) * (1.0 + 0.55 * charge);
             let mut close = smoother((age - MORPH - 0.35 * lag) / close_len);
             if pulse {
                 close = close.min(1.0 - smoother((fire_age - PULSE - 0.35 * lag) / FALL));
@@ -157,11 +154,11 @@ fn evaluate(now: f32, age: f32, fire_age: f32, out: &mut [[f32; 4]], burst: bool
 
             if let Some(bearings) = &bearings {
                 let (sin, cos) = bearings[i].sin_cos();
-                // Keep the grains in a narrow swell as the outer ripple leaves the loop.
-                let reach = 29.0 + 8.0 * lag;
+                let reach = 18.0 + 38.0 * lag;
+                let spread = 1.0 - (1.0 - (fire_age / 0.45).min(1.0)).powf(2.5);
                 x += (1.18 * reach * cos - x) * spread;
                 y += (0.82 * reach * sin - y) * spread;
-                brightness += (0.46 - brightness) * spread;
+                brightness = 0.42 + 0.78 * (-fire_age / 0.16).exp();
 
                 let home = smoother((fire_age - 0.2 - (BACK - 0.2) * lag) / FALL);
                 let turn = 0.5 * home * (1.0 - home) * (lag - 0.5);
