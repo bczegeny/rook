@@ -44,6 +44,7 @@ relay.py quick-type [toggle|open|close]
 relay.py voices             List the voices Rook can speak with.
 relay.py fonts              List the fonts Rook can show its text in.
 relay.py dusts              List the looks of the dust that Rook's light theme draws.
+relay.py sounds             List the talk key sounds and the chooser page that plays them.
 relay.py themes             List the presence theme packs installed under themes/ and ~/.config/rook/themes/.
 relay.py screens            List the connected monitors, for Companion Screen mode. "set companion_screen DP-2" makes
                             that monitor Rook's companion screen: Rook lives on a centred stage there alone, and media
@@ -557,6 +558,16 @@ def settings_command(argv):
             mark = " (current)" if current and fold(voice["name"]) == fold(current) else ""
             utter(f"{voice['name']}{mark}: {voice.get('description') or 'no description'}")
         return
+    if command == "sounds":
+        saved = read_settings()[0]
+        utter(f"talk_sound: {settings.talk_sound_in_force(saved)[0]}")
+        for kind in ("start", "end"):
+            current = settings.talk_cue_in_force(saved, kind)[0]
+            utter(f"talk_{kind}_sound, played as a recording {kind}s:")
+            for name, about in settings.TALK_SOUNDS[kind].items():
+                utter(f"  {name}{' (current)' if name == current else ''}: {about}")
+        utter(f"To hear them all and choose, open {ROOT / 'assets/sounds/chooser.html'} in a browser.")
+        return
     if command == "fonts":
         listed = fonts()
         if not listed:
@@ -677,6 +688,8 @@ def settings_command(argv):
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
         values["talk_sound"] = dict(zip(("value", "source"), settings.talk_sound_in_force(saved_file)))  # Read at each press.
+        for kind in ("start", "end"):
+            values[f"talk_{kind}_sound"] = dict(zip(("value", "source"), settings.talk_cue_in_force(saved_file, kind)))
         if not running or not running.get("ok"):
             values["presence_mode"] = dict(zip(("value", "source"), settings.presence_mode_in_force(saved_file)))
             values["quick_key"] = dict(zip(("value", "source"), settings.quick_key_in_force(saved_file)))
@@ -996,13 +1009,25 @@ def settings_command(argv):
                 leave(f"There is no previous {key} to go back to.")
             value = previous[key]
         if value not in settings.TALK_SOUND_MODES:
-            leave(f"talk_sound must be off, on, velvet or dry. {value} is not one of them.")
+            leave(f"talk_sound must be on or off. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        utter(f"Saved talk_sound = {value}. " + {
-            "off": "A talk key starts a recording silently.",
-            "on": "A talk key now plays a soft double as a recording starts and another as it ends.",
-            "velvet": "A talk key now plays a soft double as a recording starts and one soft block tap as it ends.",
-            "dry": "A talk key now plays a soft double as a recording starts and one short, dry tap as it ends."}[value])
+        utter(f"Saved talk_sound = {value}. " + ("A talk key now plays a short cue as a recording starts and another as "
+                                                  "it ends." if value == "on" else "A talk key starts a recording silently."))
+        return
+    if key in ("talk_start_sound", "talk_end_sound"):  # Rook reads the file at each cue, so nothing is applied now.
+        kind = key.split("_")[1]
+        value = value.strip().lower()
+        old = settings.talk_cue_in_force(saved, kind)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.TALK_SOUNDS[kind]:
+            leave(f"{key} must be one of {', '.join(settings.TALK_SOUNDS[kind])}. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        when = "as a recording starts" if kind == "start" else "as a recording ends"
+        off = "" if settings.talk_sound_in_force(saved)[0] == "on" else " talk_sound is off, so turn it on to hear it."
+        utter(f"Saved {key} = {value}. A talk key plays it {when}.{off}")
         return
     if key == "nightly_reflection":  # The daily restart reads the file each night, so nothing is applied now.
         value = value.strip().lower()
@@ -5023,7 +5048,7 @@ def main():
         return models.command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "starter":
         return _onboard().starter_command(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] in ("set", "get", "voices", "fonts", "dusts", "themes", "screens"):
+    if len(sys.argv) >= 2 and sys.argv[1] in ("set", "get", "voices", "fonts", "dusts", "sounds", "themes", "screens"):
         return settings_command(sys.argv[1:])
     if len(sys.argv) >= 2 and sys.argv[1] == "pronounce":
         return pronounce_command(sys.argv[2:])

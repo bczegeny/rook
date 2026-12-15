@@ -119,9 +119,21 @@ PAIR_ON_LOOPBACK = "off"
 # finishes. Off by default, so Rook stays quiet until a thread finishes. The watcher reads it at each look.
 THREAD_MILESTONES_MODES = ("off", "on")
 THREAD_MILESTONES = "off"
-# Whether a talk key plays a short cue as it starts a recording. Off by default. Rook reads it at each press.
-TALK_SOUND_MODES = ("off", "on", "velvet", "dry")  # on ends with a soft double; velvet and dry end with one tap.
+# Whether a talk key plays a short cue as a recording starts and another as it ends. Off by default. Rook reads it at
+# each press.
+TALK_SOUND_MODES = ("off", "on")
 TALK_SOUND = "off"
+# The cues talk_sound plays, by name: assets/sounds/start/<name>.wav as a recording starts and end/<name>.wav as it
+# ends. assets/sounds/chooser.html plays them all. The first of each is the default.
+TALK_SOUNDS = {
+    "start": {"velvet-double": "Two soft, padded notes that rise.", "snug-double-tap": "Two low, warm taps, close together.",
+              "double-bubble": "Two round pops, the second a little higher.", "velvet-note": "One soft, padded note.",
+              "high-note": "One padded note, a little higher.", "bright-block": "One crisp, soft block, higher again."},
+    "end": {"block-double": "Two level, dry block notes.", "reversed-double": "Two soft notes, high then low.",
+            "low-reversed-double": "Two soft notes, high then low, a step lower.",
+            "velvet-block": "One dry, padded block note.", "settling-note": "One padded note that settles down in pitch.",
+            "soft-low-block": "One gentle, low block."},
+}
 # Whether the daily restart runs the nightly reflection, one agent pass over Rook's own turns. On by default. Off saves
 # that agent usage. relay.py reflect still runs a pass by hand.
 NIGHTLY_REFLECTION_MODES = ("on", "off")
@@ -193,7 +205,7 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "companion_home", "listen_after", "smart_turn",
-            "thread_milestones", "talk_sound", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
+            "thread_milestones", "talk_sound", "talk_start_sound", "talk_end_sound", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model", "presence_mode", "quick_key")
@@ -313,6 +325,9 @@ def valid(data):
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
             found[key] = value.strip().lower()
         elif key == "talk_sound" and isinstance(value, str) and value.strip().lower() in TALK_SOUND_MODES:
+            found[key] = value.strip().lower()
+        elif key in ("talk_start_sound", "talk_end_sound") and isinstance(value, str) \
+                and value.strip().lower() in TALK_SOUNDS[key.split("_")[1]]:
             found[key] = value.strip().lower()
         elif key == "debug_replay" and isinstance(value, str) and value.strip().lower() in DEBUG_REPLAY_MODES:
             found[key] = value.strip().lower()
@@ -830,6 +845,14 @@ def talk_sound_in_force(saved):
     if saved.get("talk_sound") in TALK_SOUND_MODES:
         return saved["talk_sound"], "settings file"
     return TALK_SOUND, "default"
+
+
+def talk_cue_in_force(saved, kind):
+    """Return (the talk_<kind>_sound name, source) for kind start or end: the saved name while valid, else the default,
+    the first in TALK_SOUNDS."""
+    if saved.get(f"talk_{kind}_sound") in TALK_SOUNDS[kind]:
+        return saved[f"talk_{kind}_sound"], "settings file"
+    return next(iter(TALK_SOUNDS[kind])), "default"
 
 
 def nightly_reflection_in_force(saved):

@@ -3693,12 +3693,11 @@ TALK_CUE_RATE = 48000
 
 
 @cache
-def talk_cue(kind="start"):
-    """The talk key's cue as mono 16-bit PCM at TALK_CUE_RATE, from assets/sounds/talk-<kind>.wav: a soft double note
-    as a recording starts ("start"), and as it ends a soft double ("end"), one soft block tap ("end-velvet") or one
-    short dry tap ("end-dry"). The owner picked them by ear."""
+def talk_cue(kind, name):
+    """A talk key cue as mono 16-bit PCM at TALK_CUE_RATE, from assets/sounds/<kind>/<name>.wav: kind is start or end,
+    and name is one of settings.TALK_SOUNDS."""
     import wave
-    with wave.open(str(Path(__file__).resolve().parent.parent / f"assets/sounds/talk-{kind}.wav")) as cue:
+    with wave.open(str(Path(__file__).resolve().parent.parent / f"assets/sounds/{kind}/{name}.wav")) as cue:
         return cue.readframes(cue.getnframes())
 
 

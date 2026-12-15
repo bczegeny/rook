@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rook talk sounds</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: oklch(15% 0.008 270);
+  --card: oklch(20% 0.008 270);
+  --line: oklch(80% 0.12 80 / 0.18);
+  --gold: oklch(82% 0.12 80);
+  --text: oklch(93% 0.01 80);
+  --dim: oklch(70% 0.01 270);
+  --gap: clamp(10px, 1.6vw, 16px);
+  font: 400 15px/1.45 ui-sans-serif, system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+main { inline-size: min(960px, 100% - 2 * var(--gap)); margin-inline: auto; padding-block: clamp(20px, 4vw, 40px); }
+h1 { margin: 0; font-size: clamp(22px, 3vw, 28px); font-weight: 650; }
+h1 b { color: var(--gold); font-weight: inherit; }
+.lede { margin: 6px 0 0; color: var(--dim); max-inline-size: 66ch; }
+.bar { position: sticky; inset-block-start: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center;
+  gap: 10px 18px; margin-block-start: 16px; padding-block: 12px; background: var(--bg);
+  border-block-end: 1px solid var(--line); }
+.bar label { display: flex; align-items: center; gap: 10px; color: var(--dim); }
+input[type=range] { inline-size: 140px; accent-color: var(--gold); }
+.bar button { font: inherit; font-weight: 600; color: var(--gold); background: none; border: 1px solid var(--line);
+  border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+#line { flex: 1 1 280px; margin: 0; color: var(--dim); font-size: 13.5px; }
+#line code { color: var(--text); }
+h2 { margin: 28px 0 4px; font-size: 19px; font-weight: 650; }
+h2 + p { margin: 0 0 14px; color: var(--dim); }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--gap);
+  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); }
+.card { display: grid; gap: 4px; inline-size: 100%; block-size: 100%; text-align: start; font: inherit; color: inherit;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; cursor: pointer; }
+.card[aria-pressed="true"] { border-color: var(--gold); box-shadow: inset 0 0 0 1px var(--gold); }
+.top { display: flex; align-items: center; gap: 8px; }
+.name { font-size: 16.5px; font-weight: 600; }
+.badge { font-size: 11.5px; font-weight: 600; color: var(--bg); background: var(--gold); border-radius: 4px;
+  padding: 1px 6px; }
+.about { color: var(--dim); font-size: 13.5px; }
+.card code { font: 12px/1.4 ui-monospace, monospace; color: var(--gold); }
+kbd { font: 600 12px/1 ui-monospace, monospace; color: var(--text); border: 1px solid var(--line); border-radius: 5px;
+  padding: 3px 6px; margin-inline-start: 6px; }
+:is(.card, .bar button):active { background: color-mix(in oklch, var(--gold) 12%, var(--card)); }
+:is(.card, .bar button):focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) {
+  .card:hover, .bar button:hover { border-color: color-mix(in oklch, var(--gold) 55%, transparent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .card { transition: background-color 120ms ease-out, border-color 120ms ease-out; }
+}
+</style>
+</head>
+<body>
+<main>
+  <h1><b>Rook</b> talk sounds</h1>
+  <p class="lede">Rook can play a short sound as a talk key recording starts and another as it ends. Click a start and an
+  end to hear them. Press P to play the pair. When you like it, press Copy and tell Rook what you copied.</p>
+  <div class="bar">
+    <label>Volume <input id="vol" type="range" min="0" max="1" step="0.01" value="0.7"></label>
+    <button id="pair" type="button">Play pair<kbd>P</kbd></button>
+    <button id="copy" type="button">Copy</button>
+    <p id="line"></p>
+  </div>
+  <h2>Start</h2>
+  <p>Plays as a recording starts.</p>
+  <ul>
+      <li><button class="card" type="button" data-kind="start" data-name="velvet-double" aria-pressed="false">
+        <span class="top"><span class="name">Velvet double</span><span class="badge">Default</span></span>
+        <span class="about">Two soft, padded notes that rise.</span>
+        <code>velvet-double</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="start" data-name="snug-double-tap" aria-pressed="false">
+        <span class="top"><span class="name">Snug double tap</span></span>
+        <span class="about">Two low, warm taps, close together.</span>
+        <code>snug-double-tap</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="start" data-name="double-bubble" aria-pressed="false">
+        <span class="top"><span class="name">Double bubble</span></span>
+        <span class="about">Two round pops, the second a little higher.</span>
+        <code>double-bubble</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="start" data-name="velvet-note" aria-pressed="false">
+        <span class="top"><span class="name">Velvet note</span></span>
+        <span class="about">One soft, padded note.</span>
+        <code>velvet-note</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="start" data-name="high-note" aria-pressed="false">
+        <span class="top"><span class="name">High note</span></span>
+        <span class="about">One padded note, a little higher.</span>
+        <code>high-note</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="start" data-name="bright-block" aria-pressed="false">
+        <span class="top"><span class="name">Bright block</span></span>
+        <span class="about">One crisp, soft block, higher again.</span>
+        <code>bright-block</code>
+      </button></li>
+  </ul>
+  <h2>End</h2>
+  <p>Plays as a recording ends.</p>
+  <ul>
+      <li><button class="card" type="button" data-kind="end" data-name="block-double" aria-pressed="false">
+        <span class="top"><span class="name">Block double</span><span class="badge">Default</span></span>
+        <span class="about">Two level, dry block notes.</span>
+        <code>block-double</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="end" data-name="reversed-double" aria-pressed="false">
+        <span class="top"><span class="name">Reversed double</span></span>
+        <span class="about">Two soft notes, high then low.</span>
+        <code>reversed-double</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="end" data-name="low-reversed-double" aria-pressed="false">
+        <span class="top"><span class="name">Low reversed double</span></span>
+        <span class="about">Two soft notes, high then low, a step lower.</span>
+        <code>low-reversed-double</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="end" data-name="velvet-block" aria-pressed="false">
+        <span class="top"><span class="name">Velvet block</span></span>
+        <span class="about">One dry, padded block note.</span>
+        <code>velvet-block</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="end" data-name="settling-note" aria-pressed="false">
+        <span class="top"><span class="name">Settling note</span></span>
+        <span class="about">One padded note that settles down in pitch.</span>
+        <code>settling-note</code>
+      </button></li>
+      <li><button class="card" type="button" data-kind="end" data-name="soft-low-block" aria-pressed="false">
+        <span class="top"><span class="name">Soft low block</span></span>
+        <span class="about">One gentle, low block.</span>
+        <code>soft-low-block</code>
+      </button></li>
+  </ul>
+</main>
+<script>
+const chosen = { start: "velvet-double", end: "block-double" };
+const text = () => `talk_start_sound ${chosen.start}, talk_end_sound ${chosen.end}`;
+function play(kind, name, delay = 0) {
+  const audio = new Audio(`${kind}/${name}.wav`);  // The sounds sit in folders beside this page.
+  audio.volume = document.getElementById("vol").value;
+  setTimeout(() => audio.play(), delay);
+}
+function show() {
+  document.querySelectorAll(".card").forEach(c =>
+    c.setAttribute("aria-pressed", chosen[c.dataset.kind] === c.dataset.name));
+  document.getElementById("line").innerHTML = `Your pair: <code>${text()}</code>`;
+}
+document.querySelectorAll(".card").forEach(c => c.addEventListener("click", () => {
+  chosen[c.dataset.kind] = c.dataset.name;
+  show();
+  play(c.dataset.kind, c.dataset.name);
+}));
+const playPair = () => { play("start", chosen.start); play("end", chosen.end, 1400); };
+document.getElementById("pair").addEventListener("click", playPair);
+document.getElementById("copy").addEventListener("click", async () => {
+  const button = document.getElementById("copy");
+  try { await navigator.clipboard.writeText(text()); button.textContent = "Copied"; }
+  catch { prompt("Copy this and tell Rook:", text()); }
+  setTimeout(() => { button.textContent = "Copy"; }, 1500);
+});
+addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.matches("input")) return;
+  if (e.key.toLowerCase() === "p") { e.preventDefault(); playPair(); }
+});
+show();
+</script>
+</body>
+</html>
