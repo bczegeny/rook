@@ -56,8 +56,6 @@
   const form = document.getElementById("presence-form");
   const viewer = document.getElementById("viewer");
   const content = document.getElementById("viewer-content");
-  const play = document.getElementById("viewer-play");
-  const seek = document.getElementById("viewer-seek");
   const labels = document.getElementById("diagram-labels");
   let media = null;
   let companion = false;
@@ -1203,24 +1201,13 @@
     if (!media) return;
     const { ref, element, shown } = media;
     media = null;
-    element.pause?.();
     element.removeAttribute("src");
-    element.load?.();
     content.replaceChildren();
     viewer.hidden = true;
-    viewer.classList.remove("playing");
     if (error || !shown) postNative({ action: "show_error", ...ref, error: error || "Closed before the file loaded." });
     else postNative({ action: "closed", ...ref, why });
     reportHits();
     syncMetalFlights();
-  }
-
-  function toggleVideo() {
-    const video = media?.element;
-    if (video instanceof HTMLVideoElement) {
-      if (video.paused) video.play().catch(() => {});
-      else video.pause();
-    }
   }
 
   function showMedia(show) {
@@ -1234,44 +1221,28 @@
       postNative({ action: "show_error", ...ref, error: "The file has no local media address." });
       return;
     }
+    if (show.kind === "video") {
+      postNative({ action: "open_media", ...ref });
+      return;
+    }
     closeMedia("replaced");
     if (quickOpen) closeAnswer();
-    const kind = show.kind === "video" ? "video" : ["animation", "gif"].includes(show.kind) ? "animation" : "image";
-    const video = kind === "video";
-    const element = node(video ? "video" : "img");
+    const kind = ["animation", "gif"].includes(show.kind) ? "animation" : "image";
+    const element = node("img");
     media = { ref, element, shown: false };
     viewer.hidden = false;
-    viewer.querySelector("footer").hidden = !video;
-    const title = show.title || show.path?.split(/[\\/]/).pop() || (video ? "Video" : "Image");
+    const title = show.title || show.path?.split(/[\\/]/).pop() || "Image";
     document.getElementById("viewer-title").textContent = title;
     content.replaceChildren(element);
-    if (video) {
-      element.playsInline = true;
-      const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
-      const update = () => {
-        if (media?.element !== element) return;
-        const duration = Number.isFinite(element.duration) ? element.duration : 0;
-        seek.max = duration;
-        seek.value = element.currentTime;
-        document.getElementById("viewer-time").textContent = `${clock(element.currentTime)} / ${clock(duration)}`;
-        viewer.classList.toggle("playing", !element.paused);
-        play.textContent = element.paused ? "Play" : "Pause";
-      };
-      for (const event of ["timeupdate", "durationchange", "play", "pause"]) element.addEventListener(event, update);
-      element.onclick = toggleVideo;
-      update();
-    } else {
-      element.alt = title;
-      element.onclick = () => closeMedia("click");
-    }
-    element.addEventListener(video ? "loadedmetadata" : "load", () => {
+    element.alt = title;
+    element.onclick = () => closeMedia("click");
+    element.addEventListener("load", () => {
       if (media?.element !== element) return;
-      const width = video ? element.videoWidth : element.naturalWidth;
-      const height = video ? element.videoHeight : element.naturalHeight;
+      const width = element.naturalWidth;
+      const height = element.naturalHeight;
       if (!width || !height) return closeMedia("error", "Rook could not read the picture size.");
       media.shown = true;
       postNative({ action: "shown", ...ref, kind, width, height });
-      if (video) element.play().catch(() => {});
       queueRender({ clear: true });
     }, { once: true });
     element.onerror = () => {
@@ -1592,7 +1563,9 @@
     const title = item.title || item.name;
     const label = node(url || item.media_id ? "button" : "span", "panel-title", title);
     if (url) label.onclick = () => postNative({ action: "open_url", url });
-    else if (item.media_id) label.onclick = () => showMedia(item);
+    else if (item.media_id) label.onclick = () => (
+      item.kind === "video" ? postNative({ action: "open_media", media_id: item.media_id }) : showMedia(item)
+    );
     if (section === "assets" && item.kind === "image" && /^[A-Za-z0-9_-]{24}$/.test(item.media_id)) {
       const thumb = node("img");
       thumb.alt = "";
@@ -2057,8 +2030,6 @@
     document.getElementById("viewer-open").onclick = () => {
       if (media?.shown) postNative({ action: "open_media", ...media.ref });
     };
-    play.onclick = toggleVideo;
-    seek.oninput = () => { if (media) media.element.currentTime = Number(seek.value); };
     form.addEventListener("transitionrun", e => { if (e.target === form) stageMotion(); });
     form.addEventListener("transitionend", e => { if (e.target === form) reportHits(); });
     window.addEventListener("contextmenu", e => {
@@ -2216,7 +2187,6 @@
       }
       if (media) {
         if (e.key === "Escape") closeMedia("escape");
-        else if (e.key === " " && !e.repeat) toggleVideo();
         else return;
         e.preventDefault();
         return;

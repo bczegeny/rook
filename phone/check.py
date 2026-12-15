@@ -815,6 +815,12 @@ def check_presence(phone, scratch):
         phone.js("el('viewer-open').click(); el('viewer-content').firstChild.click()")
         assert phone.js("events.filter(e => ['open_media','closed'].includes(e.action))") == [
             {"action": "open_media", "media_id": key}, {"action": "closed", "media_id": key, "why": "click"}]
+        video = Path(scratch).resolve() / "clip.mp4"
+        video.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        vkey, vkind = hook({"do": "register_media", "path": video})
+        assert vkind == "video"
+        phone.js(f"events.length = 0; overlay({{state:'ready', show:{{media_id:'{vkey}', kind:'video', title:'Clip'}}}})")
+        assert phone.js("el('viewer').hidden && events.at(-1).action === 'open_media' && events.at(-1).media_id === " + json.dumps(vkey))
         phone.js("overlay({show:{path:'x',url:'https://example.org/x'}})")
         assert phone.js("events.at(-1).action === 'show_error' && el('viewer').hidden")
         phone.js("overlay({render:{id:'d',stage:true,diagram:{graph:'browser > server*'}}})")

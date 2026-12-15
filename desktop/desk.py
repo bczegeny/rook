@@ -392,6 +392,50 @@ class _Linux:
         return subprocess.Popen(draw_command(browser, url, profile), stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
+    def open_video(self, path, title=None, timeout=0.5):
+        """Open a video in the OS default media player. On Omarchy/Hyprland, registers a live Lua window rule via
+        hyprctl eval so the player opens floating, appropriately sized, and dead-center on the focused monitor without
+        touching config files or reloading Hyprland. Keeps playback open at the end for mpv and vlc."""
+        import subprocess
+        video_path = str(Path(path).resolve())
+        monitor = None
+        vsize = None
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip():
+            monitor = next((m for m in self.hyprland_json("monitors", timeout) or ()
+                            if isinstance(m, dict) and m.get("focused")), None)
+            if monitor is not None:
+                vsize = _probe_video_size(video_path, find_tool=self.find_tool, timeout=timeout)
+        size = video_box(monitor, vsize)[:2] if monitor is not None else None
+        cmd, match_class, dedicated = linux_video_command(
+            video_path, title=title, size=size, hyprland=monitor is not None, find_tool=self.find_tool)
+        if monitor is not None and match_class:
+            global _video_rules
+            _video_rules += 1
+            rule_id = _video_rules
+            try:
+                done = subprocess.run(
+                    ["hyprctl", "eval", video_rule(monitor, rule_id, match_class, vsize)],
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+                said = (done.stdout + done.stderr).strip()
+                if done.returncode == 0 and "error" not in said.lower() and not dedicated:
+                    def _clear(rid=rule_id):
+                        try:
+                            subprocess.run(
+                                ["hyprctl", "eval",
+                                 f"if rook_video_rule and rook_video_rule_id == {rid} then "
+                                 "rook_video_rule:set_enabled(false) end"],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=timeout)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    timer = threading.Timer(6.0, _clear)
+                    timer.daemon = True
+                    timer.start()
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+
     def _has_user_bus(self):
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return False
@@ -2249,6 +2293,12 @@ class _Mac(_HelperDesktop):
         sys.stderr.flush()
         sys.exit(code)
 
+    def open_video(self, path, title=None):
+        """Open a video in macOS's default media player (QuickTime Player or user default)."""
+        import subprocess
+        return subprocess.Popen(["open", str(Path(path).resolve())], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
 
 class _Windows(_HelperDesktop):
     supports_overlay = supports_capture = supports_hyprland = False
@@ -2297,6 +2347,11 @@ class _Windows(_HelperDesktop):
         return os.environ.get("ROOK_DISABLE_MEDIA") != "1" and Path(helper_exe()).is_file()
 
     def stage_command(self):
+        return None
+
+    def open_video(self, path, title=None):
+        """Open a video in Windows's default media player."""
+        os.startfile(str(Path(path).resolve()))
         return None
 
     def seconds_since_key(self):
@@ -3218,6 +3273,325 @@ def close_draw(process):
             pass
 
 
+# OS default video player launcher: keeps playback open at end and floats centered on Omarchy/Hyprland.
+VIDEO_CLASS = "rook-video"
+VIDEO_MAX_SIZE = (1280, 760)
+VIDEO_MIN_SIZE = (640, 360)
+VIDEO_MARGIN = 48
+VIDEO_MIME = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+}
+_video_rules = 0
+
+
+def video_box(monitor, video_size=None):
+    """Floating window (w, h, x, y) for a video centered on a Hyprland monitor, fitted to video_size or 16:9."""
+    width, height, scale = monitor.get("width") or 0, monitor.get("height") or 0, monitor.get("scale") or 1
+    if (monitor.get("transform") or 0) % 2:
+        width, height = height, width
+    width, height = max(1, int(width / scale)), max(1, int(height / scale))
+    max_w = max(1, min(VIDEO_MAX_SIZE[0], int(width * 0.72), width - 2 * VIDEO_MARGIN))
+    max_h = max(1, min(VIDEO_MAX_SIZE[1], int(height * 0.78), height - 2 * VIDEO_MARGIN))
+    vw, vh = (video_size if video_size and video_size[0] > 0 and video_size[1] > 0 else (0, 0))
+    if vw and vh:
+        min_w, min_h = min(VIDEO_MIN_SIZE[0], max_w), min(VIDEO_MIN_SIZE[1], max_h)
+        if vw <= max_w and vh <= max_h and (vw >= min_w or vh >= min_h):
+            w, h = int(vw), int(vh)
+        elif vw <= max_w and vh <= max_h:
+            factor = min(max_w / vw, max_h / vh, max(min_w / vw, min_h / vh))
+            w, h = max(1, round(vw * factor)), max(1, round(vh * factor))
+        elif vw / vh >= max_w / max_h:
+            w, h = max_w, max(1, round(max_w * vh / vw))
+        else:
+            h, w = max_h, max(1, round(max_h * vw / vh))
+    else:
+        if 16 / 9 >= max_w / max_h:
+            w, h = max_w, max(1, round(max_w * 9 / 16))
+        else:
+            h, w = max_h, max(1, round(max_h * 16 / 9))
+    x, y = max(0, (width - w) // 2), max(0, (height - h) // 2)
+    return w, h, x, y
+
+
+def video_rule(monitor, n, match_class=None, video_size=None):
+    """Lua snippet for hyprctl eval: float, size, and dead-center the OS video player on the focused monitor."""
+    import json
+    w, h, x, y = video_box(monitor, video_size)
+    pattern = match_class or rf"^{VIDEO_CLASS}$"
+    return ("if rook_video_rule then rook_video_rule:set_enabled(false) end "
+            f"rook_video_rule_id = {n} "
+            f"rook_video_rule = hl.window_rule({{name = \"rook-video-{n}\", match = {{class = {json.dumps(pattern)}}}, "
+            f"float = true, monitor = {json.dumps(str(monitor.get('name') or ''))}, "
+            f"size = {{{w}, {h}}}, move = {{{x}, {y}}}}})")
+
+
+def _probe_video_size(path, *, find_tool=None, timeout=0.5):
+    """Return (width, height) for a video via ffprobe, respecting 90/270 degree rotation, or None."""
+    import json
+    import subprocess
+    ffprobe = (find_tool or PLATFORM.find_tool)("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        done = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+             "-of", "json", str(path)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        streams = json.loads(done.stdout).get("streams") or []
+        if not streams:
+            return None
+        stream = streams[0]
+        w, h = int(stream.get("width") or 0), int(stream.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return None
+        rot = 0
+        raw_rot = (stream.get("tags") or {}).get("rotate")
+        if raw_rot is not None:
+            rot = int(float(raw_rot))
+        else:
+            for sd in stream.get("side_data_list") or ():
+                if isinstance(sd, dict) and sd.get("rotation") is not None:
+                    rot = int(float(sd["rotation"]))
+                    break
+        if abs(rot) % 180 == 90:
+            w, h = h, w
+        return w, h
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
+        return None
+
+
+def _desktop_app_dirs():
+    """Standard XDG and Flatpak .desktop directories in lookup priority order."""
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+    raw_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    dirs = [data_home / "applications"]
+    for entry in raw_dirs.split(":"):
+        if entry:
+            dirs.append(Path(entry) / "applications")
+    dirs.append(Path.home() / ".local/share/flatpak/exports/share/applications")
+    dirs.append(Path("/var/lib/flatpak/exports/share/applications"))
+    seen, out = set(), []
+    for d in dirs:
+        s = str(d)
+        if s not in seen:
+            seen.add(s)
+            out.append(d)
+    return out
+
+
+def _parse_desktop_entry(desktop_id, app_dirs=None):
+    """Read Exec and StartupWMClass from the [Desktop Entry] section of a .desktop file, or None."""
+    if not desktop_id or "/" in desktop_id or "\\" in desktop_id:
+        return None
+    candidates = [desktop_id]
+    if "-" in desktop_id:
+        candidates.append(desktop_id.replace("-", "/", 1))
+    for base in (app_dirs if app_dirs is not None else _desktop_app_dirs()):
+        for rel in candidates:
+            target = base / rel
+            if not target.is_file():
+                continue
+            try:
+                lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            in_entry, exec_line, wm_class = False, None, None
+            for raw in lines:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    if in_entry:
+                        break
+                    in_entry = line == "[Desktop Entry]"
+                    continue
+                if not in_entry or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key, val = key.strip(), val.strip()
+                if key == "Exec" and exec_line is None:
+                    exec_line = val
+                elif key == "StartupWMClass" and wm_class is None:
+                    wm_class = val
+            if exec_line:
+                return {"exec": exec_line, "wm_class": wm_class}
+    return None
+
+
+def _default_linux_desktop_id(path, *, find_tool=None, timeout=0.5):
+    """Ask xdg-mime for the default .desktop handler for this video's MIME type."""
+    import subprocess
+    xdg_mime = (find_tool or PLATFORM.find_tool)("xdg-mime")
+    if not xdg_mime:
+        return None
+    mime = VIDEO_MIME.get(Path(path).suffix.lower(), "video/mp4")
+    for candidate in dict.fromkeys((mime, "video/mp4")):
+        try:
+            done = subprocess.run(
+                [xdg_mime, "query", "default", candidate],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+            found = done.stdout.strip().splitlines()[0].strip() if done.returncode == 0 and done.stdout.strip() else ""
+            if found.endswith(".desktop"):
+                return found
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    return None
+
+
+def _expand_desktop_exec(exec_line, path):
+    """Expand an XDG Desktop Entry Exec= line for a single local file path."""
+    import shlex
+    try:
+        tokens = shlex.split(exec_line)
+    except ValueError:
+        return []
+    out, inserted = [], False
+    for tok in tokens:
+        if tok in ("%f", "%F", "%u", "%U"):
+            out.append(str(path))
+            inserted = True
+        elif tok in ("%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"):
+            continue
+        elif "%" in tok:
+            replaced = tok
+            for code in ("%f", "%F", "%u", "%U"):
+                if code in replaced:
+                    replaced = replaced.replace(code, str(path))
+                    inserted = True
+            for code in ("%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"):
+                replaced = replaced.replace(code, "")
+            replaced = replaced.replace("%%", "%")
+            if replaced:
+                out.append(replaced)
+        else:
+            out.append(tok)
+    if out and not inserted:
+        out.append(str(path))
+    return out
+
+
+def _player_kind(cmd):
+    """Identify the underlying player ('mpv', 'vlc', or binary basename) even behind env or flatpak run."""
+    if not cmd:
+        return ""
+    i = 0
+    while i < len(cmd) and Path(cmd[i]).name == "env":
+        i += 1
+        while i < len(cmd) and ("=" in cmd[i] or cmd[i].startswith("-")):
+            i += 1
+    if i >= len(cmd):
+        return ""
+    head = Path(cmd[i]).name.lower()
+    if head == "flatpak":
+        for tok in cmd[i + 1:]:
+            if not tok.startswith("-") and tok != "run":
+                low = tok.lower()
+                if low == "io.mpv.mpv" or low.endswith(".mpv"):
+                    return "mpv"
+                if low == "org.videolan.vlc" or low.endswith(".vlc"):
+                    return "vlc"
+                return tok
+    if head == "mpv":
+        return "mpv"
+    if head in ("vlc", "cvlc", "qvlc"):
+        return "vlc"
+    return head
+
+
+def _exec_exists(program, find_tool):
+    p = Path(program)
+    if p.is_absolute():
+        return p.is_file() and os.access(p, os.X_OK)
+    return bool(find_tool(program))
+
+
+def linux_video_command(path, title=None, *, desktop_id=None, entry=None, app_dirs=None,
+                        size=None, hyprland=False, find_tool=None):
+    """Build (argv, hyprland_match_class, dedicated_class) for opening a video in the OS default Linux player.
+    Adds stay-open flags for mpv (--keep-open=yes) and vlc (--play-and-pause), plus Wayland app-id and autofit
+    sizing for mpv so Hyprland floats and centers it cleanly."""
+    import re
+    tool_lookup = find_tool or PLATFORM.find_tool
+    video_path = str(path)
+    resolved_id = desktop_id
+    resolved_entry = entry
+    if resolved_entry is None:
+        if resolved_id is None:
+            resolved_id = _default_linux_desktop_id(video_path, find_tool=tool_lookup)
+        if resolved_id:
+            resolved_entry = _parse_desktop_entry(resolved_id, app_dirs=app_dirs)
+    cmd = _expand_desktop_exec(resolved_entry["exec"], video_path) if resolved_entry else []
+    if cmd and not _exec_exists(cmd[0], tool_lookup):
+        cmd = []
+    if not cmd:
+        xdg_open = tool_lookup("xdg-open")
+        if xdg_open:
+            return [xdg_open, video_path], None, False
+        mpv_bin = tool_lookup("mpv")
+        if mpv_bin:
+            cmd = [mpv_bin, "--", video_path]
+            resolved_entry = {"exec": "mpv", "wm_class": "mpv"}
+        else:
+            raise OSError("No media player or xdg-open is available on this system.")
+    kind = _player_kind(cmd)
+    # Insert player flags before "--" (if present) or before the video path, so they override desktop profiles
+    # such as mpv's --player-operation-mode=pseudo-gui without ever landing after "--".
+    if "--" in cmd:
+        insert_at = cmd.index("--")
+    elif video_path in cmd:
+        insert_at = cmd.index(video_path)
+    else:
+        insert_at = len(cmd)
+    if kind == "mpv":
+        existing = " ".join(cmd[:insert_at])
+        extra = []
+        if "--keep-open" not in existing:
+            extra.append("--keep-open=yes")
+        if "--force-window" not in existing:
+            extra.append("--force-window=immediate")
+        if hyprland:
+            if "--wayland-app-id" not in existing:
+                extra.append(f"--wayland-app-id={VIDEO_CLASS}")
+            if "--x11-name" not in existing:
+                extra.append(f"--x11-name={VIDEO_CLASS}")
+        if size and "--autofit" not in existing and "--geometry" not in existing:
+            extra.append(f"--autofit={size[0]}x{size[1]}")
+        clean_title = " ".join(str(title or "").split())[:120]
+        if clean_title:
+            if "--force-media-title" not in existing:
+                extra.append(f"--force-media-title={clean_title}")
+            if "--title" not in existing:
+                extra.append(f"--title={clean_title}")
+        cmd = cmd[:insert_at] + extra + cmd[insert_at:]
+        return cmd, (rf"^{VIDEO_CLASS}$" if hyprland else None), True
+    if kind == "vlc":
+        if "--play-and-pause" not in cmd[:insert_at]:
+            cmd = cmd[:insert_at] + ["--play-and-pause"] + cmd[insert_at:]
+        wm = (resolved_entry or {}).get("wm_class") or "vlc"
+        pats = list(dict.fromkeys([wm, "vlc", "Vlc", "org.videolan.VLC"]))
+        match = rf"^({'|'.join(re.escape(p) for p in pats)})$"
+        return cmd, match, False
+    wm = (resolved_entry or {}).get("wm_class") or ""
+    stem = Path(resolved_id).stem if resolved_id else ""
+    prog = Path(cmd[0]).name if cmd else ""
+    pats = list(dict.fromkeys(p for p in (wm, stem, prog) if p and p not in ("env", "flatpak", "xdg-open")))
+    match = rf"^({'|'.join(re.escape(p) for p in pats)})$" if pats else None
+    return cmd, match, False
+
+
+def open_video(path, title=None):
+    """Open a video file in the OS default media player."""
+    return PLATFORM.open_video(path, title=title)
+
+
 def has_media():
     return PLATFORM.has_media()
 
@@ -3810,6 +4184,78 @@ def _check():
                 assert proc.wait(timeout=5) is not None and not group_alive(proc.pid), "the viewer's group must end"
             small = draw_rule({"name": "eDP-1", "width": 1366, "height": 768, "scale": 1, "transform": 1}, 2)
             assert small.endswith('size = {672, 760}, move = {48, 404}})') and draw_browser(base / "none") is None, small
+
+            # OS default video launcher: sizing, .desktop parsing, mpv/vlc stay-open flags, and Omarchy Lua float rule.
+            uw = {"name": "DP-1", "width": 3440, "height": 1440, "scale": 1, "transform": 0}
+            assert video_box(uw, (1920, 1080)) == (1280, 720, 1080, 360), video_box(uw, (1920, 1080))
+            assert video_box(uw, (1080, 1920)) == (428, 760, 1506, 340), video_box(uw, (1080, 1920))
+            assert video_box(uw, (854, 480)) == (854, 480, 1293, 480), video_box(uw, (854, 480))
+            assert video_box(uw, (320, 180)) == (640, 360, 1400, 540), video_box(uw, (320, 180))
+            assert video_box({"name": "eDP-1", "width": 1366, "height": 768, "scale": 1, "transform": 0}) == (
+                983, 553, 191, 107)
+            vid_apps = base / "apps"
+            vid_apps.mkdir()
+            (vid_apps / "mpv.desktop").write_text(
+                "[Desktop Entry]\nName=mpv\nExec=mpv --player-operation-mode=pseudo-gui -- %U\n"
+                "[Desktop Action new]\nExec=mpv --no-config %U\n")
+            (vid_apps / "vlc.desktop").write_text(
+                "[Desktop Entry]\nName=VLC\nExec=vlc --started-from-file %U\nStartupWMClass=vlc\n")
+            mpv_cmd, mpv_match, mpv_ded = linux_video_command(
+                "/tmp/demo.mp4", title="Demo clip", desktop_id="mpv.desktop", app_dirs=[vid_apps],
+                size=(1280, 720), hyprland=True, find_tool=lambda n: f"/usr/bin/{n}")
+            assert mpv_ded and mpv_match == "^rook-video$", (mpv_cmd, mpv_match, mpv_ded)
+            assert mpv_cmd.index("--player-operation-mode=pseudo-gui") < mpv_cmd.index("--keep-open=yes") < mpv_cmd.index("--"), mpv_cmd
+            assert "--wayland-app-id=rook-video" in mpv_cmd and "--autofit=1280x720" in mpv_cmd and mpv_cmd[-1] == "/tmp/demo.mp4", mpv_cmd
+            vlc_cmd, vlc_match, vlc_ded = linux_video_command(
+                "/tmp/demo.mp4", desktop_id="vlc.desktop", app_dirs=[vid_apps], hyprland=True,
+                find_tool=lambda n: f"/usr/bin/{n}")
+            assert not vlc_ded and "vlc" in vlc_match and vlc_cmd == [
+                "vlc", "--started-from-file", "--play-and-pause", "/tmp/demo.mp4"], (vlc_cmd, vlc_match)
+            fb_cmd, fb_match, fb_ded = linux_video_command(
+                "/tmp/demo.mp4", desktop_id="missing.desktop", app_dirs=[vid_apps],
+                find_tool=lambda n: "/usr/bin/xdg-open" if n == "xdg-open" else None)
+            assert fb_cmd == ["/usr/bin/xdg-open", "/tmp/demo.mp4"] and fb_match is None and not fb_ded
+            # Live _Linux.open_video against stand-in hyprctl, xdg-mime, ffprobe, and mpv.
+            vid_bin, vid_log = base / "vid_bin", base / "vid.log"
+            vid_bin.mkdir()
+            vid_file = base / "clip.mp4"
+            vid_file.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            (vid_bin / "hyprctl").write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                f"pathlib.Path({str(vid_log)!r}).open('a').write(json.dumps(['hyprctl', *sys.argv[1:]]) + '\\n')\n"
+                "print(json.dumps([{'name': 'DP-2', 'focused': True, 'width': 3440, 'height': 1440, "
+                "'scale': 1, 'transform': 0}]) if sys.argv[1] == 'monitors' else 'ok')\n")
+            (vid_bin / "xdg-mime").write_text(f"#!{sys.executable}\nprint('mpv.desktop')\n")
+            (vid_bin / "ffprobe").write_text(
+                f"#!{sys.executable}\nimport json\n"
+                "print(json.dumps({'streams': [{'width': 1920, 'height': 1080}]}))\n")
+            (vid_bin / "mpv").write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                f"pathlib.Path({str(vid_log)!r}).open('a').write(json.dumps(['mpv', *sys.argv[1:]]) + '\\n')\n")
+            for name in ("hyprctl", "xdg-mime", "ffprobe", "mpv"):
+                (vid_bin / name).chmod(0o755)
+            vid_data = base / "vid_xdg"
+            (vid_data / "applications").mkdir(parents=True)
+            (vid_data / "applications/mpv.desktop").write_text(
+                "[Desktop Entry]\nName=mpv\nExec=mpv --player-operation-mode=pseudo-gui -- %U\n")
+            saved_xdg_data = os.environ.get("XDG_DATA_HOME")
+            try:
+                os.environ["PATH"] = str(vid_bin)
+                os.environ["XDG_DATA_HOME"] = str(vid_data)
+                vproc = linux.open_video(vid_file, title="Boss fight")
+                vproc.wait(timeout=5)
+                vcalls = [json.loads(line) for line in vid_log.read_text().splitlines()]
+                assert vcalls[0] == ["hyprctl", "monitors", "-j"], vcalls
+                assert vcalls[1][0:2] == ["hyprctl", "eval"] and "hl.window_rule(" in vcalls[1][2], vcalls[1]
+                assert 'match = {class = "^rook-video$"}' in vcalls[1][2] and "float = true" in vcalls[1][2], vcalls[1]
+                assert "size = {1280, 720}, move = {1080, 360}" in vcalls[1][2], vcalls[1]
+                assert vcalls[2][0] == "mpv" and "--keep-open=yes" in vcalls[2] and "--wayland-app-id=rook-video" in vcalls[2], vcalls[2]
+                assert "--force-media-title=Boss fight" in vcalls[2] and vcalls[2][-1] == str(vid_file.resolve()), vcalls[2]
+            finally:
+                if saved_xdg_data is None:
+                    os.environ.pop("XDG_DATA_HOME", None)
+                else:
+                    os.environ["XDG_DATA_HOME"] = saved_xdg_data
 
             # Stand-in Wayland socket for desktop_capabilities() and total-deadline trickle bound.
             wl_globals = ["zwlr_layer_shell_v1", "ext_foreign_toplevel_list_v1"]

@@ -81,7 +81,8 @@ MEDIA_LIMIT = 200 * 1024 * 1024  # Same limit as Rook's remote media copies.
 MEDIA_TTL = 3600.0
 MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif",
                ".webp": "image/webp", ".avif": "image/avif", ".mp4": "video/mp4", ".m4v": "video/mp4",
-               ".mov": "video/quicktime", ".webm": "video/webm"}
+               ".mov": "video/quicktime", ".webm": "video/webm", ".mkv": "video/x-matroska",
+               ".avi": "video/x-msvideo"}
 # A surface is called at the address its device's own connection last came from, only while that is fresh: an open
 # event stream from there, or a request within this time. An address seen once, long ago, may belong to another
 # machine now.
@@ -1432,6 +1433,9 @@ class Server:
         import sys
 
         path, _, _ = self._authorized_media(key)
+        if MEDIA_TYPES.get(path.suffix.lower(), "").startswith("video/"):
+            desk.open_video(path)
+            return
         if os.name == "nt":
             os.startfile(path)
         else:
@@ -3533,6 +3537,14 @@ async def _run_check() -> str:
                 assert (await media_get(invalid))[0] in (400, 404)
             st, headers, data = await media_get()
             assert st == 200 and data == source.read_bytes() and headers["content-type"] == ["video/mp4"]
+            opened_videos = []
+            saved_open_video = desk.open_video
+            desk.open_video = lambda p, title=None: opened_videos.append(Path(p))
+            try:
+                server.open_media(key)
+            finally:
+                desk.open_video = saved_open_video
+            assert opened_videos == [source.absolute()], opened_videos
             st, headers, data = await media_get(extra="Range: bytes=2-5\r\n")
             assert st == 206 and headers["content-range"] == ["bytes 2-5/10"] and data == b"2345"
             assert (await media_get(extra="Range: bytes=7-\r\n"))[2] == b"789"

@@ -634,7 +634,41 @@ AGY_SESSIONS = _desk.LazyPath(lambda: INBOX.with_name("rook-antigravity") / "ant
 MEDIA_LIMIT = 200 * 1024 * 1024
 # What a copied file must start with to be shown: (bytes, where they start, the file ending the copy gets).
 MEDIA_MAGIC = ((b"\x89PNG\r\n\x1a\n", 0, ".png"), (b"\xff\xd8\xff", 0, ".jpg"), (b"GIF87a", 0, ".gif"),
-               (b"GIF89a", 0, ".gif"), (b"WEBP", 8, ".webp"), (b"ftyp", 4, ".mp4"), (b"\x1a\x45\xdf\xa3", 0, ".webm"))
+               (b"GIF89a", 0, ".gif"), (b"WEBP", 8, ".webp"), (b"ftyp", 4, ".mp4"), (b"\x1a\x45\xdf\xa3", 0, ".webm"),
+               (b"AVI ", 8, ".avi"))
+_IMAGE_FTYP = frozenset((b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"))
+_VIDEO_KEEP_LIMIT = 8
+_VIDEO_KEEP_AGE = 7200.0
+
+
+def _is_video_bytes(head, suffix=""):
+    """Whether file header bytes identify a video container (never misclassifying AVIF/HEIF images as video)."""
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return head[8:12] not in _IMAGE_FTYP
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return True
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return True
+    if len(head) >= 8 and suffix.lower() == ".mov" and head[4:8] in (b"moov", b"wide", b"mdat", b"free", b"skip"):
+        return True
+    return False
+
+
+def _probe_media_kind(path):
+    """Inspect a local file's first bytes to tell videos from pictures. Returns (kind, error)."""
+    name = os.path.basename(path) or path
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+    except IsADirectoryError:
+        return None, f"{name} is a folder, not a file."
+    except FileNotFoundError:
+        return None, f"There is no file at {path}."
+    except OSError as error:
+        return None, f"Rook could not read {name}: {error.strerror or error}."
+    if not head:
+        return None, f"{name} is empty."
+    return ("video" if _is_video_bytes(head, Path(path).suffix) else "image"), None
 # How long a show waits for the overlay to say it shows the file, or why not.
 SHOW_SECONDS = 30
 RENDER_SECONDS = 10  # How long a render request waits for the overlay's answer; it takes about 10 ms.
@@ -8625,7 +8659,29 @@ class Companion:
         return "Rook found no Wayland layer-shell display, so the overlay is off for now."
 
     async def present(self, path, title, source=None):
-        """Show a file in the overlay's viewer and wait for the overlay's answer: shown, or why not."""
+        """Show a picture or animation in Rook's Media Viewer, or open a video in the OS default media player."""
+        kind, probe_error = _probe_media_kind(path)
+        if probe_error:
+            self.log("media_error", path=path, error=probe_error)
+            self.drop_media_file(path)
+            return {"ok": False, "error": probe_error}
+        if kind == "video":
+            before = self.viewing
+            if before:
+                self.show(None, show="close")
+                self.viewing = None
+            try:
+                await asyncio.to_thread(_desk.open_video, path, title=title)
+            except (OSError, RuntimeError) as error:
+                self.log("media_error", path=path, error=str(error))
+                return {"ok": False, "error": f"Could not open the video player: {error}"}
+            self.prune_external_videos(keep=path)
+            if self.phone and self.phone.subscribers and self.latest_turn in self.pending_turns:
+                self.phone.activity(self.latest_turn, "show")
+            self.log("media_shown", path=path, title=title, source=source, kind="video")
+            said = (f"Opened in the video player, in place of {before[1] or os.path.basename(before[0])}."
+                    if before else "Opened in the video player.")
+            return {"ok": True, "kind": "video", "said": said}
         if why := self.overlay_off():
             return {"ok": False, "error": why}
         show = {"path": path, "title": title}
@@ -8634,11 +8690,11 @@ class Companion:
             if not register:
                 return {"ok": False, "error": "The panel's media viewer is unavailable."}
             try:
-                media_id, kind = register(path)
+                media_id, media_type = register(path)
             except (OSError, ValueError, TypeError) as error:
                 return {"ok": False, "error": str(error)}
             self.panel_media[media_id] = path
-            show = {"media_id": media_id, "kind": kind, "title": title}
+            show = {"media_id": media_id, "kind": media_type, "title": title}
         key = show.get("media_id", path)
         waiter = self.show_waiters[key] = self.loop.create_future()
         before = self.viewing  # What the viewer shows now, which the overlay's "closed" for a replace clears.
@@ -8698,7 +8754,13 @@ class Companion:
                 except asyncio.IncompleteReadError:
                     chunk = b""
                 ending = next((end for magic, at, end in MEDIA_MAGIC if chunk[at:at + len(magic)] == magic
-                               and (end != ".webp" or chunk[:4] == b"RIFF")), None)
+                               and (end not in (".webp", ".avi") or chunk[:4] == b"RIFF")), None)
+                if ending == ".mp4" and chunk[8:12] in _IMAGE_FTYP:
+                    ending = ".avif"
+                elif ending == ".mp4" and posixpath.splitext(name)[1].lower() in (".mov", ".m4v"):
+                    ending = posixpath.splitext(name)[1].lower()
+                elif ending == ".webm" and posixpath.splitext(name)[1].lower() == ".mkv":
+                    ending = ".mkv"
                 if ending is None:
                     raise ValueError(f"{name} is not a picture or a video that Rook can show.")
                 while chunk:
@@ -8736,6 +8798,28 @@ class Companion:
         if path in self.media_files:
             self.media_files.discard(path)
             Path(path).unlink(missing_ok=True)
+
+    def prune_external_videos(self, keep=None):
+        """Keep remote video copies alive for the external OS player, trimming only old excess copies in MEDIA_DIR."""
+        now = time.time()
+        candidates = []
+        for path_str in list(self.media_files):
+            if path_str == keep or self.kept_show(path_str):
+                continue
+            p = Path(path_str)
+            if p.suffix.lower() not in _desk.VIDEO_MIME:
+                continue
+            try:
+                mtime = p.stat().st_mtime
+            except OSError:
+                self.media_files.discard(path_str)
+                continue
+            candidates.append((mtime, path_str, p))
+        candidates.sort(reverse=True)
+        for idx, (mtime, path_str, p) in enumerate(candidates):
+            if idx >= _VIDEO_KEEP_LIMIT and now - mtime > _VIDEO_KEEP_AGE:
+                self.media_files.discard(path_str)
+                p.unlink(missing_ok=True)
 
     def set_held_notice(self, key, notice):
         """Show or clear a waiting mark on the desktop presence and phone so nothing stays held invisibly."""
@@ -13239,9 +13323,10 @@ class Companion:
             if (stop := self.handing_over(event, read=False)) is not None:  # Dark or a hold began while it opened.
                 return stop
             what = f"\"{item['title']}\"" if item.get("title") else os.path.basename(item["path"])
+            where = "the system video player" if answer.get("kind") == "video" else "your media viewer"
             render = relay.settings.render  # Rook's own words fill in. The thread's title, path and note pass as they are.
             await self.submit(f"Thread {item.get('thread') or 'unknown'} showed " + render(f"{OWNER} ") + f"{what} in "
-                              f"your media viewer just now. The file is {item['path']}. " + render(
+                              f"{where} just now. The file is {item['path']}. " + render(
                                   f"{OWNER_START} has not seen it before, so give one clause of context about what it "
                                   "is, then react as the " + self.name_skills("rook:show") + " skill says. Do not describe it. When the title does "
                                   f"not tell you what it is, look at the file first. The viewer stays until {OWNER} "

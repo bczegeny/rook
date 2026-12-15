@@ -112,7 +112,7 @@ Protocol, stdout (one JSON object per line, one per button press or viewer chang
         "sent" says a message held for it came back to the box, its words and other images, without going. It carries
         none of the message)
     {"event": "permission", "allow": true, "answers": {...}, "card": "the id of the card it answers"}
-    {"event": "shown", "path": "...", "kind": "image"|"animation"|"video", "width": 1920, "height": 1080}
+    {"event": "shown", "path": "...", "kind": "image"|"animation", "width": 1920, "height": 1080}
     {"event": "closed", "path": "...", "why": "click"|"escape"|"close mark"|"rook"|"replaced"|"ended"|"game"|"error"}
     {"event": "show_error", "path": "...", "error": "A plain sentence that says why the file was refused."}
     {"event": "rendered", "id": "7", "ok": true, "said": "What shows."} or {..., "ok": false, "errors": [...]}
@@ -193,21 +193,6 @@ import render as scenes  # The dust scene format; the overlay reads its label ty
 import stage_link  # The stage host's link, for diagrams and the panel when the stage setting is on.
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango, PangoCairo
 from gi.repository import Gtk4LayerShell as LayerShell
-
-# The media viewer plays video with GStreamer when it is there; without it the viewer shows pictures only.
-try:
-    gi.require_version("Gst", "1.0")
-    gi.require_version("GstApp", "1.0")
-    gi.require_version("GstPbutils", "1.0")
-    gi.require_version("GstVideo", "1.0")
-    from gi.repository import Gst, GstApp, GstPbutils, GstVideo  # GstApp gives appsink its pull methods.
-    Gst.init(None)
-except (ImportError, ValueError):
-    Gst = GstApp = GstPbutils = GstVideo = None
-# A playing video goes to GTK as a paintable (gtk4paintablesink): the frames reach the GPU without a copy through
-# Python. False, or a missing sink, keeps the appsink path. playbin picks the VA hardware decoders by their own rank
-# (primary + 1) when gst-plugin-va is there; _Clip falls back to software decoding when they fail.
-VIEW_PAINTABLE = True
 
 STATES = {"ready", "listening", "transcribing", "thinking", "permission", "speaking", "result", "error", "hidden", "frame"}
 LABELS = {"listening": "LISTENING", "transcribing": "TRANSCRIBING", "thinking": "THINKING"}
@@ -792,7 +777,6 @@ VIEW_MEDIA_AT = 0.06  # Media starts fading in right as the box opens, reaching 
 VIEW_GATHER, VIEW_LAG = 0.22, 0.12  # Edge dust wakes in place and settles onto the border by ~0.34 s.
 VIEW_DISSOLVE, VIEW_DISSOLVE_LAG = 0.20, 0.10  # Edge dust fades away evenly as the viewer closes.
 VIEW_SWARM_FADE = 0.20  # Main resting swarm fades out on open and back in on close over this many seconds.
-VIEW_END_HOLD = 1.2  # A video rests on its last frame this long, then the viewer closes.
 VIEW_DRIFT, VIEW_WAVE = 10.0, 18.0
 VIEW_LINE_DY, VIEW_CAPTION_DY, VIEW_STRIP = 20, 6, 32
 VIEW_HOVER_GRACE = 0.8  # Seconds the viewer's controls stay after the pointer leaves, so it can reach them.
@@ -816,8 +800,6 @@ VIEW_DUST = os.environ.get("ROOK_VIEW_DUST", "gl")
 DUST_SURFACE = os.environ.get("ROOK_DUST_SURFACE") == "1"
 # For a live test: ROOK_DUST_FRAMES=<file> logs each frame of the dust surface (when, the gap since the last, its cost).
 DUST_FRAMES = os.environ.get("ROOK_DUST_FRAMES")
-VIEW_DUCK = 0.25  # A video's sound drops to this during a turn, so Rook hears the owner over it.
-VIEW_AUDIO_SINK = None  # None plays through the desktop's sound; a test sets "fakesink".
 
 
 def _mix(a, b, t):
@@ -3517,266 +3499,10 @@ def _load_picture(path, info, bounds, scale):
         raise _MediaError(f"Rook could not read the picture {os.path.basename(path)}: {error.message}.") from None
 
 
-def _srgb_curve(_pad, info):
-    """A probe on the paintable sink's pad: an SDR video's caps say its curve is sRGB's. GTK would otherwise undo the
-    BT.709 camera curve and brighten the dark and middle tones. Players and ffmpeg send the values to the screen as
-    they are, which is what BT.709 video is made to look like on an sRGB screen."""
-    event = info.get_event()
-    if event is None or event.type != Gst.EventType.CAPS:
-        return Gst.PadProbeReturn.OK
-    caps = event.parse_caps()
-    s = caps.get_structure(0)
-    fmt = s.get_string("format")
-    if fmt != "DMA_DRM" and not (GstVideo.video_format_get_info(GstVideo.VideoFormat.from_string(fmt)).flags
-                                 & GstVideo.VideoFormatFlags.YUV):
-        return Gst.PadProbeReturn.OK  # RGB frames keep their own colours.
-    # What the stream leaves untagged is filled in as GStreamer does for a YUV picture of its size (BT.709 for HD).
-    guess = GstVideo.VideoInfo.new()
-    guess.set_format(GstVideo.VideoFormat.NV12, s.get_int("width")[1], s.get_int("height")[1])
-    colorimetry = GstVideo.VideoColorimetry()
-    if not (s.has_field("colorimetry") and colorimetry.from_string(s.get_string("colorimetry"))):
-        colorimetry = guess.colorimetry
-    for part in ("range", "matrix", "transfer", "primaries"):
-        if int(getattr(colorimetry, part)) == 0:  # Unknown.
-            setattr(colorimetry, part, getattr(guess.colorimetry, part))
-    sdr = (GstVideo.VideoTransferFunction.BT709, GstVideo.VideoTransferFunction.BT601,
-           GstVideo.VideoTransferFunction.BT2020_10, GstVideo.VideoTransferFunction.BT2020_12)
-    if colorimetry.transfer in sdr:
-        colorimetry.transfer = GstVideo.VideoTransferFunction.SRGB
-        caps = caps.copy()
-        caps.set_value("colorimetry", colorimetry.to_string())
-        info.set_event(Gst.Event.new_caps(caps))
-    return Gst.PadProbeReturn.OK
-
-
-def _on_main(func):
-    """Run func on the main thread and wait for it. gtk4paintablesink hands out its paintable only there; the main
-    thread owns GLib's default context (Gtk.Application.run takes it), so the sink's own calls go there too."""
-    if threading.current_thread() is threading.main_thread():
-        return func()
-    done, out = threading.Event(), []
-
-    def run():
-        try:
-            out.append(func())
-        finally:
-            done.set()
-        return False
-    GLib.idle_add(run)
-    done.wait()
-    if not out:
-        raise _MediaError("Rook could not hand the video to GTK.")
-    return out[0]
-
-
-class _Clip:
-    """A video, played by GStreamer: the picture scaled to the box's device pixels by GStreamer itself and handed over
-    as BGRx frames, the sound to the desktop. With VIEW_PAINTABLE live frames go to GTK as a paintable instead, at
-    the video's own size, and the GPU scales them. In step mode (renders) frames are taken in order on a virtual
-    clock and the sound goes nowhere."""
-
-    kind = "video"
-
-    def __init__(self, path, size, pixels, scale, step=False):
-        self.size, self.scale, self.step_mode = size, scale, step
-        self.pixels = pixels
-        self.stride = cairo.Format.RGB24.stride_for_width(pixels[0])
-        self.data, self._surface, self.version, self.pts = None, None, 0, -1.0
-        self.textures = {}
-        self.playing = self.ended = False
-        self.error = None
-        self.paintable = self._frame_signal = None
-        self.fresh = False
-        self.decoders = []
-        if not self._open(path) and any(name.startswith("va") for name in self.decoders):
-            # The VA decoder failed this file: play it once more in software, with VA out of playbin's choice.
-            # ponytail: the rank change is process-wide for the moment of this preroll; a file loading at the same
-            # time in another thread would also decode in software.
-            va = [f for f in (Gst.ElementFactory.find(n) for n in self.decoders if n.startswith("va")) if f]
-            ranks = [f.get_rank() for f in va]
-            for f in va:
-                f.set_rank(Gst.Rank.NONE)
-            try:
-                ok = self._open(path)
-            finally:
-                for f, rank in zip(va, ranks):
-                    f.set_rank(rank)
-            if not ok:
-                raise _MediaError(f"Rook could not play the video {os.path.basename(path)}.")
-        elif self.pipe is None:
-            raise _MediaError(f"Rook could not play the video {os.path.basename(path)}.")
-
-    def _open(self, path):
-        """Build the pipeline and bring it to its first frame. False, with the pipeline closed, when it fails."""
-        step = self.step_mode
-        self.pipe = Gst.ElementFactory.make("playbin", None)
-        self.pipe.set_property("uri", Gst.filename_to_uri(path))
-        self.decoders = []
-        self.pipe.connect("element-setup", self._element_setup)
-        w, h = self.pixels
-        if VIEW_PAINTABLE and not step and Gst.ElementFactory.find("gtk4paintablesink") is not None:
-            # GTK takes the frames itself: as dmabuf or GL textures where it can, so nothing passes through Python.
-            # Each new frame bumps version, which the viewer's frame clock watches (see _video_frame).
-            sink = Gst.ElementFactory.make("gtk4paintablesink", None)
-            sink.get_static_pad("sink").add_probe(Gst.PadProbeType.EVENT_DOWNSTREAM, _srgb_curve)
-            _on_main(lambda: self._take_paintable(sink.get_property("paintable"), w * h))
-            self.sink = None
-        else:
-            sink = Gst.parse_bin_from_description(
-                "videoconvert ! videoscale ! video/x-raw,format=BGRx,width=%d,height=%d,pixel-aspect-ratio=1/1 ! "
-                "appsink name=frames max-buffers=%d drop=%s sync=%s" % (
-                    w, h, 4 if step else 1, "false" if step else "true", "false" if step else "true"), True)
-            self.sink = sink.get_by_name("frames")
-            if not isinstance(self.sink, GstApp.AppSink):
-                raise _MediaError("GStreamer's appsink is missing, so Rook cannot play video.")
-        self.pipe.set_property("video-sink", sink)
-        audio = "fakesink" if step else VIEW_AUDIO_SINK
-        if audio:
-            self.pipe.set_property("audio-sink", Gst.ElementFactory.make(audio, None))
-        self.bus = self.pipe.get_bus()
-        self.pipe.set_state(Gst.State.PAUSED)
-        result, _, _ = self.pipe.get_state(5 * Gst.SECOND)
-        if result == Gst.StateChangeReturn.FAILURE:
-            self.close()
-            return False
-        if self.sink is not None:
-            poster = self.sink.try_pull_preroll(0)
-            if poster is not None:
-                self._take(poster)
-        return True
-
-    def _element_setup(self, _pipe, element):
-        """Note each decoder playbin picks, so a failed VA decode can be retried in software."""
-        factory = element.get_factory()
-        if factory is not None and "Decoder" in (factory.get_metadata("klass") or ""):
-            self.decoders.append(factory.get_name())
-
-    def _take_paintable(self, paintable, pixels):
-        self.paintable = self.data = paintable
-        if self.size[0] * self.size[1] > 2 * pixels:
-            # A video with more than twice the box's pixels: mipmaps keep the GPU's scaling smooth.
-            paintable.set_property("scaling-filter", Gsk.ScalingFilter.TRILINEAR)
-            paintable.set_property("use-scaling-filter", True)
-        self._frame_signal = paintable.connect("invalidate-contents", self._new_frame)
-
-    def _new_frame(self, _paintable):
-        self.fresh = True  # frame() counts it, on the viewer's frame clock.
-
-    def _take(self, sample):
-        """Keep the frame as the decoder's bytes: copied out of GStreamer, then into the bytes the texture keeps,
-        which is as few copies as Python allows. The viewer's texture is made straight from them; a Cairo surface is
-        made only when a Cairo painter asks for one (see surface)."""
-        buf = sample.get_buffer()
-        ok, info = buf.map(Gst.MapFlags.READ)
-        if not ok:
-            return
-        try:
-            if info.size < self.stride * self.pixels[1]:
-                return
-            self.data, self._surface = GLib.Bytes.new(info.data), None
-        finally:
-            buf.unmap(info)
-        self.version += 1
-        self.pts = buf.pts / Gst.SECOND if buf.pts != Gst.CLOCK_TIME_NONE else self.pts
-        self.textures = {}
-
-    @property
-    def surface(self):
-        """The newest frame as a Cairo surface, for the offscreen renders."""
-        if self._surface is None and self.data is not None:
-            w, h = self.pixels
-            self._surface = cairo.ImageSurface.create_for_data(bytearray(self.data.get_data()), cairo.FORMAT_RGB24,
-                                                               w, h, self.stride)
-            self._surface.set_device_scale(self.scale, self.scale)
-        return self._surface
-
-    def frame(self, t=None):
-        """The newest frame: in step mode the frame for t seconds into the video, as a Cairo surface for the renders;
-        live, as the decoder's bytes, which the viewer's texture is made from, or the sink's paintable."""
-        if self.step_mode and t is not None and self.playing:
-            while self.pts < t and not self.ended:
-                sample = self.sink.try_pull_sample(Gst.SECOND)
-                if sample is None:
-                    self.ended = True
-                    break
-                self._take(sample)
-        elif self.paintable is not None:
-            if self.fresh:
-                self.fresh, self.version = False, self.version + 1
-        elif self.playing:
-            sample = self.sink.try_pull_sample(0)
-            if sample is not None:
-                self._take(sample)
-        return (self.surface if self.step_mode else self.data), self.version
-
-    def poll(self):
-        """Read the bus: the end of the video, or an error."""
-        while (message := self.bus.pop_filtered(Gst.MessageType.EOS | Gst.MessageType.ERROR)) is not None:
-            if message.type == Gst.MessageType.EOS:
-                self.ended = True
-            else:
-                self.error = message.parse_error()[0].message
-
-    def play(self):
-        if not self.playing or self.ended:
-            if self.ended:
-                self.pipe.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, 0)
-                self.ended, self.pts = False, -1.0
-            self.pipe.set_state(Gst.State.PLAYING)
-            self.playing = True
-
-    def pause(self):
-        if self.playing:
-            self.pipe.set_state(Gst.State.PAUSED)
-            self.playing = False
-
-    def where(self):
-        """(seconds played, seconds long), or None until GStreamer knows both."""
-        if self.pipe is None:
-            return None
-        (ok, at), (known, length) = self.pipe.query_position(Gst.Format.TIME), self.pipe.query_duration(Gst.Format.TIME)
-        return (at / Gst.SECOND, length / Gst.SECOND) if ok and known and length > 0 else None
-
-    def seek(self, seconds):
-        if self.pipe is not None:
-            self.pipe.seek_simple(Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT, int(seconds * Gst.SECOND))
-            self.ended, self.pts = False, -1.0
-
-    def volume(self, value):
-        if abs(self.pipe.get_property("volume") - value) > 0.01:
-            self.pipe.set_property("volume", value)
-
-    def close(self):
-        if self.pipe is not None:
-            self.pipe.set_state(Gst.State.NULL)
-            self.pipe = None
-        if self._frame_signal is not None:
-            self.paintable.disconnect(self._frame_signal)
-        self.paintable = self._frame_signal = None
-        self.data, self._surface, self.textures = None, None, {}
-
-
-def _discover(path):
-    """The video's display size, or None when GStreamer does not see a video in it."""
-    if Gst is None:
-        return None
-    try:
-        info = GstPbutils.Discoverer.new(5 * Gst.SECOND).discover_uri(Gst.filename_to_uri(path))
-    except GLib.Error:
-        return None
-    streams = [s for s in info.get_video_streams() if not s.is_image()]
-    if not streams:
-        return None
-    s = streams[0]
-    w, h = s.get_width(), s.get_height()
-    num, den = s.get_par_num() or 1, s.get_par_denom() or 1
-    return (round(w * num / den), h) if w and h else None
-
-
 def _load_media(path, bounds, scale, step=False):
-    """Check and decode a file for the viewer: (box, media, media object). It reads the file's own bytes to tell its
-    type, never its name. Raises _MediaError with a plain sentence when the viewer refuses it. Runs in a worker thread
-    in the live overlay."""
+    """Check and decode a picture or animated image for the viewer: (box, media, _Picture). Videos open in the OS
+    default media player instead of Rook's viewer. Reads the file's own bytes to tell its type, never its name. Raises
+    _MediaError with a plain sentence when the viewer refuses it. Runs in a worker thread in the live overlay."""
     if not isinstance(path, str) or not path.strip():
         raise _MediaError("No file was given to show.")
     path = os.path.expanduser(path.strip())
@@ -3792,18 +3518,7 @@ def _load_media(path, bounds, scale, step=False):
     info = GdkPixbuf.Pixbuf.get_file_info(path)
     if info is not None and info[0] is not None and info[1] > 0 and info[2] > 0:
         return _load_picture(path, info, bounds, scale)
-    size = _discover(path)
-    if size is None:
-        if Gst is None:
-            raise _MediaError(f"{name} is not a picture, and video needs GStreamer, which Rook cannot load.")
-        raise _MediaError(f"{name} is not a picture or a video that Rook can show.")
-    box, media, pixels, _ = _view_layout(bounds, size, scale)
-    # A video is never enlarged pixel for pixel, even a small one. It is decoded at its own size and the GPU scales it
-    # into the box, which costs the CPU nothing; only a video with more than twice the box's pixels is made smaller
-    # in GStreamer first, since each frame is copied on the overlay's thread.
-    if size[0] * size[1] <= 2 * pixels[0] * pixels[1]:
-        pixels = size
-    return box, media, _Clip(path, size, pixels, scale, step)
+    raise _MediaError(f"{name} is not a picture that Rook can show.")
 
 
 
@@ -3865,11 +3580,11 @@ def _check_viewer():
         events, drawn = [], []
         ov = Overlay.__new__(Overlay)
         ov.scene, ov.quitting, ov.left, ov.top, ov.bounds, ov.monitor = Scene(0.0), False, 0, 0, (0, 0, 1920, 1080), None
-        ov._media_job, ov._media_loaded, ov._staged, ov._video_clock, ov._viewer_region = 0, None, None, None, None
+        ov._media_job, ov._media_loaded, ov._staged, ov._viewer_region = 0, None, None, None
         ov.media = ov.media_leaving = ov.media_path = None
         ov.rail_open = True
         ov.rail_status = types.SimpleNamespace(set_label=drawn.append)
-        ov.media_title, ov.media_paused, ov._media_ended_at, ov.opacity = "", False, None, 1.0
+        ov.media_title, ov.media_paused, ov.opacity = "", False, 1.0
         ov.flight = ov.return_at = None
         ov.wow = ov.in_game = ov._viewer_hover = ov._scrubbing = False
         ov.companion_stage = ov.view_scene = ov.view_place = None  # Overlay mode first.
@@ -5910,8 +5625,6 @@ class Scene:
         self.state_at = now
         self.last = now
         self.moved_at = now  # When the grains last moved; see step.
-        self.view_still = False  # True while the open viewer's dust holds still for a playing video; see step.
-        self.view_video = False  # True while a video plays in the open viewer; see step.
         self.activity = ""
         self.activity_at = 0.0
         self.pending = 0.0
@@ -7046,13 +6759,11 @@ class Scene:
             self.scene_mix += ((1.0 if self.form == "render" else 0.0) - self.scene_mix) * _glide(dt, 0.1)
             if self.form != "render" and self.scene_mix < 0.002:
                 self.scene_mix = 0.0
-        # While the viewer is open and still, its dust and the swarm in it move VIEW_TURN_FPS times a second at most;
-        # a turn's level, labels and captions still step every time.
-        # While a video plays they hold still when Cairo draws the dust (view_still), in a turn too, so the video's
-        # frames keep the thread. While the GL frame draws it, they move VIEW_GL_FPS times a second throughout.
+        # While the viewer is open and still, its dust and the swarm in it move VIEW_TURN_FPS times a second at most
+        # (or VIEW_GL_FPS on GL); a turn's level, labels and captions still step every time.
         fps = VIEW_GL_FPS if self.dust_gl else VIEW_TURN_FPS
         moving = (self.view is None or not self.view.settled(now)
-                  or (not self.view_still and now - self.moved_at > 1 / fps - 0.005))
+                  or now - self.moved_at > 1 / fps - 0.005)
         nova_standin = self.dispatch_nova_standin(now)
         if (self.pack_kind == "flipbook" and self.flipbook is not None and not nova_standin
                 and self.view is None and self.render is None and self.reading is None):
@@ -13343,15 +13054,14 @@ class Overlay(Gtk.Application):
         # Companion Screen mode's viewer, on the focused monitor while media shows: its scene, and that monitor's
         # (monitor, working centre, free bounds, scale). None in overlay mode, where the viewer is Rook's own.
         self.view_scene = self.view_place = None
-        # The media viewer: its window, the media showing, the one it replaces while that leaves, the line under the
-        # box, the file being checked and decoded in a worker thread, and when a video ended.
+        # The media viewer: its window, the picture or animation showing, the one it replaces while that leaves,
+        # the line under the box, and the file being checked and decoded in a worker thread.
         self.viewer = None
         self.viewer_ready = False
         self._viewer_hover = self._scrubbing = False  # The pointer is over the box or its controls; a scrub drags.
         self._viewer_hover_until = 0.0  # After the pointer leaves, the controls stay until this monotonic time.
         self._close_hot = False  # The pointer is on the close X, which then shows its ring.
         self.media = self.media_leaving = None
-        self._video_clock = None  # The viewer's frame clock callback while a video plays; see _video_frame.
         self._edges = None  # The open viewer's dust strips as render nodes, kept until the dust moves.
         self._dust_gl = None  # The GL frame (_DustGL) once made, when VIEW_DUST is "gl"; False once it has failed.
         self._surface = None  # The dust surface (_DustSurface) while it is up; see DUST_SURFACE.
@@ -13362,7 +13072,6 @@ class Overlay(Gtk.Application):
         self.media_path = self.media_title = ""
         self.media_paused = False
         self._media_job, self._media_loaded = 0, None
-        self._media_ended_at = None
         self._viewer_region = None
         # The rail (relay.py rail): its window, whether it is open and how wide, the glide in progress, the preview
         # showing and the live scene it stands in for, its socket, and its timers.
@@ -14678,7 +14387,10 @@ class Overlay(Gtk.Application):
             button = Gtk.Button(child=tile, tooltip_text=f"{asset['title']}\n{asset['source']} · {url or path}",
                                 css_classes=["rail-asset"])
             if path:
-                button.connect("clicked", lambda _, spec=asset: self._show_media(spec, preview=True))
+                if asset["kind"] == "Video":
+                    button.connect("clicked", lambda _, spec=asset: self._open_video_asset(spec))
+                else:
+                    button.connect("clicked", lambda _, spec=asset: self._show_media(spec, preview=True))
                 self._rail_load_thumb(thumb, path, asset["kind"] == "Video", math.ceil(self.rail_width / per))
             elif _rail_link(url):
                 button.connect("clicked", lambda _, link=url: _open_link(link))
@@ -15259,6 +14971,21 @@ class Overlay(Gtk.Application):
             return self.monitor.get_scale()
         return float(self.win.get_scale_factor() or 1)
 
+    def _open_video_asset(self, spec):
+        """Open a Panel video asset in the OS default media player without blocking GTK."""
+        path = spec.get("path") if isinstance(spec, dict) else None
+        title = spec.get("title") if isinstance(spec, dict) else None
+        if not isinstance(path, str) or not path:
+            return
+
+        def launch():
+            try:
+                desk.open_video(path, title=title)
+            except (OSError, RuntimeError):
+                GLib.idle_add(lambda: (self.rail_status.set_label("Could not open video"), False)[1])
+
+        threading.Thread(target=launch, daemon=True).start()
+
     def _show_media(self, spec, *, preview=False):
         """{"show": {"path": ..., "title": ...}} shows a file; {"show": "close"} closes the viewer. The file is checked
         and decoded in a worker thread, and the swarm moves only once it is ready; a refused file moves nothing."""
@@ -15346,9 +15073,7 @@ class Overlay(Gtk.Application):
             self.media_leaving[0].close()
             self.media_leaving = None
         if replacing:
-            surface, version = old.frame(now - scene.view.at) if old.kind != "video" else (old.data, old.version)
-            if old.kind == "video":
-                old.pause()
+            surface, version = old.frame(now - scene.view.at)
             self.media_leaving = (old, surface, version)
             if not was_closing:
                 self._view_event({"event": "closed", "path": self.media_path, "why": "replaced"})
@@ -15356,7 +15081,7 @@ class Overlay(Gtk.Application):
             old.close()
         self.media, self.media_path, self.media_title = media, path, title
         self._media_preview = preview
-        self.media_paused, self._media_ended_at = False, None
+        self.media_paused = False
         monitor = self.view_place[0] if self.view_place is not None else self.monitor
         if monitor is not None:
             LayerShell.set_monitor(self.viewer, monitor)
@@ -15376,17 +15101,12 @@ class Overlay(Gtk.Application):
         if view is None or view.closing is not None:
             return
         self._vs().close_view(time.monotonic())
-        if self.media is not None and self.media.kind == "video":
-            self.media.pause()
         self._viewer_hover = False
         LayerShell.set_keyboard_mode(self.viewer, LayerShell.KeyboardMode.NONE)
         self._viewer_region = None
         self._view_event({"event": "closed", "path": self.media_path, "why": why})
 
     def _drop_media(self):
-        if self._video_clock is not None:
-            self.viewer_area.remove_tick_callback(self._video_clock)
-            self._video_clock = None
         for media in (self.media, self.media_leaving[0] if self.media_leaving else None):
             if media is not None:
                 media.close()
@@ -15394,28 +15114,19 @@ class Overlay(Gtk.Application):
 
     def _toggle_pause(self):
         media = self.media
-        if media is None or media.kind == "image" or self._vs().view is None or self._vs().view.closing is not None:
+        if media is None or media.kind != "animation" or self._vs().view is None or self._vs().view.closing is not None:
             return
-        if media.kind == "animation":
-            t = time.monotonic() - self._vs().view.media_at
-            media.pause(t) if media.playing else media.play(t)
-            self.media_paused = not media.playing
-        elif media.playing:
-            media.pause()
-            self.media_paused = True
-        else:
-            media.play()
-            self.media_paused, self._media_ended_at = False, None
+        t = time.monotonic() - self._vs().view.media_at
+        media.pause(t) if media.playing else media.play(t)
+        self.media_paused = not media.playing
 
     def _viewer_quiet(self, now):
-        """True while the open viewer moves only slowly: no turn. Its dust then moves VIEW_REST_FPS times a second; a
-        video's frames come in on the display's own clock (see _video_frame)."""
+        """True while the open viewer moves only slowly: no turn. Its dust then moves VIEW_REST_FPS times a second."""
         v = self._vs().view
         return v is not None and v.settled(now) and self._vs().state in ("ready", "hidden", "result")
 
     def _step_viewer(self, now):
-        """Take a file the worker has finished, run the video (start, duck under a turn, end), let a replaced media go,
-        and hide the window once the swarm is home."""
+        """Take a file the worker has finished, let a replaced media go, and hide the window once the swarm is home."""
         loaded, self._media_loaded = self._media_loaded, None
         if loaded is not None:
             job, path, title, result, error = loaded
@@ -15428,24 +15139,7 @@ class Overlay(Gtk.Application):
                     self._emit({"event": "show_error", "path": path if isinstance(path, str) else "", "error": error})
                 else:
                     self._start_view(path, title, *result)
-        view, media = self._vs().view, self.media
-        if view is not None and media is not None and media.kind == "video":
-            media.poll()
-            if media.error:
-                self._view_event({"event": "show_error", "path": self.media_path, "error": media.error})
-                media.error = None
-                self._close_media("error")
-            elif view.closing is None:
-                if now >= view.media_at and not media.playing and not self.media_paused and not media.ended:
-                    media.play()
-                media.volume(1.0 if self.scene.state in ("ready", "hidden", "result") else VIEW_DUCK)
-                if media.ended and self._media_ended_at is None:
-                    self._media_ended_at = now
-                if self._media_ended_at is not None and now > self._media_ended_at + VIEW_END_HOLD:
-                    self._close_media("ended")
-            media.frame()
-            if media.playing and self._video_clock is None:
-                self._video_clock = self.viewer_area.add_tick_callback(self._video_frame)
+        view = self._vs().view
         if self.media_leaving is not None and (view is None or now > view.morph_at + VIEW_OUT):
             self.media_leaving[0].close()
             self.media_leaving = None
@@ -15467,23 +15161,9 @@ class Overlay(Gtk.Application):
         self._update_viewer_region()
         self.viewer_area.queue_draw()
 
-    def _video_frame(self, area, _clock):
-        """On the display's own clock while a video plays: take the newest frame, if one came, and draw it. The
-        appsink keeps only the newest frame, so a late one is dropped, never queued. The rest of the viewer is drawn
-        from the dust strips already made (see _snapshot_viewer), so a frame costs little."""
-        media = self.media
-        if media is None or media.kind != "video" or not media.playing or self._vs().view is None:
-            self._video_clock = None
-            return False
-        version = media.version
-        media.frame()
-        if media.version != version:
-            area.queue_draw()
-        return True
-
     def _viewer_rects(self, now):
-        """Where the viewer takes the pointer, in its own coordinates: the box once it is open, the close mark of a
-        video, and the captions while they can open the answer."""
+        """Where the viewer takes the pointer, in its own coordinates: the box once it is open, its controls row, and
+        the captions while they can open the answer."""
         view = self._vs().view
         if view is None or view.closing is not None or view.opened(now) < 0.5:
             return []
@@ -15518,7 +15198,7 @@ class Overlay(Gtk.Application):
 
         def inside(rect):
             return rect[0] <= x < rect[0] + rect[2] and rect[1] <= y < rect[1] + rect[3]
-        moving = self.media is not None and self.media.kind in ("video", "animation")
+        moving = self.media is not None and self.media.kind == "animation"
         controls = self._view_controls(now)
         if "close" in controls and inside(controls["close"]):
             self._close_media("close mark")
@@ -15600,18 +15280,15 @@ class Overlay(Gtk.Application):
         return {k: tuple(int(round(v)) for v in r) for k, r in controls.items()}
 
     def _media_progress(self, now):
-        """How far the clip or video has played, from 0 to 1, or None."""
+        """How far the animated image has played, from 0 to 1, or None."""
         media, view = self.media, self._vs().view
-        if media is None or view is None or media.kind == "image":
+        if media is None or view is None or media.kind != "animation":
             return None
-        if media.kind == "animation":
-            total = media.total or media.length
-            return min(1.0, media.at(now - view.media_at) / total) if total > 0 else None
-        where = media.where()
-        return where[0] / where[1] if where else None
+        total = media.total or media.length
+        return min(1.0, media.at(now - view.media_at) / total) if total > 0 else None
 
     def _viewer_scrub(self, _gesture, x, y, dx):
-        """A press or drag on the scrub bar moves the clip or video there."""
+        """A press or drag on the scrub bar moves the animated image there."""
         now = time.monotonic()
         scrub = self._view_controls(now).get("scrub")
         if scrub is None or not (self._scrubbing or (scrub[0] <= x < scrub[0] + scrub[2]
@@ -15622,9 +15299,6 @@ class Overlay(Gtk.Application):
         media = self.media
         if media.kind == "animation":
             media.seek(to * (media.total or media.length), now - self._vs().view.media_at)
-        elif (where := media.where()) is not None:
-            media.seek(to * where[1])
-            self._media_ended_at = None
         self.viewer_area.queue_draw()
 
     def _open_elsewhere(self):
@@ -15640,15 +15314,10 @@ class Overlay(Gtk.Application):
         """The media frame as a GPU texture, made once per frame: the box and the media cost the CPU nothing more."""
         texture = media.textures.get(version)
         if texture is None:
-            if media.kind == "video":
-                # surface is the decoder's bytes (see _Clip._take); the texture keeps them, with no copy here.
-                texture = Gdk.MemoryTexture.new(*media.pixels, Gdk.MemoryFormat.B8G8R8X8, surface, media.stride)
-                media.textures = {}
-            else:
-                surface.flush()
-                texture = Gdk.MemoryTexture.new(surface.get_width(), surface.get_height(),
-                                                Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-                                                GLib.Bytes.new(bytes(surface.get_data())), surface.get_stride())
+            surface.flush()
+            texture = Gdk.MemoryTexture.new(surface.get_width(), surface.get_height(),
+                                            Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                            GLib.Bytes.new(bytes(surface.get_data())), surface.get_stride())
             media.textures[version] = texture
         return texture
 
@@ -16013,13 +15682,7 @@ class Overlay(Gtk.Application):
             if surface is None or alpha <= 0.002:
                 return
             snap.push_opacity(alpha)
-            if isinstance(surface, Gdk.Paintable):
-                snap.save()
-                snap.translate(Graphene.Point().init(rect[0], rect[1]))
-                surface.snapshot(snap, rect[2], rect[3])
-                snap.restore()
-            else:
-                snap.append_texture(self._media_texture(media, surface, version), Graphene.Rect().init(*rect))
+            snap.append_texture(self._media_texture(media, surface, version), Graphene.Rect().init(*rect))
             snap.pop()
 
         if self.media_leaving is not None:
@@ -16030,8 +15693,7 @@ class Overlay(Gtk.Application):
         p = view.media_in(now)
         surface = version = None
         if self.media is not None:
-            surface, version = ((self.media.data, self.media.version) if self.media.kind == "video"
-                                else self.media.frame(now - view.media_at))
+            surface, version = self.media.frame(now - view.media_at)
         if surface is not None and p > 0.002:
             mx, my, mw, mh = _view_media_rect(view.media_rect(now), p)
             texture(self.media, surface, version, (cx + mx, cy + my, mw, mh), p)
@@ -18519,8 +18181,6 @@ class Overlay(Gtk.Application):
         dt = 1 / self._clock_fps() if clocked else self._tick_ms / 1000
         self._carry_tick(now)
         self._step_answer(dt)
-        media = self.media
-        self._vs().view_video = media is not None and media.kind == "video" and media.playing
         self._vs().dust_gl = self._dust_on_gpu()
         # The main window's springs go to the chip only once GL is known to work here, so a failed start keeps Cairo,
         # and not while the reading surface draws the grains or while a flipbook pack (Nova) is active.
@@ -18535,11 +18195,8 @@ class Overlay(Gtk.Application):
                 if self._surface is None:
                     raise
                 self._surface_down("following the grains failed", error)
-        self.scene.view_still = self.scene.view_video and not self.scene.dust_gl
         if self.view_scene is not None:  # Companion Screen mode's viewer, on the focused monitor.
-            vs = self.view_scene
-            vs.view_still = vs.view_video and not vs.dust_gl
-            vs.step(now)
+            self.view_scene.step(now)
         if self.companion_stage is not None:
             self._step_stage(now)
         self.scene.flights_staged = self.companion_stage is not None

@@ -1054,15 +1054,6 @@ body.companion #permission:not([hidden]), body.companion #answer-panel {
   cursor: pointer;
 }
 
-#viewer footer {
-  position: absolute;
-  inset-inline: 0;
-  inset-block-end: 0;
-  background: oklch(16% 0.01 270 / 0.95);
-  transition: opacity 160ms;
-}
-#viewer-seek { flex: 1; min-inline-size: 0; accent-color: oklch(78% 0.14 78); }
-#viewer-time { font-variant-numeric: tabular-nums; }
 #viewer button {
   flex: none;
   color: inherit;
@@ -1076,7 +1067,6 @@ body.companion #permission:not([hidden]), body.companion #answer-panel {
 #viewer :focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
   #viewer button:hover { background: oklch(78% 0.14 78 / 0.18); }
-  #viewer.playing:not(:hover, :focus-within) footer { opacity: 0; }
 }
 #viewer button:active { opacity: 0.7; }
 
