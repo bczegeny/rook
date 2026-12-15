@@ -1962,8 +1962,11 @@
         : RookPeek.tether_pos(d.anchor, pointer, d.press);
       if (!elastic.broken) {
         indicators(screen, (panelOrigin || companionOrigin) ? {} : { zone: "dock", dock_glow: 1 });
-        const base = panelOrigin ? dockTarget(area, origin.width, origin.side) : [screen.home.x - area.x - area.w / 2,
-          screen.home.y - area.y - ANCHOR_TOP, 1];
+        const base = panelOrigin
+          ? dockTarget(area, origin.width, origin.side)
+          : companionOrigin
+            ? [d.anchor.x - area.x - area.w / 2, d.anchor.y - area.y - ANCHOR_TOP - labelDrop, 1]
+            : [screen.home.x - area.x - area.w / 2, screen.home.y - area.y - ANCHOR_TOP, 1];
         d.home = base;
         translateStage({ x: elastic.x - area.x - area.w / 2,
           y: elastic.y - area.y - ANCHOR_TOP - (panelOrigin ? 0 : labelDrop) }, d.stage?.[2] ?? base[2]);
@@ -2074,10 +2077,10 @@
     pendingMode = event === "mode_commit" ? d : null;
     const from = peekStage(peekLayout, stageGeometry?.stage?.[2]);
     if (mode === "companion") {
-      settling = null;
       companion = true;
       document.body.classList.add("companion");
       peek = { ...d.base, on: false, revision: rrev };
+      resetStage();
       park();
       render();
       return;
