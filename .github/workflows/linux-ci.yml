@@ -84,6 +84,15 @@ jobs:
           PY
           )"
 
+          vulkan_icds="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 -name '*.json' 2>/dev/null | sort | xargs -r -n1 basename | paste -sd ', ' - || true)"
+          if [ -n "$vulkan_icds" ] && ldconfig -p 2>/dev/null | grep -q 'libvulkan\.so\.1'; then
+            vulkan_status="$vulkan_icds"
+            has_vulkan="true"
+          else
+            vulkan_status="MISSING (install mesa-vulkan-drivers libvulkan1)"
+            has_vulkan="false"
+          fi
+
           has_uv="false"; command -v uv >/dev/null 2>&1 && has_uv="true"
           has_node="false"; command -v node >/dev/null 2>&1 && has_node="true"
           has_cargo="false"; command -v cargo >/dev/null 2>&1 && has_cargo="true"
@@ -96,6 +105,7 @@ jobs:
             echo "has_node=$has_node"
             echo "has_cargo=$has_cargo"
             echo "has_gtk4_layer=$has_gtk4_layer"
+            echo "has_vulkan=$has_vulkan"
             echo "has_dbus=$has_dbus"
           } >> "$GITHUB_OUTPUT"
 
@@ -113,6 +123,7 @@ jobs:
           cargo:          $cargo_ver
           cc:             $cc_ver
           GTK4 LayerShell:$gtk4_status
+          Vulkan ICD:     $vulkan_status
           dbus-run-session:$dbus_ver
           xvfb-run:       $xvfb_ver
           ffmpeg:         $ffmpeg_ver
@@ -134,6 +145,7 @@ jobs:
             echo "| rustc / cargo | \`$rustc_ver\` / \`$cargo_ver\` |"
             echo "| cc | \`$cc_ver\` |"
             echo "| GTK4 + LayerShell | \`$gtk4_status\` |"
+            echo "| Vulkan ICD | \`$vulkan_status\` |"
             echo "| dbus-run-session | \`$dbus_ver\` |"
             echo "| xvfb-run | \`$xvfb_ver\` |"
             echo "| ffmpeg | \`$ffmpeg_ver\` |"
@@ -147,7 +159,7 @@ jobs:
 
       - name: Install Node.js when missing
         if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_node != 'true' }}
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: "22"
 
@@ -194,6 +206,7 @@ jobs:
           set -uo pipefail
           cores="${{ steps.probe.outputs.cores }}"
           has_gtk4_layer="${{ steps.probe.outputs.has_gtk4_layer }}"
+          has_vulkan="${{ steps.probe.outputs.has_vulkan }}"
           has_cargo="false"; command -v cargo >/dev/null 2>&1 && has_cargo="true"
 
           # Spread load cleanly across all available cores without desktop systemd throttling.
@@ -248,10 +261,17 @@ jobs:
 
           # Track 3: Rust native particle engine tests + release build
           pid_rust=""
-          if [ "$has_cargo" = "true" ]; then
+          if [ "$has_cargo" = "true" ] && [ "$has_vulkan" = "true" ]; then
             run_track rust-particles sh -c '
               cd scripts/particles &&
               cargo test --locked &&
+              cargo build --release --locked
+            ' &
+            pid_rust=$!
+          elif [ "$has_cargo" = "true" ]; then
+            run_track rust-particles sh -c '
+              cd scripts/particles &&
+              cargo test --no-run --locked &&
               cargo build --release --locked
             ' &
             pid_rust=$!
@@ -298,6 +318,10 @@ jobs:
           if [ "$has_gtk4_layer" != "true" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "> Note: GTK4/Cairo checks (\`overlay-placement\`, \`overlay-viewer\`, \`phone-forms\`, \`render\`, \`check-guard\`, \`state-paths\`, \`rook-start\`) were skipped because GTK4/Cairo typelibs are not installed on this runner." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$has_cargo" = "true" ] && [ "$has_vulkan" != "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> Note: \`rust-particles\` compiled tests and built the release library, but skipped running wgpu GPU tests because no Vulkan ICD is installed on this runner (\`mesa-vulkan-drivers libvulkan1\`)." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           exit "$failed"
