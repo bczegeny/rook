@@ -13847,10 +13847,12 @@ class Overlay(Gtk.Application):
             self._rail_prs.stop()  # No polling while the Panel is closed.
         self._rail_sync_layout()
         LayerShell.set_exclusive_zone(self.rail_win, 0)
-        self._rail_zone = None
+        self._rail_zone = 0
+        if hasattr(self.rail_win, "queue_resize"):
+            self.rail_win.queue_resize()
         if hasattr(self.rail_win, "queue_draw"):
             self.rail_win.queue_draw()
-        self._rail_fade(0.0, RAIL_OUT * 0.6)  # Hidden once it has faded (see _rail_fade_step).
+        self._rail_fade(0.0, 0.14 if not home else RAIL_OUT * 0.6)  # Hidden once it has faded (see _rail_fade_step).
         if self._rail_timer:
             GLib.source_remove(self._rail_timer)
             self._rail_timer = 0
@@ -13956,6 +13958,40 @@ class Overlay(Gtk.Application):
         if zone != getattr(self, "_rail_zone", None):
             LayerShell.set_exclusive_zone(self.rail_win, zone)
             self._rail_zone = zone
+            if hasattr(self.rail_win, "get_visible") and self.rail_win.get_visible() and hasattr(self.rail_win, "queue_resize"):
+                self.rail_win.queue_resize()
+
+    def _rail_sync_zone(self):
+        """Keep the compositor exclusive zone equal to the Panel's actual allocated width."""
+        if not self.rail_open or self.rail_win is None or self._rail_floating():
+            return False
+        if hasattr(self.rail_win, "get_visible") and not self.rail_win.get_visible():
+            return False
+        actual = self.rail_win.get_width() if hasattr(self.rail_win, "get_width") else 0
+        if actual >= RAIL_MIN and actual != getattr(self, "_rail_zone", None):
+            LayerShell.set_exclusive_zone(self.rail_win, actual)
+            self._rail_zone = actual
+            if hasattr(self.rail_win, "queue_resize"):
+                self.rail_win.queue_resize()
+        return False
+
+    def _rail_hide(self):
+        """Drop any remaining exclusive zone and unmap the closed Panel layer surface."""
+        if getattr(self, "_rail_fade_id", 0):
+            GLib.source_remove(self._rail_fade_id)
+            self._rail_fade_id = 0
+        rw = getattr(self, "rail_win", None)
+        if rw is None:
+            self._rail_zone = None
+            return
+        LayerShell.set_keyboard_mode(rw, LayerShell.KeyboardMode.NONE)
+        if surface := getattr(rw, "get_surface", lambda: None)():
+            surface.set_input_region(cairo.Region())
+        if getattr(self, "_rail_zone", None) != 0:
+            LayerShell.set_exclusive_zone(rw, 0)
+        self._rail_zone = None
+        if hasattr(rw, "set_visible"):
+            rw.set_visible(False)
 
     def _rail_focus(self, win, _property):
         if self.wow and not win.is_active():
@@ -13981,7 +14017,7 @@ class Overlay(Gtk.Application):
             return True
         self._rail_fade_id = 0
         if goal == 0.0 and not self.rail_open and not getattr(self.carry, "from_hero", False):
-            self.rail_win.set_visible(False)
+            self._rail_hide()
         return False
 
     def _rail_cancel_remap(self):
@@ -14150,7 +14186,7 @@ class Overlay(Gtk.Application):
             return row
 
         def quiet(into, text):
-            into.append(Gtk.Label(label=text, xalign=0, wrap=True, css_classes=["rail-quiet"]))
+            into.append(Gtk.Label(label=text, xalign=0, wrap=True, max_width_chars=1, css_classes=["rail-quiet"]))
 
         def drawer(title, count, health=()):
             row = Gtk.Box(spacing=5)
@@ -14228,10 +14264,11 @@ class Overlay(Gtk.Application):
     def _rail_question(self, item):
         """A question opens its full text. Only an explicit send takes a reply to Rook."""
         column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        title = Gtk.Label(label=item["title"], xalign=0, wrap=True, lines=2, ellipsize=Pango.EllipsizeMode.END,
-                          wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-name"])
+        title = Gtk.Label(label=item["title"], xalign=0, wrap=True, lines=2, max_width_chars=1,
+                          ellipsize=Pango.EllipsizeMode.END, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          css_classes=["rail-name"])
         show = Gtk.Button(child=title, css_classes=["rail-row"], tooltip_text="Show question details")
-        detail = Gtk.Label(label=item["detail"], selectable=True, xalign=0, wrap=True,
+        detail = Gtk.Label(label=item["detail"], selectable=True, xalign=0, wrap=True, max_width_chars=1,
                            wrap_mode=Pango.WrapMode.WORD_CHAR, css_classes=["rail-quiet"])
         column.append(show)
         column.append(self._rail_expand(show, detail, ("question", item.get("id") or item["title"])))
@@ -14283,8 +14320,9 @@ class Overlay(Gtk.Application):
         self.rail_more = Gtk.Button(icon_name="pan-up-symbolic", tooltip_text="Expand answer", css_classes=["rail-small"])
         self.rail_more.connect("clicked", lambda *_: self._rail_reader(not self.rail_answer_expanded))
         bar.append(self.rail_more)
-        self.rail_summary = Gtk.Label(xalign=0, wrap=True, lines=2, wrap_mode=Pango.WrapMode.WORD_CHAR,
-                                      ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-answer"])
+        self.rail_summary = Gtk.Label(xalign=0, wrap=True, lines=2, max_width_chars=1,
+                                      wrap_mode=Pango.WrapMode.WORD_CHAR, ellipsize=Pango.EllipsizeMode.END,
+                                      css_classes=["rail-answer"])
         self.rail_excerpt = Gtk.Button(child=self.rail_summary, css_classes=["rail-excerpt"])
         self.rail_excerpt.connect("clicked", lambda *_: self._rail_reader(True))
         foot.append(bar)
@@ -14354,6 +14392,9 @@ class Overlay(Gtk.Application):
             scroller.set_max_content_height(limit if docked else -1)
             scroller.set_min_content_height(height if docked else -1)
             scroller.set_propagate_natural_height(docked)
+            if docked:
+                scroller.set_propagate_natural_width(False)
+        self.paste_row.set_max_children_per_line(4 if docked else 100)
         self.compose_box.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self._answer_shown = None
         self._rail_reader(False)
@@ -14434,7 +14475,7 @@ class Overlay(Gtk.Application):
         for child in kids:
             lines.append("  " + " · ".join(dict.fromkeys(filter(None, (child["name"] or child["id"], child["doing"])))))
         summary = "\n".join(lines)
-        detail = Gtk.Label(label=summary, xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+        detail = Gtk.Label(label=summary, xalign=0, wrap=True, max_width_chars=1, wrap_mode=Pango.WrapMode.WORD_CHAR,
                            selectable=True, css_classes=["rail-quiet"])
         group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         actions = Gtk.Box(margin_start=4, margin_end=4)
@@ -14624,7 +14665,8 @@ class Overlay(Gtk.Application):
         if hasattr(LayerShell, "set_respect_close"):  # Hyprland's close reaches close-request, and _rail_closing.
             LayerShell.set_respect_close(win, True)
         win.connect("close-request", self._rail_closing)
-        win.connect("map", lambda *_: setattr(self, "_rail_mapped_at", time.monotonic()))
+        win.connect("map", lambda *_: (setattr(self, "_rail_mapped_at", time.monotonic()),
+                                       GLib.idle_add(self._rail_sync_zone)))
         win.connect("unmap", self._rail_unmapped)
         win.connect("notify::is-active", self._rail_focus)
         LayerShell.set_namespace(win, "rook-rail")
@@ -14636,7 +14678,7 @@ class Overlay(Gtk.Application):
         css.load_from_string(_rail_css())
         Gtk.StyleContext.add_provider_for_display(win.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         win.add_css_class("rook-rail")
-        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["rail"])
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, overflow=Gtk.Overflow.HIDDEN, css_classes=["rail"])
         hero = Gtk.Overlay(css_classes=["rail-hero"])
         sky = Gtk.DrawingArea(content_height=RAIL_HERO)
         sky.set_draw_func(_rail_sky)
@@ -17917,11 +17959,7 @@ class Overlay(Gtk.Application):
         if self.rail_open:
             LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.ON_DEMAND)
         elif (rw := getattr(self, "rail_win", None)) is not None and getattr(rw, "get_visible", lambda: False)():
-            LayerShell.set_keyboard_mode(rw, LayerShell.KeyboardMode.NONE)
-            if surface := getattr(rw, "get_surface", lambda: None)():
-                surface.set_input_region(cairo.Region())
-            if not getattr(self, "_rail_fade_id", 0) and hasattr(rw, "set_visible"):
-                rw.set_visible(False)
+            self._rail_hide()
 
     def _carry_cancel(self, *_):
         c = self.carry
@@ -21492,6 +21530,7 @@ def _check_rail_docking():
                     ov._emit.assert_called_once_with(dict(event="mode_commit", session="rail-test", revision=5, gen=1,
                                                          origin="panel", mode="overlay", monitor="DP-1", monitor_name="DP-1"))
                     assert ov._pending_zone is None and not ov.rail_open and ov._dock_hold == ("DP-1", "DP-1")
+                    assert not ov.rail_win.shown[0] and ov._rail_fade_id == 0 and ov._rail_zone is None
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                         client.connect(path)
                         client.sendall(b'{"action":"open","side":"right"}\n')
