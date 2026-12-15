@@ -17693,9 +17693,6 @@ class Overlay(Gtk.Application):
             self._clear_quick_focus()
             if not from_hero:
                 LayerShell.set_keyboard_mode(self.rail_win, LayerShell.KeyboardMode.NONE)
-        self.scene.drag = dict(state=c.phase, dx=0, dy=0) if c.phase == "tether" else dict(state="free")
-        if c.phase == "tether" and c.origin == "overlay":
-            self._dock_preview(self.monitor, self._dock_screen(self.monitor, c.outputs[c.source][1]), 1.0, True)
 
     def _carry_update(self, _gesture, dx, dy):
         c = self.carry
@@ -20832,11 +20829,14 @@ def _check_placement():
                     spatial._preview_park = Mock()
                     spatial.scene.home = True
                     hypr_state["cursorpos"] = dict(x=970, y=56)
+                    spatial._dock_preview.reset_mock()
                     spatial._carry_begin(None, 125, 56)
-                    assert spatial.carry.grab_offset == (10, 2)
+                    assert spatial.carry.grab_offset == (10, 2) and not spatial._dock_preview.called
+                    spatial._carry_update(None, DRAG_START / 2, 0)
+                    assert not spatial._dock_preview.called
                     hypr_state["cursorpos"] = dict(x=1058, y=56)
                     spatial._carry_update(None, 88, 0)
-                    assert spatial.scene.drag == dict(state="tether", dx=88, dy=0)
+                    assert spatial.scene.drag == dict(state="tether", dx=88, dy=0) and spatial._dock_preview.called
                     assert spatial.left == 621 and not spatial.scene.engine.command.called
                     spatial._carry_end(None, 88, 0)
                     assert spatial.scene.drag == dict(state="settling") and not spatial.events
