@@ -393,6 +393,13 @@ jobs:
           [ -n "$pid_rust" ] && wait "$pid_rust" || true
           wait "$pid_install" || true
 
+          # If parity failed solely on its ±3% timing calibration while 40+ parallel threads ran, retry once now that the host is quiet.
+          read -r parity_rc _ < "$log_dir/parity.res"
+          if [ "$parity_rc" != "0" ] && grep -q "timing calibration" "$log_dir/parity.log"; then
+            echo "Retrying parity once on quiet host after parallel load jittered timing calibration..."
+            run_track parity python3 scripts/parity.py --check
+          fi
+
           wall_secs=$(( $(date +%s) - wall_t0 ))
           touch "$log_dir/stats.stop"
           wait "$pid_sampler" || true
