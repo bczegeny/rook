@@ -18,6 +18,7 @@
 		B100000B0000000000000001 /* LiveActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000A0000000000000001 /* LiveActivityManager.swift */; };
 		B100000C0000000000000001 /* BonjourBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000B0000000000000001 /* BonjourBrowser.swift */; };
 		B100000D0000000000000001 /* ShareToRookIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000C0000000000000001 /* ShareToRookIntent.swift */; };
+		B10000100000000000000001 /* RookDustShaders.metal in Sources */ = {isa = PBXBuildFile; fileRef = F100000E0000000000000001 /* RookDustShaders.metal */; };
 		B10000070000000000000001 /* RookCore in Frameworks */ = {isa = PBXBuildFile; productRef = P10000010000000000000001 /* RookCore */; };
 		B10000080000000000000001 /* RookWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = F20000990000000000000001 /* RookWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B100000E0000000000000001 /* RookLiveActivity.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F30000990000000000000001 /* RookLiveActivity.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -90,6 +91,7 @@
 		F100000A0000000000000001 /* LiveActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityManager.swift; sourceTree = "<group>"; };
 		F100000B0000000000000001 /* BonjourBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BonjourBrowser.swift; sourceTree = "<group>"; };
 		F100000C0000000000000001 /* ShareToRookIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareToRookIntent.swift; sourceTree = "<group>"; };
+		F100000E0000000000000001 /* RookDustShaders.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = RookDustShaders.metal; sourceTree = "<group>"; };
 		F100000D0000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F10000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F10000990000000000000001 /* RookiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RookiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -161,6 +163,7 @@
 				F100000A0000000000000001 /* LiveActivityManager.swift */,
 				F100000B0000000000000001 /* BonjourBrowser.swift */,
 				F100000C0000000000000001 /* ShareToRookIntent.swift */,
+				F100000E0000000000000001 /* RookDustShaders.metal */,
 				F100000D0000000000000001 /* Assets.xcassets */,
 				F10000070000000000000001 /* Info.plist */,
 			);
@@ -354,6 +357,7 @@
 				B100000B0000000000000001 /* LiveActivityManager.swift in Sources */,
 				B100000C0000000000000001 /* BonjourBrowser.swift in Sources */,
 				B100000D0000000000000001 /* ShareToRookIntent.swift in Sources */,
+				B10000100000000000000001 /* RookDustShaders.metal in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

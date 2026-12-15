@@ -43,6 +43,7 @@ final class AudioController: NSObject, ObservableObject {
 
     private var keepalivePlayer: AVAudioPlayer?
     private var player: AVAudioPlayer?
+    private var smoothedAudioLevel: Float = 0
     private var pendingQueue: [QueuedClip] = []
     private var currentClip: QueuedClip?
     private var remoteCommandsRegistered = false
@@ -94,7 +95,7 @@ final class AudioController: NSObject, ObservableObject {
         ]
 
         let newRecorder = try AVAudioRecorder(url: url, settings: settings)
-        newRecorder.isMeteringEnabled = false
+        newRecorder.isMeteringEnabled = true
         guard newRecorder.record() else {
             throw NSError(
                 domain: "RookAudio",
@@ -126,6 +127,7 @@ final class AudioController: NSObject, ObservableObject {
         recorder?.stop()
         recorder = nil
         isRecording = false
+        smoothedAudioLevel = 0
 
         defer {
             if let url = recordingURL {
@@ -145,6 +147,39 @@ final class AudioController: NSObject, ObservableObject {
 
     func cancelRecording() {
         _ = stopRecording()
+    }
+
+    /// Samples current microphone (while recording) or playback (while speaking) energy in `0...1`
+    /// without publishing SwiftUI state changes, so the 60 fps Metal orb stays smooth and battery-light.
+    func sampleAudioLevel() -> Float {
+        let rawDB: Float?
+        if isRecording, let recorder, recorder.isRecording {
+            recorder.updateMeters()
+            rawDB = recorder.averagePower(forChannel: 0)
+        } else if isPlaying, let player, player.isPlaying {
+            player.updateMeters()
+            rawDB = player.averagePower(forChannel: 0)
+        } else {
+            rawDB = nil
+        }
+
+        let target: Float
+        if let db = rawDB {
+            // Map -50 dB..0 dB onto 0..1 with a gentle perceptual curve.
+            let clamped = max(-50.0, min(0.0, db))
+            let linear = (clamped + 50.0) / 50.0
+            target = powf(linear, 1.35)
+        } else {
+            target = 0
+        }
+
+        // Fast attack, smooth natural release.
+        let coeff: Float = target > smoothedAudioLevel ? 0.36 : 0.14
+        smoothedAudioLevel += (target - smoothedAudioLevel) * coeff
+        if smoothedAudioLevel < 0.002 {
+            smoothedAudioLevel = 0
+        }
+        return smoothedAudioLevel
     }
 
     // MARK: - Playback & Locked-Screen Background Updates
@@ -438,6 +473,7 @@ final class AudioController: NSObject, ObservableObject {
 
             let audioPlayer = try AVAudioPlayer(data: clip.data)
             audioPlayer.delegate = self
+            audioPlayer.isMeteringEnabled = true
             audioPlayer.prepareToPlay()
 
             player = audioPlayer

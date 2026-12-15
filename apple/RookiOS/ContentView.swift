@@ -1034,6 +1034,7 @@ struct ContentView: View {
                 RookPresenceOrb(
                     mood: model.orbMood,
                     recordingElapsed: model.audioController.recordingElapsed,
+                    audioLevel: { model.audioController.sampleAudioLevel() },
                     onTap: {
                         Task { await model.togglePushToTalk() }
                     }
