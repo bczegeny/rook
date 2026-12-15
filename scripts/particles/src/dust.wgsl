@@ -153,6 +153,9 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
+    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+        return lit_dust(vertex, gid, spark, g);
+    }
     let scale = viewport.scale;
     let now = viewport.dust_time % DUST_TIME_WRAP;
     let intensity = icon.style.x;
@@ -245,6 +248,7 @@ fn grain(v: DustOut) -> @location(0) vec4f {
     if (u2 >= 1.0) {
         discard;
     }
+    if (v.world.x < 0.0) { return lit_grain(v); }
     if (v.world.x > 0.0) {
         return dust_globe(v.uv, v.world, v.color.x, false);
     }
@@ -264,6 +268,9 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
+    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+        return lit_paper(vertex, gid, shadow, g);
+    }
     let scale = viewport.scale;
     let intensity = icon.style.x;
     let grow = icon.style.z;
@@ -358,10 +365,176 @@ fn ink(v: PaperOut) -> @location(0) vec4f {
     if (u2 >= 1.0) {
         discard;
     }
+    if (v.world.x < 0.0) { return lit_ink(v); }
     if (v.world.x > 0.0) {
         return dust_globe(v.uv, v.world, v.color.x, true);
     }
     let w = select(exp(-look.falloff.x * u2) * (1.0 - u2), (1.0 - u2) * (1.0 - u2), v.shadow > 0.5);
     let a = clamp(v.alpha * w, 0.0, 1.0);
     return vec4f(saturate(v.color) * a, a);
+}
+
+// Style e, classic lit. Classic's grains, sizes, twinkle and sparks, shaded by the sun that lit_loop puts in a1.z.
+// A grain is bronze in shadow, its own gold in sun and champagne at the peak. Each core is a small bead lit from
+// the sun's side, tighter than classic's, so it reads crisp at 1x. The back strand is a touch smaller and cooler.
+// world.x = -1 marks a lit grain. world.zw is the sun's direction in the grain's own uv frame.
+fn lit_dust(vertex: u32, gid: u32, spark: bool, g: Particle) -> DustOut {
+    var out: DustOut;
+    let scale = viewport.scale;
+    let now = viewport.dust_time % DUST_TIME_WRAP;
+    let size_k = icon.style.w;
+    let err = icon.mode.w;
+    let e = g.a0.z*icon.style.x;
+    let zi = clamp(g.a0.w, -1.0, 1.0);
+    let sun = clamp(g.a1.z - 1.0, 0.0, 1.0);
+    let norm_b = clamp((g.a1.w - 0.18)/0.82, 0.0, 1.0);
+    let hue = min(i32(g.a2.y) >> 2u, 3);
+    let hk = select(0.0, fract(g.a2.y), hue > 0);
+    let hi = max(hue, 1) - 1;
+    let is_spark = ((gid*2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
+    if (g.a0.z <= 0.002 || (spark && !is_spark)) {
+        out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
+        return out;
+    }
+    let tw = select(1.0, 0.68 + 0.56*(0.5 + 0.5*sin(now*look.energy.x + f32(gid)*1.6180339887)), is_spark);
+    let sp_col = mix(dust_tint(look.spark.rgb, look.sparks[hi].rgb, hk, look.bridge[hi].rgb), look.ember.rgb, err);
+    let d_nom = (look.sprite.x + look.sprite.y*g.a1.w)*icon.style.z*size_k*select(1.0, 1.08, is_spark);
+    let d_floor = select(look.sprite.z, look.sprite.w, zi < -0.15)*min(1.0, size_k);
+    var rad = 0.5*max(d_floor, d_nom)*(1.0 + 0.08*zi)*scale;
+    var col: vec3f;
+    var falloff = look.falloff.x;
+    if (spark) {
+        // Classic's spark halo, a little tighter. It follows the grain's light.
+        rad = 0.8*look.energy.w*scale*min(1.0, size_k);
+        col = sp_col*(0.3*tw*e);
+        falloff = look.falloff.y;
+    } else {
+        let t = min(i32(g.a2.y) & 3, 2);
+        var gold = mix(look.gold[0].rgb*vec3f(0.95, 0.78, 0.7), look.gold[t].rgb, mix(0.35, 1.0, smoothstep(0.0, 0.55, sun)));
+        gold = mix(gold, look.gold[2].rgb, 0.5*smoothstep(0.6, 1.0, sun));
+        if (hk > 0.0) { gold = dust_tint(gold, look.hues[3*hi + t].rgb, hk, look.bridge[hi].rgb); }
+        let cool = 0.12*(1.0 - smoothstep(-0.8, 0.0, zi));
+        gold = mix(gold, vec3f(dot(gold, vec3f(0.3, 0.55, 0.15)))*vec3f(0.95, 0.97, 1.0), cool);
+        col = mix(gold, look.ember.rgb, err);
+        if (is_spark) {
+            col = mix(col, sp_col, 0.75 + 0.25*sun)*((0.72 + 0.28*norm_b)*look.falloff.w*tw*e*look.energy.y);
+        } else {
+            col *= 1.45*(0.38 + 0.50*norm_b)*e*look.energy.y;
+        }
+        // The core is a lit bead, tighter than classic's soft sprite. Near a pixel wide it spreads to a pixel's
+        // footprint and gives up some light, so it does not strobe at 1x.
+        let r = sqrt(0.5*rad*rad + 0.9);
+        col *= 0.57*rad/r;
+        rad = r;
+        // Classic's glint, only where the sun reaches.
+        let h1 = f32((gid*1597334677u) & 65535u)/32768.0 - 1.0;
+        let h2 = f32((gid*3812015801u) & 65535u)/32768.0 - 1.0;
+        let nrm = normalize(vec3f(g.a0.x/52.0 + 0.55*h1, g.a0.y/52.0 + 0.55*h2,
+                                  0.65 + 0.25*sin(now*0.9 + f32(gid)*0.73)));
+        let ndh = dot(nrm, vec3f(-0.30, -0.42, 0.856));
+        if (ndh > 0.55) {
+            let glint_col = mix(dust_tint(vec3f(1.0, 0.84, 0.44), look.sparks[hi].rgb, hk, look.bridge[hi].rgb),
+                                look.ember.rgb, err);
+            col += glint_col*(pow(ndh, 20.0)*1.45*look.effects.x*e*look.energy.y*sun);
+        }
+    }
+    var stretch = 0.0;
+    var vdir = vec2f(1.0, 0.0);
+    let spd = length(g.a1.xy);
+    if (spd > 18.0 && all(icon.carry == vec4f(0.0))) {
+        stretch = look.effects.y*min(1.35, (spd - 18.0)/145.0);
+        vdir = g.a1.xy/spd;
+    }
+    if (!spark) {
+        let s2 = normalize(SUN.xy);
+        out.world = vec4f(-1.0, 0.0, dot(s2, vdir), dot(s2, vec2f(-vdir.y, vdir.x)));
+    }
+    let q = dust_corner(vertex, (viewport.origin*scale) + g.a0.xy*scale, rad, stretch, vdir);
+    out.position = q.position;
+    out.uv = q.uv;
+    out.color = icon_color(gid, g.a0.xy, col);
+    out.falloff = falloff;
+    return out;
+}
+
+// A lit grain's core: a small bead lit by the planets' sun, with a terminator and a soft highlight.
+fn lit_grain(v: DustOut) -> vec4f {
+    let u2 = dot(v.uv, v.uv);
+    let n = vec3f(v.uv, sqrt(1.0 - u2));
+    let sun = vec3f(0.78*v.world.zw, 0.62);
+    let day = smoothstep(-0.38, 0.94, dot(n, sun));
+    let spec = pow(max(dot(n, normalize(sun + vec3f(0.0, 0.0, 1.0))), 0.0), 14.0);
+    let w = pow(1.0 - u2, 1.5)*(0.3 + 0.7*day + 0.6*spec);
+    return vec4f(v.color*w, 0.0);
+}
+
+// The light theme of style e: gold leaf. Dark amber in shadow, bright leaf in sun, the core colour on a twinkle.
+// A small drop shadow falls away from the sun. The back strand fades where the front strand crosses it.
+fn lit_paper(vertex: u32, gid: u32, shadow: bool, g: Particle) -> PaperOut {
+    var out: PaperOut;
+    let scale = viewport.scale;
+    let err = icon.mode.w;
+    let e = g.a0.z*icon.style.x;
+    let zi = clamp(g.a0.w, -1.0, 1.0);
+    let sun = clamp(g.a1.z - 1.0, 0.0, 1.0);
+    let norm_b = clamp((g.a1.w - 0.18)/0.82, 0.0, 1.0);
+    let hue = min(i32(g.a2.y) >> 2u, 3);
+    let hk = select(0.0, fract(g.a2.y), hue > 0);
+    let hi = max(hue, 1) - 1;
+    let is_spark = ((gid*2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
+    if (g.a0.z <= 0.002) {
+        out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
+        return out;
+    }
+    let d_nom = (look.sprite.x + look.sprite.y*g.a1.w)*icon.style.z*icon.style.w;
+    let d_floor = select(look.sprite.z, look.sprite.w, zi < -0.15)*min(1.0, icon.style.w);
+    var rad = 0.5*max(d_floor, d_nom)*(1.0 + 0.08*zi)*scale*1.12;
+    let back = 1.0 - smoothstep(-0.95, -0.75, zi);
+    var col: vec3f;
+    var alpha: f32;
+    var l_off = vec2f(0.0);
+    out.shadow = select(0.0, 1.0, shadow);
+    if (shadow) {
+        alpha = 0.22*smoothstep(0.05, 0.3, e)*(0.6 + 0.4*sun)*(1.0 - 0.4*back);
+        col = mix(look.shadow.rgb, 0.75*look.paper_hues[3*hi].rgb, hk);
+        l_off = vec2f(look.tint.w, look.highlight.w)*scale;
+    } else {
+        var c_far = mix(look.far.rgb, look.mid.rgb, 0.2);
+        var c_mid = look.mid.rgb;
+        var c_near = look.near.rgb;
+        if (hk > 0.0) {
+            c_far = dust_tint_light(c_far, look.paper_hues[3*hi].rgb, hk, look.paper_bridge[hi].rgb);
+            c_mid = dust_tint_light(c_mid, look.paper_hues[3*hi + 1].rgb, hk, look.paper_bridge[hi].rgb);
+            c_near = dust_tint_light(c_near, look.paper_hues[3*hi + 2].rgb, hk, look.paper_bridge[hi].rgb);
+        }
+        let core = dust_tint_light(look.core.rgb, look.paper_sparks[hi].rgb, hk, look.paper_bridge[hi].rgb);
+        col = mix(mix(c_far, c_mid, smoothstep(0.0, 0.4, sun)), c_near, smoothstep(0.35, 0.8, sun));
+        let peak = select(0.0, 1.0, is_spark)*smoothstep(0.45, 1.0, e);
+        col = mix(col, core, max(0.2*smoothstep(0.75, 1.0, sun), peak));
+        col = mix(col, vec3f(0.70, 0.18, 0.10), err);
+        alpha = clamp((0.6 + 0.25*norm_b + 0.25*peak)*(1.0 - 0.55*back), 0.0, 0.97);
+    }
+    out.world = vec4f(-1.0, 0.0, normalize(SUN.xy));
+    let q = dust_corner(vertex, (viewport.origin*scale) + g.a0.xy*scale + l_off, rad, 0.0, vec2f(1.0, 0.0));
+    out.position = q.position;
+    out.uv = q.uv;
+    out.color = col;
+    if (!shadow) { out.color = icon_color(gid, g.a0.xy, col); }
+    out.alpha = alpha;
+    return out;
+}
+
+// A lit grain on paper: a crisp leaf bead, lighter on the sun's side. Its drop shadow stays soft.
+fn lit_ink(v: PaperOut) -> vec4f {
+    let u2 = dot(v.uv, v.uv);
+    if (v.shadow > 0.5) {
+        let a = clamp(v.alpha*(1.0 - u2)*(1.0 - u2), 0.0, 1.0);
+        return vec4f(v.color*a, a);
+    }
+    let n = vec3f(v.uv, sqrt(1.0 - u2));
+    let sun = vec3f(0.78*v.world.zw, 0.62);
+    let day = smoothstep(-0.38, 0.94, dot(n, sun));
+    let spec = pow(max(dot(n, normalize(sun + vec3f(0.0, 0.0, 1.0))), 0.0), 14.0);
+    let a = clamp(v.alpha*exp(-2.4*u2)*(1.0 - u2)*1.3, 0.0, 1.0);
+    return vec4f(saturate(v.color*(0.72 + 0.45*day) + look.core.rgb*0.25*spec)*a, a);
 }

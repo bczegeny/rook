@@ -698,6 +698,7 @@ impl EngineHandle {
             "mic_rms" => g.time.mic(value.number().or(cmd[key].number())?.max(0.)),
             "speech_level" => g.time.level(value.number().or(cmd[key].number())?),
             "light" => g.presence.light = value.flag()?,
+            "loop_style" => g.loop_style(name()?)?,
             "theme" => {
                 g.presence.light = match name()? {
                     "light" => true,

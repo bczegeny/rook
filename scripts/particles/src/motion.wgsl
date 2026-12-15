@@ -21,6 +21,40 @@ fn loop_point(a: f32) -> vec2f {
     return vec2f(60.0*icon.loop_scale*sin(a), icon.rest_y+52.0*icon.loop_scale*sin(a)*cos(a));
 }
 
+// Resting-loop styles, picked by look.effects.w: 0 is classic, 6 is classic lit, the default.
+// Style 6 lights its grains like the planets: the same sun as lit() and dust_globe.
+struct Styled { goal: vec4f, size: f32 }
+const SUN = vec3f(-0.50, -0.60, 0.62);
+
+fn loop_style() -> u32 { return u32(look.effects.w + 0.5); }
+
+// Style e, classic lit: classic's path, grains, lap and twinkle, lit by the planets' sun as a thin tube of dust.
+// Each lobe has a sunlit side and a shadowed side with a soft terminator. The back strand runs a little dimmer,
+// and it fades where the front strand crosses over it. The size carries the sun, 1 to 2, to lit_dust.
+fn lit_loop(i: u32, s: Seed, now: f32) -> Styled {
+    let L = icon.loop_scale;
+    let a = s.id.x + now*TAU/10.5;
+    let z = cos(a);
+    let p = loop_point(a);
+    // The grain's offset across the band puts it on the outer or the inner side of the tube.
+    let out = normalize(p - vec2f(select(-31.0, 31.0, p.x > 0.0)*L, icon.rest_y));
+    let edge = clamp(s.id.y*out.y/1.6, -1.0, 1.0);
+    let N = normalize(vec3f(out*(0.72 + 0.15*edge), 0.55 + 0.25*z));
+    let sun = smoothstep(-0.45, 0.95, dot(N, normalize(SUN)));
+    // Classic's twinkle: most grains rest dim, and one in seven twinkles bright.
+    let hash = i*2654435761u;
+    let period = 2.0 + 2.0*f32((hash >> 8u) & 255u)/255.0;
+    let fleck = 0.8 + 0.35*sin(TAU*now/period + f32((hash >> 16u) & 1023u));
+    // The sun lifts the twinkling grains most, so the sparkle gathers on the lit side.
+    let bright = hash % 100u < 14u;
+    let dim = mix(1.0, select(0.3, fleck, bright), smoothstep(0.0, 1.0, icon.spring.z));
+    let lit = select(mix(0.88, 1.2, sun), mix(0.75, 1.15, sun), bright);
+    let back = (1.0 - smoothstep(-0.7, -0.2, z))*(1.0 - smoothstep(3.0*L, 9.0*L, abs(p.x)));
+    let glow = dim*lit*(0.9 + 0.1*z)*(1.0 - 0.45*back);
+    // Depth runs -0.7 to 0.7. The back strand at the crossing alone goes to -1, so the shaders can find it.
+    return Styled(vec4f(p + vec2f(0.0, s.id.y), glow, mix(0.7*z, -1.0, back)), 1.0 + sun);
+}
+
 // The window moved, so the grain keeps some of its place on screen. A few heavy grains keep most of it and trail
 // furthest. The shift eases off as a grain nears 70 px from its goal, and stops at the edge of the drawn area.
 fn carried(hash: u32, xy: vec2f, goal: vec2f) -> vec2f {
@@ -47,7 +81,14 @@ fn spring(i: u32, s: Seed) -> Particle {
     let pace = icon.motion.w;
     let since = age - s.color.z*icon.motion.y;
     let a = s.id.x + now * TAU / 10.5;
-    let loop_goal = vec4f(loop_point(a)+vec2f(0,s.id.y),0.775+0.225*cos(a),0);
+    var loop_goal = vec4f(loop_point(a)+vec2f(0,s.id.y),0.775+0.225*cos(a),0);
+    // A lit grain carries its sun, 1 to 2, in a1.z at rest. lit_loop does its own twinkle.
+    var size = 0.0;
+    if i < 640u && loop_style() == 6u {
+        let styled = lit_loop(i, s, now);
+        loop_goal = styled.goal;
+        size = styled.size*select(0.0, 1.0, icon.mode.y == 0.0);
+    }
     var goal = loop_goal;
     if icon.mode.y > 0.0 { goal = goals[i]; goal.y += icon.form_y; }
     if i<640u && icon.mode.y>0.0 {
@@ -70,7 +111,7 @@ fn spring(i: u32, s: Seed) -> Particle {
     }
     if icon.carry.x != 0.0 || icon.carry.y != 0.0 { xy = carried(hash, xy, goal.xy); }
     let fleck = 0.8 + 0.35 * sin(TAU * now / period + f32((hash >> 16u) & 1023u));
-    let dim = select(0.3,fleck,hash%100u<14u);
+    let dim = select(select(0.3,fleck,hash%100u<14u),1.0,size > 0.0);
     var gain = mix(1.0,dim,smoothstep(0.0,1.0,icon.spring.z));
     if icon.spring.w>0.0 {
         let d = (fract((a-now*TAU/4.0)/TAU+0.5)-0.5)*TAU/0.4;
@@ -97,7 +138,7 @@ fn spring(i: u32, s: Seed) -> Particle {
     let curl = 0.7*icon.carry.z*s.color.w*k*vec2f(-d.y,d.x);
     velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
     xy += velocity/60.0;
-    return Particle(vec4f(xy,glow,z),vec4f(velocity,0,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
+    return Particle(vec4f(xy,glow,z),vec4f(velocity,size,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }
 fn peel(progress: f32, lag: f32) -> f32 {
     let start = 0.10 + 0.34 * lag;
