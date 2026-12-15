@@ -1395,13 +1395,13 @@ def read_events(file, cursor, upto):
     try:
         conn.execute("BEGIN")
         oldest = conn.execute("SELECT min(seq) FROM events").fetchone()[0]
+        if cursor < upto and (oldest is None or cursor < oldest - 1):
+            return None
         rows = conn.execute("SELECT seq, kind, body FROM events WHERE seq > ? AND seq <= ? ORDER BY seq",
                             (cursor, upto)).fetchall()
         conn.execute("COMMIT")
     finally:
         conn.close()
-    if cursor < upto and (oldest is None or cursor < oldest - 1):
-        return None
     return [(row["seq"], row["kind"], json.loads(row["body"])) for row in rows]
 
 

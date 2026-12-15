@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
 import inspect
+import io
 import json
 import os
 from pathlib import Path
@@ -1184,19 +1185,21 @@ class Server:
         deadline: float,
     ) -> bytes:
         loop = asyncio.get_running_loop()
-        while len(buf) < length:
+        body = io.BytesIO()
+        body.write(buf)
+        while body.tell() < length:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise _HttpError(408, "The request body took too long.")
-            want = min(65536, length - len(buf))
+            want = min(65536, length - body.tell())
             try:
                 chunk = await asyncio.wait_for(reader.read(want), timeout=remaining)
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 raise _HttpError(408, "The request body took too long.") from exc
             if not chunk:
                 raise _HttpError(400, "The request body ended early.")
-            buf.extend(chunk)
-        return bytes(buf)
+            body.write(chunk)
+        return body.getvalue()
 
     def _extract_cookie(self, request: _Request) -> str | None:
         raw_headers = request.headers.get("cookie")
