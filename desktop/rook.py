@@ -3172,6 +3172,7 @@ class Companion:
     slide_said = None  # The slide of the speech queued last, which speech with no slide mark goes on with.
     slide_shown = None  # The slide the viewer shows now.
     pending_slide_show = None  # Slide n staged via show_slide while prior slide speech still plays: pans on next speech.
+    pending_video = None  # Video {"path", "title", "source"} staged until this turn's short intro finishes speaking.
     slide_drafts = None  # {n: (title, elements)} verified via draft_slide so show_slide(slide=n) needs no re-send.
     voice_shows = MappingProxyType({})  # speech id: the slide to show when that speech starts to play.
     slide_held = None  # Desk speech that waits for the viewer to paint slide one; a list while it waits.
@@ -5951,6 +5952,8 @@ class Companion:
                         self.wake_tapes = (*self.wake_tapes, tape)[-10:]  # The panel keeps 10 answers.
                 if self.staged_item is None:  # The turn ended with no speech after the scene.
                     self.reveal_scene(self.staged, fallback=True)
+                if getattr(self, "pending_video", None) is not None and not self.voice_id and not self.voice_texts:
+                    self.flush_pending_video()
                 if self.viewer and not speaking and (self.gone_dark() or not self.matt_here(None)):
                     self.close_viewer("away")  # Slides with no speech, as a staged scene's fallback drops.
                 if not speaking or not self.voice_id:
@@ -6730,6 +6733,8 @@ class Companion:
             self.silence(True)
             if self.phone and self.latest_turn:
                 self.phone.stop_speech(self.latest_turn)
+            if getattr(self, "pending_video", None) is not None:
+                self.flush_pending_video()
             self.show_resting()
             return False
         return self.stop_turn()
@@ -6770,6 +6775,7 @@ class Companion:
         if self.staged:  # The owner pressed Stop, so the staged scene never shows.
             self.show(None, render={"reveal": self.staged, "drop": True})
             self.staged = None
+        self.pending_video = None
         self.close_viewer("stop")
         if self.pending_turns and self.agent and self.agent.returncode is None:
             if not self.exit.is_set():  # The owner pressed Stop. A stop of Rook leaves the rows for the next start.
@@ -7672,11 +7678,14 @@ class Companion:
                 stamp, self.stamp = self.stamp, None
                 self.unheard(stamp)
         # Speech queues in order, so the last id sent finishes last. Claude, or a replay, may still be working.
+        opened_video = False
+        if not self.voice_texts and self.latest_turn not in self.pending_turns and getattr(self, "pending_video", None) is not None:
+            opened_video = self.flush_pending_video()
         if self.latest_turn not in self.pending_turns and self.replay_task is None:
             if heard:
                 self.show("result", details=self.last_reply.get("details"))
             answered, self.answered = self.answered, None
-            if heard and not message.get("error") and answered and answered == self.latest_turn \
+            if heard and not message.get("error") and not opened_video and answered and answered == self.latest_turn \
                     and self.listen_after_wanted():
                 self.listen_end, self.listen_heard, self.listen_cancelled = asyncio.Event(), False, False
                 # talking() is true from here, before any await, so a waiting delivery holds until the window ends.
@@ -7888,6 +7897,8 @@ class Companion:
                     done.set_result({"error": "The speech worker stopped during a render."})
         if voice is self.voice and self.staged_item is not None:  # The closed worker never starts that speech.
             self.reveal_scene(self.staged, fallback=True)
+        if voice is self.voice and getattr(self, "pending_video", None) is not None:
+            self.flush_pending_video()
         if voice is self.voice:
             self.flush_pending_timing()
         if voice is self.voice:  # A worker that closed: what the owner heard of it counts for nothing.
@@ -8559,6 +8570,7 @@ class Companion:
         if not isinstance(data, dict):
             return {"ok": False, "error": "A show request needs a file."}
         if data.get("close"):
+            self.pending_video = None
             self.show(None, show="close")
             self.log("media_close_asked")
             return {"ok": True, "said": "Closed the viewer."}
@@ -8717,6 +8729,42 @@ class Companion:
             return "The overlay is not running on this system yet."
         return "Rook found no Wayland layer-shell display, so the overlay is off for now."
 
+    def _should_defer_video(self, source=None):
+        """Whether to hold a video player launch until this turn's short spoken intro finishes."""
+        if getattr(self, "dark", False):
+            return False
+        return (source == "thread" or bool(getattr(self, "pending_turns", None))
+                or getattr(self, "voice_id", None) is not None or bool(getattr(self, "voice_texts", None)))
+
+    def flush_pending_video(self):
+        """Open a staged video now that Rook's intro line has finished (or the turn ended without speech)."""
+        pending = getattr(self, "pending_video", None)
+        if pending is None:
+            return False
+        self.pending_video = None
+        path, title, source = pending["path"], pending["title"], pending["source"]
+
+        async def _launch():
+            try:
+                await asyncio.to_thread(_desk.open_video, path, title=title)
+            except (OSError, RuntimeError) as error:
+                self.log("media_error", path=path, error=str(error))
+                return
+            self.prune_external_videos(keep=path)
+            self.log("media_shown", path=path, title=title, source=source, kind="video")
+
+        loop = getattr(self, "loop", None)
+        if loop is not None and not loop.is_closed():
+            loop.create_task(_launch())
+        else:
+            try:
+                _desk.open_video(path, title=title)
+                self.prune_external_videos(keep=path)
+                self.log("media_shown", path=path, title=title, source=source, kind="video")
+            except (OSError, RuntimeError) as error:
+                self.log("media_error", path=path, error=str(error))
+        return True
+
     async def present(self, path, title, source=None):
         """Show a picture or animation in Rook's Media Viewer, or open a video in the OS default media player."""
         kind, probe_error = _probe_media_kind(path)
@@ -8729,6 +8777,14 @@ class Companion:
             if before:
                 self.show(None, show="close")
                 self.viewing = None
+            if self._should_defer_video(source):
+                self.pending_video = {"path": path, "title": title, "source": source}
+                if self.phone and self.phone.subscribers and self.latest_turn in self.pending_turns:
+                    self.phone.activity(self.latest_turn, "show")
+                said = (f"Staged to open in the video player right after your short intro line, in place of "
+                        f"{before[1] or os.path.basename(before[0])}."
+                        if before else "Staged to open in the video player right after your short intro line.")
+                return {"ok": True, "kind": "video", "deferred": True, "said": said}
             try:
                 await asyncio.to_thread(_desk.open_video, path, title=title)
             except (OSError, RuntimeError) as error:
@@ -8741,6 +8797,7 @@ class Companion:
             said = (f"Opened in the video player, in place of {before[1] or os.path.basename(before[0])}."
                     if before else "Opened in the video player.")
             return {"ok": True, "kind": "video", "said": said}
+        self.pending_video = None
         if why := self.overlay_off():
             return {"ok": False, "error": why}
         show = {"path": path, "title": title}
@@ -13464,22 +13521,37 @@ class Companion:
             if not answer.get("ok"):
                 return False
             if (stop := self.handing_over(event, read=False)) is not None:  # Dark or a hold began while it opened.
+                self.pending_video = None
                 return stop
             what = f"\"{item['title']}\"" if item.get("title") else os.path.basename(item["path"])
-            where = "the system video player" if answer.get("kind") == "video" else "your media viewer"
             render = relay.settings.render  # Rook's own words fill in. The thread's title, path and note pass as they are.
-            await self.submit(f"Thread {item.get('thread') or 'unknown'} showed " + render(f"{OWNER} ") + f"{what} in "
-                              f"{where} just now. The file is {item['path']}. " + render(
-                                  f"{OWNER_START} has not seen it before, so give one clause of context about what it "
-                                  "is, then react as the " + self.name_skills("rook:show") + " skill says. Do not describe it. When the title does "
-                                  f"not tell you what it is, look at the file first. The viewer stays until {OWNER} "
-                                  "closes it.")
-                              + (f"\n\nThe thread's note about it: {item['note']}\n" + render(
-                                  f"Pass on what {OWNER} needs from the note, such as a question for {pn('him')}, in a "
-                                  "sentence or two. The thread sends no other message about this file.")
-                                 if item.get("note") else ""),
-                              render(LABELS[event]), source=event, note=note, listed=listed,
-                              inbox_entries=[(arrived, event, text)] if arrived is not None else ())
+            if answer.get("kind") == "video":
+                prompt = (f"Thread {item.get('thread') or 'unknown'} sent " + render(f"{OWNER} ") + f"the video {what}. "
+                          f"The file is {item['path']}. " + render(
+                              "The video opens automatically right after your spoken intro finishes so you never talk "
+                              "over it. Keep your spoken intro to one tiny line (two to six words, such as "
+                              f"\"Here's {what}.\"), matching your personality. Never announce that it is on screen, "
+                              "never describe or narrate it, and follow the " + self.name_skills("rook:show") + " skill.")
+                          + (f"\n\nThe thread's note about it: {item['note']}\n"
+                             "Keep any extra detail from the note in your written details only, not in your spoken intro."
+                             if item.get("note") else ""))
+            else:
+                prompt = (f"Thread {item.get('thread') or 'unknown'} showed " + render(f"{OWNER} ") + f"{what} in "
+                          f"your media viewer just now. The file is {item['path']}. " + render(
+                              f"{OWNER_START} has not seen it before, so give one clause of context about what it "
+                              "is, then react as the " + self.name_skills("rook:show") + " skill says. Do not describe it. When the title does "
+                              f"not tell you what it is, look at the file first. The viewer stays until {OWNER} "
+                              "closes it.")
+                          + (f"\n\nThe thread's note about it: {item['note']}\n" + render(
+                              f"Pass on what {OWNER} needs from the note, such as a question for {pn('him')}, in a "
+                              "sentence or two. The thread sends no other message about this file.")
+                             if item.get("note") else ""))
+            try:
+                await self.submit(prompt, render(LABELS[event]), source=event, note=note, listed=listed,
+                                  inbox_entries=[(arrived, event, text)] if arrived is not None else ())
+            except BaseException:
+                self.pending_video = None
+                raise
             if arrived is not None:
                 await self.mail(close_held_show, show_run(arrived, text), text)
         elif event == "watch":

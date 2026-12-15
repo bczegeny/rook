@@ -140,6 +140,54 @@ def check_steps():
         c.stream_text, c.latest_turn = "{diagram a > b} Hi.", "old"  # Another turn's text never stages.
         c.take_diagram()
         assert c.stream_text == "{diagram a > b} Hi." and unmarked(c.stream_text) == "Hi."
+        # Deferred video launch: during an active turn (or thread show), open_video waits until the short spoken intro
+        # finishes, never triggers listen_after into the playing video, falls back on silent turns, and opens
+        # immediately outside turns or in dark mode.
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="rook_vid_defer_") as tmp_dir:
+            clip = Path(tmp_dir) / "demo.mp4"
+            clip.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00")
+            opened, listened = [], []
+            c.viewing, c.phone, c.media_files, c.dark = None, None, set(), False
+            c.answered, c.replay_task, c.last_reply, c.owed_speech = "turn-v", None, {"details": ""}, frozenset()
+            c.answer_items, c.replay_items = set(), set()
+            c.heard_check = lambda: None
+            c.listen_after_wanted = lambda: (listened.append(True), True)[1]
+            c.inbox = SimpleNamespace(kept=[])
+            with patch.object(_desk, "open_video", side_effect=lambda p, title=None: opened.append((p, title))):
+                # 1. Active turn: staged, not opened yet.
+                c.pending_turns = {"turn-v"}
+                c.latest_turn = "turn-v"
+                c.voice_texts = {}
+                c.voice_id = None
+                res = await c.present(str(clip), "Latest demo", source="spoken")
+                assert res["ok"] and res.get("deferred") and c.pending_video is not None and not opened, (res, opened)
+                # 2. Speech finishes after turn ends -> opens video and suppresses listen_after.
+                c.pending_turns.clear()
+                c.finish_speech({"id": "sp-1"}, heard=True)
+                await asyncio.sleep(0.05)
+                assert c.pending_video is None and opened == [(str(clip), "Latest demo")] and not listened, (opened, listened)
+                # 3. Thread show before submit(): also staged until intro completes.
+                opened.clear()
+                res_t = await c.present(str(clip), "Thread clip", source="thread")
+                assert res_t["ok"] and res_t.get("deferred") and c.pending_video is not None and not opened
+                # Flushing directly (silent/PASS turn fallback) opens it.
+                assert c.flush_pending_video() is True
+                await asyncio.sleep(0.05)
+                assert opened == [(str(clip), "Thread clip")]
+                # 4. Outside any turn (idle): opens immediately.
+                opened.clear()
+                res_idle = await c.present(str(clip), "Idle clip", source="terminal")
+                assert res_idle["ok"] and not res_idle.get("deferred") and opened == [(str(clip), "Idle clip")]
+                # 5. Dark mode: opens immediately.
+                opened.clear()
+                c.dark = True
+                c.pending_turns = {"turn-dark"}
+                res_dark = await c.present(str(clip), "Dark clip", source="spoken")
+                assert res_dark["ok"] and not res_dark.get("deferred") and opened == [(str(clip), "Dark clip")]
+                c.dark = False
+                c.pending_turns.clear()
         voice.feed_eof()
         await reader
 

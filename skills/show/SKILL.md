@@ -9,11 +9,11 @@ allowed-tools: Bash(/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py s
 The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `/usr/bin/python`.
 
 - `relay.py show /full/path/file.png --title "A few words"` shows a picture or animated GIF/WebP in Rook's media viewer.
-- `relay.py show /full/path/file.mp4 --title "A few words"` opens a video in the system default media player. On Omarchy/Hyprland it floats centered at an appropriate size on the focused monitor, and playback stays open at the end so ⟦owner⟧ can scrub or replay it.
+- `relay.py show /full/path/file.mp4 --title "A few words"` opens a video in the system default media player. On Omarchy/Hyprland it floats centered at an appropriate size on the focused monitor, and playback stays open at the end so ⟦owner⟧ can scrub or replay it. During a turn, Rook holds the player launch until your short spoken intro finishes so you never talk over the video.
 - `relay.py show /full/path/file.mp4 --title "A few words" --machine <machine>` copies a file from another machine into Rook's temporary media folder first. Picture copies are removed when the viewer closes, and video copies stay available while the external media player uses them.
 - `relay.py show --close` closes Rook's picture viewer.
 
-Pictures and animations (PNG, JPEG, WebP, GIF, AVIF) open in Rook's viewer and print `Shown.`, or `Shown, in place of ...` when replacing an open picture. Videos (MP4, MOV, WebM, MKV, AVI) open in the system default media player and print `Opened in the video player.`, or `Opened in the video player, in place of ...` when closing an open picture first. A refused file moves nothing on screen and prints why in plain words.
+Pictures and animations (PNG, JPEG, WebP, GIF, AVIF) open in Rook's viewer and print `Shown.`, or `Shown, in place of ...` when replacing an open picture. Videos (MP4, MOV, WebM, MKV, AVI) open in the system default media player (staged to open right after your intro line when called during a turn). A refused file moves nothing on screen and prints why in plain words.
 
 ## When
 
@@ -26,7 +26,8 @@ Pictures and animations (PNG, JPEG, WebP, GIF, AVIF) open in Rook's viewer and p
 ## How
 
 1. Run `relay.py show` with the full path and a title of two to five words, such as "Login page, dark mode". The title shows under the frame for pictures and in the player title when supported.
-2. ⟦Owner⟧ can see it, so do not describe it. Say what a friend next to ⟦him⟧ would say: one short, real reaction with its reason, such as "I really like the texture on that." With nothing real to add, just say "Here it is." Name what it is only when ⟦he⟧ would not know, such as a file a thread sent: then one clause of context, not a description. Look at the file first when you have not seen it. Describe it only when ⟦verb:he asks|they ask⟧ what is in it.
-3. When the command fails, say why in one sentence, in plain words.
+2. **For videos:** say only one ultra-short intro line (two to six words, such as "Here's the latest clip.") in your own voice and personality. Never announce that it is on screen, never describe or narrate what is in it, and never add filler. The player opens automatically right after your short line finishes so ⟦owner⟧ watches in silence. Put any extra notes or details in the written card only. Share thoughts on the video only after ⟦owner⟧ finishes or asks.
+3. **For pictures and animations:** ⟦owner⟧ can see it, so do not describe it. Say what a friend next to ⟦him⟧ would say: one short, real reaction with its reason, such as "I really like the texture on that." With nothing real to add, just say "Here it is." Name what it is only when ⟦he⟧ would not know, such as a file a thread sent: then one clause of context, not a description. Look at the file first when you have not seen it. Describe it only when ⟦verb:he asks|they ask⟧ what is in it.
+4. When the command fails, say why in one sentence, in plain words.
 
 ⟦Owner⟧ closes Rook's picture viewer with Escape, a click on a still picture, or the corner close button. For an animated GIF or WebP, a click or Space pauses it. Videos stay open in the system media player until ⟦owner⟧ closes the player. Close the picture viewer yourself only when ⟦verb:he asks|they ask⟧.
