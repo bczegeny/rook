@@ -669,9 +669,12 @@ def _decision_slot(conn, summary, detail, machine, thread, parent, project, run,
     observation, changes nothing, so a replay never reopens an ask. Return the row with "ask" set to "repeat", or
     None when the ask is new."""
     run = (run or "").strip()
-    rows = [row for row in conn.execute("SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? "
-                                        "ORDER BY created DESC", (machine, thread)).fetchall()
-            if _same_source_ask(row, summary, ask)]
+    # Only a repeat from the same run or a tell without a run can match a finish.
+    candidates = conn.execute(
+        "SELECT * FROM items WHERE kind = 'decision' AND machine = ? AND thread = ? "
+        "AND CASE WHEN ? = '' THEN state IN ('open', 'snoozed') ELSE run IS NULL OR run IN ('', ?) END "
+        "ORDER BY created DESC", (machine, thread, run, run))
+    rows = [row for row in candidates if _same_source_ask(row, summary, ask)]
     row = (next((row for row in rows if run and row["run"] == run), None)
            or next((row for row in rows if run and not row["run"]
                     and obs_at - row["observed_at"] <= watch.TELL_COVERS_SECONDS), None)
@@ -1418,7 +1421,7 @@ def _normalize_focus_projects(projects):
     return result
 
 
-def _focus_from_conn(conn, target_path, now):
+def _focus_from_conn(conn, target_path, now, *, touch=False):
     row = conn.execute("SELECT * FROM focus WHERE id = 1").fetchone()
     if row is None:
         return None
@@ -1430,13 +1433,18 @@ def _focus_from_conn(conn, target_path, now):
         except sqlite3.OperationalError:
             pass
         return None
-    return {
+    focus = {
         "threads": json.loads(row["threads"]),
         "projects": json.loads(row["projects"]),
         "topic": row["topic"],
         "set_at": row["set_at"],
         "until": row["until"],
     }
+    if touch and focus["until"] is None:
+        with _write_tx(conn, target_path):
+            conn.execute("UPDATE focus SET set_at = ? WHERE id = 1 AND until IS NULL", (now,))
+        focus["set_at"] = now
+    return focus
 
 
 def focus_set(threads=(), projects=(), topic="", until=None, *, now=None, path=None):
@@ -1478,12 +1486,7 @@ def focus_touch(*, now=None, path=None):
     ts = float(time.time() if now is None else now)
     target = _db_path(path)
     with _connect(target) as conn:
-        focus = _focus_from_conn(conn, target, ts)
-        if focus and focus["until"] is None:
-            with _write_tx(conn, target):
-                conn.execute("UPDATE focus SET set_at = ? WHERE id = 1 AND until IS NULL", (ts,))
-            focus["set_at"] = ts
-        return focus
+        return _focus_from_conn(conn, target, ts, touch=True)
 
 
 def focus_clear(*, path=None):
@@ -1535,19 +1538,29 @@ def checkin_due_at(item):
     return start + repeats[min(count, len(repeats)) - 1]
 
 
+def open_with_focus(now, *, touch=False, path=None):
+    """Read the focus and all open items through one verified connection."""
+    now = float(time.time() if now is None else now)
+    target = _db_path(path)
+    with _connect(target) as conn:
+        focus = _focus_from_conn(conn, target, now, touch=touch)
+        _wake_expired_snoozes(conn, target, now)
+        rows = conn.execute("SELECT * FROM items WHERE state = 'open'").fetchall()
+    return focus, sorted(map(_row_to_item, rows), key=_item_sort_key)
+
+
 def checkin(now=None, *, kinds=CHECKIN_KINDS, path=None):
     """Return (due items, how many other open items wait) for a check-in, or ([], 0) when none is due. Each item keeps
     its own schedule, so one item's mention never holds another back. Only items of kinds count, and under a focus,
     only related ones."""
     ts = float(time.time() if now is None else now)
-    target = _db_path(path)
-    with _connect(target) as conn:
-        _wake_expired_snoozes(conn, target, ts)
-        active_focus = _focus_from_conn(conn, target, ts)
-        rows = conn.execute("SELECT * FROM items WHERE state = 'open'").fetchall()
-    waiting = [item for item in map(_row_to_item, rows) if item["kind"] in kinds
-               and (active_focus is None or related(item, active_focus))]
-    due = sorted((item for item in waiting if checkin_due_at(item) <= ts), key=_item_sort_key)
+    focus, opened = open_with_focus(ts, path=path)
+    return checkin_items(opened, focus, ts, kinds)
+
+
+def checkin_items(opened, focus, now, kinds):
+    waiting = [item for item in opened if item["kind"] in kinds and (focus is None or related(item, focus))]
+    due = [item for item in waiting if checkin_due_at(item) <= now]
     return (due, len(waiting) - len(due)) if due else ([], 0)
 
 
