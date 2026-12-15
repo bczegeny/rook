@@ -7,6 +7,7 @@ features not built on macOS yet (overlay, global keys, window capture,
 microphone-in-use) report cleanly as absent so Rook keeps running.
 """
 
+from functools import cache
 import os
 from pathlib import Path
 import sys
@@ -775,6 +776,41 @@ def _mac_fourcc(code):
     return struct.unpack(">I", code.encode("ascii"))[0]
 
 
+# ctypes keeps pointer and callback types alive. Reuse their structures across polls and playbacks.
+@cache
+def _mac_address_type():
+    from ctypes import Structure, c_uint32
+
+    class _Addr(Structure):
+        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+    return _Addr
+
+
+@cache
+def _mac_queue_types():
+    import ctypes
+
+    class _ASBD(ctypes.Structure):
+        _fields_ = [
+            ("mSampleRate", ctypes.c_double), ("mFormatID", ctypes.c_uint32),
+            ("mFormatFlags", ctypes.c_uint32), ("mBytesPerPacket", ctypes.c_uint32),
+            ("mFramesPerPacket", ctypes.c_uint32), ("mBytesPerFrame", ctypes.c_uint32),
+            ("mChannelsPerFrame", ctypes.c_uint32), ("mBitsPerChannel", ctypes.c_uint32),
+            ("mReserved", ctypes.c_uint32),
+        ]
+
+    class _AQBuf(ctypes.Structure):
+        _fields_ = [
+            ("mAudioDataBytesCapacity", ctypes.c_uint32), ("mAudioData", ctypes.c_void_p),
+            ("mAudioDataByteSize", ctypes.c_uint32), ("mUserData", ctypes.c_void_p),
+            ("mPacketDescriptionCapacity", ctypes.c_uint32), ("mPacketDescriptions", ctypes.c_void_p),
+            ("mPacketDescriptionCount", ctypes.c_uint32),
+        ]
+
+    return _ASBD, _AQBuf
+
+
 def _mac_load_libs():
     """Load and bind CoreAudio and CoreMediaIO with explicit ctypes argtypes/restype."""
     import ctypes
@@ -881,11 +917,9 @@ def _mac_audio_u32_list(ca, obj_id, addr):
 def _mac_input_device_running(ca):
     """Fallback for macOS 14.0/14.1 where kAudioHardwarePropertyProcessObjectList (prs#) is unavailable: check whether
     any CoreAudio device with input streams is running somewhere. Returns list[dict] or None on error."""
-    import ctypes
     from ctypes import c_uint32, byref
 
-    class _Addr(ctypes.Structure):
-        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+    _Addr = _mac_address_type()
 
     devs = _mac_audio_u32_list(ca, 1, _Addr(_mac_fourcc("dev#"), _mac_fourcc("glob"), 0))
     if not isinstance(devs, list):
@@ -918,11 +952,9 @@ def _is_mac_call_output_cmd(cmd):
 def _mac_mic_apps(timeout=0.4):
     """Return structured caller dicts for non-ignored processes capturing macOS CoreAudio mic input (or dedicated
     call apps like Tuple with active call audio output even while muted), [] when idle, or None when the query fails."""
-    import ctypes
     from ctypes import c_int32, c_uint32, byref
 
-    class _Addr(ctypes.Structure):
-        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+    _Addr = _mac_address_type()
 
     try:
         ca, _ = _mac_load_libs()
@@ -992,8 +1024,7 @@ def mac_default_input_signature():
     import ctypes
     from ctypes import c_double, c_uint32, byref
 
-    class _Addr(ctypes.Structure):
-        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+    _Addr = _mac_address_type()
 
     try:
         ca, _ = _mac_load_libs()
@@ -1013,11 +1044,9 @@ def mac_default_input_signature():
 
 def _mac_camera_active():
     """Return True when any macOS CoreMediaIO camera device is running, False when idle, or None on query error."""
-    import ctypes
     from ctypes import c_uint32, byref
 
-    class _Addr(ctypes.Structure):
-        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+    _Addr = _mac_address_type()
 
     try:
         _, cmio = _mac_load_libs()
@@ -1058,8 +1087,7 @@ def _mac_output_apps(everyone=False):
     import ctypes
     from ctypes import c_int32, c_uint32, c_void_p, byref
 
-    class _Addr(ctypes.Structure):
-        _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+    _Addr = _mac_address_type()
 
     try:
         ca, _ = _mac_load_libs()
@@ -1799,8 +1827,7 @@ class _Mac(_HelperDesktop):
         ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
         cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 
-        class _Addr(ctypes.Structure):
-            _fields_ = [("mSelector", ctypes.c_uint32), ("mScope", ctypes.c_uint32), ("mElement", ctypes.c_uint32)]
+        _Addr = _mac_address_type()
 
         ca.AudioObjectGetPropertyDataSize.argtypes = [
             ctypes.c_uint32, ctypes.POINTER(_Addr), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
@@ -1946,23 +1973,7 @@ class _Mac(_HelperDesktop):
                 self._at = ctypes.CDLL("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
                 self._cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 
-                class _ASBD(ctypes.Structure):
-                    _fields_ = [
-                        ("mSampleRate", ctypes.c_double), ("mFormatID", ctypes.c_uint32),
-                        ("mFormatFlags", ctypes.c_uint32), ("mBytesPerPacket", ctypes.c_uint32),
-                        ("mFramesPerPacket", ctypes.c_uint32), ("mBytesPerFrame", ctypes.c_uint32),
-                        ("mChannelsPerFrame", ctypes.c_uint32), ("mBitsPerChannel", ctypes.c_uint32),
-                        ("mReserved", ctypes.c_uint32),
-                    ]
-
-                class _AQBuf(ctypes.Structure):
-                    _fields_ = [
-                        ("mAudioDataBytesCapacity", ctypes.c_uint32), ("mAudioData", ctypes.c_void_p),
-                        ("mAudioDataByteSize", ctypes.c_uint32), ("mUserData", ctypes.c_void_p),
-                        ("mPacketDescriptionCapacity", ctypes.c_uint32), ("mPacketDescriptions", ctypes.c_void_p),
-                        ("mPacketDescriptionCount", ctypes.c_uint32),
-                    ]
-
+                _ASBD, _AQBuf = _mac_queue_types()
                 aq_ref = ctypes.c_void_p
                 buf_ptr = ctypes.POINTER(_AQBuf)
                 cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, aq_ref, buf_ptr)

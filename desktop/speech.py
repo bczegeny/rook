@@ -8,7 +8,6 @@ import http.client
 import ipaddress
 import json
 import math
-import operator
 import os
 import queue
 import re
@@ -90,7 +89,10 @@ class LevelMeter:
     def _rms(samples):
         if not samples:
             return 0.0
-        total = sum(map(operator.mul, samples, samples))
+        import numpy as np
+        # Widen before squaring so full-volume samples cannot overflow.
+        wide = np.frombuffer(samples, dtype=np.int16).astype(np.int64)
+        total = int(wide @ wide)
         return min(1.0, math.sqrt(total / len(samples)) / 32768.0)
 
     def push(self, audio):
@@ -1749,6 +1751,7 @@ def main():
 
     threading.Thread(target=commands, daemon=True).start()
     while True:
+        pcm = audio = None  # Release the previous clip before the worker waits for another request.
         with lock:
             busy = False
             while not speaks and not renders and not eof:
@@ -1779,7 +1782,7 @@ def main():
                 active_render_stop = run_stop
                 if stop.is_set():
                     run_stop.set()
-            chunks = []
+            pcm = bytearray()
             error = None
             preempted = False
             try:
@@ -1791,7 +1794,7 @@ def main():
                             preempted = True
                             run_stop.set()
                             break
-                    chunks.append(audio)
+                    pcm.extend(audio)
             except Exception as exc:
                 error = type(exc).__name__
             finally:
@@ -1816,7 +1819,6 @@ def main():
                     render_stops.pop(rid, None)
                 emit({"type": "render", "id": rid, "error": error, **extra})
                 continue
-            pcm = b"".join(chunks)
             seconds = round(len(pcm) / (2 * sample_rate), 2)
             # Encode off the model loop so a desk speak request queued meanwhile starts immediately.
             encoders.submit(finish_render, rid, pcm, message["path"], seconds, stop, problem)

@@ -10340,7 +10340,8 @@ def check_mailbox():
                 return read
 
             def listing(text):  # The lines of a turn's list, as without_list takes them out.
-                return [line for line in text.split("\n") if line not in without_list(text).split("\n")]
+                rest = set(without_list(text).split("\n"))
+                return [line for line in text.split("\n") if line not in rest]
 
             async def walk_run(kind, target=None, fault=None, point=None, clean=(), calm_after=1, after_abort=None):
                 state.update(run=None, frames=[], points=[], target=target, fault=fault, trace=None, traces=[],
@@ -10483,6 +10484,7 @@ def check_mailbox():
             globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = traced_delivery, 0.001, walk_sleep
             c.deliver_one, c.ensure_agent, c.startup_mail, c.inbox.done = one, marked_agent, startup_mail, done
             c.list_read, c.plugin_hold, c.microphone_busy = counted_read, plugin_hold, microphone_busy
+            c.wait_call_tick = lambda: walk_sleep(1)  # A call hold polls here, on a real second, not asyncio.sleep.
             c.harness.turn = turn
             c.present = lambda path, title, source=None: real_sleep(0, {"ok": True})
             try:
@@ -10527,6 +10529,7 @@ def check_mailbox():
             finally:
                 globals()["delivery"], globals()["RETRY_SECONDS"], asyncio.sleep = real_delivery, real_retry, real_sleep
                 c.harness.turn = real_turn
+                del c.wait_call_tick
                 for code in watched:
                     mon.set_local_events(tool, code, 0)
                 mon.register_callback(tool, mon.events.PY_YIELD, None)
@@ -10849,22 +10852,21 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
     import textwrap
     from collections import deque
     T, U, began = "mcp:walk-t", "mcp:walk-u", time.monotonic()
+    fixture = sqlite3.connect(mailbox.MAILBOX, isolation_level=None)
     clock, real_time = [time.time()], time.time
     time.time = lambda: clock[0]
     count, problems, steps = [0], [], [0]
     ANSWER = "Go with the first option."
     try:
         def db_rows(table):
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
-                return db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            return fixture.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
 
         def restore_rows(table, rows):
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX, isolation_level=None)) as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(f"DELETE FROM {table}")
-                if rows:
-                    db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
-                db.execute("COMMIT")
+            fixture.execute("BEGIN IMMEDIATE")
+            fixture.execute(f"DELETE FROM {table}")
+            if rows:
+                fixture.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+            fixture.execute("COMMIT")
 
         # What Rook holds in memory about named items: each call's one record, with its names, and the turn's ledger
         # of the ids every call of the main agent started under. Nothing else outlives a stop.
@@ -11129,8 +11131,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 if f"{row['summary']} " not in block or row["summary"] != rows[row["id"]]["summary"]:
                     problems.append(("the list does not show an ask whole", row["id"]))
             # Nothing about names is stored outside the process: the send journal is dev's, with no names in it.
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
-                columns = {row[1] for row in db.execute("PRAGMA table_info(sends)")}
+            columns = {row[1] for row in fixture.execute("PRAGMA table_info(sends)")}
             if "closes" in columns:
                 problems.append(("the send journal stores names",))
             # No item closes by a handoff unless the very call of the owner's running turn that named it got its own
@@ -12118,6 +12119,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
         return problems, states, steps[0], time.monotonic() - began
     finally:
         time.time = real_time
+        fixture.close()
 
 
 async def _id_walk(c, flush, depth):
@@ -12299,6 +12301,10 @@ def check_journal():
             c = Companion(SimpleNamespace(wow=False, workspace=Path.cwd()))
         finally:
             AirtypePipeline = real_pipeline
+        if c.journal:
+            resources.callback(c.journal.conn.close)
+        resources.callback(lambda: c.lines_reader and c.lines_reader.close())
+        resources.callback(c.journal_writes.shutdown)
 
         def turn(agent, session, turn_id, text, shots, steer):
             if c.journal and not c.journal_down and not late:  # The row is in before the hand-over, in every path.
@@ -12427,6 +12433,7 @@ def check_journal():
         return sent[-1]
 
     def fresh(name):  # Each scenario starts on its own database, with nothing kept from the last.
+        resources.close()  # Drain the previous scenario's workers before closing their databases.
         mailbox.MAILBOX = journal.MAILBOX = scratch / name / "mailbox.db"
         write_private(STATE / "inbox.json", [])
         for extra in ("timers.json", "timers.json.pre-db", "inbox.json.pre-db", "turns.jsonl"):
@@ -13736,6 +13743,7 @@ def check_journal():
         fresh("client")
         c = await start()
         phone = journal.Journal(client="phone").open()
+        resources.callback(phone.conn.close)
         phone.accept("t-phone", "phone-session", "typed", "Read me the weather.")
         crash(c)
         text = await report(await start())
@@ -14622,7 +14630,8 @@ def check_journal():
             added = statistics.median(timings["with the record"]) - statistics.median(timings["without"])
             print(f"added delay at the median: {added:.2f} ms")
             assert added < 5, added
-    asyncio.run(run())
+    with contextlib.ExitStack() as resources:
+        asyncio.run(run())
     print("Request record across restarts: all checks passed.")
 
 

@@ -406,7 +406,6 @@ BLOOM_PEAK, BLOOM_SIGMA = 0.077, 1.3  # One grain's share of the bloom input d p
 TONE_LUM = (0.574, 0.694, 0.805)  # The Devs pack's three grain tones (tones_lin) as luminance.
 SPARK_LUM = 0.912  # Its sparkle colour (spark_lin) as luminance; a sparkle's core takes 2.25 times (sparkle_boost).
 SPARK_HALO = 0.8  # A sparkle's halo's share of the bloom input against its core's, per unit of its light.
-CAP_STEPS = 32  # A band's light caps: one for each 1/32 of its run.
 BLOOM_AIM = 2.0  # The caps aim this far against the knee (past it, so a lit arc blooms as the loop does): a band mixes grain tones and sizes, so its brightest few sit
 # above its mean.
 
@@ -445,25 +444,22 @@ def _ink(b, tone, base):
 
 
 def _caps(grains, sp, tall):
-    """Per grain, the factor on its light that keeps the summed light of the grains about it under BLOOM_KNEE: knee /
-    max(knee, sum) on screen, the sum taken over every planet grain's soft share, so a dense stretch eases down
-    smoothly instead of clipping flat. A band grain's is a table along its run (CAP_STEPS), as its grains flow; the
-    storm's is its own arc's, seen face on. As factors on light before SCREEN_GAMMA."""
+    """Limit the light of fixed grains near other grains and moving bands. The moving dust uses its own lighting."""
     R, sig2 = tall / 2.0, 2.0 * BLOOM_SIGMA * BLOOM_SIGMA  # tall: as drawn, its seed's size in it (see _tall).
     m1 = _mul(_rz(sp.ring_roll), _rx(-sp.ring_pitch))
     mt = _mul(_rz(sp.tilt), _rx(-sp.pitch))
-    held = _held(grains, m1, mt)
+    held = _held(grains, m1)
     grid, still, lines = {}, {}, {}
 
-    def put(x, y, w, tag):
-        grid.setdefault((int(x // 4.0), int(y // 4.0)), []).append((x, y, w, tag))
+    def put(x, y, w):
+        grid.setdefault((int(x // 4.0), int(y // 4.0)), []).append((x, y, w))
 
-    def field(x, y, skip=False):  # skip: a band's own line (still grains are tagged None).
+    def field(x, y):
         cx, cy, tot = int(x // 4.0), int(y // 4.0), 0.0
         for k in ((cx + i, cy + j) for i in (-1, 0, 1) for j in (-1, 0, 1)):
-            for px, py, w, tag in grid.get(k, ()):
+            for px, py, w in grid.get(k, ()):
                 d2 = (px - x) ** 2 + (py - y) ** 2
-                if tag != skip and d2 < 16.0:
+                if d2 < 16.0:
                     tot += w * math.exp(-d2 / sig2)
         return tot
 
@@ -471,57 +467,27 @@ def _caps(grains, sp, tall):
         if h.__class__ is tuple and h[3] > 0.0:
             q = R / (1.0 - h[2] * PERSP * 0.5)
             still[i] = (h[0] * q, h[1] * q)
-            put(h[0] * q, h[1] * q, _ink(h[3], tone, base), None)
+            put(h[0] * q, h[1] * q, _ink(h[3], tone, base))
         elif part == 3 and glow:
             lines.setdefault((gx, gz), []).append(i)
     for key, idx in lines.items():
-        g, span, m = grains[idx[0]], held[idx[0]], len(idx)
+        g, m = grains[idx[0]], len(idx)
+        span = _band_span(math.atan2(key[1], key[0]), mt)
         ink = sum(_ink(1.0, grains[i][5], grains[i][6]) for i in idx) / m  # Its grains' mix of tones and sizes.
 
-        def at(f, key=key, g=g, span=span, ink=ink):
+        for k in range(2 * m):  # Spread the band's light along its run.
+            f = (k + 0.5) / (2 * m)
             psi = 1.5707963 + span * (f - 0.5)
             x, y, z = _mul_pt(mt, (key[0] * cos(psi), key[1], key[0] * sin(psi)))
             q = R / (1.0 - z * PERSP * 0.5)
             b = g[3] * _lit(x, y, z) * (1.0 if z >= 0.1 else smooth(z / 0.1)) * smooth(f / 0.1) * smooth((1.0 - f) / 0.1)
-            return x * q, y * q, ink * b ** SCREEN_GAMMA
-        lines[key] = (idx, m, at, span)
-        for k in range(2 * m):  # Its line, as the other rails see it: its grains' light spread along their run.
-            x, y, w = at((k + 0.5) / (2 * m))
-            put(x, y, 0.5 * w, key)
+            put(x * q, y * q, 0.5 * (ink * b ** SCREEN_GAMMA))
     caps, dense = [1.0] * len(grains), [g[4] in (0, 3) for g in grains]  # A band or storm grain is never alone.
-    storm = [i for i, g in enumerate(grains) if g[4] == 0 and g[3]]
-    psis = [(math.atan2(grains[i][2], grains[i][0]) - math.atan2(grains[storm[0]][2], grains[storm[0]][0]) + math.pi)
-            % TAU - math.pi for i in storm]  # Along its arc from its first grain, across the angle's wrap.
-    offs = [p - sum(psis) / len(psis) for p in psis] if storm else []
-    sglow = grains[storm[0]][3] if storm else 0.0
     for i, (x, y) in still.items():
         caps[i] = (BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, field(x, y))) ** (1.0 / SCREEN_GAMMA)
         cx, cy = int(x // 4.0), int(y // 4.0)
         dense[i] = any(0.0 < (px - x) ** 2 + (py - y) ** 2 < 2.25 for k in (
-            (cx + a, cy + c) for a in (-1, 0, 1) for c in (-1, 0, 1)) for px, py, _, _ in grid.get(k, ()))
-    for key, (idx, m, at, span) in lines.items():
-        table = []
-        rides = storm and abs(math.atan2(key[1], key[0]) - sp.bands[0]) < 1e-9  # The storm rides this band.
-        for k in range(CAP_STEPS):
-            f = (k + 0.5) / CAP_STEPS
-            x, y, _ = at(f)
-            tot = field(x, y, key)
-            for off in offs if rides else ():  # The storm, centred here: its light and the band's share one cap.
-                psi = 1.5707963 + span * (f - 0.5) + off
-                px, py, pz = _mul_pt(mt, (key[0] * cos(psi) * 1.01, key[1] * 1.01, key[0] * sin(psi) * 1.01))
-                q = R / (1.0 - pz * PERSP * 0.5)
-                if pz > 0.0:
-                    tot += _ink(sglow * _lit(px, py, pz) * (1.0 if pz >= 0.1 else smooth(pz / 0.1)), 1, 0.65) * math.exp(
-                        -((px * q - x) ** 2 + (py * q - y) ** 2) / sig2)
-            for j in range(-16, 17):  # Its own grains: the one here and its neighbours along the run, out of reach,
-                px, py, w = at((f + j / m) % 1.0)  # past its ends too, where a band near the pole closes its loop.
-                tot += w * math.exp(-((px - x) ** 2 + (py - y) ** 2) / sig2)
-            table.append((BLOOM_AIM * BLOOM_KNEE / max(BLOOM_AIM * BLOOM_KNEE, tot)) ** (1.0 / SCREEN_GAMMA))
-        for i in idx:
-            caps[i] = tuple(table)
-        if rides:
-            for i in storm:
-                caps[i] = [span, tuple(table)]
+            (cx + a, cy + c) for a in (-1, 0, 1) for c in (-1, 0, 1)) for px, py, _ in grid.get(k, ()))
     return caps, dense
 
 
@@ -529,18 +495,16 @@ _STILL = {}
 
 
 def _still(grains, mats):
-    """Cache each grain's tone, size factor, and fixed shape data. A limb or ring holds its position and brightness.
-    A band or storm holds its run and light caps. See _caps for how caps keep stacked grains under the bloom."""
-    m1, mt = mats[1], mats[2]
+    """Cache each grain's tone and size, plus the position and light of fixed grains."""
+    m1 = mats[1]
     key = (id(grains), m1)
     if key not in _STILL:
         if len(_STILL) > 256:
             _STILL.clear()
         caps = getattr(grains, "caps", None) or [1.0] * len(grains)
         out = []
-        for i, (g, h, c) in enumerate(zip(grains, _held(grains, m1, mt), caps)):
-            held = ([h, c] if h.__class__ is float else (h[0], h[1], h[2], h[3] * c) if h.__class__ is tuple
-                    else c if c.__class__ is list else h)  # A list: the storm's.
+        for i, (g, h, c) in enumerate(zip(grains, _held(grains, m1), caps)):
+            held = (h[0], h[1], h[2], h[3] * c) if h is not None else None
             tone, base = g[5:7]
             if (i * 0.618034) % 1.0 < TONE_SHARE:
                 tone = min(2, tone + TONE_LIFT)
@@ -549,13 +513,11 @@ def _still(grains, mats):
     return _STILL[key][1]
 
 
-def _held(grains, m1, mt):
-    """_still's records before the light caps: a band grain's is its run alone."""
+def _held(grains, m1):
+    """The fixed grains before the light caps."""
     out = []
     for gx, gy, gz, glow, part, *_ in grains:
-        if part == 3:
-            out.append(_band_span(math.atan2(gz, gx), mt))
-        elif not glow or part not in (1, 2):
+        if not glow or part not in (1, 2):
             out.append(None)
         elif part == 2:
             out.append((gx, gy, 0.0, glow))

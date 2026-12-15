@@ -20,6 +20,7 @@
                                            icons_*.py files, is not found.
 """
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -180,7 +181,6 @@ def check_guard(py, sys_py, only=()):
     unguarded = sorted({file for _, file, _ in entries
                         if "refuse_real_state()" not in (ROOT / file).read_text()})
     assert not unguarded or only, f"check entry points that do not call desk.refuse_real_state(): {unguarded}"
-    problems = []
     with tempfile.TemporaryDirectory(prefix="rk-guard-") as scratch:
         good = Path(scratch, "good")
         good.mkdir()
@@ -195,7 +195,10 @@ def check_guard(py, sys_py, only=()):
         cases = {"the real HOME": ("HOME", "decoy-home"), "CLAUDE_PROJECT_DIR set": ("CLAUDE_PROJECT_DIR", "decoy-project"),
                  "a working folder outside scratch": ("cwd", "decoy-work"),
                  "the owner's user bus": ("DBUS_SESSION_BUS_ADDRESS", "decoy-bus")}
-        for python, file, args in entries:
+
+        def check_entry(entry):
+            python, file, args = entry
+            problems = []
             for case, (name, decoy) in cases.items():
                 folder = Path(scratch, f"{decoy}-{Path(file).stem}-{'-'.join(args)}")
                 folder.mkdir()
@@ -220,6 +223,11 @@ def check_guard(py, sys_py, only=()):
                     problems.append(f"{label} with {case} refused without naming {folder}: {lines[-1]}")
                 if wrote:
                     problems.append(f"{label} with {case} wrote {wrote[:3]} into the decoy")
+            return problems
+
+        # Each entry has its own decoys. Report failures in the original order.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            problems = [line for result in pool.map(check_entry, entries) for line in result]
     for line in problems:
         print(f"FAIL: {line}")
     assert not problems, f"{len(problems)} checks were not refused before a write"

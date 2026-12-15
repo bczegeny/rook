@@ -1501,7 +1501,8 @@ def first_sentence(text):
             continue
         before = raw[:match.start()]
         if punct == ".":
-            found = re.search(r"([^\s(\[\"'\u201c\u2018]+)\Z", before)
+            # Start at a token boundary so a long link is scanned only once.
+            found = re.search(r"(?:^|[\s(\[\"'\u201c\u2018])([^\s(\[\"'\u201c\u2018]+)\Z", before)
             if not found:
                 continue
             token = found.group(1).lstrip("*`#>-")
@@ -2377,17 +2378,15 @@ def mailbox_state(now):
     """(focus, open items, (due check-in items, how many others wait)) for the owner's turn. The owner's turn keeps a
     focus with no end alive. What waits on the owner from an agent never rides on their own turn: the nudge brings it."""
     kinds = [kind for kind in mailbox.CHECKIN_KINDS if kind not in NUDGE_KINDS]
-    return mailbox.focus_touch(now=now), mailbox.items(("open",), now=now), mailbox.checkin(now, kinds=kinds)
+    focus, opened = mailbox.open_with_focus(now, touch=True)
+    return focus, opened, mailbox.checkin_items(opened, focus, now, kinds)
 
 
 def nudge_items(now):
     """(every open item that waits on the owner, the ids of those due by their own schedule), most pressing first,
     under the focus while one is set."""
-    due, _ = mailbox.checkin(now, kinds=NUDGE_KINDS)
-    focus = mailbox.focus_get(now=now)
-    waiting = sorted((item for item in mailbox.items(("open",), focus=focus, now=now) if item["kind"] in NUDGE_KINDS),
-                     key=mailbox._item_sort_key)
-    return waiting, {item["id"] for item in due}
+    waiting = [item for item in mailbox.items(focus=True, now=now) if item["kind"] in NUDGE_KINDS]
+    return waiting, {item["id"] for item in waiting if mailbox.checkin_due_at(item) <= now}
 
 
 def already_mentioned(item):
@@ -2504,7 +2503,7 @@ def held_since(at):
 def held_mail(now, touch=False):
     """(focus, open items) for the held list: what the mailbox may hold back. With touch, the owner's own turn keeps a
     focus with no end alive, as mailbox_state does; else it writes nothing."""
-    return mailbox.focus_touch(now=now) if touch else mailbox.focus_get(now=now), mailbox.items(("open",), now=now)
+    return mailbox.open_with_focus(now, touch=touch)
 
 
 def work_source(event, extra):
@@ -7500,15 +7499,17 @@ class Companion:
     def _recent_answers(self):
         """Return the last 10 non-passed written answers from turns.jsonl for the overlay/Mac answer panel."""
         answers = []
-        for line in log_tail():
+        for line in reversed(log_tail()):
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
             if isinstance(row, dict) and row.get("event") == "response" and row.get("text") and row.get("spoken") \
                     and not passed(row["spoken"]):
-                answers.append(speech.shown(row["text"]))
-        return answers[-10:]
+                answers.append(row["text"])
+                if len(answers) == 10:
+                    break
+        return [speech.shown(text) for text in reversed(answers)]
 
     def send_answers(self):
         answers = self._recent_answers()

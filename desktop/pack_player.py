@@ -495,6 +495,7 @@ class AtlasLoader:
 
     def _run(self):
         while True:
+            data = None  # The worker must not retain the last atlas while it waits.
             with self._cond:
                 while not self._queue:
                     self._cond.wait()
@@ -503,7 +504,6 @@ class AtlasLoader:
                 if gen != self._gen or (self._wanted is not None and path not in self._wanted):
                     continue
                 self._inflight = path
-            data = None
             err = None
             try:
                 data = load_rgba_pixels(path)

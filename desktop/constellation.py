@@ -346,27 +346,31 @@ def _threads(pos, r, links):
         length = math.dist(pos[a], pos[b]) - r[a] - r[b] - 2 * GAP
         bow = BOW * length
         c = _curve(pos[a], pos[b], r[a], r[b], bow)
+        points = [_qpt(c, u / 12) for u in range(13)]
         for k in range(len(pos)):
             if k in (a, b):
                 continue
             for _ in range(8):
-                if min(math.dist(_qpt(c, u / 12), pos[k]) for u in range(13)) >= r[k] + GAP:
+                if all(math.dist(point, pos[k]) >= r[k] + GAP for point in points):
                     break
                 (ax, ay), (bx, by) = pos[a], pos[b]
                 side = (bx - ax) * (pos[k][1] - ay) - (by - ay) * (pos[k][0] - ax)  # > 0: k is to the right.
                 bow = -math.copysign(abs(bow) + 0.08 * length, side)
                 c = _curve(pos[a], pos[b], r[a], r[b], bow)
+                points = [_qpt(c, u / 12) for u in range(13)]
         curves.append(c)
     return curves
 
 
-def _box_hits(box, pos, r, curves, boxes, own):
+def _thread_points(curves):
+    return [_qpt(c, u / 24) for c in curves for u in range(25)]
+
+
+def _box_hits(box, pos, r, points, boxes, own):
     x0, y0, x1, y1 = box[0] - 4, box[1] - 3, box[0] + box[2] + 4, box[1] + box[3] + 3
-    for c in curves:
-        for u in range(25):
-            x, y = _qpt(c, u / 24)
-            if x0 <= x <= x1 and y0 <= y <= y1:
-                return True
+    for x, y in points:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
     for k, (px, py) in enumerate(pos):
         if k != own and math.hypot(max(x0 - px, 0, px - x1), max(y0 - py, 0, py - y1)) < r[k] + 2:
             return True
@@ -377,6 +381,7 @@ def _names(kind, pos, r, curves, sizes, hub):
     """Each name's ink box (x, y, w, h): below for chains and layers, outward for stars and rings, else the next of
     four sides that no thread, glyph or other name touches."""
     boxes = []
+    points = _thread_points(curves)
     for k, ((px, py), (w, h)) in enumerate(zip(pos, sizes)):
         rr = r[k] * 1.08
         low = high = None
@@ -394,7 +399,7 @@ def _names(kind, pos, r, curves, sizes, hub):
         pick = None
         for side in order:
             box = (*sides[side], w, h)
-            if not _box_hits(box, pos, r, curves, boxes, k):
+            if not _box_hits(box, pos, r, points, boxes, k):
                 pick = box
                 break
         boxes.append(pick or (*sides[order[0]], w, h))
@@ -750,8 +755,9 @@ def _check():
             for k in range(len(pos)):  # No thread runs through a third node.
                 if k not in (a, b):
                     assert min(math.dist(_qpt(c, u / 40), pos[k]) for u in range(41)) >= r[k] + GAP - 3, (line, k)
+        points = _thread_points(plan["curves"])
         for k, box in enumerate(plan["names"]):  # No name over a thread.
-            assert not _box_hits((box[0] + 3, box[1] + 2, box[2] - 6, box[3] - 4), pos, r, plan["curves"], [], k), \
+            assert not _box_hits((box[0] + 3, box[1] + 2, box[2] - 6, box[3] - 4), pos, r, points, [], k), \
                 (line, plan["labels"][k])
         assert plan["size"][0] <= WIDTH_MAX + 2 * PAD + 2, (line, plan["size"])
         # An arrowhead's tip keeps the gap from its glyph, and the rest of the head lies further out.

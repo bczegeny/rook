@@ -256,8 +256,8 @@ impl Engine {
             &[0; (orbit::THROWS + SENDS) * 48],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
-        let presence = Presence::new(style);
-        let layer = diagram::Layer::new(&device, &presence.diagram);
+        let mut presence = Presence::new(style);
+        let layer = diagram::Layer::new(&device, &mut presence.diagram);
         let goals = storage(
             &vec![0; MAX_GRAINS * 32 + 640 * 4],
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
@@ -573,8 +573,8 @@ impl Engine {
             _ => self.send(planet),
         }
     }
-    pub(crate) fn diagram(&mut self, diagram: diagram::Diagram) {
-        self.layer = diagram::Layer::new(&self.device, &diagram);
+    pub(crate) fn diagram(&mut self, mut diagram: diagram::Diagram) {
+        self.layer = diagram::Layer::new(&self.device, &mut diagram);
         self.presence.diagram = diagram;
         self.presence.select("diagram", self.time.tick + 1);
     }

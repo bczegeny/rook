@@ -1,5 +1,5 @@
 use crate::json::{Json, quote};
-use std::{cell::Cell, fmt::Write, sync::Arc};
+use std::{fmt::Write, sync::Arc};
 use wgpu::*;
 
 const LOOP: usize = 640;
@@ -49,7 +49,6 @@ impl Seed<'_> {
 
 struct Art {
     size: Extent3d,
-    pixels: Vec<u8>,
     rects: Vec<Rect>,
 }
 
@@ -94,6 +93,7 @@ pub struct Diagram {
     labels: usize,
     names: Vec<(String, f32, f32)>,
     art: Arc<Art>,
+    pixels: Vec<u8>,
     lit: Option<usize>,
     lit_at: f32,
     ending: Option<f32>,
@@ -207,7 +207,6 @@ impl Diagram {
                 height,
                 depth_or_array_layers: 1,
             },
-            pixels: seed.0.to_vec(),
             rects,
         });
         let names = art.rects[2..2 + n]
@@ -224,6 +223,7 @@ impl Diagram {
             labels,
             names,
             art,
+            pixels: seed.0.to_vec(),
             lit: None,
             lit_at: 0.,
             ending: None,
@@ -335,7 +335,6 @@ impl Diagram {
                 height: H as u32,
                 depth_or_array_layers: 1,
             },
-            pixels,
             rects: vec![rect, rect],
         });
         Some(Self {
@@ -345,6 +344,7 @@ impl Diagram {
             labels: 0,
             names,
             art,
+            pixels,
             lit: None,
             lit_at: 0.,
             ending: None,
@@ -520,12 +520,12 @@ pub struct Layer {
     frame: Buffer,
     atlas: Texture,
     art: Arc<Art>,
-    uploaded: Cell<bool>,
+    pending_pixels: Option<Vec<u8>>,
 }
 
 impl Layer {
-    /// Create a layer for this diagram. Recreate it when a graph event replaces the diagram.
-    pub fn new(device: &Device, diagram: &Diagram) -> Self {
+    /// Take the atlas pixels for the first draw. Later frames only need the texture.
+    pub fn new(device: &Device, diagram: &mut Diagram) -> Self {
         let art = Arc::clone(&diagram.art);
         let atlas = device.create_texture(&TextureDescriptor {
             label: Some("Diagram atlas"),
@@ -606,12 +606,12 @@ impl Layer {
             frame,
             atlas,
             art,
-            uploaded: Cell::new(false),
+            pending_pixels: Some(std::mem::take(&mut diagram.pixels)),
         }
     }
 
     pub fn draw(
-        &self,
+        &mut self,
         pass: &mut RenderPass<'_>,
         queue: &Queue,
         diagram: &Diagram,
@@ -623,10 +623,10 @@ impl Layer {
         if !Arc::ptr_eq(&self.art, &diagram.art) {
             return;
         }
-        if !self.uploaded.replace(true) {
+        if let Some(pixels) = self.pending_pixels.take() {
             queue.write_texture(
                 self.atlas.as_image_copy(),
-                &self.art.pixels,
+                &pixels,
                 TexelCopyBufferLayout {
                     bytes_per_row: Some(self.art.size.width * 4),
                     ..Default::default()

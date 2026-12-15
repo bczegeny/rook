@@ -3500,12 +3500,11 @@ def _load_picture(path, info, bounds, scale):
             return box, media, _Picture(frames, (first.get_width(), first.get_height()), "animation")
         # A still: decode near the size it shows at, turn it as the camera said, then scale it to the exact pixels.
         box, media, (pw, ph), nearest = _view_layout(bounds, (nw, nh), scale)
-        if nearest:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+        side = max(pw, ph)
+        if not nearest and max(nw, nh) > side:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, side, side, True)
         else:
-            side = max(pw, ph)
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, side, side, True) if max(nw, nh) > side else (
-                GdkPixbuf.Pixbuf.new_from_file(path))
+            pixbuf = anim.get_static_image()
         pixbuf = pixbuf.apply_embedded_orientation() or pixbuf
         shape = (pixbuf.get_width(), pixbuf.get_height())
         if (shape[0] > shape[1]) != (nw > nh) and nw != nh:
