@@ -3693,33 +3693,12 @@ TALK_CUE_RATE = 48000
 
 
 @cache
-def talk_cue():
-    """The talk key's cue as mono 16-bit PCM at TALK_CUE_RATE: one warm woodblock knock, about 0.11 s. Made once per
-    process, in a few milliseconds."""
-    import math
-    import struct
-    rate = TALK_CUE_RATE
-    length = int(0.11 * rate)
-    out = [0.0] * length
-    seed, low = 777, 0.0
-    for n in range(int(0.003 * rate)):  # The strike: a 3 ms burst of dulled noise, a stick on wood.
-        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
-        low += 0.35 * ((seed / 0x3FFFFFFF - 1.0) - low)
-        out[n] += 0.10 * low * math.exp(-n / (0.0006 * rate))
-    # The block's body: three inharmonic modes that die fast, the higher ones faster, so it knocks and never rings.
-    # The pitch drops 2.5% just after the strike, as struck wood does.
-    for ratio, gain, ring in ((1.0, 1.0, 0.024), (2.32, 0.32, 0.0084), (4.17, 0.12, 0.0043)):
-        phase = 0.0
-        for n in range(length):
-            t = n / rate
-            phase += 2 * math.pi * 820.0 * ratio * (1.0 + 0.025 * math.exp(-t / 0.004)) / rate
-            out[n] += gain * min(1.0, t / 0.0006) * math.exp(-t / ring) * math.sin(phase)
-    fade = int(0.015 * rate)
-    for k in range(fade):  # The last 15 ms ease to silence, so the cue never ends on a click.
-        out[length - fade + k] *= 0.5 + 0.5 * math.cos(math.pi * k / fade)
-    peak = max(abs(v) for v in out)
-    scale = 0.5 / peak  # A peak of half full scale: about -6 dBFS, so nothing clips at any volume.
-    return struct.pack(f"<{length}h", *(round(v * scale * 32767) for v in out))
+def talk_cue(kind="start"):
+    """The talk key's cue as mono 16-bit PCM at TALK_CUE_RATE, from assets/sounds/talk-<kind>.wav: a soft double note
+    as a recording starts ("start") and a light double bubble as it ends ("end"). The owner picked both by ear."""
+    import wave
+    with wave.open(str(Path(__file__).resolve().parent.parent / f"assets/sounds/talk-{kind}.wav")) as cue:
+        return cue.readframes(cue.getnframes())
 
 
 def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):

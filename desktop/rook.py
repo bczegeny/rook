@@ -9889,15 +9889,15 @@ class Companion:
         threading.Thread(target=self.talk_cue, daemon=True).start()  # A press never waits on the cue.
         return self.recording_task
 
-    def talk_cue(self):
-        """Play the talk key's cue when talk_sound is on, at Rook's voice volume. The settings are read at each press, so a
-        change applies at once."""
+    def talk_cue(self, kind="start"):
+        """Play the talk key's start or end cue when talk_sound is on, at Rook's voice volume. The settings are read each
+        time, so a change applies at once."""
         try:
             saved = settings.read_settings()[0]
             volume = saved.get("voice_volume", self.args.voice_volume)
             if settings.talk_sound_in_force(saved)[0] != "on" or volume <= 0:
                 return
-            pcm = _desk.talk_cue()
+            pcm = _desk.talk_cue(kind)
             # The speech player, so the cue plays as Rook's voice does: pw-play on Linux, CoreAudio in process on macOS.
             if error := _desk.play_pcm(_desk.TALK_CUE_RATE, volume, lambda _text, _stop: [pcm], "", threading.Event(),
                                        lambda _span, _audio: None, lambda: None, lambda _seconds: None, [True]):
@@ -10594,6 +10594,8 @@ class Companion:
                         except TimeoutError:
                             released.set()
                         record_ms = round((time.monotonic() - record_began) * 1000)
+                        if not getattr(released, "cancelled", False):  # A chord means typing: no end cue.
+                            threading.Thread(target=self.talk_cue, args=("end",), daemon=True).start()
                         await self.finish_capture(capture)
                         self.recording = False
                         self.hush_hold = False

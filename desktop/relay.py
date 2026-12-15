@@ -998,7 +998,7 @@ def settings_command(argv):
         if value not in settings.TALK_SOUND_MODES:
             leave(f"talk_sound must be on or off. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        utter(f"Saved talk_sound = {value}. " + ("A talk key now plays a short cue as it starts a recording."
+        utter(f"Saved talk_sound = {value}. " + ("A talk key now plays a short cue as a recording starts and another as it ends."
                                                   if value == "on" else "A talk key starts a recording silently."))
         return
     if key == "nightly_reflection":  # The daily restart reads the file each night, so nothing is applied now.
