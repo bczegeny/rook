@@ -367,14 +367,22 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     @try {
+        layer.affineTransform = CGAffineTransformIdentity;
         if (!NSEqualRects(self.frame, frame)) self.frame = frame;
         layer.contentsScale = _scale;
         CGSize sizePx = CGSizeMake(_width, _height);
         if (!CGSizeEqualToSize(layer.drawableSize, sizePx)) layer.drawableSize = sizePx;
-        CGFloat zoom = _stage ? MIN(4, MAX(0.1, [_stage[2] doubleValue])) : 1;
-        CGFloat anchor = NSHeight(self.superview.bounds) - 110 - NSMidY(frame);
-        layer.affineTransform = CGAffineTransformMake(zoom, 0, 0, zoom, [_stage[0] doubleValue],
-                                                     -[_stage[1] doubleValue] + anchor * (1 - zoom));
+        if (_stage) {
+            CGFloat zoom = MIN(4, MAX(0.1, [_stage[2] doubleValue]));
+            CGFloat targetX = NSMidX(self.superview.bounds) + [_stage[0] doubleValue];
+            CGFloat targetY = 110 + [_stage[1] doubleValue];
+            CGPoint pos = layer.position, ap = layer.anchorPoint;
+            CGSize lsize = layer.bounds.size;
+            CGFloat lx = _anchor.x, ly = lsize.height - _anchor.y;
+            CGFloat tx = targetX - pos.x - (lx - ap.x * lsize.width) * zoom;
+            CGFloat ty = (NSHeight(self.superview.bounds) - targetY) - pos.y - (ly - ap.y * lsize.height) * zoom;
+            layer.affineTransform = CGAffineTransformMake(zoom, 0, 0, zoom, tx, ty);
+        }
         if (_surface || _origin) {
             if (![self forwardCommand:@{@"cmd": @"origin", @"x": @(_anchor.x), @"y": @(_anchor.y)}]) return NO;
             _hasOrigin = YES;

@@ -14810,7 +14810,7 @@ class Overlay(Gtk.Application):
         self.rail_pending.connect("clicked", lambda *_: self.rail_scroll.get_vadjustment().set_value(0))
         controls.append(self.rail_pending)
         overlay = Gtk.Button(label="Overlay", css_classes=["rail-switch"], tooltip_text="Switch to the floating overlay")
-        overlay.connect("clicked", lambda *_: self._rail_do({"action": "close"}))
+        overlay.connect("clicked", lambda *_: self._rail_do({"action": "close", "mode": "overlay"}))
         controls.append(overlay)
         hero.add_overlay(controls)
         self.rail_stop_btn = self._button("Stop", self._stop)

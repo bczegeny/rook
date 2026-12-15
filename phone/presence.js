@@ -36,7 +36,7 @@ const RookPresence = (() => {
   let ctx = null;
   let dust = null;  // The WebGL renderer, or null on the 2D canvas.
   let metal = null, metalForm = "loop", compact = false, lastConfig = null, onLayout = null;
-  let peek = null;
+  let peek = null, spatialMotion = false;
   let observer;
   let width = 0;
   let height = 0;
@@ -148,6 +148,7 @@ const RookPresence = (() => {
   }
 
   function fit(manifest) {
+    if (metal && spatialMotion && lastConfig && stats.running) return;
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
     const backingScale = (metal && metalScale) || window.devicePixelRatio || 1;
@@ -739,14 +740,27 @@ const RookPresence = (() => {
     if (!stats.orbitFit) return;
     const surface = peek?.surface;
     sendCommand({ cmd: "orbit_y", value: -(peek?.fy ?? 0) });
-    sendCommand(surface ? { cmd: "origin", x: surface.origin_x, y: surface.origin_y } : { cmd: "origin" });
+    if (!spatialMotion) {
+      sendCommand(surface ? { cmd: "origin", x: surface.origin_x, y: surface.origin_y } : { cmd: "origin" });
+    }
     sendCommand({ cmd: "orbit_fit2", ...peek?.orbit });
   }
 
+  function setSpatialMotion(active) {
+    spatialMotion = active;
+    if (!active && metal) {
+      lastConfig = null;
+      fit();
+      sendPeekGeometry();
+    }
+  }
+
   function setPeek(layout) {
+    const previous = peek;
     peek = layout;
     if (!data) return;
-    if (peek) compact = false;
+    if (peek && !window.rookSpatialFrames) compact = false;
+    if (metal && spatialMotion && previous && peek && previous.fy === peek.fy) return;
     fit();
     if (!metal) return;
     // offset_y follows the working form. Cancel it for the parked loop and both orbit lanes.
@@ -772,7 +786,8 @@ const RookPresence = (() => {
       stats.orbitFit = supported;
       if (peek) sendPeekGeometry();
     }
-    const small = !peek && anchorTop === 110 && layout.compact && !layout.active && !layout.offset_y;
+    const small = anchorTop === 110 && layout.compact && !layout.active &&
+      (!peek ? !layout.offset_y : window.rookSpatialFrames === true && layout.form === "loop");
     if (compact !== small) {
       compact = small;
       fit();
@@ -1023,7 +1038,7 @@ const RookPresence = (() => {
     return { label: data?.activityLabels[name], form: Boolean(data?.activities[name]) };
   }
 
-  return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, form, stats, wake, halt,
+  return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, setSpatialMotion, form, stats, wake, halt,
            sendCommand, setLabels, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
            _onMetalScale: value => { if (metal) { metalScale = value; fit(); } },
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };

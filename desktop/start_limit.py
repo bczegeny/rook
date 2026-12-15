@@ -67,9 +67,31 @@ def failed(now=None):
     os._exit(0)
 
 
+def _python_exe(data_dir):
+    """Resolve a runnable venv Python when invoked through the Tier 2 Rook.app shim (without importing desk)."""
+    exe = Path(sys.executable)
+    if len(exe.parents) > 2 and exe.parent.name == "MacOS":
+        meta_path = exe.parents[1] / "Resources/rook-venv.json"
+        if meta_path.is_file():
+            candidates = []
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                site_pkg = meta.get("site_packages") if isinstance(meta, dict) else None
+                if isinstance(site_pkg, str) and site_pkg and len(Path(site_pkg).parents) > 2:
+                    candidates.append(Path(site_pkg).parents[2] / "bin/python")
+            except (OSError, ValueError):
+                pass
+            candidates.append(data_dir / "rook/venv/bin/python")
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+    return sys.executable
+
+
 def recovered():
     """Run the recovery tool, which restarts nothing here: this exit does. Return whether it rolled a deploy back."""
-    tool = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "rook/recover.py"
+    data_dir = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    tool = data_dir / "rook/recover.py"
     options = {}
     if sys.platform == "win32":
         tool = tool.parent / "recovery/recover.py"
@@ -77,7 +99,7 @@ def recovered():
     if not tool.is_file():
         return False
     try:
-        return subprocess.run([sys.executable, str(tool), "--no-service"], capture_output=True,
+        return subprocess.run([_python_exe(data_dir), str(tool), "--no-service"], capture_output=True,
                               timeout=60, **options).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -163,6 +185,22 @@ def check():
         record.unlink(missing_ok=True)
         assert start("linux").returncode == 1 and not record.exists() and not calls.exists()
         assert install("linux") is False and sys.excepthook is sys.__excepthook__
+        # 6. Tier 2 Rook.app shim resolves back to the self-contained venv Python for recover.py.
+        from unittest.mock import patch
+        venv_py = base / "t2/venv/bin/python"
+        site_pkg = base / "t2/venv/lib/python3.12/site-packages"
+        shim = base / "t2/Rook.app/Contents/MacOS/Rook"
+        res = base / "t2/Rook.app/Contents/Resources"
+        for d in (venv_py.parent, site_pkg, shim.parent, res):
+            d.mkdir(parents=True)
+        venv_py.write_text("#!/bin/sh\n")
+        venv_py.chmod(0o755)
+        shim.write_text("#!/bin/sh\n")
+        shim.chmod(0o755)
+        (res / "rook-venv.json").write_text(json.dumps({"python_home": str(base / "pyhome"),
+                                                        "site_packages": str(site_pkg)}))
+        with patch.object(sys, "executable", str(shim)):
+            assert _python_exe(data) == str(venv_py)
     print("Start limit: all checks passed.")
 
 

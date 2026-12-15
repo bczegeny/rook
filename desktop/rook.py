@@ -18,7 +18,12 @@ import re
 import shlex
 import shutil
 import signal
+import site
 import socket
+
+_TIER2_PYTHON_HOME = os.environ.pop("PYTHONHOME", None)
+if _tier2_site := os.environ.get("ROOK_SITE_PACKAGES"):
+    site.addsitedir(_tier2_site)
 import sqlite3
 import stat
 import struct
@@ -400,6 +405,8 @@ SIGNIN_FIX = {"claude": "Run claude auth login in a terminal to sign in again.",
               "antigravity": "Run agy in a terminal and finish the Google sign-in.",
               "codex": "Run codex login in a terminal to sign in again.",
               "pi": "Run pi in a terminal and type /login to sign in again."}
+CLAUDE_VERSION_ERROR = re.compile(r"does not support this model version|claude_code_version_too_old|"
+                                  r"\d+\.\d+\.\d+\s+or newer is required", re.IGNORECASE)
 # A recording whose loudest block RMS stays under this is digital silence: the input gives no sound at all. A real
 # microphone's noise floor sits far above it, near AirType's silence floor of 0.008.
 MIC_SILENT_PEAK = 1e-5
@@ -407,7 +414,10 @@ MIC_SILENT_REPEAT = 600  # The microphone line is said at most once in this many
 
 
 def failure_line(agent, name, error):
-    """The one sentence Rook says for a failed turn: how to sign in again, or a plain line. Never the raw error."""
+    """Give a spoken recovery step when we recognize the error. Never read the raw error aloud."""
+    if agent == "claude" and CLAUDE_VERSION_ERROR.search(error or ""):
+        return ("Claude Code is out of date for this model. Run claude update or brew upgrade claude-code "
+                "in a terminal, then restart me.")
     if SIGNIN_ERROR.search(error or ""):
         # A spoken line holds no paths: the plain command. relay.py verify prints the full path.
         fix = (f"Run {' '.join(harness.LOGIN[agent])} in a terminal on this computer to sign in again."
@@ -8003,7 +8013,7 @@ class Companion:
                         "fallback": self.fallback}
             if arg == "python":  # The interpreters this Rook really runs, wherever they live.
                 voice = relay.voice_python(DATA.parent)
-                return {"ok": True, "python": sys.executable, "voice": str(voice) if voice else None,
+                return {"ok": True, "python": _desk.python_exe(), "voice": str(voice) if voice else None,
                         "hf_home": os.environ.get("HF_HOME"), "cache": str(_desk.cache_dir())}
             if arg in ("keys", "mic"):
                 if self.python_host_running():
@@ -13204,7 +13214,10 @@ class Companion:
     async def renderer_panel_request(self, message, surface):
         if surface is not self.mode_surface():
             return
-        reply = await self.panel_request({"action": "close"} if message["event"] == "panel_close" else message)
+        request = message
+        if message["event"] == "panel_close":
+            request = {"action": "close", **({"mode": "overlay"} if message.get("mode") == "overlay" else {})}
+        reply = await self.panel_request(request)
         if "request_id" in message:
             self.mode_out(surface, {"event": "panel_result", "request_id": message["request_id"],
                                     "revision": self.mode_revision, **reply})
@@ -13230,6 +13243,16 @@ class Companion:
                     if action != "open" and (self.panel_open or not opened):
                         requested = self.panel_width
                     width = max(280, min(480, 360 if requested is None else requested))
+                    leave_peek = False
+                    if message.get("action") == "close" and message.get("mode") == "overlay":
+                        try:
+                            saved = relay.read_settings(strict=True)[0]
+                            leave_peek = self.peek_visible or saved.get("presence_mode") == "peek"
+                            if leave_peek:
+                                relay.save_presence_setting("presence_mode", "overlay")
+                                self.peek_visible = False
+                        except (OSError, ValueError) as exc:
+                            return {"ok": False, "error": f"Rook could not save Overlay mode. {exc}"}
                     self.mode_revision += 1
                     self.panel_pending = {"event": "panel", "revision": self.mode_revision,
                                           "open": opened, "width": width, "demo": demo,
@@ -13237,10 +13260,14 @@ class Companion:
                                           "monitor": self.panel_monitor if self.panel_open else ""}
                     self.panel_waiter = asyncio.Event()
                     try:
+                        if leave_peek:
+                            await self.write_control(self.mode_surface(), self.peek_control())
                         await self.write_panel()
                         await self.panel_waiter.wait()
                         if self.panel_pending is not None:
                             raise BrokenPipeError
+                        if leave_peek:
+                            self.peek_visible = False
                     finally:
                         self.panel_pending = self.panel_waiter = None
                 return {"ok": True, "open": self.panel_open, "width": self.panel_width,
@@ -13320,10 +13347,12 @@ class Companion:
             if self.use_keys:
                 args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
             try:
+                helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
+                if _TIER2_PYTHON_HOME:
+                    helper_env["PYTHONHOME"] = _TIER2_PYTHON_HOME
                 self.mac_helper = await asyncio.create_subprocess_exec(
                     *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    env={**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token},
-                    **_desk.subprocess_kwargs())
+                    env=helper_env, **_desk.subprocess_kwargs())
                 if self.python_host_running():
                     _desk.PLATFORM.media_key_rpc = self.mac_media_key
                 try:

@@ -69,8 +69,8 @@ relay.py pronounce sense add WORD SPELLING SENSE [--voice small|medium]|sense re
                             lists it from Rook's next start.
                             medium-fixes off stops Rook's built-in respellings on the medium voice, for a larger
                             model that says the words right. The owner's own entries still apply.
-relay.py audition           Play two medium voices, Sound Engineer then Ember, through the running
-                            Rook. Without the medium voice it plays two small voices. It saves nothing.
+relay.py audition [VOICE]   Play Sound Engineer and Ember, or two small voices, through the running Rook.
+                            Give one voice name to replay just that sample. It saves nothing.
 relay.py voice bench [--json]
                             Benchmark available local voices (after silent warm-up) and show thinking vs voice timing.
 relay.py onboard --scan [--as t3|herdr|pi|none]
@@ -287,7 +287,7 @@ relay.py restart --cancel   Withdraw a waiting restart or overlay reload so its 
 relay.py mac-access [check|setup|ask|open|wait|restart GRANT|done]
                             On a Mac: say which permissions Rook has, show Apple's prompt for one, or open
                             its System Settings list. setup walks through all four permissions and restarts once.
-                            restart saves the onboarding step and restarts Rook through
+                            wait watches one permission. restart saves the onboarding step and restarts Rook through
                             launchd after this turn. done forgets the step. GRANT is microphone, input, screen,
                             accessibility, or automation.
 relay.py reload overlay [--timeout DURATION] [--reason TEXT]
@@ -1100,7 +1100,7 @@ def settings_command(argv):
         if not from_previous:  # A comma list of key names, or none for no talk key. +Key adds keys, -Key drops them.
             change, value = (value[0], value[1:]) if value[:1] in ("+", "-") else ("", value)
             names = [] if value.lower() == "none" else [name.strip() for name in value.split(",") if name.strip()]
-            fit = [next((k for k in settings.TALK_KEY_NAMES if fold(k) == fold(name)), None) for name in names]
+            fit = [settings.talk_key_name(name) for name in names]
             if None in fit:
                 leave(f"{names[fit.index(None)]} is not a talk key Rook knows. Choose from " + (
                     f"{', '.join(settings.MAC_TALK_KEY_NAMES)}." if desk.IS_MAC else
@@ -3819,7 +3819,7 @@ MAC_WAIT_SECONDS = 100  # One wait fits inside a two-minute tool call.
 MAC_ACCESS_GRANTS = ("microphone", "input", "screen", "accessibility")
 
 
-def mac_access(ask=None):
+def mac_access(ask=None, *, fresh=False):
     """Check the login agent's permissions, even when called from Terminal."""
     import tempfile
     flags = ["--request-access", ask] if ask else ["--check-access"]
@@ -3839,7 +3839,7 @@ def mac_access(ask=None):
 
     host, identity = desk.mac_install()
     try:
-        if host == "python":
+        if host == "python" and not fresh:
             answer = ask_rook("mac-access" + (f" {ask}" if ask else ""), wait=timeout + 2)
             if answer is not None:
                 if answer.get("ok") and isinstance(answer.get("access"), dict):
@@ -3853,12 +3853,39 @@ def mac_access(ask=None):
             with tempfile.TemporaryDirectory(prefix="rook-access-") as folder:
                 output = Path(folder) / "access.jsonl"
                 output.touch(mode=0o600)
+                bootstrapped = False
                 if host == "python":
                     python = (desk.mac_app() / "Contents/MacOS/Rook" if identity == "Rook" else
                               desk.data_dir() / "rook/venv/bin/python")
+                    if fresh and not python.is_file():
+                        sys.exit(f"Cannot check {identity} at {python}.")
                     label = f"com.rook.access.{Path(folder).name}"
-                    command = ["launchctl", "submit", "-l", label, "-o", str(output), "--",
-                               str(python) if python.is_file() else sys.executable, str(desk.MAC_HOST), *flags]
+                    exe = str(python) if python.is_file() else sys.executable
+                    if identity == "Rook" and python.is_file():
+                        import plistlib
+                        env = desk.mac_tier2_env()
+                        for key in ("PYTHONHOME", "ROOK_SITE_PACKAGES"):
+                            if not env.get(key) and (val := os.environ.get(key)):
+                                env[key] = val
+                        if not env.get("PYTHONHOME") or not env.get("ROOK_SITE_PACKAGES"):
+                            sys.exit(f"Cannot check {identity}: missing Python environment metadata in {desk.mac_app()}.")
+                        plist_path = Path(folder) / f"{label}.plist"
+                        plist_data = {
+                            "Label": label,
+                            "ProgramArguments": [exe, str(desk.MAC_HOST), *flags],
+                            "EnvironmentVariables": {**env, "ROOK_MAC_HOST": "python", "ROOK_MAC_TIER": "2"},
+                            "RunAtLoad": True,
+                            "LimitLoadToSessionType": "Aqua",
+                            "StandardOutPath": str(output),
+                        }
+                        plist_path.write_bytes(plistlib.dumps(plist_data))
+                        plist_path.chmod(0o600)
+                        domain = f"gui/{os.getuid()}"
+                        command = ["launchctl", "bootstrap", domain, str(plist_path)]
+                        bootstrapped = True
+                    else:
+                        command = ["launchctl", "submit", "-l", label, "-o", str(output), "--",
+                                   exe, str(desk.MAC_HOST), *flags]
                 else:
                     command = ["/usr/bin/open", "-n", "-g", "--stdout", str(output), str(desk.mac_app()),
                                "--args", *flags]
@@ -3870,7 +3897,9 @@ def mac_access(ask=None):
                             return state
                         time.sleep(0.1)
                 finally:
-                    if host == "python":
+                    if bootstrapped:
+                        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
+                    elif host == "python":
                         subprocess.run(["launchctl", "remove", label], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as error:
         sys.exit(f"{identity} could not check the permissions: {error}")
@@ -3883,13 +3912,26 @@ def mac_allowed(state, name):
 
 def mac_wait(name, setup=False):
     end = time.monotonic() + MAC_WAIT_SECONDS
+    print(f"Watching {name} for {desk.mac_install()[1]}...", file=sys.stderr, flush=True)
+    fresh = False
+    error = None
     while time.monotonic() < end:
-        if mac_allowed(mac_access(), name):
-            print(f"{name}: allowed.")
-            return True
+        try:
+            state = mac_access(fresh=fresh)
+            error = None
+            if mac_allowed(state, name):
+                print(f"{name}: allowed.", flush=True)
+                return state
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            if error is None:
+                print(f"Permission check failed. Still watching {name}.", file=sys.stderr, flush=True)
+            error = str(exc)
+        # The running process can cache a denial until it restarts. Check the same app in a new process.
+        fresh = not fresh and name in ("input", "screen")
         time.sleep(2)
     retry = "setup" if setup else f"wait {name}"
-    print(f"{name}: still not allowed after {MAC_WAIT_SECONDS} seconds. Run relay.py mac-access {retry} again.")
+    result = f"could not confirm access ({error})" if error else "still not allowed"
+    print(f"{name}: {result} after {MAC_WAIT_SECONDS} seconds. Run relay.py mac-access {retry} again.")
     return False
 
 
@@ -3919,10 +3961,9 @@ def mac_access_command(argv):
         saved.write_text(json.dumps({"step": grant, "at": round(time.time())}))
         write_note(f"Onboarding restarted Rook for the {grant} permission. Run relay.py mac-access to check it took, "
                    "then go on with onboarding from that step.")
-        subprocess.Popen([sys.executable, str(SCRIPT), "mac-access", "kick", grant], start_new_session=True,
+        subprocess.Popen([desk.python_exe(), str(SCRIPT), "mac-access", "kick", grant], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if verb != "wait":
-            print("Rook restarts through launchd once this turn ends, and onboarding goes on from this step.")
+        print("Rook restarts through launchd once this turn ends, and onboarding goes on from this step.")
 
     if verb == "restart":
         return restart(grant)
@@ -3941,13 +3982,16 @@ def mac_access_command(argv):
         return
     if verb == "wait":
         if mac_wait(grant) and grant in ("input", "screen"):
-            restart(grant)
+            print(f"After granting both Input Monitoring and Screen Recording, run relay.py mac-access restart {grant} once.")
         return
     if verb == "check":
         verb = None
     host, identity = desk.mac_install()
     state = mac_access(grant if verb == "ask" else None)
     if verb == "setup":
+        if not all(mac_allowed(state, name) for name in ("input", "screen")):
+            print(f"Enable Input Monitoring and Screen Recording for {identity}. Choose Later if macOS asks to quit. "
+                  "Rook will restart once after setup.", flush=True)
         # A person can grant the last permission after a timeout. Resume the pending restart in that case.
         try:
             changed = json.loads(saved.read_text()).get("pending")
@@ -3962,9 +4006,9 @@ def mac_access_command(argv):
             state = mac_access(name)
             if not mac_allowed(state, name):
                 mac_access_command(["open", name])
-                if not mac_wait(name, setup=True):
+                state = mac_wait(name, setup=True)
+                if not state:
                     sys.exit(1)
-                state = mac_access()
             changed = name
         if changed in MAC_ACCESS_GRANTS:
             restart(changed)

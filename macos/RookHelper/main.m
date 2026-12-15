@@ -5,6 +5,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <IOKit/hidsystem/ev_keymap.h>
+#import <QuartzCore/CALayer.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <WebKit/WebKit.h>
 #include <errno.h>
@@ -880,6 +881,8 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     if (useMetal()) {
         self.dust = [[MetalDust alloc] initWithFrame:NSZeroRect];
         self.dust.wantsLayer = YES;
+        self.dust.layer.opaque = NO;
+        self.dust.layer.backgroundColor = NULL;
         self.dust.hidden = YES;
         self.dust.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin;
         if (self.smokeSeconds) {
@@ -899,12 +902,20 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     webView.navigationDelegate = self;
     [webView setValue:@NO forKey:@"drawsBackground"];
+    if (@available(macOS 12.0, *)) {
+        webView.underPageBackgroundColor = [NSColor clearColor];
+    }
+    webView.wantsLayer = YES;
+    webView.layer.opaque = NO;
+    webView.layer.backgroundColor = NULL;
 
 #ifdef ROOK_METAL
     if (self.dust) {
         self.dust.webView = webView;
         NSView *stack = [[FirstMouseView alloc] initWithFrame:webView.frame];
         stack.wantsLayer = YES;
+        stack.layer.opaque = NO;
+        stack.layer.backgroundColor = NULL;
         [stack addSubview:self.dust];
         [stack addSubview:webView];
         panel.contentView = stack;
@@ -1554,7 +1565,10 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
         [self restoreFrame:monitor];
     } else if ([body[@"event"] isEqual:@"panel_request"] && [action isEqual:@"close"]
                && [body[@"request_id"] isKindOfClass:NSString.class]) {
-        emitJSON(@{@"event": @"panel_request", @"action": @"close", @"request_id": body[@"request_id"]});
+        NSMutableDictionary *request = [@{@"event": @"panel_request", @"action": @"close",
+                                          @"request_id": body[@"request_id"]} mutableCopy];
+        if ([body[@"mode"] isEqual:@"overlay"]) request[@"mode"] = @"overlay";
+        emitJSON(request);
     } else if ([action isEqualToString:@"open_url"]) {
         NSString *raw = [body[@"url"] isKindOfClass:[NSString class]] ? body[@"url"] : nil;
         NSURL *url = raw ? [NSURL URLWithString:raw] : nil;
@@ -1575,6 +1589,8 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
             if (![key isKindOfClass:[NSString class]] || ![answers[key] isKindOfClass:[NSString class]]) return;
         }
         emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
+    } else if ([action isEqual:@"panel_close"] && [body[@"mode"] isEqual:@"overlay"]) {
+        emitJSON(@{@"event": action, @"mode": @"overlay"});
     } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"panel_close"]) {
         emitJSON(@{@"event": action});
     } else if ([action isEqualToString:@"debug_replay"]) {

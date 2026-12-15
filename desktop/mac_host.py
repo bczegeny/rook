@@ -9,12 +9,19 @@ import plistlib
 import queue
 import re
 import shutil
+import site
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+
+_TIER2_PYTHON_HOME = os.environ.pop("PYTHONHOME", None)
+if _tier2_site := os.environ.get("ROOK_SITE_PACKAGES"):
+    site.addsitedir(_tier2_site)
 
 if __package__:
     from . import mac_host_metal as metal
@@ -675,8 +682,11 @@ def viewer_event(body):
 
 def panel_event(body):
     action = body.get("action")
+    mode = {"mode": "overlay"} if body.get("mode") == "overlay" else {}
     if action == "close" and body.get("event") == "panel_request" and isinstance(body.get("request_id"), str):
-        return {"event": "panel_request", "action": "close", "request_id": body["request_id"]}
+        return {"event": "panel_request", "action": "close", "request_id": body["request_id"], **mode}
+    if action == "panel_close":
+        return {"event": action, **mode}
     if action == "typed":
         text = body["text"] if isinstance(body.get("text"), str) else ""
         images = body["images"] if isinstance(body.get("images"), list) else []
@@ -687,7 +697,7 @@ def panel_event(body):
         if (isinstance(card, str) and card and type(allow) is bool and isinstance(answers, dict)
                 and all(isinstance(k, str) and isinstance(v, str) for k, v in answers.items())):
             return {"event": action, "allow": allow, "card": card, "answers": answers}
-    if action in ("interrupt", "panel_close"):
+    if action == "interrupt":
         return {"event": action}
     if action == "debug_replay" and body.get("shift", True) is True:
         return {"event": action, "shift": True}
@@ -766,19 +776,32 @@ class SpatialDrag:
     def __init__(self, host):
         self.host = host
         self.generation = self.seq = 0
-        self.token = self.request = self.origin = self.pending = self.pending_gen = None
+        self.token = self.request = self.origin = self.pending = self.pending_gen = self.target_monitor = None
         self.in_flight = self.finishing = self.settling = False
-        self.timer = self.local = self.global_monitor = None
+        self.timer = self.settle_timer = self.local = self.global_monitor = None
+        self.hero = 0
+
+    def expand(self, area, stage):
+        h = self.host
+        old = h.panel.frame()
+        sx, sy, zoom = stage
+        start = [sx + A.NSMidX(old) - A.NSMidX(area), sy + A.NSMaxY(area) - A.NSMaxY(old), zoom]
+        with h.placement():
+            if h.dust:
+                h.dust.set_idle(False)
+                h.dust.set_dragging(True)
+                if not h.dust.surface:
+                    h.dust.apply_stage(start, None)
+            h.frame(area)
+        return start
 
     def start(self, body):
         h = self.host
         request = body.get("request")
         if not number(request):
             return
-        if h.companion or body.get("revision") != h.revision:
+        if h.companion or body.get("revision") != h.revision or (self.token and not self.settling):
             h.page("spatialCancel", {"request": request})
-            return
-        if self.token and not self.settling:
             return
         self.stop_input()
         h.cancel_motion()
@@ -792,15 +815,17 @@ class SpatialDrag:
                        "width": dock_width(h.dock, screen.visibleFrame().size.width), "demo": h.dock.get("demo", "live"),
                        "spot": [h.rx, h.ry], "hold": h.hold or {},
                        "press": {"x": press.x, "y": A.NSMaxY(A.NSScreen.screens()[0].frame()) - press.y}}
+        self.target_monitor = None
         h.hold = self.pending_gen = None
         self.request = request
         token = self.token = str(uuid.uuid4()).upper()
         self.generation += 1
         self.seq = 0
         self.finishing = self.settling = False
-        if h.dust:
-            h.dust.set_dragging(True)
-        h.frame(screen.visibleFrame())
+        self.hero = 1 if h.docked else 0
+        self.start_surface = h.dust.surface if h.dust else None
+        stage = body.get("stage")
+        self.expand(screen.visibleFrame(), stage if metal.numbers(stage, 3) else [0, 0, 1])
 
         def observe(event):
             if token != self.token:
@@ -816,23 +841,28 @@ class SpatialDrag:
         def global_event(event):
             observe(event)
 
-        def sample(clock):
-            if token == self.token:
-                self.track()
-
         mask = A.NSEventMaskLeftMouseUp | A.NSEventMaskRightMouseDown | A.NSEventMaskKeyDown
         self.local = A.NSEvent.addLocalMonitorForEventsMatchingMask_handler_(mask, observe)
         self.global_monitor = A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, global_event)
-        self.timer = timer(1 / 60, sample)
+        if hasattr(h.web, "displayLinkWithTarget_selector_"):
+            self.timer = h.web.displayLinkWithTarget_selector_(h.delegate, "dragFrame:")
+        if self.timer:
+            hz = screen.maximumFramesPerSecond() or 60
+            self.timer.setPreferredFrameRateRange_((min(60, hz), hz, hz))
+            self.timer.addToRunLoop_forMode_(NS.NSRunLoop.mainRunLoop(), NS.NSRunLoopCommonModes)
+        else:
+            self.timer = timer(1 / 60, lambda clock: self.track())
         self.track()
 
     def stop_input(self):
         if self.timer:
             self.timer.invalidate()
+        if self.settle_timer:
+            self.settle_timer.invalidate()
         for monitor in (self.local, self.global_monitor):
             if monitor:
                 A.NSEvent.removeMonitor_(monitor)
-        self.timer = self.local = self.global_monitor = self.pending = None
+        self.timer = self.settle_timer = self.local = self.global_monitor = self.pending = None
 
     def clear(self):
         self.stop_input()
@@ -840,8 +870,10 @@ class SpatialDrag:
         self.token = self.origin = None
         h = self.host
         if h.dust:
-            h.dust.set_dragging(False)
             h.dust.set_peek(h.peek_visible)
+            h.dust.set_dragging(False)
+            h.dust.set_idle(h.at_rest)
+            h.sync_hero()
         if not h.panel.takes_keys and h.panel.isKeyWindow():
             h.hand_back()
 
@@ -852,12 +884,36 @@ class SpatialDrag:
         h.page("spatialCancel", {"dragToken": self.token, "request": self.request})
         if self.origin:
             h.hold = self.origin.get("hold") or None
+            if h.dust:
+                h.dust.apply_stage(None, self.start_surface)
         self.settled()
 
     def settled(self):
-        monitor = (self.origin or {}).get("displayId") or self.host.dock.get("monitor")
-        self.clear()
-        self.host.restore(monitor)
+        h, token = self.host, self.token
+        monitor = self.target_monitor or (self.origin or {}).get("displayId") or h.dock.get("monitor")
+        self.target_monitor = None
+        old = h.panel.frame()
+        with h.placement():
+            h.restore(monitor)
+            frame = h.panel.frame()
+            dx, dy = old.origin.x - frame.origin.x, A.NSMaxY(frame) - A.NSMaxY(old)
+            h.hits = [A.NSOffsetRect(hit, dx, dy) for hit in h.hits]
+            h.hits_version += 1
+            zoom = h.dust.stage[2] if h.dust and h.dust.stage else None
+            self.clear()
+            if h.dust and h.docked:
+                h.dust.apply_stage([0, 2, zoom or min(0.82, frame.size.width / 350)], None)
+        h.update_mouse()
+        h.page("spatialRestored", {"dragToken": token, "width": frame.size.width, "height": frame.size.height})
+
+    def watchdog(self, seconds):
+        token = self.token
+
+        def expired(clock):
+            if self.settling and self.token == token:
+                self.cancel()
+
+        self.settle_timer = timer(seconds, expired, False)
 
     def track(self, release=None):
         if not self.token:
@@ -912,8 +968,10 @@ class SpatialDrag:
                         or result.get("sampleSeq") != sample["sampleSeq"] or real_down(53)):
                     self.cancel()
                 else:
-                    self.host.frame(screen.visibleFrame())
-                    self.host.stage(result)
+                    with self.host.placement():
+                        self.hero = result.get("hero", 0)
+                        self.host.frame(screen.visibleFrame())
+                        self.host.panel_state(result)
                     if terminal:
                         self.finish(result, sample)
             self.send()
@@ -937,9 +995,9 @@ class SpatialDrag:
     def finish(self, result, sample):
         h = self.host
         self.settling = True
+        self.stop_input()
         commit = result.get("commit")
         if "commit" in result:
-            self.stop_input()
             screen = sample["screen"]
             monitor = screen["monitor"]
             if not self.valid(commit, monitor):
@@ -956,12 +1014,11 @@ class SpatialDrag:
                     h.rx, h.ry = commit["rx"], commit["ry"]
                 else:
                     h.hold = {"monitor": monitor, "focus": monitor_id(active_screen())}
+            self.target_monitor = monitor
             self.origin = None
             h.emit(commit)
+        self.watchdog(0.45)
         h.page("spatialFinish", self.token)
-        if commit and not h.docked:
-            self.clear()
-            h.restore(commit["monitor"])
 
 
 class Host:
@@ -970,8 +1027,10 @@ class Host:
         self.session = str(uuid.uuid4()).upper()
         self.revision = self.rx = self.ry = self.min_width = self.min_height = 0
         self.desired = self.current = self.companion_name = ""
-        self.companion = self.hold = self.motion = self.follow = self.outside = None
-        self.dust = self.tap = self.quick = self.panel = self.web = None
+        self.companion = self.hold = self.follow = self.outside = None
+        self.dust = self.hero_bg = self.tap = self.quick = self.panel = self.web = None
+        self.mouse_cache = None
+        self.hits_version = 0
         self.loaded = self.peek = self.docked = self.panel_open = self.quick_open = False
         self.at_rest = True
         self.dock, self.hits, self.monitors, self.timers = {}, [], [], []
@@ -988,9 +1047,48 @@ class Host:
     def page(self, method, value):
         self.js(f"window.rookPresenceHost?.{method}({json.dumps(value, allow_nan=False)})")
 
+    @contextmanager
+    def placement(self):
+        Q.CATransaction.begin()
+        Q.CATransaction.setDisableActions_(True)
+        try:
+            yield
+            dust = self.dust
+            if dust and dust.engine and dust.dirty:
+                previous = (dust.width, dust.height, dust.anchor) if dust.tier != (0, 0) else None
+                if not dust.commit_surface():
+                    dust.fail()
+                elif dust.clock and previous != (dust.width, dust.height, dust.anchor):
+                    dust.display(dust.last_tick)
+        finally:
+            Q.CATransaction.commit()
+
     def frame(self, frame):
         if self.panel.frame() != frame:
             self.panel.setFrame_display_(frame, True)
+            self.mouse_cache = None
+            if self.dust:
+                self.dust.bounds_changed()
+            if self.loaded and not self.drag.token:
+                self.page("refreshHits", None)
+        self.sync_hero()
+
+    def sync_hero(self):
+        if not self.hero_bg:
+            return
+        alpha = self.drag.hero if self.drag.token else int(self.docked)
+        if not alpha:
+            self.hero_bg.setHidden_(True)
+            return
+        bounds = self.panel.contentView().bounds()
+        width = self.dock.get("width", bounds.size.width)
+        x = 0 if self.dock.get("side") == "left" else bounds.size.width - width
+        frame = A.NSMakeRect(x, bounds.size.height - 216, width, 216)
+        if self.hero_bg.frame() != frame or self.hero_bg.isHidden():
+            self.hero_bg.setFrame_(frame)
+            self.hero_bg.setNeedsDisplay_(True)
+        self.hero_bg.setAlphaValue_(alpha)
+        self.hero_bg.setHidden_(False)
 
     def panel_frame(self, screen):
         visible = screen.visibleFrame() if screen else A.NSMakeRect(0, 0, 1280, 800)
@@ -1008,34 +1106,38 @@ class Host:
         return A.NSMakeRect(x, y, w, h)
 
     def cancel_motion(self):
-        for clock in (self.follow, self.motion):
-            if clock:
-                clock.invalidate()
-        self.follow = self.motion = None
+        if self.follow:
+            self.follow.invalidate()
+        self.follow = None
 
     def move(self, screen, target, seconds):
         start = self.panel.frame()
-        if seconds <= 0 or A.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion() or start == target:
+        if (seconds <= 0 or not self.loaded or start == target
+                or A.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion()):
+            if self.peek:
+                self.apply_peek(False)
             self.frame(target)
+            self.page("setPanelDock", self.dock)
             return
-        began = uptime()
-
-        def step(clock):
-            t = (uptime() - began) / seconds
-            end = target if self.docked else self.panel_frame(screen)
-            if t >= 1:
-                clock.invalidate()
-                self.motion = None
-                self.frame(end)
-                return
-            mix = t * t * (3 - 2 * t)
-            values = [a + mix * (b - a) for a, b in zip((*start.origin, *start.size), (*end.origin, *end.size))]
-            self.frame(A.NSIntegralRect(A.NSMakeRect(*values)))
-
-        self.motion = timer(1 / 60, step)
+        # Keep WebKit at one size for the whole glide, as for a drag into the rail.
+        area = screen.visibleFrame()
+        drag = self.drag
+        drag.token = str(uuid.uuid4()).upper()
+        drag.request = None
+        drag.target_monitor = monitor_id(screen)
+        drag.settling = True
+        drag.hero = 0 if self.docked else 1
+        stage = self.dust.stage if self.dust else None
+        initial = drag.expand(area, stage or ([0, 0, 1] if self.docked else [0, 2, min(0.82, start.size.width / 350)]))
+        if self.peek_visible:
+            self.apply_peek(False)
+        end = [A.NSMidX(target) - A.NSMidX(area), A.NSMaxY(area) - A.NSMaxY(target) + (2 if self.docked else 0), 1]
+        drag.watchdog(seconds + 0.45)
+        self.page("spatialDock", {"dragToken": drag.token, "dock": self.dock, "from": initial, "to": end,
+                                  "duration": seconds * 1000})
 
     def follow_active(self, note=None):
-        if self.peek or self.companion or self.docked or self.drag.token or self.motion:
+        if self.peek or self.companion or self.docked or self.drag.token:
             return
         target = active_screen() if len(A.NSScreen.screens()) > 1 else None
         if not target:
@@ -1065,10 +1167,10 @@ class Host:
 
     def restore(self, monitor):
         screen = screen_named(monitor) or A.NSScreen.mainScreen()
-        if self.docked:
-            self.apply_dock(self.dock, screen, 0, False)
-        elif self.peek_visible:
-            self.apply_peek(False)
+        if self.docked and screen:
+            self.frame(self.dock_frame(screen))
+        elif self.peek_visible and screen:
+            self.frame(screen.visibleFrame())
         elif screen:
             self.frame(self.panel_frame(screen))
 
@@ -1098,6 +1200,12 @@ class Host:
                        "revision": self.revision, "on": self.peek_visible, "monitor": monitor_id(screen),
                        "rx": x / w, "ry": y / h})
 
+    def dock_frame(self, screen):
+        area = screen.visibleFrame()
+        width = self.dock["width"]
+        x = area.origin.x if self.dock["side"] == "left" else A.NSMaxX(area) - width
+        return A.NSMakeRect(x, area.origin.y, width, area.size.height)
+
     def apply_dock(self, command, screen, seconds, notify):
         self.cancel_motion()
         screen = screen_named(command.get("monitor")) or screen or A.NSScreen.mainScreen()
@@ -1109,20 +1217,20 @@ class Host:
         area = active.visibleFrame() if active else A.NSZeroRect
         width = dock_width(command, area.size.width)
         left = command.get("side") == "left"
-        target = (A.NSMakeRect(area.origin.x if left else A.NSMaxX(area) - width, area.origin.y, width, area.size.height)
-                  if self.docked else self.panel_frame(active))
-        if self.peek:
-            self.apply_peek(False)
-        if self.companion:
-            self.frame(area)
-        elif not self.peek_visible:
-            self.move(active, target, seconds)
         self.dock = {"event": "panel_applied", "revision": self.revision, "open": self.docked, "width": width,
                      "side": "left" if left else "right", "monitor": monitor_id(active),
                      "monitor_name": active.localizedName() or "" if active else "",
                      "demo": command.get("demo", "live") if self.docked else "live",
                      "companion_connected": bool(self.companion)}
-        self.page("setPanelDock", self.dock)
+        if self.peek_visible:
+            active = screen_named(self.desired) or screen_named(self.current) or A.NSScreen.mainScreen()
+        if self.companion or self.peek_visible:
+            if not active:
+                return
+            target = active.visibleFrame()
+        else:
+            target = self.dock_frame(active) if self.docked else self.panel_frame(active)
+        self.move(active, target, 0 if self.companion else seconds)
         if notify:
             self.emit(self.dock)
 
@@ -1195,12 +1303,17 @@ class Host:
 
     def update_planet(self, event):
         if not self.dust.interactive and not self.dust.planet_hit:
+            if not self.drag.token:
+                self.update_mouse()
             return
         point = self.panel.convertPointFromScreen_(screen_point(event))
         hit = self.planet_hit(point)
         if hit == self.dust.planet_hit:
+            if not self.drag.token:
+                self.update_mouse()
             return
         self.dust.planet_hit = hit
+        self.mouse_cache = None
         entering = hit and self.panel.ignoresMouseEvents()
         self.update_mouse()
         if entering and not self.panel.ignoresMouseEvents():
@@ -1211,11 +1324,16 @@ class Host:
         interactive = not self.panel.ignoresMouseEvents()
         if not self.smoke:
             at, frame = A.NSEvent.mouseLocation(), self.panel.frame()
+            pressed = A.NSEvent.pressedMouseButtons()
+            key = (round(at.x, 1), round(at.y, 1), pressed, frame, self.hits_version, interactive)
+            if not self.drag.token and key == self.mouse_cache:
+                return
+            self.mouse_cache = key
             page = (at.x - frame.origin.x, A.NSMaxY(frame) - at.y)
             if self.dust:
                 take = self.dust.planet_hit = self.dust.interactive and self.planet_hit(self.panel.convertPointFromScreen_(at))
             take = take or any(A.NSPointInRect(page, rect) for rect in self.hits)
-            if interactive and A.NSEvent.pressedMouseButtons():
+            if interactive and pressed:
                 take = True
         if take != interactive:
             if not take:
@@ -1233,6 +1351,7 @@ class Host:
             return
         hits = body.get("hits")
         self.hits = [A.NSMakeRect(*hit) for hit in hits if metal.numbers(hit, 4)] if isinstance(hits, list) else []
+        self.hits_version += 1
 
         def size(value):
             return metal.rounded(min(value, 10000)) if number(value) and value > 0 else 0
@@ -1254,26 +1373,36 @@ class Host:
                     self.hand_back()
         self.quick_open = body.get("quick") is True
         self.watch_outside((opened or self.quick_open) and not self.docked and not body.get("docked"))
-        if resize and not (self.drag.token or self.docked or self.peek or self.companion or self.motion):
+        if resize and not (self.drag.token or self.docked or self.peek or self.companion):
             self.frame(self.panel_frame(self.panel.screen() or A.NSScreen.mainScreen()))
         if become:
             self.panel.makeKeyAndOrderFront_(None)
             if self.panel.firstResponder() != self.web:
                 self.panel.makeFirstResponder_(self.web)
-        if not self.drag.token or self.drag.settling:
-            self.stage(body)
+        self.stage(body)
         self.update_mouse()
 
     def panel_message(self, body):
         action = body.get("action")
         if action == "panel_state":
+            viewport = body.get("viewport")
+            if self.drag.token or (metal.numbers(viewport, 2) and
+                                   any(abs(a - b) > 1 for a, b in zip(viewport, self.panel.frame().size))):
+                return
             self.panel_state(body)
         elif action == "spatial_start":
             self.drag.start(body)
         elif action == "spatial_cancel" and body.get("request") == self.drag.request:
             self.drag.cancel()
-        elif action == "spatial_settled" and self.drag.settling and body.get("dragToken") == self.drag.token:
-            self.drag.settled()
+        elif (action in ("spatial_frame", "spatial_settled") and self.drag.settling
+              and body.get("dragToken") == self.drag.token):
+            self.drag.hero = body.get("hero", 0)
+            self.panel_state(body)
+            if action == "spatial_settled":
+                self.drag.settled()
+            else:
+                with self.placement():
+                    self.sync_hero()
         elif action == "open_url" and isinstance(body.get("url"), str):
             url = NS.NSURL.URLWithString_(body["url"])
             if url and (url.scheme() or "").lower() in ("http", "https"):
@@ -1376,6 +1505,8 @@ class Host:
                 if isinstance(state, str):
                     self.at_rest = (state in ("ready", "hidden", "result", "error")
                                     or (state == "thinking" and overlay.get("quiet") is True))
+                    if self.dust:
+                        self.dust.set_idle(self.at_rest and not self.drag.token)
             self.js(f"window.rookPresenceHost?.apply({json.dumps(kind)}, {json.dumps(message, allow_nan=False)})")
 
     def read_input(self):
@@ -1444,7 +1575,7 @@ class Host:
         self.activity = NS.NSProcessInfo.processInfo().beginActivityWithOptions_reason_(
             NS.NSActivityUserInitiatedAllowingIdleSystemSleep | NS.NSActivityLatencyCritical,
             "Keep Rook presence rendering at display refresh rate")
-        PresencePanel, PresenceWebView, FirstMouseView, Delegate = app_classes(self)
+        PresencePanel, PresenceWebView, FirstMouseView, PanelHeroView, Delegate = app_classes(self)
         self.delegate = Delegate.new()
         frame = self.panel_frame(A.NSScreen.mainScreen())
         style = A.NSWindowStyleMaskBorderless | A.NSWindowStyleMaskNonactivatingPanel
@@ -1465,7 +1596,7 @@ class Host:
         config.setWebsiteDataStore_(W.WKWebsiteDataStore.nonPersistentDataStore())
         controller = self.controller = config.userContentController()
         controller.addUserScript_(W.WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
-            "window.rookSpatial = true;", W.WKUserScriptInjectionTimeAtDocumentStart, True))
+            "window.rookSpatial = window.rookSpatialFrames = true;", W.WKUserScriptInjectionTimeAtDocumentStart, True))
         controller.addScriptMessageHandler_name_(self.delegate, "rookPanel")
         self.dust = metal.make_metal(controller, self.read_message, self.smoke)
         web = self.web = PresenceWebView.alloc().initWithFrame_configuration_(((0, 0), frame.size), config)
@@ -1476,13 +1607,28 @@ class Host:
         web.setAutoresizingMask_(A.NSViewWidthSizable | A.NSViewHeightSizable)
         web.setNavigationDelegate_(self.delegate)
         web.setValue_forKey_(False, "drawsBackground")
+        if web.respondsToSelector_("setUnderPageBackgroundColor:"):
+            web.setUnderPageBackgroundColor_(A.NSColor.clearColor())
+        web.setWantsLayer_(True)
+        if web.layer():
+            web.layer().setOpaque_(False)
+            web.layer().setBackgroundColor_(None)
         if self.dust:
             self.dust.web = web
+            self.dust.set_idle(self.at_rest)
             stack = FirstMouseView.alloc().initWithFrame_(web.frame())
             stack.setWantsLayer_(True)
+            if stack.layer():
+                stack.layer().setOpaque_(False)
+                stack.layer().setBackgroundColor_(None)
+            self.hero_bg = PanelHeroView.alloc().initWithFrame_(A.NSZeroRect)
+            self.hero_bg.setHidden_(True)
+            stack.addSubview_(self.hero_bg)
             stack.addSubview_(self.dust.view)
             stack.addSubview_(web)
             panel.setContentView_(stack)
+            NS.NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+                self.delegate, "windowDidResize:", A.NSWindowDidResizeNotification, panel)
         else:
             panel.setContentView_(web)
         panel.orderFrontRegardless()
@@ -1497,7 +1643,7 @@ class Host:
         if token := os.environ.get("ROOK_PRESENCE_TOKEN"):
             request.setValue_forHTTPHeaderField_(token, "X-Rook-Presence-Token")
         web.loadRequest_(request)
-        self.timers = [timer(1, self.follow_active), timer(0.03, self.update_mouse)]
+        self.timers = [timer(1, self.follow_active), timer(0.05, self.update_mouse)]
         if self.dust:
             def local(event):
                 self.update_planet(event)
@@ -1545,6 +1691,35 @@ def app_classes(host):
         def acceptsFirstMouse_(self, event):
             return True
 
+    def color(r, g, b):
+        return A.NSColor.colorWithSRGBRed_green_blue_alpha_(r / 255, g / 255, b / 255, 1).CGColor()
+
+    outer = color(0x0f, 0x10, 0x12)
+    gradient = Q.CGGradientCreateWithColors(Q.CGColorSpaceCreateWithName(Q.kCGColorSpaceSRGB),
+                                            [color(0x21, 0x1c, 0x16), color(0x14, 0x13, 0x14), outer, outer],
+                                            [0, 0.47, 0.78, 1])
+    edge = color(0x35, 0x31, 0x2b)
+
+    class PanelHeroView(A.NSView):
+        def drawRect_(self, rect):
+            w, h = self.bounds().size
+            gctx = A.NSGraphicsContext.currentContext()
+            if w <= 0 or h <= 0 or not gctx:
+                return
+            ctx = gctx.CGContext()
+            Q.CGContextSetFillColorWithColor(ctx, outer)
+            Q.CGContextFillRect(ctx, self.bounds())
+            Q.CGContextSaveGState(ctx)
+            # CSS uses the farthest corner. AppKit measures y from the bottom.
+            Q.CGContextTranslateCTM(ctx, w / 2, h * 0.45)
+            Q.CGContextScaleCTM(ctx, w / 2, h * 0.55)
+            Q.CGContextDrawRadialGradient(ctx, gradient, (0, 0), 0, (0, 0), math.sqrt(2),
+                                          Q.kCGGradientDrawsAfterEndLocation)
+            Q.CGContextRestoreGState(ctx)
+            x = w - 1 if host.dock.get("side", "right") == "left" else 0
+            Q.CGContextSetFillColorWithColor(ctx, edge)
+            Q.CGContextFillRect(ctx, A.NSMakeRect(x, 0, 1, h))
+
     class PresenceWebView(W.WKWebView):
         def acceptsFirstMouse_(self, event):
             return True
@@ -1590,12 +1765,21 @@ def app_classes(host):
 
     # PyObjC 13 needs the inherited WebKit block metadata for the navigation decision.
     class RookHostDelegate(NS.NSObject):
+        def dragFrame_(self, link):
+            if link == host.drag.timer:
+                host.drag.track()
+
         def keyboardLayoutChanged_(self, note):
             if host.quick.chord:
                 host.quick.arm(host.quick.chord)
 
         def screensChanged_(self, note):
             host.screens_changed()
+
+        def windowDidResize_(self, note):
+            if host.dust:
+                host.dust.bounds_changed()
+            host.sync_hero()
 
         def userContentController_didReceiveScriptMessage_(self, controller, message):
             body = host.read_message(message, "rookPanel")
@@ -1629,7 +1813,7 @@ def app_classes(host):
                 host.dust.stop()
             stop_app()
 
-    return PresencePanel, PresenceWebView, FirstMouseView, RookHostDelegate
+    return PresencePanel, PresenceWebView, FirstMouseView, PanelHeroView, RookHostDelegate
 
 
 def stop_app():
@@ -1667,14 +1851,11 @@ def make_tier2_shim(private_python, site_packages, out_app, bundle_id="com.rook.
         raise ValueError("The bundle name must be a single file name.")
     contents = out_app / "Contents"
     executable = contents / "MacOS" / bundle_name
-    version = site_packages.parent.name
-    if not re.fullmatch(r"python[0-9]+\.[0-9]+", version):
-        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    link = contents / "lib" / version / "site-packages"
-    # The installer stages a fresh app and owns replacement of an existing installation.
+    resources = contents / "Resources"
+    # Keep only standard bundle directories inside Contents so macOS codesign seals the app strictly.
     contents.mkdir(parents=True)
     executable.parent.mkdir()
-    link.parent.mkdir(parents=True)
+    resources.mkdir()
     shutil.copy2(source, executable)
     executable.chmod(0o755)
     info = {"CFBundleDevelopmentRegion": "en", "CFBundleExecutable": bundle_name, "CFBundleIdentifier": bundle_id,
@@ -1684,13 +1865,18 @@ def make_tier2_shim(private_python, site_packages, out_app, bundle_id="com.rook.
             "NSMicrophoneUsageDescription": "Rook listens for your voice when you press the talk key.",
             "NSAppleEventsUsageDescription": "Rook controls apps like Music when you ask it to."}
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    (contents / "pyvenv.cfg").write_text(f"home = {source.parent}\ninclude-system-site-packages = false\n",
-                                         encoding="utf-8")
-    link.symlink_to(packages, target_is_directory=True)
+    (resources / "rook-venv.json").write_text(
+        json.dumps({"python_home": str(source.parent.parent), "site_packages": str(packages)}, indent=2) + "\n",
+        encoding="utf-8")
+    if sys.platform == "darwin" and shutil.which("codesign"):
+        subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", bundle_id, str(out_app)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     return executable
 
 
 def self_check():
+    from unittest.mock import Mock, patch
+
     header = Path(__file__).resolve().parents[1] / "scripts/particles/rook_particles.h"
     types = {"MetalEngine*": C.c_void_p, "void*": C.c_void_p, "constuint8_t*": C.c_void_p, "uint8_t*": C.c_void_p,
              "size_t": C.c_size_t, "size_t*": C.POINTER(C.c_size_t), "bool": C.c_bool, "void": None,
@@ -1735,6 +1921,56 @@ def self_check():
     assert viewer_event(shown)["event"] == "shown"
     assert not viewer_event(dict(shown, width=True)) and not viewer_event(dict(shown, path="extra"))
     assert not panel_event({"action": "permission", "allow": 1, "card": "a", "answers": {}})
+    close = {"event": "panel_request", "request_id": "rail", "action": "close", "mode": "overlay"}
+    assert panel_event(close) == close
+    assert panel_event({"action": "panel_close", "mode": "overlay"}) == {"event": "panel_close", "mode": "overlay"}
+    assert panel_event({"action": "panel_close", "mode": "peek"}) == {"event": "panel_close"}
+    dust = metal.MetalDust(None)
+    dust.set_peek(True)
+    assert dust.surface_tier(256, 200) == (256, 200)
+    assert dust.surface_tier(741, 200) == (1480, 960)
+    dust.set_peek(False)
+    assert dust.surface_tier(257, 200) == (740, 600)
+    dust.compact = True
+    dust.place(152, 10, 256, 200, 2, 100)
+    dust.set_dragging(True)
+    surface = [505, 137, 693, 443, 346.5, 210]
+    dust.apply_stage(None, surface)
+    assert dust.rect == (152, 10, 256, 200) and dust.surface_tier(*dust.rect[2:]) == (256, 200)
+    assert metal.motion_transform(None, surface, 840, (0, 0)) == (851.5, 347, 1)
+    assert metal.motion_transform([660, 2, 0.82], None, 840, (0, 0)) == (1500, 112, 0.82)
+    assert metal.motion_transform([0, 24, 1], None, 840, (0, -70)) == (840, 204, 1)
+    # AppKit layer-backed NSViews default to anchorPoint=(0, 0); scaled Panel and Companion frames must stay centered.
+    for ap in ((0.0, 0.0), (0.5, 0.5)):
+        pos = (52 + ap[0] * 256, 753 + ap[1] * 200)
+        z, tx, ty = metal.layer_transform(180, 112, 0.82, pos, (256, 200), (128, 100), ap, 963)
+        mx = pos[0] + (128 - ap[0] * 256) * z + tx
+        my = 963 - (pos[1] + (100 - ap[1] * 200) * z + ty)
+        assert abs(mx - 180) < 1e-6 and abs(my - 112) < 1e-6, (ap, mx, my)
+        pos_wide = (-190 + ap[0] * 740, 423 + ap[1] * 600)
+        z, tx, ty = metal.layer_transform(180, 112, 0.82, pos_wide, (740, 600), (370, 170), ap, 963)
+        mx = pos_wide[0] + (370 - ap[0] * 740) * z + tx
+        my = 963 - (pos_wide[1] + (430 - ap[1] * 600) * z + ty)
+        assert abs(mx - 180) < 1e-6 and abs(my - 112) < 1e-6, (ap, mx, my)
+    dust.set_peek(True)
+    dust.set_dragging(False)
+    assert dust.rect == (723.5, 247, 256, 200)
+    dust.set_peek(False)
+    assert dust.surface_tier(256, 200) == (256, 200)
+    dust.clock, dust.hz = Mock(), 120
+    with patch.object(time, "monotonic", return_value=1) as now:
+        dust.set_idle(True)
+        dust.update_rate()
+        assert not dust.throttled
+        now.return_value = 2.5
+        dust.update_rate()
+        dust.clock.setPreferredFrameRateRange_.assert_called_once_with((15, 20, 20))
+        dust.apply_stage(None, None)
+        dust.clock.setPreferredFrameRateRange_.assert_called_with((60, 120, 120))
+        now.return_value = 5
+        dust.interactive = True
+        dust.update_rate()
+        assert not dust.throttled
     assert park_point(-1, 2, 800, 600) == (100, 556) and dock_width({"width": 520}, 1000) == 300
     host = Host(argparse.Namespace(smoke_seconds=None), out.append)
     host.drag.origin = {"mode": "peek", "revision": 3}
@@ -1748,14 +1984,23 @@ def self_check():
         python, packages, app = base / "python", base / "packages", base / "Rook.app"
         python.write_bytes(b"interpreter")
         packages.mkdir()
-        exe = make_tier2_shim(python, packages, app)
+        with patch.object(subprocess, "run") as sign:
+            exe = make_tier2_shim(python, packages, app)
+            if sys.platform != "darwin":
+                sign.assert_not_called()
+            signed = base / "Signed.app"
+            with patch.object(sys, "platform", "darwin"), patch.object(shutil, "which", return_value="/usr/bin/codesign"):
+                make_tier2_shim(python, packages, signed, "com.rook.check")
+            sign.assert_called_with(["codesign", "--force", "--sign", "-", "--identifier", "com.rook.check", str(signed)],
+                                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         contents = app / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
         assert exe == contents / "MacOS/Rook" and exe.read_bytes() == python.read_bytes() and exe.stat().st_mode & 0o111
         assert info["CFBundleExecutable"] == exe.name and info["LSUIElement"] and info["NSMicrophoneUsageDescription"]
-        assert f"home = {python.resolve().parent}\n" in (contents / "pyvenv.cfg").read_text()
-        link = contents / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-        assert link.is_symlink() and link.resolve() == packages.resolve()
+        venv_meta = json.loads((contents / "Resources/rook-venv.json").read_text())
+        assert venv_meta["python_home"] == str(python.resolve().parent.parent)
+        assert venv_meta["site_packages"] == str(packages.resolve())
+        assert not (contents / "pyvenv.cfg").exists() and not (contents / "lib").exists()
     print("mac_host self-check: passed.")
     return 0
 

@@ -1544,7 +1544,7 @@ class Watcher:
         entry = machines().get(machine)
         if not entry or not scopes:
             return
-        py = sys.executable if machine == local_machine() else "python3"
+        py = desk.python_exe() if machine == local_machine() else "python3"
         output, error = await output_of(on_quietly(machine, py, "-c", SCAN_SCRIPT, entry["t3"], *scopes),
                                         LIST_SECONDS)
         self.scanned.add(machine)

@@ -900,6 +900,9 @@ def check_presence(phone, scratch):
         """)
         phone.wait("el('panel-pending').textContent === '1 waiting'")
         assert phone.js("panel().docked && !panel().open && !panel().keys && hit('panel-dock')")
+        assert phone.js("""el("panel-dock").classList.contains("has-pending") &&
+            getComputedStyle(document.querySelector(".panel-horizon")).opacity === "1" &&
+            el("panel-caption").getBoundingClientRect().bottom + 1 === el("panel-feed").getBoundingClientRect().top""")
         phone.js("rookPresenceHost.toggleQuickType()")
         assert phone.js("panel().docked && !panel().quick && panel().keys && document.activeElement === el('answer-compose')")
         assert phone.js("""el('panel-send').getBoundingClientRect().top > innerHeight - 60 &&
@@ -933,7 +936,7 @@ def check_presence(phone, scratch):
             editor.selectionStart === 2 && editor.selectionEnd === 7 && !el("answer-pasted").hidden &&
             recent.open && el("panel-feed").scrollTop === 120 && !el("panel-error").textContent""")
         phone.js("dockPanel(3, true); el('panel-close').click()")
-        assert phone.js("lastForm().state === 'listening' && events.at(-1).action === 'panel_close'")
+        assert phone.js("lastForm().state === 'listening' && events.at(-1)") == {"action": "panel_close", "mode": "overlay"}
         phone.js("dockPanel(4, false); dockPanel(3, true)")
         assert phone.js("!panel().open && !panel().docked && !panel().keys && editor.value === 'Keep this draft'")
         phone.js("rookPresenceHost.toggleQuickType('open')")
@@ -1158,7 +1161,7 @@ def check_presence(phone, scratch):
 def check_spatial(phone, base, pointer):
     """Drive the native sample protocol with real pointer capture and a monotonic clock."""
     phone.page.call("Emulation.setDeviceMetricsOverride", width=1200, height=800, deviceScaleFactor=1, mobile=False)
-    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookSpatial = true")
+    phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookSpatial = window.rookSpatialFrames = true")
     phone.page.call("Page.navigate", url=base + "presence")
     phone.wait("window.rookPresenceHost?.spatial && rookPresenceHost.info().connected && rookPresenceHost.info().metalV2")
     phone.js("""
@@ -1166,6 +1169,9 @@ def check_spatial(phone, base, pointer):
       const rect = id => el(id).getBoundingClientRect();
       const panel = () => events.findLast(e => e.action === "panel_state");
       const center = () => {const r = rect("swarm-hit"); return [r.x+r.width/2, r.y+r.height/2]};
+      // Chromium rounds the scaled hit box to floats. Check the actual stage translation exactly.
+      const inHero = () => Math.abs(center()[0] - rect("panel-dock").width / 2) < 0.001 &&
+        Math.abs(center()[1] - 112) < 0.001 && new DOMMatrix(getComputedStyle(el("presence-form")).transform).f === 2;
       const area = {x:-1200,y:40,w:1200,h:800}, point = (x,y) => ({x:x+area.x,y:y+area.y});
       const screenInfo = {area, monitor:"7", monitor_name:"Side", width:360, home:point(600,110)};
       const frames = [{x:-1200,y:0,w:1200,h:840},{x:0,y:0,w:1600,h:900}];
@@ -1182,6 +1188,8 @@ def check_spatial(phone, base, pointer):
         start = {request:e.request, revision:e.revision, session:"renderer", gen:++gen, dragToken:"drag"+gen,
           press:point(x,y), origin:origin(), screen:screenInfo, index:0, frames};
       };
+      const landed = () => events.findLast(e => e.action === "spatial_settled" && e.dragToken === start.dragToken);
+      const restore = (dragToken=start.dragToken) => host.spatialRestored({dragToken,width:innerWidth,height:innerHeight});
       const sample = (x,y,time=1) => ({...start, pointer:point(x,y), time, sampleSeq:++seq});
       const tick = (...args) => host.spatialTick(sample(...args));
       const drop = (...args) => {
@@ -1208,7 +1216,11 @@ def check_spatial(phone, base, pointer):
     assert phone.js("""tick(688,110).stage[0] > 31 && Math.abs(center()[0] - 631.0588235) < 0.001 &&
         rect("snap-dock").width === 128 && !el("snap-dock").hidden && getComputedStyle(el("snap-dock")).pointerEvents === "none" &&
         !panel().hits.some(h => h[2] === 128) && !drop(688,110).commit && host.info().phase === "settling" """)
-    phone.wait("host.info().phase === 'idle' && center()[0] === 600 && el('snap-dock').hidden")
+    phone.wait("landed() && center()[0] === 600")
+    phone.js('restore("stale")')
+    assert phone.js('host.info().phase === "settling" && el("presence-form").style.transform !== ""')
+    phone.js("restore()")
+    assert phone.js("host.info().phase === 'idle' && center()[0] === 600 && el('snap-dock').hidden")
     assert phone.js("!effects().length && !panel().open && editor.value === 'draft'")
     press()
     assert phone.js("tick(689,110).surface.length === 6 && !effects().length && host.info().phase === 'free'")
@@ -1234,16 +1246,19 @@ def check_spatial(phone, base, pointer):
       webkit.messageHandlers.rookMetalEngine.postMessage = async m => { commands.push(m); return m.effect !== "shimmer"; };
     """)
     press()
+    phone.js("""const writes = () => [events.filter(e => e.action === "panel_state").length,
+      commands.filter(c => c.cmd === "configure").length].join(); const beforeDrag = writes()""")
     assert phone.js("""tick(689,110).surface && host.spatialTick(oldSample) === null &&
         host.spatialTick({...sample(2,3),dragToken:"old"}) === null &&
         tick(800,350,1.1).surface && center()[0] === 800 && center()[1] === 350""")
-    assert phone.js("""effects().length === 1 && effects()[0].kind === "containment_break" &&
+    assert phone.js("""writes() === beforeDrag && effects().length === 1 && effects()[0].kind === "containment_break" &&
         host.info().metalV2 && !commands.some(c => c.cmd === "stop")""")
     assert phone.js("""tick(604,110,1.2) && host.info().zone === "dock" && tick(800,350,1.3) &&
         drop(800,350,1.4).commit.mode === "peek" && host.spatialDrop(sample(3,4)) === null &&
         effects().length === 1 && lastDrop.commit.origin === "overlay" && lastDrop.commit.event === "mode_commit" &&
         lastDrop.commit.revision === 10 && lastDrop.commit.monitor === "7" && lastDrop.commit.rx === 800/1200""")
-    phone.js("result(11,true); result(9,false,{},gen-1)")
+    phone.wait("landed()")
+    phone.js("restore(); result(11,true); result(9,false,{},gen-1)")
     assert phone.js("host.info().revision === 11 && host.info().peek.cy === 390")
     press()
     assert phone.js("""tick(1195,350,2) && el("snap-edge").hidden && tick(1195,350,2.2) &&
@@ -1256,21 +1271,26 @@ def check_spatial(phone, base, pointer):
     assert phone.js("""drop(5,380).commit.side === "left" && lastDrop.commit.mode === "panel" &&
         host.info().docked && el("panel-dock").dataset.side === "left" """)
     phone.js("result(13,true)")
-    phone.wait("host.info().phase === 'idle' && el('snap-edge').hidden")
-    assert phone.js("""rect("panel-dock").left === 0 && Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 &&
-        center()[1] === 112 && document.elementFromPoint(...center()) === el("swarm-hit") &&
+    phone.wait("landed()")
+    assert phone.js("landed().stage[0] === -420 && landed().hero === 1 && inHero()")
+    phone.js("restore()")
+    assert phone.js("host.info().phase === 'idle' && el('snap-edge').hidden")
+    assert phone.js("""rect("panel-dock").left === 0 && inHero() && document.elementFromPoint(...center()) === el("swarm-hit") &&
         rect("panel-status").bottom < rect("swarm-hit").top && editor.value === "draft" """)
     phone.js("""host.apply("overlay",{state:"thinking"}); el("panel-close").click()""")
-    assert phone.js("""Math.abs(center()[0] - rect("panel-dock").width / 2) < 1 && center()[1] === 112 &&
+    assert phone.js("""inHero() &&
         rect("panel-status").bottom < rect("swarm-hit").top &&
         rect("swarm-hit").bottom < rect("panel-feed").top && events.at(-1).event === "panel_request" &&
-        events.at(-1).action === "close" && host.info().docked""")
+        events.at(-1).action === "close" && events.at(-1).mode === "overlay" && host.info().docked &&
+        document.body.classList.contains("metal-host") &&
+        getComputedStyle(el("panel-dock").querySelector("header")).backgroundImage === "none" """)
     phone.js("""host.apply("panel_result",{request_id:events.at(-1).request_id, revision:13, ok:false});
       host.apply("overlay",{state:"ready"})""")
     phone.js("editor.focus()")
     press()
-    assert phone.js("""tick(150,120) && host.info().docked && !panel().keys && tick(9,150) &&
-        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170) &&
+    assert phone.js("""!tick(150,120).keys && host.info().docked && tick(9,150).stage[2] === 0.82 &&
+        start.origin.mode === "panel" && center()[0] > 130 && center()[0] < 140 &&
+        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170,1.05).stage[2] > 0.9 &&
         tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
     phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
     assert phone.js("host.info().docked && !panel().keys && editor.value === 'draft' && !host.spatialTick(sample(1,1))")
@@ -1278,14 +1298,49 @@ def check_spatial(phone, base, pointer):
     assert phone.js("""tick(400,260) && host.info().phase === "free" && tick(600,110) &&
         drop(600,110).commit.mode === "overlay" && lastDrop.commit.origin === "panel" &&
         lastDrop.commit.gen === gen && !host.info().docked && !host.info().peek && editor.value === "draft" """)
-    phone.js("result(14,true); result(15,false,{},gen-1)")
+    phone.wait("landed()")
+    phone.js("restore(); result(14,true); result(15,false,{},gen-1)")
     assert phone.js("host.info().revision === 15 && !panel().open && !panel().docked")
     press()
     assert phone.js("""drop(930,420).commit.mode === "peek" && lastDrop.commit.revision === 15""")
-    phone.js("result(16,true)")
+    phone.wait("landed()")
+    phone.js("restore(); result(16,true)")
     press()
     assert phone.js("drop(970,500).commit.event === 'peek_parked' && host.info().peek.cy === 540")
+    phone.wait("landed()")
+    phone.js("restore()")
     assert not phone.js("errors"), phone.js("errors")
+
+    # WebKit can receive the restore callback before or after its viewport changes.
+    def viewport(width, height):
+        phone.page.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=2, mobile=False)
+
+    viewport(1680, 963)
+    phone.js("""
+      host.setPeek({on:false, revision:16});
+      const relay = open => {
+        const home = [0,24,1], rail = [660,2,0.82];
+        start = {dragToken:open ? "opening" : "closing"};
+        host.spatialDock({...start, duration:150, from:open ? home : rail, to:open ? rail : home,
+          dock:{open,revision:16,width:360,side:"right",monitor:"7",demo:"live"}});
+      };
+      relay(true);
+    """)
+    phone.wait("landed()")
+    assert phone.js("""landed().stage[0] === 660 && Math.abs(center()[0]-1500) < 0.01 &&
+        events.some(e => e.action === "spatial_frame" && e.dragToken === "opening" && e.hero > 0 && e.hero < 1)""")
+    phone.js("host.spatialRestored({...start,width:360,height:963})")
+    assert phone.js("host.info().phase === 'glide' && Math.abs(center()[0]-1500) < 0.01")
+    viewport(360, 963)
+    phone.wait("host.info().phase === 'idle' && inHero() && panel().stage[0] === 0")
+    viewport(1680, 963)
+    phone.js("relay(false)")
+    phone.wait("landed()")
+    assert phone.js("landed().stage[1] === 24 && center()[1] === 134 && !host.info().docked")
+    viewport(560, 340)
+    phone.wait("center()[1] === 110")
+    phone.js("restore()")
+    assert phone.js("panel().hits[0][0] === 190 && document.elementFromPoint(...center()) === el('swarm-hit')")
 
     # Hold the springs still across three rasterizations. Only the middle frame may differ.
     pixels = """(() => {
@@ -1313,6 +1368,10 @@ def check_spatial(phone, base, pointer):
     phone.js("host.setPeek({on:false, revision:16}); RookPresence._metalFailed()")
     phone.wait("RookPresence.stats.gl && RookPresence.stats.frames > 2")
     assert phone.js(pixels), "The WebGL shimmer must change the icon for 400 ms only."
+    phone.js('host.setPanelDock({revision:17, open:true, width:360, monitor:"7"})')
+    assert phone.js('getComputedStyle(el("panel-dock").querySelector("header")).backgroundImage.startsWith("radial-gradient")')
+    phone.page.call("Emulation.setDeviceMetricsOverride", width=360, height=963, deviceScaleFactor=1, mobile=False)
+    phone.wait("panel().stage[0] === 0 && inHero() && document.elementFromPoint(...center()) === el('swarm-hit')")
     phone.page.call("Emulation.setEmulatedMedia", features=[
         {"name": "prefers-reduced-motion", "value": "reduce"}, {"name": "prefers-color-scheme", "value": "light"}])
     phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="window.rookCheckPresence = 'quiet'")
