@@ -1185,8 +1185,11 @@ class Watcher:
                 entry["items"], entry["active_at"] = thread.get("itemCount"), now
             entry["quiet_since"] = entry["active_at"] if now - entry.get("active_at", now) >= QUIET_SECONDS else None
             if not parent:
-                self.keep_work(work.thread_news, *key, "busy", None, None)
-                self.keep_work(work.thread_quiet, *key, entry["quiet_since"])
+                def busy(data, stamp):
+                    work.thread_news(data, *key, "busy", None, None, stamp)
+                    work.thread_quiet(data, *key, entry["quiet_since"], stamp)
+
+                self.keep_work(busy)
             elif asked:  # The child runs again after its question, so the parent's wait on it ends.
                 self.keep_work(work.thread_news, *parent[:2], "busy", None, None)
             self.milestone(entry, thread, detail.get("messages"), now)
