@@ -1,16 +1,10 @@
----
-name: settings
-description: "Switch between Panel, Overlay and Peek Mode, change the Quick-Type hotkey, or change basic settings by voice: voice and engine, mute, call hold, speed, volume, expressiveness, caption font, light-theme dust, listening after Rook talks, Smart Turn, recording length, talk keys, screenshots, main agent and model, names Rook uses, update checks, nightly reflection, memory, and how Rook talks. Use when ⟦owner⟧ asks to change, compare, revert or check one, such as \"switch to peek mode\", \"change my quick-type hotkey\", \"change your voice\", \"use Quiet Pilot\", \"use your medium voice\", \"talk slower\", \"quieter\", \"change the temperature\", \"try the mono font\", \"change light mode dust\", \"listen after you ask me\", \"turn on smart turn\", \"live on that screen\", \"go back to the previous one\", \"use Gemini\", \"say X like Y\", \"which model are you on\", \"be more friendly\", \"call yourself Nova\", \"stop checking for updates\" or \"install the update\". Colours, layout and behaviour go to the build thread."
-allowed-tools: Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py peek *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py quick-type*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py panel *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py get*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py voices*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py fonts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py dusts*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py screens*), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py set *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py agent use *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py pronounce *), Bash(⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py update --install), Read(~/.config/rook/personality.md), Edit(~/.config/rook/personality.md)
----
-
-# Rook's settings
+# Rook settings
 
 For "go to Panel", run `relay.py panel open`. Use `relay.py panel status` to check whether the Panel is open.
 A connected Companion Screen takes priority over the Panel. The Panel takes priority over Peek Mode and Overlay.
 Closing the Panel with `relay.py panel close` restores the saved mode when no Companion Screen is connected.
 
-You may change exactly the settings in this table yourself. Everything else about you, such as your other colours, layout, prompt, or behaviour, is a change to Rook's code. Hand that to the build thread, as your system prompt says, and never attempt it here. Two exceptions: ⟦Owner⟧'s model choices for the threads you start are Rook's models file, which you change yourself with `relay.py models set`, as the rook:delegate skill's models.md says. And how you talk lives in `~/.config/rook/personality.md`, which you edit only when ⟦owner⟧ tells you to change how you talk or behave, as your system prompt says.
+You may change only the settings in this table yourself. Everything else about you, such as your other colours, layout, prompt, or behaviour, is a change to Rook's code. Hand that to the build thread, as your system prompt says, and never attempt it here. Two exceptions apply. ⟦Owner⟧'s model choices for the threads you start live in Rook's models file, which you change yourself with `relay.py models set`, as the rook:delegate skill's models.md says. How you talk lives in `~/.config/rook/personality.md`, which you edit only when ⟦owner⟧ tells you to change how you talk or behave, as your system prompt says.
 
 | Setting | What it is | Range |
 |---|---|---|
@@ -18,7 +12,7 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `voice_engine` | Which voice speaks: the small one on this computer, or the medium one on its own voice server | `small` (the default) or `medium` |
 | `voice_medium` | The medium voice | `sound-engineer` (the default), `late-night-architect`, `quiet-pilot`, `fireside-alto`, `ember`, `coastal-calm`, `lone-star`, `soft-synth`, or `coffee-desk` |
 | `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 70 |
-| `voice_muted` | Mute desk speech and keep captions. Phone audio and the volume setting stay the same. | `off` (the default) or `on` |
+| `voice_muted` | Mute desk speech and keep captions. Phone audio and the volume setting stay the same | `off` (the default) or `on` |
 | `call_hold` | Hold updates while another app uses the microphone | `on` (the default) or `off` |
 | `pair_on_loopback` | Allow a local browser on this computer to pair with the phone app at `http://127.0.0.1:<port>/` without Tailscale. It applies at once | `off` (the default) or `on` |
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
@@ -26,18 +20,18 @@ You may change exactly the settings in this table yourself. Everything else abou
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
 | `light_dust` | The look of the dust Rook draws in the light theme. The dark theme's gold dust never changes | One of the looks `relay.py dusts` lists |
 | `presence_mode` | Where Rook sits when the Panel is closed and no Companion Screen is connected | `overlay` (the default) or `peek` |
-| `quick_key` | The shortcut that shows or hides Quick-Type | A chord or `off`. Linux defaults to `Alt+Space`. macOS defaults to `Command+Space`. |
+| `quick_key` | The shortcut that shows or hides Quick-Type | A chord or `off`. Linux defaults to `Alt+Space`. macOS defaults to `Command+Space` |
 | `companion_screen` | Companion Screen mode: the one monitor you live on, on a centred stage, whatever has focus. Media you show opens on the focused monitor. It applies at once. Unplugging the monitor or choosing `off` removes the pin | `off` (the default), or a monitor's name or words of its description, as `relay.py screens` lists them |
 | `flights_view` | When the threads and subagents in flight show around your loop. It applies at once | `hover` (the default: while the pointer rests on your loop), `always`, or `off` |
-| `planet_colors` | All planets start gold. Turn on agent colours for green and white Codex planets, blue Antigravity planets and orange Claude planets. Other planets stay gold. Each planet's moons, pulses and name change with it at once. | `off` (the default, all gold) or `on` (agent colours) |
+| `planet_colors` | All planets start gold. Turn on agent colours for green and white Codex planets, blue Antigravity planets and orange Claude planets. Other planets stay gold. Each planet's moons, pulses and name change with it at once | `off` (the default, all gold) or `on` (agent colours) |
 | `listen_after` | When you listen for 5 seconds after you talk, so ⟦owner⟧ can reply without a key | `off` (the default), `passive` (after updates ⟦he⟧ did not ask for), `questions` (after you ask ⟦him⟧ something), or `both` |
-| `smart_turn` | Smart Turn v3.2 mid-thought pause detection during `listen_after`. It can send only a request shorter than 15 seconds; a longer one sends after 4.5 seconds of quiet | `off` (the default) or `on` |
-| `smart_turn_threshold` | How sure Smart Turn must be before ending a turn; higher waits longer | `0.1` to `0.95`. Default is `0.75` |
-| `speak_thoughts` | Debug mode: read aloud extra thinking summaries while working, such as Antigravity's live thoughts and short beats between tool calls. Wordy, so keep it off for normal use; turn it on when ⟦owner⟧ wants to debug or is curious | `off` (the default), `beats`, `thoughts`, or `both` |
+| `smart_turn` | Smart Turn v3.2 mid-thought pause detection during `listen_after`. It can send only a request shorter than 15 seconds. A longer one sends after 4.5 seconds of quiet | `off` (the default) or `on` |
+| `smart_turn_threshold` | How sure Smart Turn must be before ending a turn. Higher waits longer | `0.1` to `0.95`. Default is `0.75` |
+| `speak_thoughts` | Debug mode: read aloud extra thinking summaries while working, such as Antigravity's live thoughts and short beats between tool calls. Keep it off for normal use, and turn it on when ⟦owner⟧ wants to debug or is curious | `off` (the default), `beats`, `thoughts`, or `both` |
 | `thread_milestones` | Debug mode: tell ⟦owner⟧ a thread's progress notes while it still waits on its subagents, at most every 10 minutes a thread. It applies within a minute | `off` (the default) or `on` |
 | `update_check` | Whether you look on GitHub once a day, after 10:00, for a newer Rook, and tell ⟦owner⟧ once per new version. It applies at the next look | `on` (the default) or `off` |
 | `nightly_reflection` | Whether the daily restart runs one agent pass each night that reviews your own work and writes a brief. Off saves that agent usage. It applies at the next daily restart | `on` (the default) or `off` |
-| `memory` | Whether you have memory: the memory lines and index in your prompt, `relay.py remember`, memory search, and your own nightly dream. Off keeps the notes and the journal as they are. Your prompt changes at your next start; remember and search follow it at once | `on` (the default) or `off` |
+| `memory` | Whether you have memory: the memory lines and index in your prompt, `relay.py remember`, memory search, and your own nightly dream. Off keeps the notes and the journal as they are. Your prompt changes at your next start, and remember and search follow it at once | `on` (the default) or `off` |
 | `recording_minutes` | Longest time one recording can run before it stops and sends | 1 to 30 minutes. Default is 10 |
 | `agent` | The main agent you run on | `claude` (Claude Code, the default), `antigravity` (Gemini), `codex` (Codex), or `pi` (Pi) |
 | `agent_model` | The model of that agent. Unset means the agent's own default | A model id of that agent, such as `gemini-4-neon` or `gpt-6.2-sol`, or `default` |
@@ -99,8 +93,8 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `�
   For example, "Spotlight uses Command+Space. Disable that shortcut in System Settings or choose Option+Space."
 - `relay.py screens` lists the connected monitors. `relay.py set companion_screen <name>` makes that monitor your companion screen, and `relay.py set companion_screen off` removes the pin.
 - `relay.py set listen_after off|passive|questions|both` changes when you listen after you talk. It applies to your next answer.
-- `relay.py set smart_turn off|on` turns Smart Turn v3.2 mid-thought pause detection off or on, and `relay.py set smart_turn_threshold <0.1-0.95>` sets its threshold; both accept `previous` and apply to the next listen window.
-- `relay.py set speak_thoughts off|beats|thoughts|both` toggles the thinking debug mode: live thought narration and between-tool beats (off by default); accepts `previous`. Live thought narration takes effect on the next turn; the between-tool beats prompt rule takes effect at Rook's next start.
+- `relay.py set smart_turn off|on` turns Smart Turn v3.2 mid-thought pause detection off or on, and `relay.py set smart_turn_threshold <0.1-0.95>` sets its threshold. Both accept `previous` and apply to the next listen window.
+- `relay.py set speak_thoughts off|beats|thoughts|both` toggles the thinking debug mode: live thought narration and between-tool beats (off by default). It accepts `previous`. Live thought narration takes effect on the next turn, and the between-tool beats prompt rule takes effect at Rook's next start.
 - "Stop checking for updates" means `relay.py set update_check off`. "Check for updates again" means `relay.py set update_check on`.
 - "Stop the nightly reflection" means `relay.py set nightly_reflection off`, and "turn the reflection back on" means `relay.py set nightly_reflection on`. `relay.py reflect` still runs one pass by hand.
 - "Turn your memory off" means `relay.py set memory off`, and "turn your memory back on" means `relay.py set memory on`.
@@ -116,7 +110,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `�
 
 When ⟦owner⟧ says "temperature" about a model, an agent or a thread, ⟦verb:he means|they mean⟧ reasoning effort: `agent_effort` for your own agent, and the effort a new thread starts with for a thread. Never set a sampling temperature.
 
-When ⟦owner⟧ says "use Gemini", run `relay.py agent use antigravity --model gemini-4-neon`. When ⟦owner⟧ says "use Codex", run `relay.py agent use codex` (default model `gpt-6.2-sol`, low effort; add `--model` if ⟦verb:he names|they name⟧ another Codex model). When ⟦owner⟧ says "use Pi", run `relay.py agent use pi` (Pi's own default model; add `--model` if ⟦verb:he names|they name⟧ one of Pi's models, such as `llamacpp` or a `provider/model` pair). When ⟦owner⟧ says "go back to Claude", run `relay.py agent use claude`. A change of agent resets the model and the effort to that agent's defaults. When ⟦owner⟧ names a thinking level, such as "on high", add `--effort high`. For the effort alone, run `relay.py set agent_effort high`: it takes effect at your next start.
+When ⟦owner⟧ says "use Gemini", run `relay.py agent use antigravity --model gemini-4-neon`. When ⟦owner⟧ says "use Codex", run `relay.py agent use codex` (default model `gpt-6.2-sol`, low effort, and add `--model` if ⟦verb:he names|they name⟧ another Codex model). When ⟦owner⟧ says "use Pi", run `relay.py agent use pi` (Pi's own default model, and add `--model` if ⟦verb:he names|they name⟧ one of Pi's models, such as `llamacpp` or a `provider/model` pair). When ⟦owner⟧ says "go back to Claude", run `relay.py agent use claude`. A change of agent resets the model and the effort to that agent's defaults. When ⟦owner⟧ names a thinking level, such as "on high", add `--effort high`. For the effort alone, run `relay.py set agent_effort high`, which takes effect at your next start.
 
 `relay.py agent use` switches after this turn ends, with no restart, and saves the agent setting when the switch works. The new agent starts afresh with the recent conversation, and Rook tells it the result. Say in one short sentence that you are switching. `relay.py set agent` only saves, for your next start. When your agent cannot answer at all, you switch to the next agent of `agent_fallbacks` by yourself, and a note tells you why. `relay.py get agent` shows the agent that runs now, and the saved one when they differ.
 
@@ -146,7 +140,7 @@ A font change shows once, in your answer:
 2. When the command succeeds, the caption of your answer shows the new font. Confirm the change in one short sentence, such as "The mono font is on now." Never ask whether to keep it or try another.
 3. "Go back" means `relay.py set font previous`.
 
-Show a font on a demo line only when ⟦owner⟧ asks to preview or compare fonts. Then add `--say "<line>"` with a short line that names the font. A name ⟦verb:he says|they say⟧ may be misheard: `set` accepts a close spelling or one word of a longer name when only one font fits.
+Show a font on a demo line only when ⟦owner⟧ asks to preview or compare fonts. Then add `--say "<line>"` with a short line that names the font. A name ⟦verb:he says|they say⟧ may be misheard, so `set` accepts a close spelling or one word of a longer name when only one font fits.
 
 ## The dust in light mode
 

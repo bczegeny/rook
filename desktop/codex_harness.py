@@ -1643,7 +1643,7 @@ def check():
 
     # 1. Text tables against live skills/, desktop/rook.py, and harness.Claude.setup.
     has_wow_skill = (ROOT / "wow/skills/wow/SKILL.md").is_file()
-    core_skills = ("about", "dark", "delegate", "extend", "forge", "media", "onboarding", "settings", "show")
+    core_skills = ("dark", "delegate", "extend", "forge", "media", "onboarding", "rook", "show")
     with tempfile.TemporaryDirectory(prefix="rook-codex-check-") as tmp:
         base = Path(tmp)
         render_skills(base / "skills", wow=False)

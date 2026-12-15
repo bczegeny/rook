@@ -163,16 +163,23 @@ def check_settings():
         assert re.search(r'"[^"]{3,}"', front["description"]), f"{f}: description gives no quoted trigger phrase"
         shown = len(settings.render(front["description"], "N" * 40, "they"))
         assert shown <= 1024, f"{f}: description is {shown} characters, over 1,024"
-    # The about skill stays true. Each path it names exists. Each relay.py command it names is in relay.py's command
-    # table, main(). Each class, function or constant it names is defined in a file named on the same line. Each skill
-    # it names has a folder. It names no setting key, since rook:settings owns those.
-    about = (root / "skills/about/SKILL.md").read_text()
+    # The unified rook skill and its architecture reference stay true. Each reference link exists, each path named in
+    # architecture.md exists, each relay.py command is in relay.py's main(), each class, function or constant is defined
+    # in a file named on the same line, each rook:<name> skill has a folder, and architecture.md names no setting key
+    # (settings.md owns those).
+    rook_skill = root / "skills/rook"
+    assert not (root / "skills/about").exists() and not (root / "skills/settings").exists()
+    skill_md = (rook_skill / "SKILL.md").read_text()
+    for rel in ("references/settings.md", "references/architecture.md"):
+        assert rel in skill_md and (rook_skill / rel).is_file(), f"skills/rook missing {rel}"
+    about = (rook_skill / "references/architecture.md").read_text()
+    rook_docs = "\n".join(p.read_text() for p in rook_skill.rglob("*.md"))
     code = "\n".join(f.read_text() for f in (root / "desktop").glob("*.py"))
     table = ast.get_source_segment(Path(__file__).read_text(), next(
         n for n in ast.parse(Path(__file__).read_text()).body if isinstance(n, ast.FunctionDef) and n.name == "main"))
     commands = {"--help", *re.findall(r'sys\.argv\[1\] == "([a-z-]+)"', table),
                 *(w for group in re.findall(r"sys\.argv\[1\] in \(([^)]*)\)", table) for w in re.findall(r'"([a-z-]+)"', group))}
-    stale = [s for s in re.findall(r"\brook:([a-z][a-z0-9-]*)", about) if not any(
+    stale = [s for s in re.findall(r"\brook:([a-z][a-z0-9-]*)", rook_docs) if not any(
         (d / s / "SKILL.md").is_file() for d in (root / "skills", root / "wow/skills", *root.glob("plugins/*/skills")))]
     stale += [c for c in re.findall(r"relay\.py ([a-z-]+)", about) if c not in commands]
     for line in about.splitlines():
@@ -192,10 +199,11 @@ def check_settings():
                 ok = item.rstrip("/") in code
             else:
                 ok = True  # A command line or a pattern such as rook:<name>.
-            assert item not in settings.KNOWN_SETTINGS_KEYS, f"skills/about names the setting {item}: name rook:settings instead"
+            assert item not in settings.KNOWN_SETTINGS_KEYS, (
+                f"skills/rook/references/architecture.md names the setting {item}: keep setting keys in settings.md")
             if not ok:
                 stale.append(item)
-    assert not stale, f"skills/about names what no longer exists: {stale}"
+    assert not stale, f"skills/rook names what no longer exists: {stale}"
     assert points_to_engine("voice_pace", 100) == -0.5
     assert points_to_engine("voice_pace", 1) == 0.49
     assert points_to_engine("voice_volume", 0) == 0.0

@@ -2662,10 +2662,10 @@ def check_agent():
                     personality_md.write_text("Be brief.\n")
                     real_resolver = _make_slot_resolver
                     try:
-                        slot_text = f"Plugin says hi to {OWNER} with rook:settings.\n\n"
+                        slot_text = f"Plugin says hi to {OWNER} with rook:rook.\n\n"
                         globals()["_make_slot_resolver"] = lambda log: (lambda slot: slot_text if slot == "desktop_control" else "")
                         p1, _, _ = await start_session("claude")
-                        slot_text = f"Plugin says bye to {OWNER} with rook:settings.\n\n"
+                        slot_text = f"Plugin says bye to {OWNER} with rook:rook.\n\n"
                         p2, _, _ = await start_session("claude")
                         assert p1.baseline.fixed_hash == p2.baseline.fixed_hash == c.baseline.fixed_hash
                     finally:
@@ -3941,8 +3941,8 @@ def check_agent():
                 global PERSONALITY
                 real_personality = PERSONALITY
                 PERSONALITY = Path(folder) / "personality-tokens.md"
-                PERSONALITY.write_text("Call ⟦owner⟧ by ⟦his⟧ first name. My rook:settings note stays.\n")
-                prefs_path.write_text("Send ⟦owner⟧'s builds to Opus. Prefer rook:settings for voices.\n")
+                PERSONALITY.write_text("Call ⟦owner⟧ by ⟦his⟧ first name. My rook:rook note stays.\n")
+                prefs_path.write_text("Send ⟦owner⟧'s builds to Opus. Prefer rook:rook for voices.\n")
                 # Only Rook's own words name skills as the agent lists them. The person's personality, preferences,
                 # memory and spoken words, a thread's message and a path pass byte for byte, even with rook: in them.
                 # Each names a skill Rook ships, so a rewrite of the whole prompt would change it. Rook's own memory
@@ -3951,7 +3951,7 @@ def check_agent():
                 mem_index = memory.memory_dir() / "MEMORY.md"
                 mem_index.parent.mkdir(parents=True, exist_ok=True)
                 mem_index.write_text("- The rook:show tag means a test build.\n")
-                person = ["My rook:settings note stays.", "Prefer rook:settings for voices.",
+                person = ["My rook:rook note stays.", "Prefer rook:rook for voices.",
                           "The rook:show tag means a test build."]
                 said = "Tag rook:latest, then ssh://rook:pw@host, and open /tmp/rook:demo.png. Use rook:show."
                 game_ns = SimpleNamespace(NO_INPUT="", CODE_CHECK=", keys, or the mock add-on", UNSPOKEN_EVENTS="",

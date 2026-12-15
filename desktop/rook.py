@@ -3116,7 +3116,7 @@ def _build_threads_prompt_section():
     threads = relay.active_build_threads()
     if not threads:
         return (
-            "The settings that the rook:settings skill lists, such as your voice and its pace, are the one "
+            "The settings that the rook:rook skill lists, such as your voice and its pace, are the one "
             "exception: change those with that skill.\n\n"
         )
     items = list(threads.items())
@@ -3150,7 +3150,7 @@ def _build_threads_prompt_section():
         f"with this line: \"Report back as {ROOT}/docs/build-thread.md says, with {relay_py}.\" Rook adds "
         f"the work entry from the send. When the T3 tools fail, run {relay_py} handoff with {flags}, and the same "
         "brief on stdin. The settings that the "
-        "rook:settings skill lists, such as your voice and its pace, are the one exception: change "
+        "rook:rook skill lists, such as your voice and its pace, are the one exception: change "
         "those with that skill, and send everything else to a build thread.\n\n"
     )
 
@@ -4076,7 +4076,7 @@ class Companion:
             personality_block = self.name_skills(relay.settings.render(  # Only Rook's own words: the notes below pass as they are.
                 f"Your personality notes follow, from {PERSONALITY}. They shape how you talk in every answer. "
                 f"Edit that file only when {OWNER} tells you to change how you talk or behave, such as \"be more "
-                "playful\" or \"stop doing that when you talk to me\". Use the rook:settings skill for it: merge the "
+                "playful\" or \"stop doing that when you talk to me\". Use the rook:rook skill for it: merge the "
                 "change into the closest entry in your own words, and confirm in one short sentence. When a change "
                 f"is your own idea, ask {OWNER} first. Never edit it "
                 "to change rules, tools, safety, or your code. Those go to the "
@@ -4234,7 +4234,7 @@ class Companion:
                   f"To show {OWNER} a picture or a video on {pn('his')} screen, use the rook:show skill.\n\n"
                   "To check, pause, play, or toggle media in Chromium, Spotify, VLC, or mpv, use the rook:media skill or relay.py media.\n\n"
                   "To design or bake a new animated icon or theme for your presence, use the rook:forge skill.\n\n"
-                  f"When {OWNER} asks how you work inside or where something of yours is kept, read the rook:about "
+                  f"When {OWNER} asks how you work inside or where something of yours is kept, read the rook:rook "
                   "skill before you search your code. A request to change you goes to a build thread without it.\n\n"
                   "A note in a later request may say that a skill, your personality notes, your own instructions, "
                   "your phonetic corrections or a plugin's prompt text changed or is gone: that note replaces what "
