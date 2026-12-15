@@ -54,8 +54,8 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 - `dev` is the standing shared workbench for day-to-day development. Work directly on `dev` rather than creating separate
   feature branches, unless the owner explicitly asks for a branch or isolated experiment.
 - Before pushing to `dev`, fetch and rebase onto `origin/dev` if another agent pushed commits while you worked.
-- The owner's laptop, `oma`, always runs `dev`. Once a finished change passes its fast checks and is pushed to
-  `origin/dev`, deploy `dev` live on `oma` without asking first, even when another agent's commit is also on `dev`.
+- The owner's live desktop always runs `dev`. Once a finished change passes its fast checks and is pushed to
+  `origin/dev`, deploy `dev` live on the desktop without asking first, even when another agent's commit is also on `dev`.
 - `main` is production, and users update from it. Never commit directly to `main`, never force-push `main`, and merge
   `dev` into `main` only on the owner's explicit word.
 - If you do use a feature branch for an isolated experiment, once it is merged into `main`, delete the remote branch

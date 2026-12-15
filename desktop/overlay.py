@@ -13011,6 +13011,10 @@ class Overlay(Gtk.Application):
     _quick = _quick_game = False
     _quick_key = None
     _quick_request = None
+    companion_home = None
+    _rail_zone = None
+    game_fullscreen = False
+    game_monitor = None
 
     def __init__(self, demo=False, theme=None, wow=False, pack=None):
         super().__init__(flags=Gio.ApplicationFlags.NON_UNIQUE)

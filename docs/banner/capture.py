@@ -85,7 +85,7 @@ def main():
     sc.spring_gl = True
     # Every form, the resting loop too, sits at one centre, as in a stage: lift 0, and the rest pad half the form box.
     sc.lift, sc.rest_pad, sc.monitor_width = 0, ov.ORB / 2, W
-    # Peek, as Matt runs it, with Rook in the middle of a 1920x1080 screen: the full track-free ring.
+    # Peek, as the owner runs it, with Rook in the middle of a 1920x1080 screen: the full track-free ring.
     sc.orbit_fit = peek.layout(960, 540, {"x": 0, "y": 0, "w": 1920, "h": 1080})["orbit"]
     cues, still = script(), lettering()
     frames = round(LENGTH * FPS) + (0 if at else BLEND)
