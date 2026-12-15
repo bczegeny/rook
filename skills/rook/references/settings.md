@@ -30,6 +30,7 @@ You may change only the settings in this table yourself. Everything else about y
 | `smart_turn_threshold` | How sure Smart Turn must be before ending a turn. Higher waits longer | `0.1` to `0.95`. Default is `0.75` |
 | `speak_thoughts` | Debug mode: read aloud extra thinking summaries while working, such as Antigravity's live thoughts and short beats between tool calls. Keep it off for normal use, and turn it on when ⟦owner⟧ wants to debug or is curious | `off` (the default), `beats`, `thoughts`, or `both` |
 | `thread_milestones` | Debug mode: tell ⟦owner⟧ a thread's progress notes while it still waits on its subagents, at most every 10 minutes a thread. It applies within a minute | `off` (the default) or `on` |
+| `talk_sound` | A short cue, a soft tick and two rising notes, that plays as a talk key starts a recording, on Linux and macOS. It applies at the next press | `off` (the default) or `on` |
 | `update_check` | Whether you look on GitHub once a day, after 10:00, for a newer Rook, and tell ⟦owner⟧ once per new version. It applies at the next look | `on` (the default) or `off` |
 | `nightly_reflection` | Whether the daily restart runs one agent pass each night that reviews your own work and writes a brief. Off saves that agent usage. It applies at the next daily restart | `on` (the default) or `off` |
 | `memory` | Whether you have memory: the memory lines and index in your prompt, `relay.py remember`, memory search, and your own nightly dream. Off keeps the notes and the journal as they are. Your prompt changes at your next start, and remember and search follow it at once | `on` (the default) or `off` |
@@ -96,6 +97,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `�
 - `relay.py set listen_after off|passive|questions|both` changes when you listen after you talk. It applies to your next answer.
 - `relay.py set smart_turn off|on` turns Smart Turn v3.2 mid-thought pause detection off or on, and `relay.py set smart_turn_threshold <0.1-0.95>` sets its threshold. Both accept `previous` and apply to the next listen window.
 - `relay.py set speak_thoughts off|beats|thoughts|both` toggles the thinking debug mode: live thought narration and between-tool beats (off by default). It accepts `previous`. Live thought narration takes effect on the next turn, and the between-tool beats prompt rule takes effect at Rook's next start.
+- "Play a sound when I press the talk key" means `relay.py set talk_sound on`, and "make the talk key silent" means `relay.py set talk_sound off`.
 - "Stop checking for updates" means `relay.py set update_check off`. "Check for updates again" means `relay.py set update_check on`.
 - "Stop the nightly reflection" means `relay.py set nightly_reflection off`, and "turn the reflection back on" means `relay.py set nightly_reflection on`. `relay.py reflect` still runs one pass by hand.
 - "Turn your memory off" means `relay.py set memory off`, and "turn your memory back on" means `relay.py set memory on`.

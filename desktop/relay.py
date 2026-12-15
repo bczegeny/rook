@@ -676,6 +676,7 @@ def settings_command(argv):
         )
         # The thread watcher reads this one from the file at each look, so the file is what is in force.
         values["thread_milestones"] = dict(zip(("value", "source"), settings.thread_milestones_in_force(saved_file)))
+        values["talk_sound"] = dict(zip(("value", "source"), settings.talk_sound_in_force(saved_file)))  # Read at each press.
         if not running or not running.get("ok"):
             values["presence_mode"] = dict(zip(("value", "source"), settings.presence_mode_in_force(saved_file)))
             values["quick_key"] = dict(zip(("value", "source"), settings.quick_key_in_force(saved_file)))
@@ -986,6 +987,19 @@ def settings_command(argv):
             leave(f"thread_milestones must be {' or '.join(settings.THREAD_MILESTONES_MODES)}. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
         utter(f"Saved thread_milestones = {value}. The thread watcher uses it from its next look, within a minute.")
+        return
+    if key == "talk_sound":  # Rook reads the file at each talk key press, so nothing is applied now.
+        value = value.strip().lower()
+        old = settings.talk_sound_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.TALK_SOUND_MODES:
+            leave(f"talk_sound must be on or off. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        utter(f"Saved talk_sound = {value}. " + ("A talk key now plays a short cue as it starts a recording."
+                                                  if value == "on" else "A talk key starts a recording silently."))
         return
     if key == "nightly_reflection":  # The daily restart reads the file each night, so nothing is applied now.
         value = value.strip().lower()

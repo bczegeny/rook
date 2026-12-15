@@ -119,6 +119,9 @@ PAIR_ON_LOOPBACK = "off"
 # finishes. Off by default, so Rook stays quiet until a thread finishes. The watcher reads it at each look.
 THREAD_MILESTONES_MODES = ("off", "on")
 THREAD_MILESTONES = "off"
+# Whether a talk key plays a short cue as it starts a recording. Off by default. Rook reads it at each press.
+TALK_SOUND_MODES = ("off", "on")
+TALK_SOUND = "off"
 # Whether the daily restart runs the nightly reflection, one agent pass over Rook's own turns. On by default. Off saves
 # that agent usage. relay.py reflect still runs a pass by hand.
 NIGHTLY_REFLECTION_MODES = ("on", "off")
@@ -190,7 +193,7 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "companion_home", "listen_after", "smart_turn",
-            "thread_milestones", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
+            "thread_milestones", "talk_sound", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model", "presence_mode", "quick_key")
@@ -308,6 +311,8 @@ def valid(data):
         elif key == "pair_on_loopback" and isinstance(value, str) and value.strip().lower() in PAIR_ON_LOOPBACK_MODES:
             found[key] = value.strip().lower()
         elif key == "thread_milestones" and isinstance(value, str) and value.strip().lower() in THREAD_MILESTONES_MODES:
+            found[key] = value.strip().lower()
+        elif key == "talk_sound" and isinstance(value, str) and value.strip().lower() in TALK_SOUND_MODES:
             found[key] = value.strip().lower()
         elif key == "debug_replay" and isinstance(value, str) and value.strip().lower() in DEBUG_REPLAY_MODES:
             found[key] = value.strip().lower()
@@ -818,6 +823,13 @@ def thread_milestones_in_force(saved):
     if saved.get("thread_milestones") in THREAD_MILESTONES_MODES:
         return saved["thread_milestones"], "settings file"
     return THREAD_MILESTONES, "default"
+
+
+def talk_sound_in_force(saved):
+    """Return (talk_sound mode, source): the saved mode while valid, else the default (off)."""
+    if saved.get("talk_sound") in TALK_SOUND_MODES:
+        return saved["talk_sound"], "settings file"
+    return TALK_SOUND, "default"
 
 
 def nightly_reflection_in_force(saved):

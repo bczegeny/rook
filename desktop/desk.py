@@ -3689,6 +3689,44 @@ def desktop_theme():
     return PLATFORM.desktop_theme()
 
 
+TALK_CUE_RATE = 48000
+
+
+@cache
+def talk_cue():
+    """The talk key's cue as mono 16-bit PCM at TALK_CUE_RATE: a soft tick, then two glassy notes a fifth apart that
+    rise into place, about 0.24 s. Made once per process, in a few milliseconds."""
+    import math
+    import struct
+    rate = TALK_CUE_RATE
+    length = int(0.24 * rate)
+    out = [0.0] * length
+    seed = 12345
+    for n in range(int(0.004 * rate)):  # The tick: a 4 ms burst of bright noise, like a key landing.
+        seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+        out[n] += 0.16 * (seed / 0x3FFFFFFF - 1.0) * math.exp(-n / (0.0007 * rate))
+    prev = 0.0
+    for n in range(int(0.004 * rate)):  # A first difference keeps the tick bright and free of thump.
+        out[n], prev = out[n] - prev, out[n]
+    # Each note slides up into its pitch over its first 18 ms, so the cue lifts, and rings out like glass.
+    for start, freq, gain, ring in ((0.006, 1046.5, 0.30, 0.060), (0.050, 1568.0, 0.24, 0.085)):
+        phase = 0.0
+        first = int(start * rate)
+        for n in range(first, length):
+            t = (n - first) / rate
+            f = freq * (1.0 - 0.06 * math.exp(-t / 0.006))
+            phase += 2 * math.pi * f / rate
+            attack = 0.5 - 0.5 * math.cos(math.pi * min(1.0, t / 0.004))
+            out[n] += gain * attack * math.exp(-t / ring) * (math.sin(phase) + 0.22 * math.sin(2 * phase + 0.6)
+                                                             + 0.06 * math.sin(3 * phase))
+    fade = int(0.03 * rate)
+    for k in range(fade):  # The last 30 ms ease to silence, so the cue never ends on a click.
+        out[length - fade + k] *= 0.5 + 0.5 * math.cos(math.pi * k / fade)
+    peak = max(abs(v) for v in out)
+    scale = 0.5 / peak  # A peak of half full scale: about -6 dBFS, so nothing clips at any volume.
+    return struct.pack(f"<{length}h", *(round(v * scale * 32767) for v in out))
+
+
 def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
     return PLATFORM.play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played,
                              levels=levels, muted=muted)

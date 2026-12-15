@@ -9849,7 +9849,24 @@ class Companion:
             self.log("talk_refused")
             return None
         self.recording_task = self.loop.create_task(self.record(released))
+        threading.Thread(target=self.talk_cue, daemon=True).start()  # A press never waits on the cue.
         return self.recording_task
+
+    def talk_cue(self):
+        """Play the talk key's cue when talk_sound is on, at Rook's voice volume. The settings are read at each press, so a
+        change applies at once."""
+        try:
+            saved = settings.read_settings()[0]
+            volume = saved.get("voice_volume", self.args.voice_volume)
+            if settings.talk_sound_in_force(saved)[0] != "on" or volume <= 0:
+                return
+            pcm = _desk.talk_cue()
+            # The speech player, so the cue plays as Rook's voice does: pw-play on Linux, CoreAudio in process on macOS.
+            if error := _desk.play_pcm(_desk.TALK_CUE_RATE, volume, lambda _text, _stop: [pcm], "", threading.Event(),
+                                       lambda _span, _audio: None, lambda: None, lambda _seconds: None, [True]):
+                self.log("talk_cue_failed", error=error)
+        except Exception as exc:  # A missing player costs only the cue, never the recording.
+            self.log("talk_cue_failed", error=repr(exc))
 
     def restart_blockers(self, for_id=None):
         """What keeps a restart or overlay reload from running right now: empty when Rook is quiet."""
