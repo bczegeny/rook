@@ -6825,7 +6825,7 @@ class Companion:
         if slide is None and getattr(self, "pending_slide_show", None) is not None:
             slide, self.pending_slide_show = self.pending_slide_show, None
         if self.slide_steps:
-            self.slide_said = on = slide or self.slide_said
+            self.slide_said = on = slide or self.slide_said or self.slide_shown
             first = next((k for k, (n, _) in enumerate(self.slide_steps) if n == on), len(self.slide_steps))
             other = {k for k, (n, _) in enumerate(self.slide_steps) if n != on}
             if STEP_MARK.search(spoken):
@@ -7527,6 +7527,7 @@ class Companion:
         self.end_steps()
         if not self.voice_texts and getattr(self, "pending_slide_show", None) is not None:
             pending, self.pending_slide_show = self.pending_slide_show, None
+            self.slide_said = pending
             self.show_slide(pending)
         self.log("speech", turn=self.latest_turn, volume=message.get("volume"), error=message.get("error"))
         if message.get("error"):

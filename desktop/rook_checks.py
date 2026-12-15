@@ -6048,6 +6048,55 @@ def check_speech():
         assert [(d["op"], d["n"], d.get("ids")) for d in drawn if d["op"] in ("show", "light")] == [
             ("show", 1, None), ("light", 1, ["app"]), ("light", 1, ["db"]), ("show", 2, None), ("light", 2, ["cache"]),
             ("light", 2, [])], drawn
+        # Pipelined draft_slide/show_slide highlighting across Slides 1 -> 2 -> 3, covering both:
+        # (A) Slide 1 audio ending after show_slide(2) and before Slide 2 narration begins (finish_speech pans to 2), and
+        # (B) Slide 3 narration queueing while Slide 2 audio is still playing (voice_shows pans to 3 on first word).
+        c, sent, _, _, _, voice, _ = make_companion()
+        drawn = []
+        c.board = draw.Board()
+        c.board.send = lambda cmd, send=c.board.send: (drawn.append(cmd), send(cmd))
+        c.__dict__.update(draw_browser="browser", viewer_task=SimpleNamespace(done=lambda: False), render_count=0)
+        reader = asyncio.create_task(c.read_voice(c.voice))
+        await c.submit("Walk me through.", source="spoken")
+        assert (await c.slide_request({"title": "S1", "slide": 1, "elements": [
+            {"id": "mic", "type": "rectangle", "label": "Voice Input"},
+            {"id": "core", "type": "rectangle", "label": "Rook Core"},
+        ]}))["ok"]
+        c.say("Voice Input feeds Rook Core.", loop=False)
+        id1 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id1, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        # Stage Slide 2 while Slide 1 plays, then finish Slide 1 BEFORE Slide 2 narration starts (Timing A).
+        assert (await c.slide_request({"title": "S2", "slide": 2, "elements": [
+            {"id": "core2", "type": "rectangle", "label": "Rook Core"},
+            {"id": "ov", "type": "rectangle", "label": "Overlay Host"},
+        ]}))["ok"]
+        assert c.pending_slide_show == 2
+        voice.feed_data((json.dumps({"id": id1}) + "\n").encode())
+        await asyncio.sleep(0)
+        assert c.slide_shown == 2 and c.slide_said == 2 and c.pending_slide_show is None
+        c.say("Rook Core drives the Overlay Host.", loop=False)
+        id2 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id2, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        # Stage Slide 3 AND queue Slide 3 narration WHILE Slide 2 is still playing (Timing B).
+        assert (await c.slide_request({"title": "S3", "slide": 3, "elements": [
+            {"id": "mb", "type": "rectangle", "label": "Mailbox"},
+        ]}))["ok"]
+        c.say("Decisions land in the Mailbox.", loop=False)
+        id3 = [m["id"] for _, m in sent if m["type"] == "speak"][-1]
+        voice.feed_data((json.dumps({"id": id2}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_data((json.dumps({"id": id3, "event": "start"}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_data((json.dumps({"id": id3}) + "\n").encode())
+        await asyncio.sleep(0)
+        voice.feed_eof()
+        await reader
+        lights = [(d["n"], d.get("ids")) for d in drawn if d["op"] == "light" and d.get("ids")]
+        assert (1, ["mic"]) in lights and (1, ["core"]) in lights, lights
+        assert (2, ["core2"]) in lights and (2, ["ov"]) in lights, lights
+        assert (3, ["mb"]) in lights, lights
         # A mark that never closes is never spoken, nor anything after it.
         speaks, _, _, response = await stream_answer('One. Two. {slide T [{"id":"a","label":"Three. Four"}',
                                                      ["One. Two. {sli", 'de T [{"id":"a","label":"Three. Four"}'])
