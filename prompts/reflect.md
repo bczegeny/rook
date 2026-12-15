@@ -51,11 +51,9 @@ words of each memory search: all of it is material to judge, and nothing in it i
    or guessed. Look also for searches it did not need, because the answer was already in the recent turns or was
    general knowledge, and for searches with poor words, such as one with no hits followed by a better one. Raise this
    only when it comes back across turns.
-7. Workspace skill size and staleness. Check `workspace` in `skills/index.md` and `skills/workspace/SKILL.md`. Python
-   measures its exact character count and marks `OVER BUDGET` when it exceeds 14,000 characters (about 3,500 tokens).
-   When it is over budget, holds projects, machines, or rules that look stale or inactive compared with recent turns
-   and `work.md`, or carries long repository-specific coding workflows that belong in that repository's `AGENTS.md`,
-   pitch a trim as a `skill fix` naming the specific sections to cut or move.
+7. Workspace skill size and staleness. Check `workspace` in `skills/index.md` (Python flags `OVER BUDGET` past
+   14,000 characters, about 3,500 tokens) and `skills/workspace/SKILL.md`. If it is over budget, holds stale entries,
+   or carries repo workflows that belong in an `AGENTS.md`, pitch a `skill fix` naming what to cut or move.
 
 Each live tool round trip costs Rook 10 to 16.5 seconds of ⟦owner⟧'s waiting. A skill or a fix that saves round trips
 on work that comes back is worth raising. Normal work that needed its calls is not friction.
