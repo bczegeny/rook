@@ -8429,7 +8429,8 @@ class Companion:
                         "fallback": self.fallback}
             if arg == "python":  # The interpreters this Rook really runs, wherever they live.
                 voice = relay.voice_python(DATA.parent)
-                return {"ok": True, "python": _desk.python_exe(), "voice": str(voice) if voice else None,
+                return {"ok": True, "python": _desk.python_exe() if _desk.IS_MAC else sys.executable,
+                        "voice": str(voice) if voice else None,
                         "hf_home": os.environ.get("HF_HOME"), "cache": str(_desk.cache_dir())}
             if arg in ("keys", "mic"):
                 if self.python_host_running():
