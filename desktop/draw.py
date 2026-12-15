@@ -15,7 +15,7 @@ SLIDE_OPENER = re.compile(r"\{\s*slide\b\s*", re.IGNORECASE)
 # Where a slide mark was, the speech keeps this mark of its number: the voice shows that slide when the speech after
 # it starts. Rook writes it, never the model, and no reader ever sees it.
 SHOW_MARK = re.compile(r"\{show (\d+)\}")
-NOT_NODES = ("arrow", "line", "text")  # Shapes with no name of their own for the voice to light.
+NOT_NODES = ("arrow", "line", "text", "zone")  # Shapes and background frames with no voice-light step of their own.
 # The spaces after a mark go with it, and a line break that starts no blank line: a blank line still ends the spoken
 # paragraph. At the text's start every space goes, as after a diagram mark, so the speech starts with its words.
 AFTER, LEAD = re.compile(r"[ \t]*(?:\n(?![ \t]*\n))?[ \t]*"), re.compile(r"\s*")
@@ -133,6 +133,13 @@ def _check():
     kind, start, end, title, elements = find_slide(nested, hold)
     assert (kind, start, title, nested[end:]) == ("mark", 0, "How it flows", "One."), (kind, end, title)
     assert nodes(elements) == [("a", "Ap}p {x}")] and unslid("Hi. " + nested, hold) == "Hi. One."
+    # Background zones are excluded from voice-lit nodes while designed cards (subtitle/badge/icon) keep their label.
+    rich = [
+        {"id": "z1", "type": "zone", "label": "Local Machine", "members": ["c1"]},
+        {"id": "c1", "type": "rectangle", "label": "Thread Watcher", "subtitle": "Polls T3", "badge": "LOCAL", "icon": "eye"},
+        {"type": "arrow", "from": "c1", "to": "c2", "label": "decisions"},
+    ]
+    assert nodes(rich) == [("c1", "Thread Watcher")], nodes(rich)
     assert find_slide('{slide T [{"id":"a","label":"x}]"}', hold)[0] == "open"  # A ] in a string closes nothing.
     assert unslid('One. {slide T [{"id":"a"', hold) == "One. " and unslid("{slide T [1, 2]} Hi.", hold) == "Hi."
     assert find_slide("{slide T [1, 2]} Hi.", hold)[4] is None  # Not objects: no slide, and still no speech.

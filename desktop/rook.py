@@ -638,15 +638,11 @@ RENDER_SECONDS = 10  # How long a render request waits for the overlay's answer;
 # The answer to the old scene tool: the filament diagram replaced it (2026-11-27).
 SCENE_GONE = ("show_scene and show_step are gone. Call show_diagram with a graph such as \"browser > dns > server\", or "
               "start your answer with the {diagram} mark.")
-# The prompt's paragraph for the slide viewer's mark, in place of the diagram's when the viewer can show.
+# The prompt's one-line pointer to the draw skill, in place of the swarm diagram paragraph when the viewer can show.
 SLIDE_PROMPT = (
-    "To show how things connect, start the spoken answer with one slide mark, such as {slide How a request flows "
-    '[{"id":"app","type":"rectangle","label":"App"},{"id":"db","type":"ellipse","label":"Database","color":"gold"},'
-    '{"type":"arrow","from":"app","to":"db","label":"reads"}]}. The shapes are rectangle, ellipse, diamond, text, '
-    "arrow and line. Each shape has an id and a label. Colors are gold, blue, green, red, purple and grey. Arrows use "
-    "from and to. Leave out x and y for a row, or give x and y about 360 apart across and 180 down. Give two to "
-    "eight shapes per slide. For a longer explanation, put each next slide's mark right before its two or three "
-    "sentences. Marks are never spoken, and each shape lights as your voice names its label.\n")
+    "To draw a visual explanation or diagram, load the rook:draw skill first (it holds the {slide} mark, "
+    "show_slide tool, designed cards, icons, zones, art direction, and customization rules); put each slide's "
+    "mark right before its spoken sentences.\n")
 # The longest a staged scene waits for Rook's voice. Then it shows, or it drops if Rook is dark or the owner is away.
 STAGE_SECONDS = 20
 # The overlay's states of a turn under way. A scene holds through them, and a reloaded overlay gets them again.

@@ -50,6 +50,16 @@ await build({
 });
 JS
 node build.mjs "$out"
+# Strip upstream Excalidraw's unused Firebase collab config so scanners never flag its public web API key.
+node -e '
+const fs = require("fs"), p = process.argv[1];
+const before = fs.readFileSync(p, "utf8");
+const after = before.replace(/VITE_APP_FIREBASE_CONFIG:\x27\{[^}]*\}\x27/g, "VITE_APP_FIREBASE_CONFIG:\x27{}\x27");
+if (after.includes("AIzaSy") || after.includes("firebaseapp.com")) {
+  throw new Error("draw/build.sh: Firebase config still present in excalidraw.js");
+}
+fs.writeFileSync(p, after);
+' "$out/excalidraw.js"
 
 dist=node_modules/@excalidraw/excalidraw/dist/prod
 cp "$dist/index.css" "$out/excalidraw.css"

@@ -51,8 +51,9 @@ if SLIDES:
     @mcp.tool(structured_output=False)
     def show_slide(title: str, elements: list[dict], slide: int = 1) -> str:
         """Show an Excalidraw slide when you cannot put a {slide} mark in your spoken answer: outside speech, or
-        after a tool call. elements is the mark's JSON array. Slide 1 starts a new deck, and 2 or more adds the next
-        slide. Its shapes light as your voice names their labels."""
+        after a tool call. elements is the JSON array defined in the draw skill (designed cards with subtitle, badge,
+        icon/iconPath, fillStyle and emphasis; zones; shapes; arrows; text). Slide 1 starts a new deck, and 2 or more
+        adds the next slide. Its shapes light as your voice names their labels."""
         return call({"slide": {"title": title, "elements": elements, "slide": slide}})
 else:
     @mcp.tool(structured_output=False)
