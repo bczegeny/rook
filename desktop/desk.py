@@ -1674,8 +1674,8 @@ class _Mac(_HelperDesktop):
             if rpc := self.media_key_rpc:
                 answer = rpc(left)
                 return (True, None) if answer and answer.get("ok") else (False, "The media key failed.")
-            done = subprocess.run(self.helper_command("--media-key", "play"), stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=left)
+            done = subprocess.run(self.helper_command("--media-key", "play"), env=self._helper_env(),
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=left)
             answer = json.loads(done.stdout.strip().splitlines()[-1])
         except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError, IndexError) as error:
             return False, f"Could not run the Mac host: {error}"
@@ -1792,8 +1792,8 @@ class _Mac(_HelperDesktop):
                 or os.environ.get("ROOK_MAC_HOST") == "python"):
             return None
         try:
-            done = subprocess.run(self.helper_command("--check-access"), stdin=subprocess.DEVNULL, capture_output=True,
-                                  text=True, timeout=timeout)
+            done = subprocess.run(self.helper_command("--check-access"), env=self._helper_env(),
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
             state = json.loads(done.stdout.strip().splitlines()[-1])
         except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
             return None
