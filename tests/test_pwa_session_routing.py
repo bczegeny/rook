@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -12,13 +13,24 @@ if str(DESKTOP_DIR) not in sys.path:
 
 
 class PwaSessionRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self._tmp.name}, clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
     def _make_session(self):
         import session
         companion = types.SimpleNamespace(
             last_key=0.0,
             journal=types.SimpleNamespace(file="/tmp/fake-journal.db", high=0),
         )
-        return session, session.PhoneSession(companion)
+        ps = session.PhoneSession(companion)
+        ps.push_subs = types.SimpleNamespace(list=lambda: [])
+        return session, ps
 
     def test_stored_publishes_authoritative_route_for_desk_phone_and_proactive(self):
         session, ps = self._make_session()
@@ -26,26 +38,26 @@ class PwaSessionRoutingTests(unittest.TestCase):
         ps.subscribers.append(published.append)
 
         # 1. Desktop spoken turn ALWAYS publishes route="desktop", even if screen later locks.
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             ps.stored(1, "request", {"turn": "t-desk", "state": "accepted", "client": "desktop", "source": "spoken"})
             ps.stored(2, "request", {"turn": "t-desk", "state": "answered", "answer": "Setting timer now."})
             self.assertEqual(published[-1].data.get("route"), "desktop")
 
         # 2. Phone-origin turn ALWAYS publishes route="phone".
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0, create=True):
             ps.stored(3, "request", {"turn": "t-phone", "state": "accepted", "client": "dev-pwa", "source": "spoken"})
             ps.stored(4, "request", {"turn": "t-phone", "state": "answered", "answer": "Got it from phone."})
             self.assertEqual(published[-1].data.get("route"), "phone")
 
         # 3. Proactive watcher / notice: route="desktop" at desk, route="phone" when locked or idle >= 120s.
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0, create=True):
             ps.stored(5, "request", {"turn": "t-watch-desk", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(6, "request", {"turn": "t-watch-desk", "state": "answered", "answer": "Watcher update."})
             self.assertEqual(published[-1].data.get("route"), "desktop")
 
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             ps.stored(7, "request", {"turn": "t-watch-away", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(8, "request", {"turn": "t-watch-away", "state": "answered", "answer": "Away watcher update."})
             self.assertEqual(published[-1].data.get("route"), "phone")
@@ -56,8 +68,8 @@ class PwaSessionRoutingTests(unittest.TestCase):
         session, ps = self._make_session()
 
         # Commit a proactive turn while at the desk (route="desktop"), and a desk spoken turn.
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0, create=True):
             ps.stored(10, "request", {"turn": "t-watch-desk", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(11, "request", {"turn": "t-watch-desk", "state": "answered", "answer": "Desk watcher."})
 
@@ -75,7 +87,7 @@ class PwaSessionRoutingTests(unittest.TestCase):
             (24, "notice", {"turn": "t-away-notice", "text": "Deploy finished."}),
         ]
 
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True), \
              mock.patch.object(session.journal, "read_events", return_value=fake_rows):
             events = asyncio.run(ps.events_after(10, 24))
 
@@ -92,21 +104,21 @@ class PwaSessionRoutingTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ROOK_PUSH_ALWAYS", None)
 
-            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
                 ps.stored(1, "request", {"turn": "t-away", "state": "accepted", "client": "desktop", "source": "watch"})
                 ps.stored(2, "request", {"turn": "t-away", "state": "answered", "answer": "Build finished.\n\nDetails."})
                 self.assertEqual(ps.push_latest("dev-pwa")["turn"], "t-away")
                 self.assertEqual(ps.push_latest("dev-pwa")["preview"], "Build finished.")
 
             # Desktop human spoken turn must NOT overwrite latest_turn_info.
-            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-                 mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0):
+            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+                 mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0, create=True):
                 ps.stored(3, "request", {"turn": "t-desk", "state": "accepted", "client": "desktop", "source": "spoken"})
                 ps.stored(4, "request", {"turn": "t-desk", "state": "answered", "answer": "Desk reply."})
                 self.assertEqual(ps.push_latest("dev-pwa")["turn"], "t-away")
 
             # Notice with a turn caches _turn_text and updates latest_turn_info when away.
-            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+            with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
                 ps.stored(5, "notice", {"turn": "t-notice", "text": "Timer complete."})
                 self.assertEqual(ps._turn_text.get("t-notice"), "Timer complete.")
                 self.assertEqual(ps.push_latest("dev-pwa")["turn"], "t-notice")

@@ -143,6 +143,15 @@ class ProximityTrackerTests(unittest.TestCase):
 
 
 class PhoneSessionProximityTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": self._tmp.name}, clear=False)
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
     def _make_session(self):
         import session
 
@@ -152,7 +161,9 @@ class PhoneSessionProximityTests(unittest.TestCase):
             loop=None,
             phone_paired=lambda: None,
         )
-        return session, session.PhoneSession(fake_companion)
+        ps = session.PhoneSession(fake_companion)
+        ps.push_subs = types.SimpleNamespace(list=lambda: [])
+        return session, ps
 
     def test_desktop_away_uses_ble_proximity_after_10s_idle(self):
         session_mod, phone_session = self._make_session()
@@ -369,13 +380,13 @@ class PhoneSessionProximityTests(unittest.TestCase):
         phone_session.server = types.SimpleNamespace(
             _streams_by_device={"dev-iphone": {open_stream}}
         )
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
         # BLE near + 15s idle + connected client -> False.
         phone_session.proximity.observe(-55, now=now)
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=15.0):
             self.assertFalse(phone_session.is_away_routed())
 
@@ -385,7 +396,7 @@ class PhoneSessionProximityTests(unittest.TestCase):
         self.assertTrue(phone_session.proximity.is_away())
 
         # BLE away + connected client, but idle < 10s -> False.
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
              mock.patch.object(phone_session, "_desktop_idle_seconds", return_value=9.9):
             self.assertFalse(phone_session.is_away_routed())
 
@@ -446,28 +457,28 @@ class PhoneSessionProximityTests(unittest.TestCase):
 
         # 1. Desktop spoken turn ALWAYS publishes route="desktop", even if BLE goes away mid-turn!
         ps.proximity.observe(-84, now=10.0)
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=30.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=30.0, create=True):
             ps.stored(1, "request", {"turn": "t-desk", "state": "accepted", "client": "desktop", "source": "spoken"})
             ps.stored(2, "request", {"turn": "t-desk", "state": "answered", "answer": "Setting timer now."})
             self.assertEqual(published[-1].data.get("route"), "desktop")
 
         # 2. Phone-origin turn ALWAYS publishes route="phone".
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=1.0, create=True):
             ps.stored(3, "request", {"turn": "t-phone", "state": "accepted", "client": "dev-iphone", "source": "spoken"})
             ps.stored(4, "request", {"turn": "t-phone", "state": "answered", "answer": "Got it from phone."})
             self.assertEqual(published[-1].data.get("route"), "phone")
 
         # 3. Proactive watcher turn: route="desktop" at desk, route="phone" when BLE away + >=10s idle.
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0, create=True):
             ps.stored(5, "request", {"turn": "t-watch-desk", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(6, "request", {"turn": "t-watch-desk", "state": "answered", "answer": "Watcher update."})
             self.assertEqual(published[-1].data.get("route"), "desktop")
 
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=25.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=25.0, create=True):
             ps.stored(7, "request", {"turn": "t-watch-away", "state": "accepted", "client": "desktop", "source": "watch"})
             ps.stored(8, "request", {"turn": "t-watch-away", "state": "answered", "answer": "Away watcher update."})
             self.assertEqual(published[-1].data.get("route"), "phone")
@@ -489,16 +500,16 @@ class PhoneSessionProximityTests(unittest.TestCase):
         ps.stored(1, "request", {"turn": "t-p1", "state": "accepted", "client": "dev-iphone", "source": "spoken"})
         # Simulate phone turn happened 20s ago and Mac has been idle for 45s (no keypress since leaving desk).
         ps._phone_session_at = time.monotonic() - 20.0
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=45.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=45.0, create=True):
             self.assertTrue(ps._phone_session_active())
             self.assertTrue(ps.is_away_routed())
             self.assertEqual(ps._event_route("t-watch", "request"), "phone")
 
         # Now Ben sits back down at the laptop and presses a key (idle=2s < since_phone=20s):
         # phone-session routing clears immediately and snaps back to desktop!
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False), \
-             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=False, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=2.0, create=True):
             self.assertFalse(ps._phone_session_active())
             self.assertIsNone(ps._phone_session_at)
             self.assertFalse(ps.is_away_routed())
@@ -531,7 +542,7 @@ class PhoneSessionProximityTests(unittest.TestCase):
         ]
         # Even if desktop were away, desktop turn & unknown historical replay MUST fail closed to 'desktop'!
         with mock.patch.object(session.journal, "read_events", return_value=rows), \
-             mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+             mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             replayed = asyncio.run(ps.events_after(9, 14))
         by_seq = {ev.seq: ev.data for ev in replayed}
         self.assertEqual(by_seq[11].get("route"), "desktop")
@@ -548,7 +559,7 @@ class PhoneSessionProximityTests(unittest.TestCase):
         # Mac speakers already started speaking this batch turn!
         ps.mark_spoken_on_desktop("t-batch")
         # Even if screen locks or BLE flips away before the turn finishes, it MUST stay route="desktop".
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             ps.stored(2, "request", {"turn": "t-batch", "state": "answered", "answer": "Batch reply."})
             self.assertEqual(published[-1].data.get("route"), "desktop")
             self.assertFalse(ps._should_send_web_push("t-batch"))
@@ -583,7 +594,7 @@ class PhoneSessionProximityTests(unittest.TestCase):
 
         # Non-streamed watcher turn speaks via Companion.say() before settle_request() commits 'answered':
         comp.say("Another ResourceFlow lane just wrapped up.")
-        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True):
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             self.assertEqual(ps._event_route("t-watch-whole", "request"), "desktop")
             self.assertFalse(ps._should_send_web_push("t-watch-whole"))
 

@@ -178,8 +178,8 @@ class SubscriptionStore:
     def add(self, device_id: str, subscription: dict, user_agent: str = "") -> dict:
         endpoint = str(subscription.get("endpoint") or "").strip()
         parsed = urllib.parse.urlsplit(endpoint)
-        if parsed.scheme not in ("https", "http") or not parsed.netloc:
-            raise ValueError("Subscription endpoint must be a valid URL.")
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("Subscription endpoint must be a valid https:// URL.")
         keys = subscription.get("keys") if isinstance(subscription.get("keys"), dict) else {}
         entry = {
             "device_id": device_id,
