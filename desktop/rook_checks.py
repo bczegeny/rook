@@ -10340,7 +10340,8 @@ def check_mailbox():
                 return read
 
             def listing(text):  # The lines of a turn's list, as without_list takes them out.
-                return [line for line in text.split("\n") if line not in without_list(text).split("\n")]
+                rest = set(without_list(text).split("\n"))
+                return [line for line in text.split("\n") if line not in rest]
 
             async def walk_run(kind, target=None, fault=None, point=None, clean=(), calm_after=1, after_abort=None):
                 state.update(run=None, frames=[], points=[], target=target, fault=fault, trace=None, traces=[],
@@ -10851,22 +10852,21 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
     import textwrap
     from collections import deque
     T, U, began = "mcp:walk-t", "mcp:walk-u", time.monotonic()
+    fixture = sqlite3.connect(mailbox.MAILBOX, isolation_level=None)
     clock, real_time = [time.time()], time.time
     time.time = lambda: clock[0]
     count, problems, steps = [0], [], [0]
     ANSWER = "Go with the first option."
     try:
         def db_rows(table):
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
-                return db.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+            return fixture.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
 
         def restore_rows(table, rows):
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX, isolation_level=None)) as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(f"DELETE FROM {table}")
-                if rows:
-                    db.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
-                db.execute("COMMIT")
+            fixture.execute("BEGIN IMMEDIATE")
+            fixture.execute(f"DELETE FROM {table}")
+            if rows:
+                fixture.executemany(f"INSERT INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+            fixture.execute("COMMIT")
 
         # What Rook holds in memory about named items: each call's one record, with its names, and the turn's ledger
         # of the ids every call of the main agent started under. Nothing else outlives a stop.
@@ -11131,8 +11131,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
                 if f"{row['summary']} " not in block or row["summary"] != rows[row["id"]]["summary"]:
                     problems.append(("the list does not show an ask whole", row["id"]))
             # Nothing about names is stored outside the process: the send journal is dev's, with no names in it.
-            with contextlib.closing(sqlite3.connect(mailbox.MAILBOX)) as db:
-                columns = {row[1] for row in db.execute("PRAGMA table_info(sends)")}
+            columns = {row[1] for row in fixture.execute("PRAGMA table_info(sends)")}
             if "closes" in columns:
                 problems.append(("the send journal stores names",))
             # No item closes by a handoff unless the very call of the owner's running turn that named it got its own
@@ -12120,6 +12119,7 @@ async def _item_walk(c, call, answered, t3_shows, t3_down, flush, depth):
         return problems, states, steps[0], time.monotonic() - began
     finally:
         time.time = real_time
+        fixture.close()
 
 
 async def _id_walk(c, flush, depth):
