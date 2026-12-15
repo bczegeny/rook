@@ -836,6 +836,19 @@ def _hypr(*args):
         return None
 
 
+def _game_window_info(window):
+    """Return (focused, fullscreen, monitor_name) for a Hyprland activewindow payload."""
+    if not isinstance(window, dict) or window.get("title") != GAME_TITLE:
+        return False, False, None
+    fs = bool(window.get("fullscreen"))
+    mon_name = None
+    if fs and (mon_id := window.get("monitor")) is not None:
+        monitors = _hypr_socket("j/monitors")
+        if isinstance(monitors, list):
+            mon_name = next((m.get("name") for m in monitors if isinstance(m, dict) and m.get("id") == mon_id), None)
+    return True, fs, mon_name
+
+
 def _placement(display, game=False, pin=None, panel=None):
     """Monitor, left and top margins, lift (how far below the window top the working canvas starts),
     the logical height of the focused monitor, rest pad (how far below the window top the resting loop's
@@ -13048,6 +13061,8 @@ class Overlay(Gtk.Application):
         # True while the WoW window is focused. Without WoW mode Rook then hides everything, because WoW's own
         # overlay takes over; in WoW mode Rook is that overlay.
         self.game_focused = False
+        self.game_fullscreen = False
+        self.game_monitor = None
         self.in_game = False  # WoW mode: placed inside the game window, so drawn in the game's dark look.
         self.dark = False  # Rook is dark: hidden whenever no turn shows.
         self.reader = self.reader_box = None
@@ -13675,6 +13690,9 @@ class Overlay(Gtk.Application):
     rail_side = "right"
     _rail_reserved_left = 0
     _rail_layer = None
+    _rail_zone = None
+    game_fullscreen = False
+    game_monitor = None
     _snap_win = None
 
     def _rail_pinned(self):
@@ -13768,6 +13786,7 @@ class Overlay(Gtk.Application):
             self.rail_win.set_visible(False)
             LayerShell.set_monitor(self.rail_win, monitor)
             self._rail_on = monitor
+            self._rail_zone = None
         _rail_edge(self.rail_win, self.rail_side)
         (self.rail_body.add_css_class if self.rail_side == "left" else self.rail_body.remove_css_class)("left")
         self._rail_size()
@@ -13828,6 +13847,9 @@ class Overlay(Gtk.Application):
             self._rail_prs.stop()  # No polling while the Panel is closed.
         self._rail_sync_layout()
         LayerShell.set_exclusive_zone(self.rail_win, 0)
+        self._rail_zone = None
+        if hasattr(self.rail_win, "queue_draw"):
+            self.rail_win.queue_draw()
         self._rail_fade(0.0, RAIL_OUT * 0.6)  # Hidden once it has faded (see _rail_fade_step).
         if self._rail_timer:
             GLib.source_remove(self._rail_timer)
@@ -13897,12 +13919,21 @@ class Overlay(Gtk.Application):
             return
         scene.push, self._rail_pushed = push, scene
 
+    def _rail_floating(self):
+        """Float the Panel only over a fullscreen WoW window on its monitor. A tiled game stays beside the rail."""
+        if not (getattr(self, "wow", False) and getattr(self, "game_focused", False)
+                and getattr(self, "game_fullscreen", False)):
+            return False
+        gmon = getattr(self, "game_monitor", None)
+        rmon = getattr(self, "_rail_connector", None)
+        return not gmon or not rmon or gmon == rmon
+
     def _rail_size(self):
         """The panel's width, its reserved room. Height 0 takes the monitor's full height from the anchors."""
         (self.rail_body.add_css_class if self.rail_width < 330 else self.rail_body.remove_css_class)("narrow")
         self.rail_body.set_size_request(self.rail_width, -1)
         self.rail_win.set_default_size(self.rail_width, 0)
-        floating = getattr(self, "wow", False) and getattr(self, "game_focused", False)
+        floating = self._rail_floating()
         zone = 0 if floating else self.rail_width
         layer = LayerShell.Layer.OVERLAY if floating else LayerShell.Layer.TOP
         if layer != self._rail_layer:
@@ -13922,7 +13953,9 @@ class Overlay(Gtk.Application):
             if getattr(self, "flight", None) is not None:
                 start, end, at, seconds = self.flight
                 self.flight = ((start[0] + shift, start[1]), (end[0] + shift, end[1]), at, seconds)
-        LayerShell.set_exclusive_zone(self.rail_win, zone)
+        if zone != getattr(self, "_rail_zone", None):
+            LayerShell.set_exclusive_zone(self.rail_win, zone)
+            self._rail_zone = zone
 
     def _rail_focus(self, win, _property):
         if self.wow and not win.is_active():
@@ -13947,7 +13980,7 @@ class Overlay(Gtk.Application):
         if p < 1.0:
             return True
         self._rail_fade_id = 0
-        if goal == 0.0 and not self.rail_open and not self.carry:
+        if goal == 0.0 and not self.rail_open and not getattr(self.carry, "from_hero", False):
             self.rail_win.set_visible(False)
         return False
 
@@ -13969,6 +14002,7 @@ class Overlay(Gtk.Application):
         if self._rail_on is not live:
             LayerShell.set_monitor(self.rail_win, live)
             self._rail_on = live
+        self._rail_zone = None
         self._rail_size()
         self.rail_win.set_visible(True)
         print(f"the panel mapped again on {live.get_connector()}: {why}", file=sys.stderr, flush=True)
@@ -15868,8 +15902,7 @@ class Overlay(Gtk.Application):
         GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, sock.fileno(), GLib.IO_IN | GLib.IO_HUP, self._on_focus_events)
 
     def _poll_focus(self):
-        window = _hypr("activewindow")
-        self._set_focus(isinstance(window, dict) and window.get("title") == GAME_TITLE)
+        self._set_focus(*_game_window_info(_hypr("activewindow")))
         return True
 
     def _on_focus_events(self, _fd, _cond):
@@ -15897,7 +15930,25 @@ class Overlay(Gtk.Application):
             if line.startswith(b"activewindow>>"):
                 # The event is "class,title"; a title may itself contain commas.
                 title = line[len(b"activewindow>>"):].decode(errors="replace").partition(",")[2]
-                self._set_focus(title == GAME_TITLE)
+                if title == GAME_TITLE:
+                    window = _hypr_socket("j/activewindow")
+                    if isinstance(window, dict) and window.get("title") == GAME_TITLE:
+                        self._set_focus(*_game_window_info(window))
+                    else:
+                        self._set_focus(True, False, None)
+                else:
+                    self._set_focus(False, False, None)
+            elif line.startswith(b"fullscreen>>") and self.game_focused:
+                fs = line[len(b"fullscreen>>"):].strip() != b"0"
+                if fs:
+                    window = _hypr_socket("j/activewindow")
+                    if isinstance(window, dict) and window.get("title") == GAME_TITLE:
+                        _, _, mon_name = _game_window_info(dict(window, fullscreen=1))
+                        self._set_focus(True, True, mon_name)
+                    else:
+                        self._set_focus(True, True, None)
+                else:
+                    self._set_focus(True, False, None)
             elif line.startswith((b"focusedmon>>", b"focusedmonv2>>")):
                 # The event is "monitor,workspace". Hyprland sends it when the pointer crosses to another monitor
                 # too.
@@ -16312,7 +16363,7 @@ class Overlay(Gtk.Application):
         self._place(why)
         self.scene.scatter()
 
-    def _set_focus(self, game):
+    def _set_focus(self, game, fullscreen=None, game_monitor=None):
         """game is True while the WoW window is focused. In WoW mode the answer panel closes when the game loses
         focus, as WoWFriend's did, and Rook moves between the game and the desktop at rest (_tick places it again when
         a turn ends): into the game at once, and out of it once the game stays unfocused for GAME_LEAVE_MS. The look
@@ -16325,19 +16376,29 @@ class Overlay(Gtk.Application):
                 self._close_answer(at_once=True)
             if self._quick_key:
                 self._arm_quick(self._quick_key, self._quick_request)
+        fs = False if not game else (getattr(self, "game_fullscreen", False) if fullscreen is None else bool(fullscreen))
+        mon = None if not fs else (getattr(self, "game_monitor", None) if game_monitor is None else game_monitor)
         if not self.wow:
+            self.game_fullscreen = fs
+            self.game_monitor = mon
             return
         if (not game and self.game_focused and self._rail_pinned() and self.rail_win.is_active()):
             return  # Typing in the Panel never reserves space or resizes the game behind it.
-        if game != self.game_focused:
-            if not game:
+        focus_changed = game != self.game_focused
+        float_changed = fs != getattr(self, "game_fullscreen", False) or mon != getattr(self, "game_monitor", None)
+        if focus_changed or float_changed:
+            if not game and focus_changed:
                 self._close_answer()
             self.game_focused = game
+            self.game_fullscreen = fs
+            self.game_monitor = mon
             self._cancel_game_leave()
             if self._rail_pinned():
                 self._rail_size()
                 self._place("the Panel's game focus changed")
                 self._apply_state()
+                return
+            if not focus_changed:
                 return
             if self.scene.is_home(time.monotonic(), self._held()):
                 if game:
@@ -20752,7 +20813,7 @@ def _check_placement():
                     try:
                         LayerShell.set_layer = lambda *_: None
                         LayerShell.set_exclusive_zone = lambda *_: None
-                        ov.game_focused = True
+                        ov.game_focused = ov.game_fullscreen = True
                         ov._rail_size()
                         assert ov.flight[0] == (f0[0][0] + 360, f0[0][1]) and ov.flight[1] == (f0[1][0] + 360, f0[1][1]), (f0, ov.flight)
                         # A new turn arriving mid-glide must not restart self.flight or schedule a second return.
@@ -20768,6 +20829,8 @@ def _check_placement():
                     finally:
                         LayerShell.set_layer, LayerShell.set_exclusive_zone = saved_ls_rail
                         ov._rail_reserved_left = 0
+                        ov.game_fullscreen = False
+                        ov._rail_zone = None
                     # A press on Rook in the game, held as the game loses focus to a window on the same monitor: the
                     # leave wait at rest, and the press mid-turn, hold it there until the release.
                     ov.area.get_width = lambda: ORB_W
@@ -20863,7 +20926,7 @@ def _check_placement():
                     assert spatial.carry.zone is None and spatial._snap_preview.call_args.args[2] == 0
                     spatial._carry_tick(5.1)
                     assert 0 < spatial._snap_preview.call_args.args[2] < 1
-                    spatial._carry_tick(5.351)
+                    spatial._carry_tick(5.181)
                     assert spatial.carry.zone == "right"
                     spatial._carry_motion(dict(x=1920, y=1200), 5.4)
                     assert spatial.carry.zone == "left"
@@ -21043,10 +21106,10 @@ def _check_rail_docking():
     for side, x, sign in (("left", -1920, 1), ("right", -1, -1)):
         point = dict(x=x, y=200)
         assert peek.snap(point, point, screen)["zone"] == side
-        assert peek.snap(dict(x=x + sign * 38, y=200), point, screen, side)["zone"] == side
-        assert peek.snap(dict(x=x + sign * 49, y=200), point, screen, side)["zone"] is None
+        assert peek.snap(dict(x=x + sign * 120, y=200), point, screen, side)["zone"] == side
+        assert peek.snap(dict(x=x + sign * 129, y=200), point, screen, side)["zone"] is None
         assert peek.snap(point, point, screen, strict=True)["zone"] is None
-        assert peek.snap(point, point, screen, strict=True, dwell=0.35)["zone"] == side
+        assert peek.snap(point, point, screen, strict=True, dwell=peek.DWELL)["zone"] == side
     # This distance reaches the arc cap with the loop at the header's left.
     home, docked = (5280 // 2 - WIDTH // 2, 0), (_rail_left(5280, 360), RAIL_TOP)
     xs = [_rail_glide_at(home, docked, 0.0, k * RAIL_IN / 40, RAIL_IN) for k in range(41)]
@@ -21359,7 +21422,7 @@ def _check_rail_docking():
                 # Hyprland draws order 1 behind the default 0. Focus changes must leave the dust mapped.
                 assert 'namespace = "^rook-rail$" }, order = 1' in NO_ANIM_RULE
                 for side in ("left", "right"):
-                    ov.wow = ov.game_focused = ov.in_game = True
+                    ov.wow = ov.game_focused = ov.game_fullscreen = ov.in_game = True
                     assert ask({"action": "open", "side": side})["open"] is True and zones[-1] == 0
                     assert ov._rail_pinned() == "DP-1" and ov._rail_layer == LayerShell.Layer.OVERLAY
                     spot = ov._rail_spot(ov.monitor)
@@ -21367,19 +21430,26 @@ def _check_rail_docking():
                     ov.left, ov.top, ov.home_xy, ov._rail_glide = spot[1], spot[2], spot[1:3], None
                     panel_focus[0] = True
                     ov._set_focus(False)
-                    assert ov.game_focused and zones[-1] == 0  # Typing keeps the Panel floating over the game.
+                    assert ov.game_focused and ov.game_fullscreen and zones[-1] == 0  # Typing keeps the Panel floating over the game.
                     panel_focus[0] = False
                     ov._set_focus(False)
-                    assert not ov.game_focused and zones[-1] == ov.rail_width
+                    assert not ov.game_focused and not ov.game_fullscreen and zones[-1] == ov.rail_width
                     assert ov.left + ov._rail_reserved_left == spot[1]  # The screen pixel survives the new zone.
-                    ov._set_focus(True)
+                    ov._set_focus(True, True)
                     assert zones[-1] == 0 and ov.left == spot[1]
+                    # A tiled WoW window never drops the Panel's exclusive zone or resizes neighbors on focus changes.
+                    ov._set_focus(True, False)
+                    assert zones[-1] == ov.rail_width and ov._rail_layer == LayerShell.Layer.TOP
+                    zone_calls = len(zones)
+                    ov._set_focus(False, False)
+                    ov._set_focus(True, False)
+                    assert len(zones) == zone_calls and zones[-1] == ov.rail_width
                     ov._close_rail()
                     fade_ends(ov)
                 # Exercise the real Panel detach, keyboard release, reservation shift and single-drop protocol.
                 from unittest.mock import Mock, patch
                 del ov.handle
-                ov.wow = ov.game_focused = ov.in_game = False
+                ov.wow = ov.game_focused = ov.game_fullscreen = ov.in_game = False
                 ov._instance, ov._panel_requests, ov._focus_move = "rail-test", {}, None
                 ov._emit, ov._snap_preview, ov._dock_preview = Mock(), Mock(), Mock()
                 display = types.SimpleNamespace(get_monitors=lambda: types.SimpleNamespace(
@@ -21414,7 +21484,7 @@ def _check_rail_docking():
                     mon["reserved"] = [0, 0, 0, 0]
                     ov._carry_tick(2.4)
                     assert ov.carry.zone is None and not ov._emit.called
-                    ov._carry_motion(dict(x=49, y=154), 3.)
+                    ov._carry_motion(dict(x=129, y=154), 3.)
                     ov._carry_motion(dict(x=30, y=154), 4.)
                     assert ov.carry.zone == "left" and ov.carry.suppress is None
                     point.update(x=2410, y=72)

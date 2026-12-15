@@ -7,7 +7,7 @@
   const { min, max, abs, floor, ceil, hypot } = Math;
   const MARGIN = 12, EDGE = 346, MIN_SCALE = 0.8, WAVE = 66, LABEL = 48;
   const DOCK = 128, ARM = 64, RELEASE = 88, REVEAL = 320, TETHER_K = 48;
-  const EDGE_ENTER = 32, EDGE_EXIT = 48, SEAM_TOL = 2, DWELL = 0.35, SEAM_DELAY = 0.07, DETACH = 72;
+  const EDGE_ENTER = 96, EDGE_EXIT = 128, SEAM_TOL = 2, DWELL = 0.18, SEAM_DELAY = 0.02, DETACH = 72;
   const clamp = (v, lo, hi) => min(max(v, lo), hi);
   const smoothstep = (lo, hi, v) => {
     if (hi <= lo) return v >= hi ? 1 : 0;

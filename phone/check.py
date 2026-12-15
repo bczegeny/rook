@@ -1285,9 +1285,9 @@ def check_spatial(phone, base, pointer):
     phone.js("restore(); result(11,true); result(9,false,{},gen-1)")
     assert phone.js("host.info().revision === 11 && host.info().peek.cy === 390")
     press()
-    assert phone.js("""tick(1195,350,2) && el("snap-edge").hidden && tick(1195,350,2.2) &&
+    assert phone.js("""tick(1195,350,2) && el("snap-edge").hidden && tick(1195,350,2.1) &&
         !el("snap-edge").hidden && !host.info().zone && rect("snap-edge").height === 800 &&
-        drop(1195,350,2.36).commit.side === "right" && host.info().docked""")
+        drop(1195,350,2.2).commit.side === "right" && host.info().docked""")
     phone.js("""result(12,false,{panel:false,mode:"peek",base:"peek",side:"right",width:360,demo:"live",monitor:"7",
         peek:{on:true,revision:12,rx:0.5,ry:0.5,monitor:"7"}})""")
     assert phone.js("!host.info().docked && host.info().peek.cx === -600 && host.info().revision === 12")
@@ -1314,7 +1314,7 @@ def check_spatial(phone, base, pointer):
     press()
     assert phone.js("""!tick(150,120).keys && host.info().docked && tick(9,150).stage[2] === 0.82 &&
         start.origin.mode === "panel" && center()[0] > 130 && center()[0] < 140 &&
-        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(60,170,1.05).stage[2] > 0.9 &&
+        !host.info().docked && !host.info().zone && el("snap-edge").hidden && tick(140,170,1.05).stage[2] > 0.9 &&
         tick(9,180) && host.info().zone === "left" && rect("snap-edge").width === 360""")
     phone.js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}))")
     assert phone.js("host.info().docked && !panel().keys && editor.value === 'draft' && !host.spatialTick(sample(1,1))")

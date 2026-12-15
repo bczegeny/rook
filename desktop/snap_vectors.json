@@ -905,13 +905,13 @@
   },
   {
     "kind": "snap",
-    "label": "edge-retain-44",
+    "label": "edge-retain-120",
     "pointer": {
-      "x": 44,
+      "x": 120,
       "y": 500
     },
     "anchor": {
-      "x": 44,
+      "x": 120,
       "y": 500
     },
     "screen": {
@@ -938,7 +938,7 @@
       "dock_glow": 0.0,
       "edge_glow": 1.0,
       "shown": {
-        "x": 44,
+        "x": 120,
         "y": 500
       },
       "suppress_cleared": true
@@ -946,13 +946,13 @@
   },
   {
     "kind": "snap",
-    "label": "edge-drop-50",
+    "label": "edge-drop-130",
     "pointer": {
-      "x": 50,
+      "x": 130,
       "y": 500
     },
     "anchor": {
-      "x": 50,
+      "x": 130,
       "y": 500
     },
     "screen": {
@@ -979,7 +979,7 @@
       "dock_glow": 0.0,
       "edge_glow": 0.0,
       "shown": {
-        "x": 50,
+        "x": 130,
         "y": 500
       },
       "suppress_cleared": true
@@ -987,7 +987,7 @@
   },
   {
     "kind": "snap",
-    "label": "seam-before-delay-005",
+    "label": "seam-before-delay-001",
     "pointer": {
       "x": 1900,
       "y": 500
@@ -1012,7 +1012,7 @@
         "right": true
       }
     },
-    "dwell": 0.05,
+    "dwell": 0.01,
     "expected": {
       "zone": null,
       "candidate": "right",
@@ -1028,7 +1028,7 @@
   },
   {
     "kind": "snap",
-    "label": "seam-ramping-021",
+    "label": "seam-ramping-010",
     "pointer": {
       "x": 1900,
       "y": 500
@@ -1053,7 +1053,7 @@
         "right": true
       }
     },
-    "dwell": 0.21,
+    "dwell": 0.1,
     "expected": {
       "zone": null,
       "candidate": "right",
@@ -1069,7 +1069,7 @@
   },
   {
     "kind": "snap",
-    "label": "seam-armed-035",
+    "label": "seam-armed-018",
     "pointer": {
       "x": 1900,
       "y": 500
@@ -1094,7 +1094,7 @@
         "right": true
       }
     },
-    "dwell": 0.35,
+    "dwell": 0.18,
     "expected": {
       "zone": "right",
       "candidate": "right",
@@ -1103,6 +1103,47 @@
       "edge_glow": 1.0,
       "shown": {
         "x": 1900,
+        "y": 500
+      },
+      "suppress_cleared": true
+    }
+  },
+  {
+    "kind": "snap",
+    "label": "seam-wide-band-80",
+    "pointer": {
+      "x": 1840,
+      "y": 500
+    },
+    "anchor": {
+      "x": 1840,
+      "y": 500
+    },
+    "screen": {
+      "area": {
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080
+      },
+      "home": {
+        "x": 960,
+        "y": 46
+      },
+      "seams": {
+        "left": false,
+        "right": true
+      }
+    },
+    "dwell": 0.18,
+    "expected": {
+      "zone": "right",
+      "candidate": "right",
+      "seam": true,
+      "dock_glow": 0.0,
+      "edge_glow": 1.0,
+      "shown": {
+        "x": 1840,
         "y": 500
       },
       "suppress_cleared": true
@@ -1181,7 +1222,7 @@
       "candidate": "left",
       "seam": false,
       "dock_glow": 0.0,
-      "edge_glow": 0.10714285714285715,
+      "edge_glow": 0.5,
       "shown": {
         "x": 10,
         "y": 500
@@ -1213,7 +1254,7 @@
         "right": false
       }
     },
-    "dwell": 0.35,
+    "dwell": 0.18,
     "strict": true,
     "expected": {
       "zone": "left",
@@ -1273,11 +1314,11 @@
     "kind": "snap",
     "label": "suppress-left-cleared",
     "pointer": {
-      "x": 60,
+      "x": 140,
       "y": 200
     },
     "anchor": {
-      "x": 60,
+      "x": 140,
       "y": 200
     },
     "screen": {
@@ -1301,10 +1342,10 @@
       "zone": null,
       "candidate": null,
       "seam": false,
-      "dock_glow": 0.13904571533203125,
+      "dock_glow": 0.5701065063476562,
       "edge_glow": 0.0,
       "shown": {
-        "x": 60.0,
+        "x": 140.0,
         "y": 200.0
       },
       "suppress_cleared": true
@@ -1377,7 +1418,7 @@
         "right": true
       }
     },
-    "dwell": 0.21,
+    "dwell": 0.1,
     "expected": {
       "zone": null,
       "candidate": "right",
