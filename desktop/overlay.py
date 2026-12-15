@@ -13509,7 +13509,7 @@ class Overlay(Gtk.Application):
             return
         monitor, left, top, lift, height, self.scene.rest_pad, game, self.bounds = placed
         pinned = self._pinned()
-        in_game = in_game and not pinned  # The companion screen wins over the game window.
+        in_game = in_game and not pinned and (bool(self._rail_pinned()) or not held)  # Companion screen and explicit desktop dock win over the game window.
         if getattr(self, "rail_open", False) and not pinned:
             self._rail_size()
         if (docked := self._rail_spot(monitor, pinned)) is not None:
@@ -17399,12 +17399,13 @@ class Overlay(Gtk.Application):
         base_left = round(self.left + cx - WIDTH / 2.0) if self.left is not None else self.left
         return (base_left, self.top) != self.home_xy
 
-    def _snap_window(self, monitor):
+    def _snap_window(self, monitor, *, layer=None):
         win = Gtk.Window(application=self, css_classes=["rook"])
         LayerShell.init_for_window(win)
         LayerShell.set_namespace(win, "rook-snap")
         LayerShell.set_monitor(win, monitor)
-        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY if self.in_game else LayerShell.Layer.TOP)
+        LayerShell.set_layer(win, layer if layer is not None else (
+            LayerShell.Layer.OVERLAY if self.in_game else LayerShell.Layer.TOP))
         LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.NONE)
         LayerShell.set_anchor(win, LayerShell.Edge.TOP, True)
         win.connect("map", lambda w: w.get_surface().set_input_region(cairo.Region()))
@@ -17438,7 +17439,7 @@ class Overlay(Gtk.Application):
         now = time.monotonic()
         if not self._dock_win:
             self._dock_monitor = monitor
-            win = self._dock_win = self._snap_window(monitor)
+            win = self._dock_win = self._snap_window(monitor, layer=LayerShell.Layer.OVERLAY)
             LayerShell.set_anchor(win, LayerShell.Edge.LEFT, True)
             rect = peek.dock_rect(screen["home"], screen["area"])
             LayerShell.set_margin(win, LayerShell.Edge.LEFT, round(rect["x"]))
@@ -17461,7 +17462,7 @@ class Overlay(Gtk.Application):
         if monitor is None:
             return
         if not self._peek_preview:
-            win = self._snap_window(monitor)
+            win = self._snap_window(monitor, layer=LayerShell.Layer.OVERLAY)
             LayerShell.set_anchor(win, LayerShell.Edge.LEFT, True)
             if self._surface is None or not self._surface_drawing():
                 child = _DragGhost(self)
@@ -17558,8 +17559,12 @@ class Overlay(Gtk.Application):
         self._dock_hold = None
         self._rgen += 1
         c.gen = self._rgen
+        if self.wow and self.in_game and not self.game_focused and self._game_leave is None:
+            self.in_game = False
+            self.scene.game_origin = None
+            self._set_theme(self._theme_now())
         c.origin = "panel" if self.rail_open else "peek" if self._peek else "overlay"
-        c.phase = "free" if (self.in_game and not self.rail_open) or self._peek else "tether"
+        c.phase = "free" if (self._game_drag() and not self.rail_open) or self._peek else "tether"
         c.side, c.demo = self.rail_side, getattr(self, "rail_demo", None)
         c.zone = c.dwell = c.suppress = c.catch = c.target = None
         c.press = c.pointer = point
@@ -17607,7 +17612,7 @@ class Overlay(Gtk.Application):
             if c.origin == "panel":
                 gain = 1 / (1 + math.hypot(dx, dy) / 64)
                 shown = dict(x=c.anchor["x"] + dx * gain, y=c.anchor["y"] + dy * gain)
-                broken = not self.in_game and peek.detached(dx, dy)
+                broken = peek.detached(dx, dy)
             if not broken:
                 self.scene.drag = dict(state="tether", dx=dx, dy=dy)
                 monitor, area, (ox, oy), _ = c.outputs[c.source]
@@ -17644,16 +17649,17 @@ class Overlay(Gtk.Application):
         elif c.zone in ("left", "right") and c.dwell[2] != screen["seams"][c.zone]:
             c.zone = None
         c.target = name
+        game_drag = self._game_drag()
         pointer = dict(x=point["x"] - ox, y=point["y"] - oy)
         anchor = dict(x=free["x"] - ox, y=free["y"] - oy)
-        snap = peek.snap(pointer, anchor, screen, c.zone, strict=self.in_game, suppress_edge=c.suppress)
+        snap = peek.snap(pointer, anchor, screen, c.zone, strict=game_drag, suppress_edge=c.suppress)
         if snap["suppress_cleared"]:
             c.suppress = None
         key = name, snap["candidate"], snap["seam"]
         if c.dwell != key:
             c.dwell, c.since = key, now
         if snap["candidate"]:
-            snap = peek.snap(pointer, anchor, screen, c.zone, now - c.since, self.in_game, c.suppress)
+            snap = peek.snap(pointer, anchor, screen, c.zone, now - c.since, game_drag, c.suppress)
         c.zone = snap["zone"]
         self._dock_preview(monitor, screen, snap["dock_glow"], c.zone == "dock")
         self._snap_preview(snap["candidate"], monitor, snap["edge_glow"])
@@ -17671,7 +17677,7 @@ class Overlay(Gtk.Application):
             return
         self._preview_park()
         x, y = shown["x"], shown["y"]
-        if self.in_game:
+        if game_drag:
             x = min(max(x, LOOP_HIT[0] / 2), area["w"] - LOOP_HIT[0] / 2)
             y = min(max(y, LOOP_HIT[1] / 2), area["h"] - LOOP_HIT[1] / 2)
         elif self._peek:
@@ -17679,9 +17685,16 @@ class Overlay(Gtk.Application):
             self.scene.orbit_fit = peek.orbit_fit(x, y - fy, self._peek["fy"], area, self.scene.orbit_fit)
         self._carry_move(x, y)
 
+    def _game_drag(self):
+        return bool(self.in_game and (not self.wow or self.game_focused))
+
     def _dock_screen(self, monitor, area):
         height = monitor.get_geometry().height
-        home = None if self.in_game else dict(x=area["w"] / 2, y=max(REST_PAD, int(height * REST_SHARE)))
+        if (self._game_drag() and monitor == self.monitor and self.home_xy is not None
+                and not self.rail_open and not self._peek):
+            home = dict(x=self.home_xy[0] + WIDTH / 2, y=self.home_xy[1] + self.scene.rest_pad)
+        else:
+            home = dict(x=area["w"] / 2, y=max(REST_PAD, int(height * REST_SHARE)))
         return dict(area=area, home=home)
 
     def _carry_move(self, x, y):
@@ -17758,6 +17771,11 @@ class Overlay(Gtk.Application):
             if self._centred is False and self._dispatch_cx and self.home_xy == c.start:
                 x += round(WIDTH / 2 - self._dispatch_cx)
             self._move_window(x, y)
+        if self.wow and self.in_game and not self.game_focused and self._game_leave is None:
+            if self.scene.is_home(time.monotonic(), self._held()):
+                self._place("the game lost focus")
+            else:
+                self._regather("the game lost focus")
         return True
 
     def _cancel_secondary(self, *_):
@@ -17844,7 +17862,8 @@ class Overlay(Gtk.Application):
                 self._settle = c.gen, time.monotonic(), self.left, self.top, hx, hy
                 self.scene.drag = dict(state="settling")
             return
-        if self.in_game and not edge:
+        in_game = self._game_drag()
+        if in_game and c.origin == "overlay" and not edge and c.zone != "dock" and c.target == c.source:
             if self._away():
                 self.return_at = time.monotonic() + RETURN_SECONDS
             else:
@@ -17860,8 +17879,9 @@ class Overlay(Gtk.Application):
             if c.demo:
                 self._rail_preview(c.demo)
         elif mode == "overlay":
-            self._peek_target = self.home_xy = None
-            self._hold_dock(c.target)
+            self._peek_target = self.home_xy = self.return_at = self.flight = None
+            if not (in_game and c.target == c.source):
+                self._hold_dock(c.target)
             self._place("Rook dropped on the Overlay dock")
         else:
             x, y = c.free_anchor["x"], c.free_anchor["y"]
@@ -20628,6 +20648,24 @@ def _check_placement():
                             assert ov._leave_game() is False and (ov.left, ov.top) == aside and ov.return_at is None
                             ov._carry_tick(ov._settle[1] + 0.151)
                             assert not ov._away() and ov.flight is None and ov._settle is None
+                    # Even in WoW during a thinking turn, the Overlay dock appears and snaps home at once; stale in_game heals on drag.
+                    ov.scene, ov.game_focused = Scene(0.0), True
+                    ov._place("the game's focus changed")
+                    ov.scene.handle({"state": "thinking"}, 1.0)
+                    ov._dock_preview.reset_mock()
+                    hypr_state["cursorpos"] = dict(x=960, y=230)
+                    ov._carry_begin(None, 0.0, 0.0)
+                    hypr_state["cursorpos"] = dict(x=960, y=54)
+                    ov._carry_update(None, 0.0, -176.0)
+                    assert ov.carry.zone == "dock" and ov._dock_preview.call_args.args[2] > 0.0
+                    ov._carry_end(None, 0.0, -176.0)
+                    assert ov.return_at is None and not ov._away() and ov.events[-1]["mode"] == "overlay"
+                    ov.game_focused, ov._game_leave = False, None
+                    assert ov.in_game
+                    hypr_state["cursorpos"] = dict(x=960, y=230)
+                    ov._carry_begin(None, 0.0, 0.0)
+                    assert not ov.in_game and ov.carry.phase == "tether"
+                    ov._carry_cancel()
                     ov.wow = ov.game_focused = False
                     ov.flight = None
                     hypr_state["clients"] = []
