@@ -996,10 +996,13 @@ def settings_command(argv):
                 leave(f"There is no previous {key} to go back to.")
             value = previous[key]
         if value not in settings.TALK_SOUND_MODES:
-            leave(f"talk_sound must be on or off. {value} is not one of them.")
+            leave(f"talk_sound must be off, on, velvet or dry. {value} is not one of them.")
         save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
-        utter(f"Saved talk_sound = {value}. " + ("A talk key now plays a short cue as a recording starts and another as it ends."
-                                                  if value == "on" else "A talk key starts a recording silently."))
+        utter(f"Saved talk_sound = {value}. " + {
+            "off": "A talk key starts a recording silently.",
+            "on": "A talk key now plays a soft double as a recording starts and another as it ends.",
+            "velvet": "A talk key now plays a soft double as a recording starts and one soft block tap as it ends.",
+            "dry": "A talk key now plays a soft double as a recording starts and one short, dry tap as it ends."}[value])
         return
     if key == "nightly_reflection":  # The daily restart reads the file each night, so nothing is applied now.
         value = value.strip().lower()

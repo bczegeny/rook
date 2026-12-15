@@ -120,7 +120,7 @@ PAIR_ON_LOOPBACK = "off"
 THREAD_MILESTONES_MODES = ("off", "on")
 THREAD_MILESTONES = "off"
 # Whether a talk key plays a short cue as it starts a recording. Off by default. Rook reads it at each press.
-TALK_SOUND_MODES = ("off", "on")
+TALK_SOUND_MODES = ("off", "on", "velvet", "dry")  # on ends with a soft double; velvet and dry end with one tap.
 TALK_SOUND = "off"
 # Whether the daily restart runs the nightly reflection, one agent pass over Rook's own turns. On by default. Off saves
 # that agent usage. relay.py reflect still runs a pass by hand.

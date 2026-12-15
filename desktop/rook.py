@@ -9890,14 +9890,15 @@ class Companion:
         return self.recording_task
 
     def talk_cue(self, kind="start"):
-        """Play the talk key's start or end cue when talk_sound is on, at Rook's voice volume. The settings are read each
+        """Play the talk key's start or end cue when talk_sound is not off, at Rook's voice volume. The settings are read each
         time, so a change applies at once."""
         try:
             saved = settings.read_settings()[0]
             volume = saved.get("voice_volume", self.args.voice_volume)
-            if settings.talk_sound_in_force(saved)[0] != "on" or volume <= 0:
+            mode = settings.talk_sound_in_force(saved)[0]
+            if mode == "off" or volume <= 0:
                 return
-            pcm = _desk.talk_cue(kind)
+            pcm = _desk.talk_cue(kind if kind == "start" or mode == "on" else f"end-{mode}")
             # The speech player, so the cue plays as Rook's voice does: pw-play on Linux, CoreAudio in process on macOS.
             if error := _desk.play_pcm(_desk.TALK_CUE_RATE, volume, lambda _text, _stop: [pcm], "", threading.Event(),
                                        lambda _span, _audio: None, lambda: None, lambda _seconds: None, [True]):
