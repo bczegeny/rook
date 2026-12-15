@@ -91,6 +91,7 @@ class VapidStore:
         self._lock = threading.Lock()
         self._private_pem: str | None = None
         self._public_b64u: str | None = None
+        self._jwt_cache: dict[tuple[str, str, int, int], str] = {}
 
     def ensure(self) -> tuple[str, str]:
         with self._lock:
@@ -130,10 +131,21 @@ class VapidStore:
         sub = (subject or os.environ.get("ROOK_VAPID_SUBJECT", "").strip() or DEFAULT_VAPID_SUBJECT)
         parsed = urllib.parse.urlsplit(endpoint)
         aud = f"{parsed.scheme}://{parsed.netloc}"
+        now = int(time.time())
+        # Cache signed ES256 JWT per ~30-minute bucket (or exp_seconds // 2 for shorter expiries) so burst pushes
+        # reuse the signed token without forking openssl on every request while remaining valid past the bucket.
+        bucket_secs = min(1800, max(60, exp_seconds // 2))
+        bucket = now // bucket_secs
+        cache_key = (aud, sub, exp_seconds, bucket)
+        with self._lock:
+            cached = self._jwt_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        exp = (bucket + 1) * bucket_secs + max(exp_seconds - bucket_secs, 60)
         header = _b64u(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode("utf-8"))
         claims = _b64u(
             json.dumps(
-                {"aud": aud, "exp": int(time.time()) + exp_seconds, "sub": sub},
+                {"aud": aud, "exp": exp, "sub": sub},
                 separators=(",", ":"),
             ).encode("utf-8")
         )
@@ -156,7 +168,16 @@ class VapidStore:
             except OSError:
                 pass
         sig = _b64u(_der_sig_to_raw_rs(proc.stdout))
-        return f"vapid t={header}.{claims}.{sig}, k={pub_b64u}"
+        token_hdr = f"vapid t={header}.{claims}.{sig}, k={pub_b64u}"
+        with self._lock:
+            # Drop stale buckets for this (aud, sub, exp_seconds) and bound total cache entries.
+            stale = [k for k in self._jwt_cache if k[:3] == (aud, sub, exp_seconds) and k[3] != bucket]
+            for k in stale:
+                self._jwt_cache.pop(k, None)
+            self._jwt_cache[cache_key] = token_hdr
+            if len(self._jwt_cache) > 64:
+                self._jwt_cache.pop(next(iter(self._jwt_cache)))
+        return token_hdr
 
 
 class SubscriptionStore:

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 import desk
 import settings
@@ -458,19 +459,79 @@ def pi_text(content):
                      and part.get("type") == "text").strip()
 
 
-def pi_entries(path):
-    """The entries of a Pi session file's tree, in file order. The header's id names the session, not an entry. A line
-    Pi is still writing is skipped."""
-    found = []
-    with open(path, encoding="utf-8", errors="replace") as lines:
-        for line in lines:
+_PI_CACHE_LOCK = threading.Lock()
+_PI_ENTRIES_CACHE = {}  # path_str -> {dev, ino, mtime_ns, size, offset, entries}
+_PI_SESSION_CACHE = {}  # path_str -> {dev, ino, mtime_ns, size, offset, sid, name, cwd, messages}
+_PI_CACHE_MAX = 32
+
+
+def _read_new_jsonl_lines(path, offset):
+    """Read complete lines starting at byte `offset`, returning (parsed_dicts, new_offset).
+    An incomplete trailing line (no newline yet) leaves `new_offset` before it so the next tick retries cleanly."""
+    parsed = []
+    with open(path, "rb") as fh:
+        if offset:
+            fh.seek(offset)
+        pos = offset
+        while True:
+            raw = fh.readline()
+            if not raw:
+                break
+            if not raw.endswith(b"\n"):
+                # Pi may still be writing this line; parse if already valid JSON, else leave offset before it.
+                try:
+                    entry = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    break
+                parsed.append(entry)
+                pos += len(raw)
+                continue
+            pos += len(raw)
             try:
-                entry = json.loads(line)
+                entry = json.loads(raw.decode("utf-8", errors="replace"))
             except ValueError:
                 continue
-            if isinstance(entry, dict) and entry.get("id") and entry.get("type") != "session":
-                found.append(entry)
-    return found
+            parsed.append(entry)
+    return parsed, pos
+
+
+def pi_entries(path):
+    """The entries of a Pi session file's tree, in file order. The header's id names the session, not an entry. A line
+    Pi is still writing is skipped. Uses incremental (inode, mtime, size, offset) tailing to avoid re-reading large files."""
+    key = str(path)
+    st = os.stat(path)
+    with _PI_CACHE_LOCK:
+        cached = _PI_ENTRIES_CACHE.get(key)
+        if cached and cached["dev"] == st.st_dev and cached["ino"] == st.st_ino:
+            if cached["mtime_ns"] == st.st_mtime_ns and cached["size"] == st.st_size:
+                return list(cached["entries"])
+            if st.st_size >= cached["offset"]:
+                start_offset = cached["offset"]
+                entries = list(cached["entries"])
+            else:
+                start_offset = 0
+                entries = []
+        else:
+            start_offset = 0
+            entries = []
+
+    new_rows, new_offset = _read_new_jsonl_lines(path, start_offset)
+    for entry in new_rows:
+        if isinstance(entry, dict) and entry.get("id") and entry.get("type") != "session":
+            entries.append(entry)
+
+    with _PI_CACHE_LOCK:
+        _PI_ENTRIES_CACHE[key] = {
+            "dev": st.st_dev,
+            "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "offset": new_offset,
+            "entries": entries,
+        }
+        if len(_PI_ENTRIES_CACHE) > _PI_CACHE_MAX:
+            _PI_ENTRIES_CACHE.pop(next(iter(_PI_ENTRIES_CACHE)))
+    return list(entries)
 
 
 def pi_turn(path, anchor, digest):
@@ -513,24 +574,52 @@ def pi_turn(path, anchor, digest):
 
 
 def pi_session(path):
-    """(id, name, cwd, messages) of one Pi session file. messages are (role, text) of user and assistant turns."""
-    sid, name, cwd, messages = None, None, None, []
-    with open(path, encoding="utf-8", errors="replace") as lines:
-        for line in lines:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            kind = entry.get("type") if isinstance(entry, dict) else None
-            if kind == "session":
-                sid, cwd = entry.get("id"), entry.get("cwd")
-            elif kind == "session_info" and entry.get("name"):
-                name = entry["name"]
-            elif kind == "message" and isinstance(entry.get("message"), dict):
-                message = entry["message"]
-                if message.get("role") in ("user", "assistant") and (text := pi_text(message.get("content"))):
-                    messages.append((message["role"], text))
-    return sid or Path(path).stem.rpartition("_")[2], name, cwd, messages
+    """(id, name, cwd, messages) of one Pi session file. messages are (role, text) of user and assistant turns.
+    Uses incremental (inode, mtime, size, offset) tailing to avoid re-reading multi-MB session logs on every poll."""
+    key = str(path)
+    st = os.stat(path)
+    with _PI_CACHE_LOCK:
+        cached = _PI_SESSION_CACHE.get(key)
+        if cached and cached["dev"] == st.st_dev and cached["ino"] == st.st_ino:
+            if cached["mtime_ns"] == st.st_mtime_ns and cached["size"] == st.st_size:
+                return (cached["sid"] or Path(path).stem.rpartition("_")[2],
+                        cached["name"], cached["cwd"], list(cached["messages"]))
+            if st.st_size >= cached["offset"]:
+                start_offset = cached["offset"]
+                sid, name, cwd = cached["sid"], cached["name"], cached["cwd"]
+                messages = list(cached["messages"])
+            else:
+                start_offset, sid, name, cwd, messages = 0, None, None, None, []
+        else:
+            start_offset, sid, name, cwd, messages = 0, None, None, None, []
+
+    new_rows, new_offset = _read_new_jsonl_lines(path, start_offset)
+    for entry in new_rows:
+        kind = entry.get("type") if isinstance(entry, dict) else None
+        if kind == "session":
+            sid, cwd = entry.get("id"), entry.get("cwd")
+        elif kind == "session_info" and entry.get("name"):
+            name = entry["name"]
+        elif kind == "message" and isinstance(entry.get("message"), dict):
+            message = entry["message"]
+            if message.get("role") in ("user", "assistant") and (text := pi_text(message.get("content"))):
+                messages.append((message["role"], text))
+
+    with _PI_CACHE_LOCK:
+        _PI_SESSION_CACHE[key] = {
+            "dev": st.st_dev,
+            "ino": st.st_ino,
+            "mtime_ns": st.st_mtime_ns,
+            "size": st.st_size,
+            "offset": new_offset,
+            "sid": sid,
+            "name": name,
+            "cwd": cwd,
+            "messages": messages,
+        }
+        if len(_PI_SESSION_CACHE) > _PI_CACHE_MAX:
+            _PI_SESSION_CACHE.pop(next(iter(_PI_SESSION_CACHE)))
+    return sid or Path(path).stem.rpartition("_")[2], name, cwd, list(messages)
 
 
 def pi_files(root=PI_SESSIONS):
