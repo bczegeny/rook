@@ -6834,6 +6834,50 @@ def check_speech():
         await c.read_stream()
         assert [(m["type"], m.get("text")) for _, m in sent] == [("speak", "First part."), ("stop", None)], sent
 
+        # 6b. Overlay/Panel Stop button mid-turn silences audio and keeps the turn running to populate the full card;
+        # a second Stop click after already silenced cancels the turn.
+        c, sent, _, states, _, _, _ = make_companion()
+        interrupted_calls = []
+        c.harness.interrupt = lambda agent: interrupted_calls.append(agent)
+        await c.submit("Explain the pipeline.", source="spoken")
+
+        async def stop_pill_silence(_):
+            yield {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                     "delta": {"type": "text_delta", "text": "First part. Second"}}}
+            c.panel_event({"event": "interrupt"})
+            assert not interrupted_calls and c.latest_turn in c.pending_turns and c.silenced_turn == c.latest_turn
+            yield {"type": "stream_event", "event": {"type": "content_block_delta",
+                                                     "delta": {"type": "text_delta", "text": " part.\n\nFull card details."}}}
+            yield {"type": "stream_event", "event": {"type": "content_block_stop"}}
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                   "result": "First part. Second part.\n\nFull card details.", "terminal_reason": "completed"}
+
+        c.harness.read = stop_pill_silence
+        await c.read_stream()
+        assert [(m["type"], m.get("text")) for _, m in sent] == [("speak", "First part."), ("stop", None)], sent
+        assert not interrupted_calls and c.last_reply["details"] == "First part. Second part.\n\nFull card details."
+        assert ("result", {"details": "First part. Second part.\n\nFull card details."}) in states, states
+        # Second Stop click on an already-silenced turn cancels it outright.
+        await c.submit("Long stuck turn.", source="spoken")
+        assert c.panel_event({"event": "interrupt"}) is None
+        assert not interrupted_calls and c.silenced_turn == c.latest_turn and c.pending_turns
+        c.panel_event({"event": "interrupt"})
+        assert len(interrupted_calls) == 1 and not c.pending_turns
+        # Spoken "Stop talking." silences without cancelling the turn.
+        await c.submit("Keep working quietly.", source="spoken")
+        assert await c.heed_stop("Stop talking.") is True
+        assert len(interrupted_calls) == 1 and c.latest_turn in c.pending_turns and c.silenced_turn == c.latest_turn
+        # A turn that finishes while the talk key is held still updates last_reply for the card.
+        c.capture_finished.clear()
+        async def finish_during_tap(_):
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                   "result": "Done.\n\nCard ready during tap.", "terminal_reason": "completed"}
+        c.harness.read = finish_during_tap
+        await c.read_stream()
+        c.capture_finished.set()
+        assert c.last_reply["details"] == "Done.\n\nCard ready during tap.", c.last_reply
+
         # 7. Go-dark turn speaks both sentences when silent before dark on, then mutes later blocks.
         c, sent, _, _, _, _, _ = make_companion()
         await c.submit("Go dark.", source="spoken")

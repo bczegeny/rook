@@ -466,6 +466,8 @@ STOP_PHRASES = ("stop talking", "stop that", "stop this", "stop it", "stop every
                 "forget it", "forget that", "forget this", "forget everything", "abort", "that's enough",
                 "that is enough", "enough", "don't do that", "don't do it", "do not do that", "do not do it", "shut up",
                 "be quiet", "quiet", "hush")
+# Bare voice-only phrases silence speech for the active turn without cancelling the turn or dropping its full card.
+SILENCE_PHRASES = frozenset(("stop talking", "shut up", "be quiet", "quiet", "hush"))
 # A stop phrase counts only before a pause or one of these. Any other word makes it an instruction: "stop the timer".
 STOP_JOINERS = ("what you're doing", "what you are doing", "you're doing", "you are doing", "doing that", "right now",
                 "for now", "already", "and", "then", "now", "please")
@@ -5866,6 +5868,8 @@ class Companion:
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
                 if not self.capture_finished.is_set():
+                    if answer and not message.get("is_error") and not passed(spoken_lead(answer)):
+                        self.last_reply = {"spoken": spoken_lead(marked), "details": answer}
                     news = (time.time() if self.stamp and self.stamp["turn"] in completed  # Read before it goes back.
                             and any(self.stamp.get(key) for key in ("news", "along", "back")) else None)
                     entries = [(arrived, event, text) for arrived, event, text, _ in (
@@ -6399,6 +6403,18 @@ class Companion:
         if not (intent := stop_intent(text)):
             return None
         kind, phrase = intent
+        if kind == "bare" and phrase in SILENCE_PHRASES:
+            speaking = bool(self.voice_id or self.voice_texts or self.playing
+                            or (getattr(self, "overlay_last", None) or {}).get("state") == "speaking")
+            calls = list((self.turn_calls or {}).values()) if self.pending_turns else []
+            if client:
+                if self.phone:
+                    self.phone.stop_device_speech(client)
+            else:
+                self.silence(speaking)
+                self.show_resting()
+            self.log("stop_word", kind=kind, phrase=phrase, cut=0, tools=len(calls), changing=0)
+            return True
         self.cut_at = at = time.monotonic()  # A request still on its way to the agent is dropped.
         cut = list(self.pending_turns)
         calls = list((self.turn_calls or {}).values()) if cut else []
@@ -6696,6 +6712,27 @@ class Companion:
             self.stamp = None  # the stamp goes, as the cut above drops it, with its mailbox items still open.
         if spoke or self.latest_turn in self.pending_turns:
             self.silenced_at = time.time()
+
+    def silence_or_stop(self):
+        """Overlay or Panel Stop button: first click silences audio while letting the active turn finish and write its
+        full answer card. A second click after the turn is already silenced cancels the turn outright."""
+        speaking = bool(self.voice_id or self.voice_texts or self.playing
+                        or (getattr(self, "overlay_last", None) or {}).get("state") == "speaking")
+        active_turn = self.latest_turn in self.pending_turns
+        already_silenced = active_turn and self.silenced_turn == self.latest_turn
+        if active_turn and not already_silenced:
+            self.silence(speaking)
+            if self.phone and self.latest_turn:
+                self.phone.stop_speech(self.latest_turn)
+            self.show_resting()
+            return False
+        if not active_turn and speaking:
+            self.silence(True)
+            if self.phone and self.latest_turn:
+                self.phone.stop_speech(self.latest_turn)
+            self.show_resting()
+            return False
+        return self.stop_turn()
 
     def stop_turn(self, turn=None):
         """The owner's Stop: the overlay's button, or a device's stop that names its turn. A turn that ended, or that is not
@@ -10254,7 +10291,7 @@ class Companion:
                 if not (helper and _desk.IS_MAC):  # RookHelper already toggled its page on the key press.
                     self.loop.create_task(self.quick_type_request("toggle"))
             case "interrupt":
-                self.stop_turn()
+                self.silence_or_stop()
             case "debug_replay":
                 if message.get("shift", helper) or self.shift_held():
                     self.toggle_replay()
