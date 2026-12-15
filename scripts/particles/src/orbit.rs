@@ -936,7 +936,7 @@ impl Orbit {
                 return None;
             }
             reveal *=
-                smooth((bang[1] as f64 / 1.88 - 0.48) / 0.52) * (1. - smooth(bang[2] as f64 / 0.8));
+                smooth((bang[1] as f64 / 1.10 - 0.48) / 0.52) * (1. - smooth(bang[2] as f64 / 0.8));
         }
         let [left, right] = self.name_spans[i];
         Some(LabelPlacement {

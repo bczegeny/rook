@@ -1,10 +1,6 @@
-// The planet birth and dust return follow desktop/familiars.py.
 // Each system stores its event flag, birth age, return age and return entry angle.
-const BANG_SEED: f32 = 0.45;
-const BANG_OUT: f32 = 0.45;
-const BANG_SPREAD: f32 = 0.4;
-const BANG_IN: f32 = 0.85;
-const BANG_DURATION: f32 = BANG_SEED + 0.4 * BANG_OUT + BANG_SPREAD + BANG_IN;
+// Keep the label reveal in Orbit::label in step with the moons and trail.
+const BANG_DURATION: f32 = 1.10;
 const UNWIND_SPREAD: f32 = 0.8;
 const UNWIND_TRAVEL: f32 = 1.2;
 
@@ -21,26 +17,22 @@ fn planet_birth(s: Seed, b: Body, particle: Particle, age: f32) -> Particle {
     var p = particle;
     if age >= BANG_DURATION { return p; }
     if age <= 0.0 || p.a2.z < 0.0 {
-        p.a0.z *= bang_formed(age);
+        p.a0.z *= smoothstep(0.18, 0.94, age);
         return p;
     }
 
-    let swell = smoothstep(0.0, BANG_SEED, age);
-    let out_left = 1.0 - clamp((age - BANG_SEED) / BANG_OUT, 0.0, 1.0);
-    let spread = 1.0 - out_left*out_left*out_left;
-    let j = s.id.z;
-    let f = fract(j * 0.414213562);
-    let phase = s.axis.x;
-    let a = 2.39996*j + phase + 0.55*spread*(0.5+f) + 0.11*sin(phase+1.7*j);
-    let r0 = b.place.z * 0.16 * (0.35 + 0.65*f) * (0.25 + 0.75*swell);
-    let r = mix(r0, b.place.z * (0.5 + 1.9*f), spread);
-    let blast = r * vec2f(cos(a), sin(a));
-    let home = bang_smoother((age - BANG_SEED - 0.4*BANG_OUT - BANG_SPREAD*(0.75*s.id.w + 0.25*f)) / BANG_IN);
-    let rail = rotate(p.a0.xy - b.place.xy, 0.85*(1.0-home));
-    let light = 0.95 * (0.1 + 0.22*swell*swell + spread*exp(-(age-BANG_SEED)/0.35)) * (0.75 + 0.25*f);
-    let rank = select(1.0, 0.28, p.a2.z == 2.0);
-    let glow = mix(light * rank * s.axis.w, p.a0.z, home) * smoothstep(0.0, 0.1, age);
-    p.a0 = vec4f(b.place.xy + mix(blast, rail, home), glow, p.a0.w*home);
+    // Unwind each grain from its moving destination so its orbit continues through landing.
+    let f = fract(s.id.z * 0.414213562);
+    let lag = 0.20*s.id.w + 0.10*f;
+    let home = bang_smoother((age-lag)/(BANG_DURATION-0.30));
+    let drift = 1.0-home;
+    let offset = p.a0.xy - b.place.xy;
+    let lift = b.place.z * (0.38+0.54*f) * drift;
+    let dust = offset * (1.0 + lift/max(length(offset), 0.65*b.place.z));
+    let arc = rotate(dust, -(1.05+0.45*f)*drift);
+    let light = 0.38 * b.place.w * s.axis.w * (0.6+0.4*f);
+    let reveal = smoothstep(0.0, 0.28, age-0.4*lag);
+    p.a0 = vec4f(b.place.xy + arc, reveal*mix(light,p.a0.z,home), p.a0.w*home);
     return p;
 }
 
@@ -117,8 +109,9 @@ fn genesis_wave(i: u32, j: u32, age: f32) -> Particle {
     let origin = vec2f(0.0, icon.form_y);
     let radial = p.xy - origin;
     let velocity = (6.0+10.0*(1.0-u))*(radial/max(length(radial), 1e-4));
-    var light = 1.85*(1.0-0.35*u)*smoothstep(0.0, 0.05, age)*(1.0-smoothstep(0.28, 0.42, age));
-    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.4*band)*window_fade(a);
+    var light = 0.94*smoothstep(0.0, 0.16, age)*(1.0-smoothstep(0.21, 0.40, age));
+    light *= (0.55+0.225*(1.0+p.z))*(1.0-0.62*band)*window_fade(a);
+    light *= 0.78 + 0.22*cos(2.0*TAU*a + 2.0*(1.0-u));
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
     let xy = mix(origin,p.xy,spread*(1.0-0.02*band));
     return Particle(vec4f(xy,light,0.45*p.z),
