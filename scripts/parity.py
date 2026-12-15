@@ -930,7 +930,7 @@ async def capture_all():
 
             if not launched:
                 raise RuntimeError("launch_agent did not invoke create_subprocess_exec")
-            launch_info = launched[0]
+            launch_info = launched[-1]  # The agent starts last. An owner machine probe (ssh) may start first.
             argv = list(launch_info["argv"])
 
             # Section 1: prompts + setup turn
@@ -2093,8 +2093,8 @@ def run_self_check() -> int:
                 "launch",
                 "a launch flag",
                 "desktop/harness.py",
-                '"--permission-mode", "auto",',
-                '"--permission-mode", "plan",',
+                '"--include-partial-messages",',
+                '"--include-partial-messages", "--planted",',
             ),
             (
                 "skills",

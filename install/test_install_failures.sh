@@ -220,7 +220,7 @@ PY
 from airtype.asr import _Spec
 MODEL_REGISTRY = {"parakeet-unified-en-0.6b-int8": _Spec(), "parakeet-tdt-0.6b-v3-int8": _Spec()}
 PY
-  for mod in evdev sherpa_onnx sounddevice soundfile numpy ptts; do
+  for mod in evdev sherpa_onnx sounddevice soundfile numpy ptts objc AppKit Quartz WebKit Metal AVFoundation ScreenCaptureKit CoreAudio CoreMedia; do
     cat >"$stub_dir/${mod}.py" <<'PY'
 __version__ = "0.7.1-stub"
 def set_num_threads(n): pass
@@ -262,6 +262,11 @@ if [ "$cmd" = "run" ]; then
   exit 0
 fi
 if [ "$cmd" = "python" ]; then  # python list PIN: an old uv (FAKE_UV_OLD=1) does not know the pinned Python.
+  if [ "${1:-}" = "install" ]; then  # The Mac host's private Python, as test_install_options.sh makes it.
+    dest="$UV_PYTHON_INSTALL_DIR/cpython-$2-macos-aarch64-none/bin"
+    mkdir -p "$dest" && ln -sf /usr/bin/python3 "$dest/python3.12"
+    exit 0
+  fi
   [ -n "${FAKE_UV_OLD:-}" ] || echo "cpython-${2:-3.12.14}-linux-x86_64-gnu    <download available>"
   exit 0
 fi
@@ -1419,7 +1424,7 @@ PLIST28="$SB28/Library/LaunchAgents/com.rook.medium-voice.plist"
 [ "$RC28_1" -eq 2 ] || fail "28 install did not finish after the medium voice failed ($RC28_1): $OUT28_1"
 printf '%s\n' "$OUT28_1" | grep -qF "Warning: The medium voice did not install (The medium voice server did not start." \
   || fail "28 missing the medium voice warning with its reason: $OUT28_1"
-printf '%s\n' "$OUT28_1" | grep -qF "==> [8/8] Installing Rook.app and its launchd agent" || fail "28 install stopped before its last step: $OUT28_1"
+printf '%s\n' "$OUT28_1" | grep -qF "==> [8/8] Installing Rook's Mac login service" || fail "28 install stopped before its last step: $OUT28_1"
 grep -qF '"voice_engine": "small"' "$SB28/.config/rook/settings.json" || fail "28 settings did not keep the small voice"
 [ "$(grep 'com.rook.medium-voice' "$TEST_ROOT/launchctl.log" | tail -n 1)" = "bootout gui/$(id -u)/com.rook.medium-voice" ] \
   || fail "28 the failed medium voice job was left loaded. Log: $(cat "$TEST_ROOT/launchctl.log")"
