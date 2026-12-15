@@ -54,8 +54,10 @@ def dust_rows(doc):
     """640 [x, y, z] rows from a render-tool scene, or the rows themselves when they were written by hand."""
     sys.path.insert(0, str(ROOT / "desktop"))
     import pack_player
-    import render
     if not isinstance(doc, list):
+        import render
+        if getattr(render, "cairo", None) is None:
+            raise SystemExit("Sampling a scene into dust rows needs Cairo. Pass 640 [x, y, z] rows directly or install python3-cairo.")
         scene, errors = render.validate(doc)
         if errors:
             raise SystemExit("\n".join(errors))

@@ -201,6 +201,13 @@
       "reason": "starter threads under Herdr read its agents and send records lazily (onboard.py herdr_starters)."
     },
     {
+      "from": "desktop/onboard.py",
+      "function": "onboard_command.make_first_project",
+      "to": "desktop/herdr.py",
+      "kind": "extension",
+      "reason": "making the first project pre-trusts the folder for Claude and Herdr lazily (onboard.py make_first_project)."
+    },
+    {
       "from": "desktop/relay.py",
       "function": "pi_command",
       "to": "desktop/herdr.py",

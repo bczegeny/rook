@@ -501,7 +501,10 @@ def bare_skill_names(text):
     """Rook's own text naming its skills by bare name, such as delegate for rook:delegate: how Antigravity, Codex and Pi
     list them. Only Claude Code lists plugin skills as rook:<name>. Only the name of a skill Rook ships changes, so
     a path or a word such as rook:latest stays. Never pass it a person's words, a file or a tool's output."""
-    names = sorted({md.parent.name for folder in skill_sources(wow=True) for md in Path(folder).glob("*/SKILL.md")},
+    root = Path(__file__).resolve().parent.parent
+    folders = list(skill_sources(wow=True))
+    folders.extend(root.glob("plugins/*/skills"))
+    names = sorted({md.parent.name for folder in folders for md in Path(folder).glob("*/SKILL.md")},
                    key=len, reverse=True)
     return re.sub(r"\brook:(" + "|".join(map(re.escape, names)) + r")(?![\w-])", r"\1", text) if names else text
 

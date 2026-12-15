@@ -3000,12 +3000,16 @@ def check():
             # relay.py forge list finds themes/forge/forge.py from the repository root.
             forge = run_cli(Path(folder), ["forge", "list"], cfg_dir=Path(folder) / "forge-config")
             assert forge.returncode == 0 and forge.stdout == "No packs yet.\n", (forge.returncode, forge.stderr)
-            # forge new on the default Devs path: a scene becomes 640 flat rows; a bad file or a mismatch gets one sentence.
+            # forge new on the default Devs path: a scene becomes 640 flat rows (or 640 rows directly when Cairo is absent);
+            # a bad file or a mismatch gets one sentence.
+            import importlib.util
             forge_cfg = Path(folder) / "forge-config"
-            scene = '{"name": "ring", "parts": [{"id": "ring", "circle": [50, 50, 30]}]}'
+            scene = ('{"name": "ring", "parts": [{"id": "ring", "circle": [50, 50, 30]}]}'
+                     if importlib.util.find_spec("cairo") is not None else json.dumps([[0.0, 0.0, 0.0]] * 640))
             forge = run_cli(Path(folder), ["forge", "new", "dusty", "ring"], stdin_text=scene, cfg_dir=forge_cfg)
+            assert forge.returncode == 0, forge.stderr
             made = json.loads((forge_cfg / "rook/themes/dusty/forms/ring.json").read_text())
-            assert forge.returncode == 0 and len(made) == 640 and {r[2] for r in made} == {0.0}, forge.stderr
+            assert len(made) == 640 and {r[2] for r in made} == {0.0}, forge.stderr
             for args, stdin_text, said in (
                     (["dusty", "orb", "--base", "nova"], "vec4 icon(vec2 p, float t, int l){return vec4(0);}",
                      "dusty is a points pack on devs. Start a new pack for this icon."),

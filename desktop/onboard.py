@@ -1329,7 +1329,6 @@ def onboard_command(argv):
         return " ".join(lines) or None
 
     def make_first_project():
-        import herdr
         made = not os.path.isdir(first)
         project = Path(first)
         project.mkdir(parents=True, exist_ok=True)
@@ -1339,6 +1338,7 @@ def onboard_command(argv):
             if git.returncode:
                 raise StepFailed(f"git init failed in {first}: {git.stderr.strip()[:160]}")
         if made or orchestrator == "herdr":
+            import herdr
             herdr.pretrust_claude_folder(first)
         if orchestrator == "herdr":
             return f"Prepared your first project, {first}, for Herdr."

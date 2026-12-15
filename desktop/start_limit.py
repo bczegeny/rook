@@ -181,10 +181,11 @@ def check():
         (data / "rook/recover.py").write_text("import sys\nsys.exit(2)\n")
         assert [start("darwin").returncode for _ in range(LIMIT)] == [1] * (LIMIT - 1) + [0] and calls.exists()
         calls.unlink()
-        # 5. Linux: install does nothing, so a failed start neither counts nor notifies.
+        # 5. Linux: install does nothing, so a failed start neither counts nor notifies, and excepthook stays as it was.
         record.unlink(missing_ok=True)
         assert start("linux").returncode == 1 and not record.exists() and not calls.exists()
-        assert install("linux") is False and sys.excepthook is sys.__excepthook__
+        before_hook = sys.excepthook
+        assert install("linux") is False and sys.excepthook is before_hook
         # 6. Tier 2 Rook.app shim resolves back to the self-contained venv Python for recover.py.
         from unittest.mock import patch
         venv_py = base / "t2/venv/bin/python"

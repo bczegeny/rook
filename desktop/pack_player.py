@@ -15,11 +15,17 @@ import re
 import stat
 import threading
 
-import cairo
-import gi
-
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf
+try:
+    import cairo
+except ImportError:
+    cairo = None
+try:
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+except Exception:
+    gi = None
+    GdkPixbuf = None
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 THEMES_DIR = os.path.normpath(os.path.join(_HERE, "..", "themes"))
@@ -150,6 +156,8 @@ def _probe_image_header(path: str) -> tuple[int, int]:
         if w <= 0 or h <= 0:
             raise ValueError("invalid WebP header")
     else:
+        if GdkPixbuf is None:
+            raise ValueError("unreadable image header (GdkPixbuf is unavailable)")
         fmt, w, h = GdkPixbuf.Pixbuf.get_file_info(path)
         if fmt is None or w <= 0 or h <= 0:
             raise ValueError("unreadable image header")
@@ -452,9 +460,13 @@ def pack_font_file(pack: dict) -> str | None:
 
 def load_premultiplied_surface(path: str) -> cairo.ImageSurface:
     """Load a straight-alpha PNG or WebP atlas into a premultiplied BGRA Cairo ImageSurface after header cap check."""
+    if cairo is None:
+        raise RuntimeError("Cairo is required to load flipbook surfaces")
     _probe_image_header(path)
     if path.lower().endswith(".png"):
         return cairo.ImageSurface.create_from_png(path)
+    if GdkPixbuf is None:
+        raise RuntimeError("GdkPixbuf is required to decode non-PNG flipbook atlases")
     pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
     ok, data = pixbuf.save_to_bufferv("png", ["compression"], ["0"])
     if not ok:
@@ -464,6 +476,8 @@ def load_premultiplied_surface(path: str) -> cairo.ImageSurface:
 
 def load_rgba_pixels(path: str) -> tuple[bytes, int, int, int]:
     """Decode a PNG or WebP atlas directly to straight-alpha RGBA8 bytes after enforcing size/dimension header caps."""
+    if GdkPixbuf is None:
+        raise RuntimeError("GdkPixbuf is required to decode flipbook atlases")
     _probe_image_header(path)
     pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
     if not pixbuf.get_has_alpha():
