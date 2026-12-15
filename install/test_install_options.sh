@@ -30,9 +30,9 @@ out="$(dry_run --mac-host helper --build-particles)"
 [[ "$out" == *"librook_particles.a"* && "$out" == *"Would build"* && "$out" == *"skipping prebuilt download"* ]]
 stub xcode-select 'exit 97'
 out="$(dry_run)"
-[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" != *"build and sign"* ]]
-out="$(dry_run --mac-tier=2 --build-particles)"
-[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"Would build"* && "$out" == *"Python shim"* ]]
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" == *"Python shim"* && "$out" != *"build and sign"* ]]
+out="$(dry_run --mac-tier=1 --build-particles)"
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"Would build"* && "$out" != *"Python shim"* ]]
 stub xcode-select 'exit 0'
 out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
 [[ "$out" == *"Skipped native particles"* && "$out" != *"Would build"* ]]
@@ -316,8 +316,9 @@ with tarfile.open(fileobj=tar_buf, mode="w") as tar:
 PY
 cp "$cache/prebuilt-curl" "$bin/curl"
 stub xcode-select 'exit 97'
-mkdir -p "$data/live/launchd"
+mkdir -p "$data/live/launchd" "$data/venv/lib/python3.12/site-packages"
 cp "$root/launchd/install.sh" "$data/live/launchd/"
+cp "$root/desktop/mac_host.py" "$root/desktop/mac_host_metal.py" "$data/live/desktop/"
 install_python_host() {
   HOME="$cache/empty-home" ROOK_SYSTEM_APPS="$cache/no-apps" bash "$root/install/install.sh" \
     --use-existing-env --voice-model no --recogniser no --service yes --agent codex "$@"
@@ -330,11 +331,14 @@ import json, plistlib, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 manifest = json.loads((root / "install-manifest.json").read_text())
-assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 1, "3.12.14")
+assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 2, "3.12.14")
 agent = plistlib.loads(Path(sys.argv[2]).read_bytes())
-assert agent["ProgramArguments"][:2] == [str(root / "venv/bin/python"), str(root / "live/desktop/rook.py")]
+program, script = agent["ProgramArguments"][:2]
+assert program.endswith("/Rook.app/Contents/MacOS/Rook") and Path(program).is_file()
+assert script == str(root / "live/desktop/rook.py")
 env = agent["EnvironmentVariables"]
-assert env["ROOK_MAC_HOST"] == "python" and ".cargo/bin" in env["PATH"]
+assert env["ROOK_MAC_HOST"] == "python" and env["ROOK_MAC_TIER"] == "2" and ".cargo/bin" in env["PATH"]
+assert env.get("PYTHONHOME") and env.get("ROOK_SITE_PACKAGES")
 PY
 stub cargo 'exit 0'
 stub curl 'exit 97'
@@ -343,11 +347,9 @@ out="$(install_python_host --build-particles)"
 out="$(install_python_host)"
 [[ "$out" == *"already up to date at $data/native/librook_particles_v2.dylib"* ]]
 
-# Switch a loaded Tier 1 agent to the real Tier 2 shim without building or signing a helper.
-mkdir -p "$data/venv/lib/python3.12/site-packages"
-cp "$root/desktop/mac_host.py" "$root/desktop/mac_host_metal.py" "$data/live/desktop/"
+# Switch a loaded Tier 2 agent down to Tier 1 and verify reload without building or signing a helper.
 stub launchctl 'echo "$*" >>"$HOME/reload.log"'
-out="$(install_python_host --mac-tier 2)"
+out="$(install_python_host --mac-tier 1)"
 domain="gui/$(id -u)"
 job="$domain/com.rook.companion"
 diff -u "$cache/empty-home/reload.log" - <<EOF
@@ -357,12 +359,14 @@ bootstrap $domain $plist
 bootout $job.daily
 bootstrap $domain $cache/empty-home/Library/LaunchAgents/com.rook.companion.daily.plist
 EOF
-python3 - "$plist" <<'PY'
-import plistlib, sys
+python3 - "$data" "$plist" <<'PY'
+import json, plistlib, sys
 from pathlib import Path
-agent = plistlib.loads(Path(sys.argv[1]).read_bytes())
-program, script = agent["ProgramArguments"][:2]
-assert program.endswith("/Rook.app/Contents/MacOS/Rook") and Path(program).is_file()
-assert script.endswith("/desktop/rook.py") and agent["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
+root = Path(sys.argv[1])
+manifest = json.loads((root / "install-manifest.json").read_text())
+assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 1, "3.12.14")
+agent = plistlib.loads(Path(sys.argv[2]).read_bytes())
+assert agent["ProgramArguments"][:2] == [str(root / "venv/bin/python"), str(root / "live/desktop/rook.py")]
+assert agent["EnvironmentVariables"]["ROOK_MAC_TIER"] == "1"
 PY
 printf 'Installer options passed.\n'

@@ -3853,14 +3853,39 @@ def mac_access(ask=None, *, fresh=False):
             with tempfile.TemporaryDirectory(prefix="rook-access-") as folder:
                 output = Path(folder) / "access.jsonl"
                 output.touch(mode=0o600)
+                bootstrapped = False
                 if host == "python":
                     python = (desk.mac_app() / "Contents/MacOS/Rook" if identity == "Rook" else
                               desk.data_dir() / "rook/venv/bin/python")
                     if fresh and not python.is_file():
                         sys.exit(f"Cannot check {identity} at {python}.")
                     label = f"com.rook.access.{Path(folder).name}"
-                    command = ["launchctl", "submit", "-l", label, "-o", str(output), "--",
-                               str(python) if python.is_file() else sys.executable, str(desk.MAC_HOST), *flags]
+                    exe = str(python) if python.is_file() else sys.executable
+                    if identity == "Rook" and python.is_file():
+                        import plistlib
+                        env = desk.mac_tier2_env()
+                        for key in ("PYTHONHOME", "ROOK_SITE_PACKAGES"):
+                            if not env.get(key) and (val := os.environ.get(key)):
+                                env[key] = val
+                        if not env.get("PYTHONHOME") or not env.get("ROOK_SITE_PACKAGES"):
+                            sys.exit(f"Cannot check {identity}: missing Python environment metadata in {desk.mac_app()}.")
+                        plist_path = Path(folder) / f"{label}.plist"
+                        plist_data = {
+                            "Label": label,
+                            "ProgramArguments": [exe, str(desk.MAC_HOST), *flags],
+                            "EnvironmentVariables": {**env, "ROOK_MAC_HOST": "python", "ROOK_MAC_TIER": "2"},
+                            "RunAtLoad": True,
+                            "LimitLoadToSessionType": "Aqua",
+                            "StandardOutPath": str(output),
+                        }
+                        plist_path.write_bytes(plistlib.dumps(plist_data))
+                        plist_path.chmod(0o600)
+                        domain = f"gui/{os.getuid()}"
+                        command = ["launchctl", "bootstrap", domain, str(plist_path)]
+                        bootstrapped = True
+                    else:
+                        command = ["launchctl", "submit", "-l", label, "-o", str(output), "--",
+                                   exe, str(desk.MAC_HOST), *flags]
                 else:
                     command = ["/usr/bin/open", "-n", "-g", "--stdout", str(output), str(desk.mac_app()),
                                "--args", *flags]
@@ -3872,7 +3897,9 @@ def mac_access(ask=None, *, fresh=False):
                             return state
                         time.sleep(0.1)
                 finally:
-                    if host == "python":
+                    if bootstrapped:
+                        subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, timeout=10)
+                    elif host == "python":
                         subprocess.run(["launchctl", "remove", label], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError) as error:
         sys.exit(f"{identity} could not check the permissions: {error}")
@@ -3934,7 +3961,7 @@ def mac_access_command(argv):
         saved.write_text(json.dumps({"step": grant, "at": round(time.time())}))
         write_note(f"Onboarding restarted Rook for the {grant} permission. Run relay.py mac-access to check it took, "
                    "then go on with onboarding from that step.")
-        subprocess.Popen([sys.executable, str(SCRIPT), "mac-access", "kick", grant], start_new_session=True,
+        subprocess.Popen([desk.python_exe(), str(SCRIPT), "mac-access", "kick", grant], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("Rook restarts through launchd once this turn ends, and onboarding goes on from this step.")
 

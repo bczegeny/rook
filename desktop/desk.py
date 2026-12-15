@@ -1267,6 +1267,24 @@ def mac_install():
     return "python", "Rook" if str(tier) == "2" else "python3.12"
 
 
+def mac_tier2_env(app=None):
+    """Read PYTHONHOME and ROOK_SITE_PACKAGES recorded inside a Tier 2 Rook.app bundle."""
+    import json
+    bundle = Path(app) if app else mac_app()
+    try:
+        meta = json.loads((bundle / "Contents/Resources/rook-venv.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    env = {}
+    if isinstance(meta.get("python_home"), str) and meta["python_home"]:
+        env["PYTHONHOME"] = meta["python_home"]
+    if isinstance(meta.get("site_packages"), str) and meta["site_packages"]:
+        env["ROOK_SITE_PACKAGES"] = meta["site_packages"]
+    return env
+
+
 def helper_exe():
     if path := os.environ.get("ROOK_HELPER") or os.environ.get("ROOK_MAC_HELPER"):
         return path
@@ -1284,6 +1302,9 @@ class _HelperDesktop(_Linux):
     def _helper_command(self, *args):
         return self.helper_command(*args)
 
+    def _helper_env(self):
+        return None
+
     async def capture_focused(self, max_width, timeout):
         """Return the focused window's name and JPEG, or None. Reap the helper on timeout or cancellation."""
         import asyncio
@@ -1292,7 +1313,7 @@ class _HelperDesktop(_Linux):
         try:
             proc = await asyncio.create_subprocess_exec(
                 *self._helper_command("--capture-focused", "--max-width", str(int(max_width))),
-                stdin=asyncio.subprocess.DEVNULL,
+                env=self._helper_env(), stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **subprocess_kwargs())
         except OSError:
             return None
@@ -1418,6 +1439,14 @@ class _Mac(_HelperDesktop):
             return [sys.executable, str(MAC_HOST), *args]
         return super().helper_command(*args)
 
+    def _helper_env(self):
+        if mac_host_mode() == "python":
+            exe = Path(sys.executable)
+            if len(exe.parents) > 2 and exe.parent.name == "MacOS" and (exe.parents[1] / "Resources/rook-venv.json").is_file():
+                if extra := mac_tier2_env(exe.parents[2]):
+                    return {**os.environ, **extra}
+        return None
+
     supports_overlay = False
     supports_capture = False
     supports_hyprland = False
@@ -1432,10 +1461,17 @@ class _Mac(_HelperDesktop):
         return Path(f"/tmp/rook-{os.getuid()}")
 
     def python_exe(self):
+        exe = Path(sys.executable)
+        if len(exe.parents) > 2 and exe.parent.name == "MacOS" and (exe.parents[1] / "Resources/rook-venv.json").is_file():
+            site_pkg = mac_tier2_env(exe.parents[2]).get("ROOK_SITE_PACKAGES")
+            candidates = [Path(site_pkg).parents[2] / "bin/python"] if site_pkg and len(Path(site_pkg).parents) > 2 else []
+            candidates.append(self.data_dir() / "rook/venv/bin/python")
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
         return sys.executable
 
-    def python3_exe(self):
-        return sys.executable
+    python3_exe = python_exe
 
     def false_exe(self):
         import shutil
@@ -3285,6 +3321,27 @@ def _check_portability():
             assert plist["ProgramArguments"][0].endswith("/Rook.app/Contents/MacOS/Rook")
         mac = _Mac()
         assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
+        import json as _json
+        with tempfile.TemporaryDirectory(prefix="rook-tier2-desk-") as td:
+            base = Path(td)
+            venv_py = base / "venv/bin/python"
+            site_pkg = base / "venv/lib/python3.12/site-packages"
+            app = base / "Rook.app"
+            shim = app / "Contents/MacOS/Rook"
+            res = app / "Contents/Resources"
+            for d in (venv_py.parent, site_pkg, shim.parent, res):
+                d.mkdir(parents=True)
+            venv_py.write_text("#!/bin/sh\n")
+            venv_py.chmod(0o755)
+            shim.write_text("#!/bin/sh\n")
+            shim.chmod(0o755)
+            (res / "rook-venv.json").write_text(_json.dumps({"python_home": str(base / "pyhome"),
+                                                             "site_packages": str(site_pkg)}))
+            assert mac_tier2_env(app) == {"PYTHONHOME": str(base / "pyhome"), "ROOK_SITE_PACKAGES": str(site_pkg)}
+            with patch.object(sys, "executable", str(shim)):
+                assert mac.python_exe() == str(venv_py) and mac.python3_exe() == str(venv_py)
+                env = mac._helper_env()
+                assert env["PYTHONHOME"] == str(base / "pyhome") and env["ROOK_SITE_PACKAGES"] == str(site_pkg)
         del os.environ["ROOK_MAC_HOST"]
         with patch.object(Path, "is_file", lambda path: path == MAC_HOST):
             assert mac_host_mode() == "python"

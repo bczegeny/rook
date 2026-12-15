@@ -1690,6 +1690,35 @@ esac
         with patch.dict(os.environ, ROOK_MAC_HOST="python", ROOK_MAC_TIER="1"):
             mac_access_command([])
             assert "python3.12's permissions" in out.getvalue() and run.call_count == 2
+        # Tier 2 offline/fresh checks must bootstrap a temporary launchd plist carrying PYTHONHOME and ROOK_SITE_PACKAGES.
+        import plistlib
+        app = Path(directory) / "Rook.app"
+        shim = app / "Contents/MacOS/Rook"
+        res = app / "Contents/Resources"
+        shim.parent.mkdir(parents=True)
+        res.mkdir(parents=True)
+        shim.write_text("#!/bin/sh\n")
+        shim.chmod(0o755)
+        (res / "rook-venv.json").write_text(json.dumps({"python_home": "/tmp/pyhome", "site_packages": "/tmp/site"}))
+        bootstrapped_plists = []
+
+        def tier2_run(args, **kwargs):
+            if args[:2] == ["launchctl", "bootstrap"]:
+                plist = plistlib.loads(Path(args[3]).read_bytes())
+                bootstrapped_plists.append(plist)
+                assert plist["ProgramArguments"] == [str(shim), str(desk.MAC_HOST), "--check-access"]
+                assert plist["EnvironmentVariables"]["PYTHONHOME"] == "/tmp/pyhome"
+                assert plist["EnvironmentVariables"]["ROOK_SITE_PACKAGES"] == "/tmp/site"
+                assert plist["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
+                Path(plist["StandardOutPath"]).write_text(json.dumps(state) + "\n")
+            else:
+                assert args[:2] == ["launchctl", "bootout"]
+
+        run.reset_mock()
+        run.side_effect = tier2_run
+        with patch.object(desk, "mac_app", return_value=app), \
+                patch.dict(os.environ, ROOK_MAC_HOST="python", ROOK_MAC_TIER="2"):
+            assert mac_access(fresh=True) == state and len(bootstrapped_plists) == 1 and run.call_count == 2
     # Codex may finish OAuth during registration. No second login or clipboard change is needed then.
     url = "http://127.0.0.1:3773/mcp"
     signed = [{"name": "t3", "transport": {"url": url}, "enabled": True, "auth_status": "o_auth"}]
