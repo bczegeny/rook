@@ -2121,8 +2121,8 @@ def run_self_check() -> int:
                 "servers",
                 "a server argument",
                 "desktop/rook.py",
-                '["run", "--script", str(ROOT / "desktop/render_tool.py")]',
-                '["run", "--no-sync", "--script", str(ROOT / "desktop/render_tool.py")]',
+                '["run", "--script", str(ROOT / "desktop/render_tool.py"),',
+                '["run", "--no-sync", "--script", str(ROOT / "desktop/render_tool.py"),',
             ),
         ]
 

@@ -20680,7 +20680,9 @@ def check_desktop():
                         c_no_ov.use_overlay = True
                         no_shell = "Rook found no Wayland layer-shell display, so the overlay is off for now."
                         assert await c_no_ov.reload_overlay() == {"ok": False, "error": no_shell}
-                        shown = await asyncio.wait_for(c_no_ov.present("/nonexistent.png", "x"), 1)
+                        sample_png = mac_dir / "sample.png"
+                        sample_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+                        shown = await asyncio.wait_for(c_no_ov.present(str(sample_png), "x"), 1)
                         assert shown == {"ok": False, "error": no_shell}, shown
                     finally:
                         if c_no_ov is not None:
