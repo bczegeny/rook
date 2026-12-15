@@ -973,7 +973,13 @@ body.peek :is(#dust, #caption, #guide, #read-more, #permission, #answer-panel) {
   max-block-size: var(--box-height);
 }
 body.peek #dust { block-size: var(--box-height); }
-body.peek #caption { block-size: var(--box-height); }
+body.peek #caption {
+  min-block-size: var(--box-height);
+  max-block-size: none;
+  block-size: auto;
+  padding-inline: 18px;
+  box-sizing: border-box;
+}
 body.peek #read-more { inset-block-start: calc(var(--box-y) + 94px); }
 body.peek[data-stack="above"] #read-more { inset-block-start: var(--box-y); }
 body.peek #guide { max-inline-size: none; }

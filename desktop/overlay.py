@@ -576,6 +576,8 @@ CAPTION_SPACING = 0.0  # Letter spacing of the captions, in pixels; only a pack'
 CAPTION_LEFT = False  # The companion stage sets its captions as a left-aligned column (see CompanionStage).
 CAPTION_COLUMN = None  # The companion stage's caption column width, in place of CAPTION_W; None keeps CAPTION_W.
 PEEK_CAPTION_W = None  # Peek's clamped two-line caption width; keeps CAPTION_COLUMN None so 2-line paging stays on.
+PEEK_CAPTION_PAD_X = 24  # Side room inside Peek's caption_area for _word_sprite's 14 px pad, plates and halos.
+PEEK_CAPTION_H = 144  # Room for top pad (14 px), two lines, WORD_RISE, bottom halo and READ MORE without clipping.
 
 
 def _caption_w():
@@ -2082,7 +2084,7 @@ def _split_long(words):
     """In the companion stage's column (CAPTION_COLUMN), each word wider than a line split into pieces that each fit
     one, the pieces after the first marked with CAPTION_GLUE. A long link or path then wraps inside the column instead
     of running past it. Without a column of its own nothing changes."""
-    if CAPTION_COLUMN is None:
+    if CAPTION_COLUMN is None and PEEK_CAPTION_W is None:
         return words
     layout = Pango.Layout.new(PangoCairo.FontMap.get_default().create_context())
     layout.set_font_description(CAPTION_FONT)
@@ -8285,7 +8287,7 @@ class Scene:
         """The spoken words. With the pointer over them they brighten a little and READ MORE shows beneath. align
         (True for the left of the column, False for its centre) overrides CAPTION_LEFT."""
         scale = cr.get_target().get_device_scale()[0]
-        left, top = (w - _caption_w()) / 2, 5 if docked or self.orbit_fit else CAPTION_TOP
+        left, top = (w - _caption_w()) / 2, 14 if self.orbit_fit else (5 if docked else CAPTION_TOP)
         want = CAPTION_LEFT if align is None else align
         shown = []
         for c in self.captions:
@@ -13376,13 +13378,13 @@ class Overlay(Gtk.Application):
         self._win_width, self._dispatch_cx = w, p["cx"] - self.left
         self.scene.rest_pad = p["cy"] - self.top
         self.scene.lift = self.scene.rest_pad + p["fy"] - ORB / 2
-        self._peek_widgets(p)
+        self._peek_widgets(p, frame_h=h)
         self.column.set_size_request(w, h)
         self.area.set_content_width(w)
         self.area.set_content_height(h)
         self.win.set_default_size(w, h)
 
-    def _peek_widgets(self, p):
+    def _peek_widgets(self, p, frame_h=None):
         """The upper and lower stacks share the real caption and controls. Neither resizes the dust canvas."""
         global PEEK_CAPTION_W
         if p is None:
@@ -13445,11 +13447,20 @@ class Overlay(Gtk.Application):
         stack.set_valign(Gtk.Align.START)
         box = p["caption"]
         hx, hy = self.home_xy or (self.left, self.top)
+        cap_w, base_h = int(box["width"]), int(box["height"])
+        margin_top = round(box["y"] - hy)
+        frame_h = frame_h if frame_h is not None else (self.area.get_content_height() or (margin_top + base_h))
+        if p["stack_side"] == "above":
+            extra = min(max(0, PEEK_CAPTION_H - base_h), max(0, margin_top))
+            margin_top -= extra
+            cap_h = base_h + extra
+        else:
+            cap_h = min(max(base_h, PEEK_CAPTION_H), max(base_h, frame_h - margin_top))
         stack.set_margin_start(round(box["x"] - hx))
-        stack.set_margin_top(round(box["y"] - hy))
-        self.caption_area.set_content_width(int(box["width"]))
-        self.caption_area.set_content_height(int(box["height"]))
-        width = min(CAPTION_W, int(box["width"]))
+        stack.set_margin_top(margin_top)
+        self.caption_area.set_content_width(cap_w)
+        self.caption_area.set_content_height(cap_h)
+        width = min(CAPTION_W, max(200, cap_w - 2 * PEEK_CAPTION_PAD_X))
         if PEEK_CAPTION_W != width:
             PEEK_CAPTION_W = width
             self.scene.refont()
@@ -18317,7 +18328,7 @@ class Overlay(Gtk.Application):
         elif self.scene.swarm_vis > 0.002 or self._text_key != "hidden":
             self._text_key = "hidden" if self.scene.swarm_vis <= 0.002 else None
             self.area.queue_draw()
-        caption_key = None if self.scene.swarm_vis <= 0.002 else self.scene.caption_key(WIDTH, now, self._caption_dim())
+        caption_key = None if self.scene.swarm_vis <= 0.002 else self.scene.caption_key(_caption_w(), now, self._caption_dim())
         if self.scene.guide_shown and (self._peek or not self.scene.guide_shown[2]) and self.scene.swarm_vis > 0.002:
             caption_key = (caption_key, self.scene.guide_key(self._caption_dim()))
         if caption_key is not None:
