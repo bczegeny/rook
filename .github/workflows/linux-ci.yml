@@ -85,6 +85,7 @@ jobs:
           )"
 
           has_uv="false"; command -v uv >/dev/null 2>&1 && has_uv="true"
+          has_node="false"; command -v node >/dev/null 2>&1 && has_node="true"
           has_cargo="false"; command -v cargo >/dev/null 2>&1 && has_cargo="true"
           has_gtk4_layer="false"; [[ "$gtk4_status" == "Gtk 4.0 + Gtk4LayerShell 1.0" ]] && has_gtk4_layer="true"
           has_dbus="false"; command -v dbus-run-session >/dev/null 2>&1 && has_dbus="true"
@@ -92,6 +93,7 @@ jobs:
           {
             echo "cores=$cores"
             echo "has_uv=$has_uv"
+            echo "has_node=$has_node"
             echo "has_cargo=$has_cargo"
             echo "has_gtk4_layer=$has_gtk4_layer"
             echo "has_dbus=$has_dbus"
@@ -143,6 +145,16 @@ jobs:
         if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_uv != 'true' }}
         uses: astral-sh/setup-uv@v7
 
+      - name: Install Node.js when missing
+        if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_node != 'true' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain when missing
+        if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_cargo != 'true' }}
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Prepare persistent Rook Python venv
         if: ${{ inputs.mode != 'probe' }}
         shell: bash
@@ -181,8 +193,8 @@ jobs:
         run: |
           set -uo pipefail
           cores="${{ steps.probe.outputs.cores }}"
-          has_cargo="${{ steps.probe.outputs.has_cargo }}"
           has_gtk4_layer="${{ steps.probe.outputs.has_gtk4_layer }}"
+          has_cargo="false"; command -v cargo >/dev/null 2>&1 && has_cargo="true"
 
           # Spread load cleanly across all available cores without desktop systemd throttling.
           check_jobs=$(( cores / 2 ))
@@ -219,11 +231,11 @@ jobs:
           if [ "$has_gtk4_layer" = "true" ]; then
             run_track release-checks scripts/release-checks --no-cache &
           else
-            # On headless VMs without Gtk4LayerShell typelibs, run every non-GTK-layer-shell check in the suite.
+            # On headless VMs without GTK4/Cairo/Gtk4LayerShell system packages, run every non-GTK check in the suite.
             non_gtk_checks="$(awk '
               /^run(_pure)? / {
                 name = $2
-                if (name != "overlay-placement" && name != "overlay-viewer" && name != "rook-start") printf "%s ", name
+                if (name != "overlay-placement" && name != "overlay-viewer" && name != "phone-forms" && name != "render" && name != "check-guard" && name != "state-paths" && name != "rook-start") printf "%s ", name
               }
             ' scripts/release-checks)"
             run_track release-checks sh -c "scripts/release-checks --no-cache $non_gtk_checks" &
@@ -248,8 +260,8 @@ jobs:
             echo "Skipped: cargo / rustc not installed on runner." > "$log_dir/rust-particles.log"
           fi
 
-          # Track 4: Linux installer option tests
-          run_track install-options bash install/test_install_options.sh &
+          # Track 4: Linux installer option tests (through release-checks for scratch HOME isolation)
+          run_track install-options scripts/release-checks --no-cache install-options &
           pid_install=$!
 
           wait "$pid_checks" || true
@@ -285,7 +297,7 @@ jobs:
 
           if [ "$has_gtk4_layer" != "true" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
-            echo "> Note: \`overlay-placement\`, \`overlay-viewer\`, and \`rook-start\` were skipped because \`Gtk4LayerShell\` is not installed on this runner." >> "$GITHUB_STEP_SUMMARY"
+            echo "> Note: GTK4/Cairo checks (\`overlay-placement\`, \`overlay-viewer\`, \`phone-forms\`, \`render\`, \`check-guard\`, \`state-paths\`, \`rook-start\`) were skipped because GTK4/Cairo typelibs are not installed on this runner." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           exit "$failed"
