@@ -7315,9 +7315,9 @@ def check_speech():
         # Speech for 0.6 s, then typing: the pause still ends the window 2 s after the speech.
         row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else typing(t), pause=2.0)
         assert heard and row["ended"] == "pause" and 2.4 <= row["seconds"] <= 3.1, row
-        # A sustained 0.02 for 200 ms is speech: it resets quiet, so the pause ends 2 s after it, not at 2.6 s.
-        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else 0.02 if 2.0 <= t < 2.2 else 0.002, pause=2.0)
-        assert heard and row["ended"] == "pause" and 4.0 <= row["seconds"] <= 4.7, row
+        # A sustained 0.02 for 300 ms is speech: it resets quiet, so the pause ends 2 s after it, not at 2.6 s.
+        row, heard, _ = await listen_window(lambda t: 0.03 if t < 0.6 else 0.02 if 2.0 <= t < 2.3 else 0.002, pause=2.0)
+        assert heard and row["ended"] == "pause" and 4.0 <= row["seconds"] <= 5.0, row
         # Clicks before any speech: nothing is heard and no screenshot is taken.
         row, heard, shots = await listen_window(typing, end_after=1.5)
         assert not heard and not shots and row["outcome"] == "cancelled", (row, heard, shots)

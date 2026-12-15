@@ -167,6 +167,44 @@ jobs:
         if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_cargo != 'true' }}
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Ensure cached Noto Sans and Noto Serif fonts for headless GTK checks
+        if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_gtk4_layer == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if fc-list : family 2>/dev/null | grep -qx 'Noto Sans' && fc-list : family 2>/dev/null | grep -qx 'Noto Serif'; then
+            echo "System Noto Sans and Noto Serif fonts already installed."
+            exit 0
+          fi
+          font_dir="$CI_CACHE_DIR/fonts"
+          mkdir -p "$font_dir"
+          base_url="https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf"
+          for rel in \
+            NotoSans/NotoSans-Regular.ttf \
+            NotoSans/NotoSans-SemiBold.ttf \
+            NotoSans/NotoSans-Bold.ttf \
+            NotoSerif/NotoSerif-Regular.ttf \
+            NotoSerif/NotoSerif-Bold.ttf; do
+            dest="$font_dir/$(basename "$rel")"
+            if [ ! -s "$dest" ]; then
+              curl -fsSL "$base_url/$rel" -o "$dest.tmp"
+              mv "$dest.tmp" "$dest"
+            fi
+          done
+          fc_conf="$CI_CACHE_DIR/fonts.conf"
+          cat > "$fc_conf" <<EOF
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+            <dir>$font_dir</dir>
+          </fontconfig>
+          EOF
+          FONTCONFIG_FILE="$fc_conf" fc-cache -f "$font_dir"
+          echo "FONTCONFIG_FILE=$fc_conf" >> "$GITHUB_ENV"
+          FONTCONFIG_FILE="$fc_conf" fc-match -f "Noto Sans -> %{family} (%{style})\n" "Noto Sans:semibold"
+          FONTCONFIG_FILE="$fc_conf" fc-match -f "Noto Serif -> %{family} (%{style})\n" "Noto Serif:bold"
+
       - name: Prepare persistent Rook Python venv
         if: ${{ inputs.mode != 'probe' }}
         shell: bash
