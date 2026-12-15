@@ -250,6 +250,7 @@ def make_metal(controller, read_message, smoke):
     dust.layer = dust.view.layer()
     dust.layer.setOpaque_(False)
     dust.layer.setBackgroundColor_(None)
+    dust.layer.setContentsGravity_(Q.kCAGravityCenter)
     dust.view.setHidden_(True)
     dust.view.setAutoresizingMask_(A.NSViewMinXMargin | A.NSViewMaxXMargin | A.NSViewMinYMargin)
     controller.addScriptMessageHandlerWithReply_contentWorld_name_(dust.view, W.WKContentWorld.pageWorld(),
@@ -467,8 +468,7 @@ class MetalDust:
             self.dirty = True
 
     def surface_tier(self, w, h):
-        return ((1480, 960) if self.peek or self.spatialDragging or w > 740 or h > 600
-                else (740, 600) if w > 256 or h > 200 else (256, 200))
+        return (1480, 960) if w > 740 or h > 600 else (740, 600) if w > 256 or h > 200 else (256, 200)
 
     def commit_surface(self):
         import AppKit as A

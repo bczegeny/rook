@@ -1780,11 +1780,12 @@
   }
 
   function spatialCancel(cancel) {
+    drag = null;
     const d = spatial || settling;
     if (cancel?.request && cancel.request !== d?.request) return;
     const token = typeof cancel === "string" ? cancel : cancel?.dragToken;
     if (!d || token && d.dragToken && token !== d.dragToken) return;
-    drag = spatial = null;
+    spatial = null;
     resetStage();
     if (d.origin && d.phase !== "glide") {
       peek = d.base;
@@ -1809,15 +1810,11 @@
 
   function settle(d, to, glide) {
     const start = performance.now(), duration = glide ? 220 : 150;
-    const [x, y, scale] = stageGeometry.stage;
+    const [x, y, scale] = stageGeometry?.stage || [0, 0, 1];
     settling = d;
     d.phase = glide ? "glide" : "settling";
     const frame = () => {
       if (settling !== d) return;
-      if (drag) {
-        requestAnimationFrame(frame);
-        return;
-      }
       const elapsed = performance.now() - start;
       const u = reduced.matches ? 1 : easeOut(elapsed / duration);
       if (u < 1) {
@@ -1998,7 +1995,9 @@
       e.stopImmediatePropagation();
     }, true);
     hit.addEventListener("pointerdown", (e) => {
-      if (docked && !host.spatial || e.button !== 0 || drag || spatial || companion) return;
+      if (docked && !host.spatial || e.button !== 0 || spatial || companion) return;
+      // Clear any stale pointer state from a resize-interrupted press; SpatialDrag.start takes over cleanly from settling.
+      drag = null;
       if (host.spatial) {
         e.preventDefault();  // Preserve the editor's focus until the press becomes a drag.
         const rect = hit.getBoundingClientRect();
@@ -2006,7 +2005,7 @@
         drag = { pointerId: e.pointerId, screenX: e.screenX, screenY: e.screenY, formDrop,
           grabOffset: { x: e.clientX - rect.left - rect.width / 2, y: e.clientY - rect.top - rect.height / 2 } };
       } else drag = e;
-      hit.setPointerCapture(e.pointerId);
+      try { hit.setPointerCapture(e.pointerId); } catch {}
       dragged = false;
     });
     hit.addEventListener("pointermove", (e) => {
@@ -2041,6 +2040,9 @@
     }
     hit.addEventListener("pointerup", endDrag);
     hit.addEventListener("pointercancel", endDrag);
+    hit.addEventListener("lostpointercapture", endDrag);
+    window.addEventListener("pointerup", endDrag);
+    window.addEventListener("blur", () => { drag = null; });
     hit.addEventListener("click", (e) => {
       if (dragged && (!docked || host.spatial)) {
         dragged = false;
@@ -2201,6 +2203,10 @@
   const host = window.rookPresenceHost = {
     spatial: window.rookSpatial === true,
     spatialTick, spatialDrop, spatialFinish, spatialCancel, modeResult,
+    refreshHits() {
+      lastHits = "";
+      requestAnimationFrame(reportHits);
+    },
     companionChanged: name => apply("overlay", { companion_screen: name }),
     apply,
     clearHover,

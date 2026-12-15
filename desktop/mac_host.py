@@ -777,7 +777,7 @@ class SpatialDrag:
         self.generation = self.seq = 0
         self.token = self.request = self.origin = self.pending = self.pending_gen = self.target_monitor = None
         self.in_flight = self.finishing = self.settling = False
-        self.timer = self.local = self.global_monitor = None
+        self.timer = self.settle_timer = self.local = self.global_monitor = None
 
     def start(self, body):
         h = self.host
@@ -855,10 +855,12 @@ class SpatialDrag:
     def stop_input(self):
         if self.timer:
             self.timer.invalidate()
+        if self.settle_timer:
+            self.settle_timer.invalidate()
         for monitor in (self.local, self.global_monitor):
             if monitor:
                 A.NSEvent.removeMonitor_(monitor)
-        self.timer = self.local = self.global_monitor = self.pending = None
+        self.timer = self.settle_timer = self.local = self.global_monitor = self.pending = None
 
     def clear(self):
         self.stop_input()
@@ -1000,6 +1002,12 @@ class SpatialDrag:
 
             h.js(f"window.rookPresenceHost?.spatialFinish({json.dumps(token)})", after_peek)
         else:
+            def watchdog(clock):
+                self.settle_timer = None
+                if self.settling and self.token == token:
+                    self.settled()
+
+            self.settle_timer = timer(0.45, watchdog, False)
             h.page("spatialFinish", token)
 
 
@@ -1032,8 +1040,11 @@ class Host:
     def frame(self, frame):
         if self.panel.frame() != frame:
             self.panel.setFrame_display_(frame, True)
+            self.mouse_cache = None
             if self.dust:
                 self.dust.bounds_changed()
+            if self.loaded and not self.drag.token:
+                self.page("refreshHits", None)
         self.sync_hero()
 
     def sync_hero(self):
@@ -1857,11 +1868,12 @@ def self_check():
     assert panel_event({"action": "panel_close", "mode": "peek"}) == {"event": "panel_close"}
     dust = metal.MetalDust(None)
     dust.set_peek(True)
-    assert dust.surface_tier(256, 200) == (1480, 960)
+    assert dust.surface_tier(256, 200) == (256, 200)
+    assert dust.surface_tier(741, 200) == (1480, 960)
     dust.set_peek(False)
     assert dust.surface_tier(257, 200) == (740, 600)
     dust.set_dragging(True)
-    assert dust.surface_tier(256, 200) == (1480, 960)
+    assert dust.surface_tier(256, 200) == (256, 200)
     dust.set_dragging(False)
     assert dust.surface_tier(256, 200) == (256, 200)
     dust.clock, dust.hz = Mock(), 120
