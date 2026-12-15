@@ -762,7 +762,7 @@ function select(i, push) {
 function boot() {
   const r0 = RUNS[RUNS.length - 1];
   $("#runner").textContent = r0 ? [r0.runner?.label, num(r0.runner?.mem_gib) ? Math.round(r0.runner.mem_gib) + " GiB RAM" : ""].filter(Boolean).join(" · ") : "";
-  $("#foot").innerHTML = `<span>Generated ${esc(when(DATA.generated, true))} UTC from history.jsonl. One record per Linux CI run.</span>` +
+  $("#foot").innerHTML = `<span>Generated ${esc(when(DATA.generated, true))} from history.jsonl. One record per Linux CI run.</span>` +
     `<span><kbd>←</kbd> <kbd>→</kbd> step through runs</span>`;
   if (!skeleton()) return;
   const want = decodeURIComponent((location.hash.match(/run=([^&]+)/) || [])[1] || "");
