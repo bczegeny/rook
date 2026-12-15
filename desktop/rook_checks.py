@@ -12301,6 +12301,10 @@ def check_journal():
             c = Companion(SimpleNamespace(wow=False, workspace=Path.cwd()))
         finally:
             AirtypePipeline = real_pipeline
+        if c.journal:
+            resources.callback(c.journal.conn.close)
+        resources.callback(lambda: c.lines_reader and c.lines_reader.close())
+        resources.callback(c.journal_writes.shutdown)
 
         def turn(agent, session, turn_id, text, shots, steer):
             if c.journal and not c.journal_down and not late:  # The row is in before the hand-over, in every path.
@@ -12429,6 +12433,7 @@ def check_journal():
         return sent[-1]
 
     def fresh(name):  # Each scenario starts on its own database, with nothing kept from the last.
+        resources.close()  # Drain the previous scenario's workers before closing their databases.
         mailbox.MAILBOX = journal.MAILBOX = scratch / name / "mailbox.db"
         write_private(STATE / "inbox.json", [])
         for extra in ("timers.json", "timers.json.pre-db", "inbox.json.pre-db", "turns.jsonl"):
@@ -13738,6 +13743,7 @@ def check_journal():
         fresh("client")
         c = await start()
         phone = journal.Journal(client="phone").open()
+        resources.callback(phone.conn.close)
         phone.accept("t-phone", "phone-session", "typed", "Read me the weather.")
         crash(c)
         text = await report(await start())
@@ -14624,7 +14630,8 @@ def check_journal():
             added = statistics.median(timings["with the record"]) - statistics.median(timings["without"])
             print(f"added delay at the median: {added:.2f} ms")
             assert added < 5, added
-    asyncio.run(run())
+    with contextlib.ExitStack() as resources:
+        asyncio.run(run())
     print("Request record across restarts: all checks passed.")
 
 
