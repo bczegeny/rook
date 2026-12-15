@@ -704,9 +704,9 @@ body.at-rest:not(.peek, .companion) #answer-panel.quick-mode {
   resize: none;
 }
 
+/* The caret marks focus, as on Linux: no box inside the typing area. Forced colors still draw this outline. */
 #answer-compose:focus-visible {
-  outline: 1px solid rgb(var(--amber) / 0.35);
-  outline-offset: -2px;
+  outline: 2px solid transparent;
 }
 
 #answer-compose::selection {
