@@ -1194,6 +1194,8 @@ class Host:
         return A.NSPointInRect(point, self.panel.contentView().bounds()) and self.dust.planet_at(point)
 
     def update_planet(self, event):
+        if not self.dust.interactive and not self.dust.planet_hit:
+            return
         point = self.panel.convertPointFromScreen_(screen_point(event))
         hit = self.planet_hit(point)
         if hit == self.dust.planet_hit:
@@ -1211,7 +1213,7 @@ class Host:
             at, frame = A.NSEvent.mouseLocation(), self.panel.frame()
             page = (at.x - frame.origin.x, A.NSMaxY(frame) - at.y)
             if self.dust:
-                take = self.dust.planet_hit = self.planet_hit(self.panel.convertPointFromScreen_(at))
+                take = self.dust.planet_hit = self.dust.interactive and self.planet_hit(self.panel.convertPointFromScreen_(at))
             take = take or any(A.NSPointInRect(page, rect) for rect in self.hits)
             if interactive and A.NSEvent.pressedMouseButtons():
                 take = True
