@@ -1940,6 +1940,18 @@ def self_check():
     assert metal.motion_transform(None, surface, 840, (0, 0)) == (851.5, 347, 1)
     assert metal.motion_transform([660, 2, 0.82], None, 840, (0, 0)) == (1500, 112, 0.82)
     assert metal.motion_transform([0, 24, 1], None, 840, (0, -70)) == (840, 204, 1)
+    # AppKit layer-backed NSViews default to anchorPoint=(0, 0); scaled Panel and Companion frames must stay centered.
+    for ap in ((0.0, 0.0), (0.5, 0.5)):
+        pos = (52 + ap[0] * 256, 753 + ap[1] * 200)
+        z, tx, ty = metal.layer_transform(180, 112, 0.82, pos, (256, 200), (128, 100), ap, 963)
+        mx = pos[0] + (128 - ap[0] * 256) * z + tx
+        my = 963 - (pos[1] + (100 - ap[1] * 200) * z + ty)
+        assert abs(mx - 180) < 1e-6 and abs(my - 112) < 1e-6, (ap, mx, my)
+        pos_wide = (-190 + ap[0] * 740, 423 + ap[1] * 600)
+        z, tx, ty = metal.layer_transform(180, 112, 0.82, pos_wide, (740, 600), (370, 170), ap, 963)
+        mx = pos_wide[0] + (370 - ap[0] * 740) * z + tx
+        my = 963 - (pos_wide[1] + (430 - ap[1] * 600) * z + ty)
+        assert abs(mx - 180) < 1e-6 and abs(my - 112) < 1e-6, (ap, mx, my)
     dust.set_peek(True)
     dust.set_dragging(False)
     assert dust.rect == (723.5, 247, 256, 200)

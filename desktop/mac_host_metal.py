@@ -59,6 +59,14 @@ def motion_transform(stage, surface, center, anchor):
     return center + sx - anchor[0] * zoom, 110 + sy - anchor[1] * zoom, zoom
 
 
+def layer_transform(target_x, target_y, zoom, position, size, anchor, anchor_point, bounds_height):
+    """Solve CGAffineTransform(zoom, 0, 0, zoom, tx, ty) for any CALayer anchorPoint (AppKit defaults to (0, 0))."""
+    lx, ly = anchor[0], size[1] - anchor[1]
+    tx = target_x - position[0] - (lx - anchor_point[0] * size[0]) * zoom
+    ty = (bounds_height - target_y) - position[1] - (ly - anchor_point[1] * size[1]) * zoom
+    return zoom, tx, ty
+
+
 def discrete_layout(layout):
     """Only the hovered tooltip needs live coordinates when Metal draws the labels."""
     state = {k: layout[k] for k in ("form", "wide", "compact", "active", "closing", "hover", "offset_y",
@@ -506,11 +514,12 @@ class MetalDust:
         bounds = self.view.superview().bounds()
         if self.spatialDragging and self.tier != (0, 0):
             # Move the presented texture. Changing its origin would require a new drawable in the same frame.
-            frame = self.view.frame()
-            offset = self.anchor[0] - self.tier[0] / 2, self.anchor[1] - self.tier[1] / 2
-            x, y, zoom = motion_transform(self.stage, self.surface, A.NSMidX(bounds), offset)
-            self.layer.setAffineTransform_(Q.CGAffineTransformMake(
-                zoom, 0, 0, zoom, x - A.NSMidX(frame), bounds.size.height - y - A.NSMidY(frame)))
+            pos, ap, lsize = self.layer.position(), self.layer.anchorPoint(), self.layer.bounds().size
+            target_x, target_y, zoom = motion_transform(self.stage, self.surface, A.NSMidX(bounds), (0, 0))
+            zoom, tx, ty = layer_transform(
+                target_x, target_y, zoom, (pos.x, pos.y), (lsize.width, lsize.height),
+                self.anchor, (ap.x, ap.y), bounds.size.height)
+            self.layer.setAffineTransform_(Q.CGAffineTransformMake(zoom, 0, 0, zoom, tx, ty))
             self.dirty = False
             return True
         x, y, w, h = self.rect
@@ -537,15 +546,19 @@ class MetalDust:
         Q.CATransaction.begin()
         Q.CATransaction.setDisableActions_(True)
         try:
+            self.layer.setAffineTransform_(Q.CGAffineTransformIdentity)
             if self.view.frame() != frame:
                 self.view.setFrame_(frame)
             self.layer.setContentsScale_(self.scale)
             if self.layer.drawableSize() != (self.width, self.height):
                 self.layer.setDrawableSize_((self.width, self.height))
-            sx, sy, zoom = self.stage or (0, 0, 1)
-            zoom = min(4, max(0.1, zoom))
-            pivot = bounds.size.height - 110 - A.NSMidY(frame)
-            self.layer.setAffineTransform_(Q.CGAffineTransformMake(zoom, 0, 0, zoom, sx, -sy + pivot * (1 - zoom)))
+            if self.stage:
+                pos, ap, lsize = self.layer.position(), self.layer.anchorPoint(), self.layer.bounds().size
+                target_x, target_y, zoom = motion_transform(self.stage, self.surface, A.NSMidX(bounds), (0, 0))
+                zoom, tx, ty = layer_transform(
+                    target_x, target_y, zoom, (pos.x, pos.y), (lsize.width, lsize.height),
+                    self.anchor, (ap.x, ap.y), bounds.size.height)
+                self.layer.setAffineTransform_(Q.CGAffineTransformMake(zoom, 0, 0, zoom, tx, ty))
             if self.surface or (self.origin and not (self.stage or self.spatialDragging)):
                 if not self.forward({"cmd": "origin", "x": self.anchor[0], "y": self.anchor[1]}):
                     return False
