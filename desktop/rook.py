@@ -1501,7 +1501,8 @@ def first_sentence(text):
             continue
         before = raw[:match.start()]
         if punct == ".":
-            found = re.search(r"([^\s(\[\"'\u201c\u2018]+)\Z", before)
+            # Start at a token boundary so a long link is scanned only once.
+            found = re.search(r"(?:^|[\s(\[\"'\u201c\u2018])([^\s(\[\"'\u201c\u2018]+)\Z", before)
             if not found:
                 continue
             token = found.group(1).lstrip("*`#>-")
@@ -7498,15 +7499,17 @@ class Companion:
     def _recent_answers(self):
         """Return the last 10 non-passed written answers from turns.jsonl for the overlay/Mac answer panel."""
         answers = []
-        for line in log_tail():
+        for line in reversed(log_tail()):
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
             if isinstance(row, dict) and row.get("event") == "response" and row.get("text") and row.get("spoken") \
                     and not passed(row["spoken"]):
-                answers.append(speech.shown(row["text"]))
-        return answers[-10:]
+                answers.append(row["text"])
+                if len(answers) == 10:
+                    break
+        return [speech.shown(text) for text in reversed(answers)]
 
     def send_answers(self):
         answers = self._recent_answers()
