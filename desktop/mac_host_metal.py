@@ -49,6 +49,16 @@ def rounded(n):
     return math.copysign(math.floor(abs(n) + 0.5), n)
 
 
+def motion_transform(stage, surface, center, anchor):
+    """Map the existing drawable's anchor to the same point as the CSS transform."""
+    sx, sy, zoom = stage or (0, 0, 1)
+    zoom = min(4, max(0.1, zoom))
+    if surface:
+        sx += (surface[0] + surface[4] - center) * zoom
+        sy += (surface[1] + surface[5] - 110) * zoom
+    return center + sx - anchor[0] * zoom, 110 + sy - anchor[1] * zoom, zoom
+
+
 def discrete_layout(layout):
     """Only the hovered tooltip needs live coordinates when Metal draws the labels."""
     state = {k: layout[k] for k in ("form", "wide", "compact", "active", "closing", "hover", "offset_y",
@@ -274,6 +284,7 @@ class MetalDust:
     def reset(self):
         self.layout = self.sent = self.discrete = self.origin = self.surface = self.stage = None
         self.gpu_labels = self.interactive = self.pending = self.has_origin = self.planet_hit = False
+        self.compact = False
         self.tier = (0, 0)
         self.frames = 0
 
@@ -349,7 +360,9 @@ class MetalDust:
             scale = self.scale
         if self.engine and scale != self.backing:
             self.web.evaluateJavaScript_completionHandler_(f"window.RookPresence?._onMetalScale?.({scale})", None)
-        self.scale = self.backing = scale
+        self.backing = scale
+        if not self.spatialDragging:
+            self.scale = scale
         self.dirty = True
         if self.engine and not self.view.isHidden():
             self.invalidate_clock()
@@ -449,8 +462,13 @@ class MetalDust:
         self.dirty = True
         if not active:
             self.stage = None
-            if not self.peek:
+            if self.peek and self.surface:
+                self.apply_stage(None, self.surface)
+            elif not self.peek:
                 self.surface = self.origin = None
+                if self.engine:
+                    width, height, top = (256, 200, 100) if self.compact else (740, 480, 110)
+                    self.place(0, 110 - top, width, height, self.backing, top)
 
     def place(self, x, y, w, h, scale, top):
         if not (numbers([x, y, w, h, scale, top], 6) and 0 < w <= 1480 and 0 < h <= 960 and 0 < scale <= 4
@@ -462,8 +480,17 @@ class MetalDust:
 
     def apply_stage(self, stage, surface):
         self.wake()
-        if (self.peek or self.spatialDragging) and isinstance(surface, list) and len(surface) == 6:
-            if numbers(surface, 6) and self.place(*surface[:4], self.backing, surface[5]):
+        if self.spatialDragging:
+            self.stage = stage if numbers(stage, 3) else None
+            self.surface = surface if numbers(surface, 6) else None
+            self.dirty = True
+        elif self.peek and numbers(surface, 6):
+            if self.compact:
+                x, y = surface[0] + surface[4], surface[1] + surface[5]
+                rect = (x - 128, y - 100, 256, 200, 100)
+            else:
+                rect = (*surface[:4], surface[5])
+            if self.place(*rect[:4], self.backing, rect[4]):
                 self.surface, self.stage = surface, None
         elif not isinstance(stage, list) or len(stage) != 3 or numbers(stage, 3):
             self.surface = None
@@ -476,6 +503,16 @@ class MetalDust:
     def commit_surface(self):
         import AppKit as A
         import Quartz as Q
+        bounds = self.view.superview().bounds()
+        if self.spatialDragging and self.tier != (0, 0):
+            # Move the presented texture. Changing its origin would require a new drawable in the same frame.
+            frame = self.view.frame()
+            offset = self.anchor[0] - self.tier[0] / 2, self.anchor[1] - self.tier[1] / 2
+            x, y, zoom = motion_transform(self.stage, self.surface, A.NSMidX(bounds), offset)
+            self.layer.setAffineTransform_(Q.CGAffineTransformMake(
+                zoom, 0, 0, zoom, x - A.NSMidX(frame), bounds.size.height - y - A.NSMidY(frame)))
+            self.dirty = False
+            return True
         x, y, w, h = self.rect
         desired = self.surface_tier(w, h)
         now = time.monotonic()
@@ -486,22 +523,13 @@ class MetalDust:
             self.tier = desired
         tw, th = self.tier
         dx, dy = (tw - w) / 2, (th - h) / 2
-        bounds = self.view.superview().bounds()
+        left = x - dx if self.surface or self.peek else A.NSMidX(bounds) - tw / 2
+        frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
         if self.surface:
-            left = x - dx
-            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
-            ax, ay = self.surface[4:]
+            ax, ay = (128, 100) if self.compact else self.surface[4:]
         elif self.stage or self.spatialDragging:
-            left = A.NSMidX(bounds) - tw / 2
-            frame = A.NSMakeRect(left, bounds.size.height - h - dy, tw, th)
-            ax, ay = w / 2, 110
-        elif self.peek:
-            left = x - dx
-            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
-            ax, ay = self.origin or (w / 2, self.logical_top)
+            ax, ay = w / 2, self.logical_top
         else:
-            left = A.NSMidX(bounds) - tw / 2
-            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
             ax, ay = self.origin or (w / 2, self.logical_top)
         self.anchor = (ax + dx, ay + dy)
         self.width, self.height = (math.floor(n * self.scale + 0.5) for n in self.tier)
@@ -544,9 +572,10 @@ class MetalDust:
         scale = body.get("scale", 0)
         if not 0 < scale <= 4:
             return False
-        if self.spatialDragging and "x" in body and self.engine:
+        if self.spatialDragging and self.engine:
             return True
-        if self.peek and not self.spatialDragging and self.surface:
+        self.compact = bool(body.get("compact"))
+        if self.peek and self.surface:
             self.apply_stage(None, self.surface)
         else:
             w, h = body.get("width", 0), body.get("height", 0)
@@ -603,7 +632,7 @@ class MetalDust:
                     return False
             if cmd == "snapshot" and not self.forward({k: v for k, v in body.items() if k != "origin"}):
                 return False
-            if self.origin != origin:
+            if not self.spatialDragging and self.origin != origin:
                 self.origin, self.dirty = origin, True
             return True
         return self.forward(body)

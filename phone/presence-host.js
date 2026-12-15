@@ -72,6 +72,7 @@
   // The threads in flight round the loop (phone/flights.js), with the Devs dust only. The form's centre sits
   // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
   const ANCHOR_TOP = 110;
+  const spatialFrames = window.rookSpatialFrames === true;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
   const liveFlights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
     ? RookFlights.create() : null;
@@ -129,6 +130,7 @@
 
   function setPeek({ on, revision, cx, cy, area, monitor, monitorName }) {
     if (revision < peek?.revision) return;
+    if (settling?.restored) resetStage();
     if (host.spatial) rrev = Math.max(rrev, revision);
     peek = { on, revision, cx, cy, area, monitor, monitorName };
     lastHits = "";
@@ -224,11 +226,18 @@
                          s.width, s.height, s.origin_x, s.origin_y] : null;
     if (spatial?.origin?.mode === "panel") keys = false;
     stageGeometry = { stage, surface };
+    if (spatialFrames && (spatial || settling)) {
+      // The native sample reply or the settle frame carries the matching hit boxes.
+      stageGeometry = { stage, surface, hits, minWidth, minHeight, keys, open: shown && !quickOpen,
+        quick: quickOpen, docked, hero: docked ? Number(dock.style.opacity || 1) : 0 };
+      return;
+    }
     const key = JSON.stringify([shown, quickOpen, docked, keys, hits, minWidth, minHeight, stage, surface, !!media]);
     if (key === lastHits) return;
     lastHits = key;
     postNative({ action: "panel_state", open: shown && !quickOpen, quick: quickOpen, docked, keys,
-                 hits, minWidth, minHeight, stage, surface, dragToken: (spatial || settling)?.dragToken ?? null, viewer: !!media });
+                 hits, minWidth, minHeight, stage, surface, viewport: [innerWidth, innerHeight],
+                 dragToken: (spatial || settling)?.dragToken ?? null, viewer: !!media });
   }
 
   function flightContext(now) {
@@ -1272,10 +1281,18 @@
     reportHits();
   }
 
+  function dockScale(w) {
+    return diagram ? Math.min(1, w / 680) : Math.min(0.82, w / 350);
+  }
+
+  function dockTarget(area, width, side) {
+    return [(area.w - width) / 2 * (side === "left" ? -1 : 1), 112 - ANCHOR_TOP, dockScale(width)];
+  }
+
   function dockStage() {
     const r = dock.getBoundingClientRect();
     const w = r.width || parseFloat(dock.style.getPropertyValue("--dock-width")) || 360;
-    const scale = diagram ? Math.min(1, w / 680) : Math.min(0.82, w / 350);
+    const scale = dockScale(w);
     const x = w / 2, y = 112;
     form.style.setProperty("--dock-x", (r.left + x) + "px");
     form.style.setProperty("--dock-y", y + "px");
@@ -1706,6 +1723,7 @@
   function setPanelDock({ revision, open, width, monitor, side = "right", demo: mode }) {
     if (host.spatial) rrev = Math.max(rrev, revision);
     if (revision < dockRevision) return;
+    if (settling?.restored) resetStage();
     dockRevision = revision;
     if (companion) open = false;
     dock.style.setProperty("--dock-width", width + "px");
@@ -1772,23 +1790,25 @@
     }
   }
 
-  function resetStage() {
+  function resetStage(moving = false) {
     settling = null;
-    form.style.removeProperty("transform");
+    if (!moving || !spatialFrames) form.style.removeProperty("transform");
     dock.style.removeProperty("opacity");
     indicators();
     lastHits = "";
+    if (spatialFrames) presence?.setSpatialMotion?.(moving);
   }
 
   function spatialCancel(cancel) {
-    drag = null;
     const d = spatial || settling;
     if (cancel?.request && cancel.request !== d?.request) return;
     const token = typeof cancel === "string" ? cancel : cancel?.dragToken;
     if (!d || token && d.dragToken && token !== d.dragToken) return;
-    spatial = null;
+    const rollback = d === spatial || !d.commit;
+    drag = spatial = null;
     resetStage();
-    if (d.origin && d.phase !== "glide") {
+    if (d.dock) setPanelDock(d.dock);
+    if (d.origin && rollback) {
       peek = d.base;
       const { mode, width, displayId, side, demo } = d.origin;
       setPanelDock({ revision: rrev, open: mode === "panel", width, monitor: displayId, side, demo });
@@ -1799,7 +1819,7 @@
 
   function cancelGesture() {
     if (!spatial && !settling) return false;
-    postNative({ action: "spatial_cancel", request: (spatial || settling).request });
+    postNative({ action: "spatial_cancel", request: (spatial || settling).request ?? null });
     spatialCancel();
     return true;
   }
@@ -1809,30 +1829,66 @@
     reportHits();
   }
 
-  function settle(d, to, glide) {
-    const start = performance.now(), duration = glide ? 220 : 150;
-    const [x, y, scale] = stageGeometry?.stage || [0, 0, 1];
+  function spatialRestored({ dragToken, width, height }) {
+    const d = settling;
+    if (!d || dragToken !== d.dragToken) return;
+    if (Math.abs(innerWidth - width) > 1 || Math.abs(innerHeight - height) > 1) {
+      d.restored = { dragToken, width, height };
+      return;
+    }
+    resetStage();
+    render();
+  }
+
+  function settle(d, to, glide, from = stageGeometry?.stage || [0, 0, 1]) {
+    const start = performance.now(), duration = d.duration ?? (glide ? 220 : 150);
+    const [x, y, scale] = from;
     settling = d;
     d.phase = glide ? "glide" : "settling";
     const frame = () => {
       if (settling !== d) return;
-      const elapsed = performance.now() - start;
-      const u = reduced.matches ? 1 : easeOut(elapsed / duration);
-      if (u < 1) {
-        translateStage({ x: x + (to[0] - x) * u, y: y + (to[1] - y) * u }, scale + (to[2] - scale) * u);
-        if (glide) {
-          const fade = Math.max(0, (elapsed - 80) / 140);
-          dock.style.opacity = fade;
-          snapEdge.style.opacity = 1 - fade;
-        }
-        requestAnimationFrame(frame);
-      } else {
+      const t = reduced.matches || !duration ? 1 : Math.min(1, (performance.now() - start) / duration);
+      const u = d.dock ? t * t * (3 - 2 * t) : easeOut(t);
+      if (glide) {
+        const fade = d.dock ? (d.dock.open ? u : 1 - u) : Math.max(0, (t * 220 - 80) / 140);
+        dock.style.opacity = fade;
+        snapEdge.style.opacity = 1 - fade;
+      }
+      if (t === 1 && d.dock && !d.dock.open) {
+        setPanelDock(d.dock);
+        if (peekLayout) to = [0, 0, 1];
+      }
+      translateStage({ x: x + (to[0] - x) * u, y: y + (to[1] - y) * u }, scale + (to[2] - scale) * u);
+      if (spatialFrames) {
+        if (t === 1) d.landed = [innerWidth, innerHeight];
+        postNative({ action: t < 1 ? "spatial_frame" : "spatial_settled", dragToken: d.dragToken, ...stageGeometry });
+      } else if (t === 1) {
         resetStage();
         postNative({ action: "spatial_settled", dragToken: d.dragToken });
-        if (!glide) reportHits();
+        reportHits();
       }
+      if (t < 1) requestAnimationFrame(frame);
     };
-    requestAnimationFrame(frame);
+    if (d.dock || !duration) frame();
+    else requestAnimationFrame(frame);
+  }
+
+  function peekStage({ cx, cy, area, fy }, scale = 1) {
+    return [cx - area.x - area.w / 2, cy - area.y + (atRest() ? 0 : fy) - ANCHOR_TOP, scale];
+  }
+
+  function spatialDock(d) {
+    resetStage(true);
+    settling = d;
+    if (d.dock.open) {
+      if (peekLayout) d.from = peekStage(peekLayout);
+      setPanelDock(d.dock);
+      d.to[2] = dockScale(d.dock.width);
+    } else {
+      rrev = Math.max(rrev, d.dock.revision);
+      if (peek?.on) d.to = peekStage(RookPeek.layout(peek.cx, peek.cy, peek.area));
+    }
+    settle(d, d.to, true, d.from);
   }
 
   function spatialTick(sample) {
@@ -1861,11 +1917,11 @@
         : RookPeek.tether_pos(d.anchor, pointer, d.press);
       if (!elastic.broken) {
         indicators(screen, panelOrigin ? {} : { zone: "dock", dock_glow: 1 });
-        const base = panelOrigin ? dockStage() : [screen.home.x - area.x - area.w / 2,
+        const base = panelOrigin ? dockTarget(area, origin.width, origin.side) : [screen.home.x - area.x - area.w / 2,
           screen.home.y - area.y - ANCHOR_TOP, 1];
         d.home = base;
         translateStage({ x: elastic.x - area.x - area.w / 2,
-          y: elastic.y - area.y - ANCHOR_TOP - d.formDrop }, base[2]);
+          y: elastic.y - area.y - ANCHOR_TOP - (panelOrigin ? 0 : labelDrop) }, d.stage?.[2] ?? base[2]);
       } else {
         d.phase = "free";
         form.style.removeProperty("transform");
@@ -1873,7 +1929,9 @@
           d.suppress = origin.side;
           peek = null;
           setPanelDock({ revision: rrev, open: false, width: origin.width, monitor: origin.displayId, demo: "live" });
-        } else if (!reduced.matches) d.residual = { x: elastic.x - free.x, y: elastic.y - free.y, time };
+        }
+        if (!reduced.matches) d.residual = { x: elastic.x - free.x, y: elastic.y - free.y,
+          scale: d.stage?.[2] ?? (panelOrigin ? dockScale(origin.width) : 1), time };
         if (!diagram) presence?.sendCommand?.({ cmd: "shimmer" });
       }
     }
@@ -1894,11 +1952,18 @@
       const { x, y } = snap.shown;
       const lag = d.residual ? 1 - easeOut((time - d.residual.time) / 0.095) : 0;
       // The grab follows the visible form. Only the parked loop uses the inward form offset.
-      const fy = atRest() ? 0 : RookPeek.form_dy(RookPeek.rooms(x, y, area));
-      d.spot = RookPeek.to_spot(...RookPeek.park_clamp(x, y - fy, area), area);
-      peek = { on: true, revision: rrev, area, monitor: d.monitor,
-        cx: x + (d.residual?.x || 0) * lag, cy: y - fy + (d.residual?.y || 0) * lag };
+      const loop = atRest();
+      const parkedY = y - (loop ? 0 : RookPeek.form_dy(RookPeek.rooms(x, y, area)));
+      d.spot = RookPeek.to_spot(...RookPeek.park_clamp(x, parkedY, area), area);
+      const cx = x + (d.residual?.x || 0) * lag, cy = y + (d.residual?.y || 0) * lag;
+      peek = { on: true, revision: rrev, area, monitor: d.monitor, cx,
+        cy: cy - (loop ? 0 : RookPeek.form_dy(RookPeek.rooms(cx, cy, area))) };
       park();
+      if (spatialFrames) {
+        const k = (1 - (d.residual?.scale ?? 1)) * lag;
+        const [px, py] = peekStage(peekLayout);
+        form.style.transform = k ? `translate(${px * k}px, ${py * k}px) scale(${1 - k})` : "";
+      }
       render();
     }
     return { dragToken, sampleSeq, ...stageGeometry };
@@ -1929,23 +1994,29 @@
     const d = spatial;
     if (!d?.terminal || token !== d.dragToken) return;
     spatial = drag = null;
+    if (spatialFrames) settling = d;
     if (!d.commit) return settle(d, d.home, false);
     const { mode, monitor, side, rx, ry, event } = d.commit;
     const { area, width, home } = d.screen;
     pendingMode = event === "mode_commit" ? d : null;
-    const from = [peekLayout.cx - area.x - area.w / 2,
-      peekLayout.cy - area.y + (atRest() ? 0 : peekLayout.fy) - ANCHOR_TOP, 1];
+    const from = peekStage(peekLayout, stageGeometry?.stage?.[2]);
     peek = mode === "panel" ? d.base : { on: mode === "peek", revision: rrev, area, monitor,
       cx: area.x + rx * area.w, cy: area.y + ry * area.h };
     park();
     if (mode === "panel") {
       setPanelDock({ revision: rrev, open: true, width, monitor, side, demo: d.origin.demo });
       dock.style.opacity = 0;
-      translateStage({ x: from[0], y: from[1] });
-      settle(d, dockStage(), true);
+      translateStage({ x: from[0], y: from[1] }, from[2]);
+      settle(d, dockTarget(area, width, side), true);
     } else if (mode === "overlay" && home) {
-      translateStage({ x: from[0], y: from[1] });
+      translateStage({ x: from[0], y: from[1] }, from[2]);
       settle(d, [home.x - area.x - area.w / 2, home.y - area.y - ANCHOR_TOP, 1], false);
+    } else if (spatialFrames) {
+      const [x, y] = peekStage(peekLayout);
+      const shift = [from[0] - x * from[2], from[1] - y * from[2], from[2]];
+      d.duration = Math.hypot(from[0] - x, from[1] - y) > 0.5 || from[2] !== 1 ? 95 : 0;
+      translateStage({ x: shift[0], y: shift[1] }, shift[2]);
+      settle(d, [0, 0, 1], false, shift);
     } else render();
   }
 
@@ -2002,8 +2073,7 @@
       if (host.spatial) {
         e.preventDefault();  // Preserve the editor's focus until the press becomes a drag.
         const rect = hit.getBoundingClientRect();
-        const formDrop = peekLayout || docked ? 0 : labelDrop;
-        drag = { pointerId: e.pointerId, screenX: e.screenX, screenY: e.screenY, formDrop,
+        drag = { pointerId: e.pointerId, screenX: e.screenX, screenY: e.screenY, stage: stageGeometry?.stage,
           grabOffset: { x: e.clientX - rect.left - rect.width / 2, y: e.clientY - rect.top - rect.height / 2 } };
       } else drag = e;
       try { hit.setPointerCapture(e.pointerId); } catch {}
@@ -2016,9 +2086,10 @@
       dragged = true;
       if (host.spatial) {
         if (spatial) return;
-        resetStage();
+        if (settling?.dock && !settling.dock.open) setPanelDock(settling.dock);
+        resetStage(true);
         spatial = { ...drag, request: ++request, revision: rrev, seq: 0 };
-        if (!postNative({ action: "spatial_start", request, revision: rrev })) spatialCancel();
+        if (!postNative({ action: "spatial_start", request, revision: rrev, stage: drag.stage })) spatialCancel();
         else if (docked) compose.blur();
         return;
       }
@@ -2083,6 +2154,10 @@
     document.getElementById("answer-close").addEventListener("click", closeAnswer);
     // RookHelper resizes the window as the panel opens and closes, which moves the boxes: measure them again.
     window.addEventListener("resize", () => {
+      if (settling?.restored) return spatialRestored(settling.restored);
+      if (settling?.landed && (innerWidth < settling.landed[0] || innerHeight < settling.landed[1])) {
+        form.style.removeProperty("transform");
+      }
       if (companion || docked) sizeStage();
       else if (peekLayout && !spatial) {
         peek.area = { ...peek.area, w: innerWidth, h: innerHeight };
@@ -2203,7 +2278,7 @@
 
   const host = window.rookPresenceHost = {
     spatial: window.rookSpatial === true,
-    spatialTick, spatialDrop, spatialFinish, spatialCancel, modeResult,
+    spatialTick, spatialDrop, spatialFinish, spatialCancel, spatialRestored, spatialDock, modeResult,
     refreshHits() {
       lastHits = "";
       requestAnimationFrame(reportHits);
