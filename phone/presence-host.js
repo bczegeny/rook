@@ -929,11 +929,13 @@
     // keeps the plate's room at both sides, so a line with its plate fits the caption's width.
     const lines = parseFloat(getComputedStyle(box).lineHeight);
     const fill = (part) => box.replaceChildren(...part.flatMap((w, k) => [...(k ? [" "] : []), wordSpan(w)]));
-    const fits = (part) => { fill(part); return box.offsetHeight <= 2 * lines + 1; };
+    const fits = (part) => {
+      if (part) fill(part);
+      return box.offsetHeight <= 2 * lines + 1;
+    };
     const clause = (w) => /[,;:]$|^[-–—]$/.test(w);
     const len = (part) => part.join(" ").length;
-    const linesOf = (part) => {
-      fill(part);
+    const readLines = () => {
       const out = [];
       let top = -Infinity;
       for (const span of box.children) {
@@ -947,9 +949,14 @@
     };
     const pages = [];
     while (words.length) {
-      if (fits(words)) { pages.push(linesOf(words)); break; }
+      if (fits(words)) { pages.push(readLines()); break; }
+      box.replaceChildren(wordSpan(words[0]));
       let n = 1;
-      while (n + 1 < words.length && fits(words.slice(0, n + 1))) n++;
+      while (n + 1 < words.length) {
+        box.append(" ", wordSpan(words[n]));
+        if (!fits()) break;
+        n++;
+      }
       let cut = n;
       for (let k = n; k > Math.floor(n / 2); k--) if (clause(words[k - 1])) { cut = k; break; }
       if (fits(words.slice(cut)) && 2 * len(words.slice(cut)) < len(words.slice(0, cut))) {
@@ -961,7 +968,8 @@
         }
         cut = early;
       }
-      pages.push(linesOf(words.slice(0, cut)));
+      fill(words.slice(0, cut));
+      pages.push(readLines());
       words = words.slice(cut);
     }
     box.textContent = "";
