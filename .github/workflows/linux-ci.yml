@@ -209,8 +209,8 @@ jobs:
             local name="$1"; shift
             local t0 rc t1
             t0="$(date +%s)"
-            ( "$@" ) > "$log_dir/${name}.log" 2>&1
-            rc=$?
+            rc=0
+            ( "$@" ) > "$log_dir/${name}.log" 2>&1 || rc=$?
             t1="$(date +%s)"
             echo "$rc $((t1 - t0))" > "$log_dir/${name}.res"
           }
