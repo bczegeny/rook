@@ -264,7 +264,7 @@ class MetalDust:
         self.callbacks, self.samples = [], []
         self.peek = self.spatialDragging = self.failed = False
         self.idle = self.throttled = False
-        self.idle_after = 0
+        self.idle_after = self.shrink_after = 0
         self.hz = 60
         self.scale = self.backing = 1
         self.last_push = 0
@@ -327,6 +327,9 @@ class MetalDust:
             self.wake()
 
     def update_rate(self):
+        if (not self.peek and not self.spatialDragging and hasattr(self, "rect")
+                and self.tier != self.surface_tier(*self.rect[2:]) and time.monotonic() >= self.shrink_after):
+            self.dirty = True
         if self.idle:
             if self.spatialDragging or self.interactive or self.planet_hit:
                 self.wake()
@@ -459,6 +462,7 @@ class MetalDust:
             if numbers(surface, 6) and self.place(*surface[:4], self.backing, surface[5]):
                 self.surface, self.stage = surface, None
         elif not isinstance(stage, list) or len(stage) != 3 or numbers(stage, 3):
+            self.surface = None
             self.stage = stage if numbers(stage, 3) else None
             self.dirty = True
 
@@ -470,13 +474,28 @@ class MetalDust:
         import AppKit as A
         import Quartz as Q
         x, y, w, h = self.rect
-        self.tier = self.surface_tier(w, h)
+        desired = self.surface_tier(w, h)
+        now = time.monotonic()
+        if self.tier == (0, 0) or desired[0] > self.tier[0] or desired[1] > self.tier[1]:
+            self.tier = desired
+            self.shrink_after = now + 2.0
+        elif desired != self.tier and not self.peek and not self.spatialDragging and now >= self.shrink_after:
+            self.tier = desired
         tw, th = self.tier
         dx, dy = (tw - w) / 2, (th - h) / 2
         bounds = self.view.superview().bounds()
-        left = x - dx if self.peek or self.spatialDragging else A.NSMidX(bounds) - tw / 2
-        frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
-        ax, ay = self.surface[4:] if self.surface else self.origin or (w / 2, self.logical_top)
+        if self.surface:
+            left = x - dx
+            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
+            ax, ay = self.surface[4:]
+        elif self.stage or self.spatialDragging:
+            left = A.NSMidX(bounds) - tw / 2
+            frame = A.NSMakeRect(left, bounds.size.height - h - dy, tw, th)
+            ax, ay = w / 2, 110
+        else:
+            left = A.NSMidX(bounds) - tw / 2
+            frame = A.NSMakeRect(left, bounds.size.height - y - h - dy, tw, th)
+            ax, ay = self.origin or (w / 2, self.logical_top)
         self.anchor = (ax + dx, ay + dy)
         self.width, self.height = (math.floor(n * self.scale + 0.5) for n in self.tier)
         self.top = self.anchor[1] * self.scale
@@ -492,7 +511,7 @@ class MetalDust:
             zoom = min(4, max(0.1, zoom))
             pivot = bounds.size.height - 110 - A.NSMidY(frame)
             self.layer.setAffineTransform_(Q.CGAffineTransformMake(zoom, 0, 0, zoom, sx, -sy + pivot * (1 - zoom)))
-            if self.surface or self.origin:
+            if self.surface or (self.origin and not (self.stage or self.spatialDragging)):
                 if not self.forward({"cmd": "origin", "x": self.anchor[0], "y": self.anchor[1]}):
                     return False
                 self.has_origin = True

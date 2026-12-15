@@ -14,6 +14,8 @@ host="${ROOK_MAC_HOST:-python}"
 tier="${ROOK_MAC_TIER:-2}"
 app="${ROOK_APP:-$HOME/Applications/Rook.app}"
 python_bin="${ROOK_PYTHON:-$here/.venv/bin/python}"
+python_home="${ROOK_PYTHON_HOME:-}"
+site_packages="${ROOK_SITE_PACKAGES:-}"
 workspace="${ROOK_WORKSPACE:-$HOME/Work}"
 label="${ROOK_LAUNCHD_LABEL:-com.rook.companion}"
 
@@ -26,8 +28,10 @@ while [ "$#" -gt 0 ]; do
 		--reload) reload=1; shift ;;
 		--app) app="$2"; shift 2 ;;
 		--python) python_bin="$2"; shift 2 ;;
+		--python-home) python_home="$2"; shift 2 ;;
+		--site-packages) site_packages="$2"; shift 2 ;;
 		--workspace) workspace="$2"; shift 2 ;;
-		*) echo "Usage: $0 [--print] [--daily] [--host helper|python] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--workspace PATH]" >&2; exit 2 ;;
+		*) echo "Usage: $0 [--print] [--daily] [--host helper|python] [--tier 1|2] [--reload] [--app PATH] [--python PATH] [--python-home PATH] [--site-packages PATH] [--workspace PATH]" >&2; exit 2 ;;
 	esac
 done
 
@@ -37,9 +41,26 @@ launch="		<string>${app}/Contents/MacOS/RookHelper</string>
 		<string>--launch</string>
 		<string>${python_bin}</string>"
 environment="		<string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>"
+tier2_env=""
 if [ "$host" = python ]; then
 	program="$python_bin"
-	if [ "$tier" = 2 ]; then program="$app/Contents/MacOS/Rook"; fi
+	if [ "$tier" = 2 ]; then
+		program="$app/Contents/MacOS/Rook"
+		if [ -z "$python_home" ] && [ -x "$python_bin" ]; then
+			python_home=$("$python_bin" -c 'import sys; print(sys.base_prefix)' 2>/dev/null || true)
+		fi
+		if [ -z "$site_packages" ] && [ -x "$python_bin" ]; then
+			site_packages=$("$python_bin" -c 'import sysconfig; print(sysconfig.get_path("purelib"))' 2>/dev/null || true)
+		fi
+		if [ -n "$python_home" ]; then
+			tier2_env="${tier2_env}
+		<key>PYTHONHOME</key><string>${python_home}</string>"
+		fi
+		if [ -n "$site_packages" ]; then
+			tier2_env="${tier2_env}
+		<key>ROOK_SITE_PACKAGES</key><string>${site_packages}</string>"
+		fi
+	fi
 	launch="		<string>$program</string>"
 	environment="		<string>${HOME}/.local/bin:${HOME}/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
 		<key>ROOK_MAC_HOST</key><string>python</string>
@@ -109,7 +130,7 @@ ${launch}
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-${environment}
+${environment}${tier2_env}
 		<key>PYTHONUNBUFFERED</key>
 		<string>1</string>
 		<key>ROOK_LAUNCHD_LABEL</key>

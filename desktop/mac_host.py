@@ -9,6 +9,7 @@ import plistlib
 import queue
 import re
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,10 @@ import threading
 import time
 import uuid
 from pathlib import Path
+
+_TIER2_PYTHON_HOME = os.environ.pop("PYTHONHOME", None)
+if _tier2_site := os.environ.get("ROOK_SITE_PACKAGES"):
+    site.addsitedir(_tier2_site)
 
 if __package__:
     from . import mac_host_metal as metal
@@ -770,7 +775,7 @@ class SpatialDrag:
     def __init__(self, host):
         self.host = host
         self.generation = self.seq = 0
-        self.token = self.request = self.origin = self.pending = self.pending_gen = None
+        self.token = self.request = self.origin = self.pending = self.pending_gen = self.target_monitor = None
         self.in_flight = self.finishing = self.settling = False
         self.timer = self.local = self.global_monitor = None
 
@@ -796,16 +801,32 @@ class SpatialDrag:
                        "width": dock_width(h.dock, screen.visibleFrame().size.width), "demo": h.dock.get("demo", "live"),
                        "spot": [h.rx, h.ry], "hold": h.hold or {},
                        "press": {"x": press.x, "y": A.NSMaxY(A.NSScreen.screens()[0].frame()) - press.y}}
+        self.target_monitor = None
         h.hold = self.pending_gen = None
         self.request = request
         token = self.token = str(uuid.uuid4()).upper()
         self.generation += 1
         self.seq = 0
         self.finishing = self.settling = False
+        area = screen.visibleFrame()
+        old = h.panel.frame()
         if h.dust:
             h.dust.set_idle(False)
             h.dust.set_dragging(True)
-        h.frame(screen.visibleFrame())
+            if not h.peek_visible:
+                # Preserve Rook's exact on-screen position during the frame expansion before the first spatialTick returns.
+                sx = A.NSMidX(old) - A.NSMidX(area)
+                sy = (A.NSMaxY(area) - 110) - (A.NSMaxY(old) - 110)
+                zoom = min(0.82, old.size.width / 350) if h.docked else 1.0
+                h.dust.stage, h.dust.surface, h.dust.dirty = [sx, sy, zoom], None, True
+        Q.CATransaction.begin()
+        Q.CATransaction.setDisableActions_(True)
+        try:
+            h.frame(area)
+            if h.dust and h.dust.engine and h.dust.dirty:
+                h.dust.commit_surface()
+        finally:
+            Q.CATransaction.commit()
 
         def observe(event):
             if token != self.token:
@@ -862,7 +883,8 @@ class SpatialDrag:
         self.settled()
 
     def settled(self):
-        monitor = (self.origin or {}).get("displayId") or self.host.dock.get("monitor")
+        monitor = self.target_monitor or (self.origin or {}).get("displayId") or self.host.dock.get("monitor")
+        self.target_monitor = None
         self.clear()
         self.host.restore(monitor)
 
@@ -963,12 +985,22 @@ class SpatialDrag:
                     h.rx, h.ry = commit["rx"], commit["ry"]
                 else:
                     h.hold = {"monitor": monitor, "focus": monitor_id(active_screen())}
+            self.target_monitor = monitor
             self.origin = None
             h.emit(commit)
-        h.page("spatialFinish", self.token)
-        if commit and not h.docked:
-            self.clear()
-            h.restore(commit["monitor"])
+        token = self.token
+        if commit and commit["mode"] == "peek":
+            monitor = commit["monitor"]
+
+            def after_peek(result, error):
+                if self.token == token:
+                    self.target_monitor = None
+                    self.clear()
+                    h.restore(monitor)
+
+            h.js(f"window.rookPresenceHost?.spatialFinish({json.dumps(token)})", after_peek)
+        else:
+            h.page("spatialFinish", token)
 
 
 class Host:
@@ -1545,7 +1577,7 @@ class Host:
         if token := os.environ.get("ROOK_PRESENCE_TOKEN"):
             request.setValue_forHTTPHeaderField_(token, "X-Rook-Presence-Token")
         web.loadRequest_(request)
-        self.timers = [timer(1, self.follow_active), timer(0.03, self.update_mouse)]
+        self.timers = [timer(1, self.follow_active), timer(0.05, self.update_mouse)]
         if self.dust:
             def local(event):
                 self.update_planet(event)
@@ -1749,14 +1781,11 @@ def make_tier2_shim(private_python, site_packages, out_app, bundle_id="com.rook.
         raise ValueError("The bundle name must be a single file name.")
     contents = out_app / "Contents"
     executable = contents / "MacOS" / bundle_name
-    version = site_packages.parent.name
-    if not re.fullmatch(r"python[0-9]+\.[0-9]+", version):
-        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
-    link = contents / "lib" / version / "site-packages"
-    # The installer stages a fresh app and owns replacement of an existing installation.
+    resources = contents / "Resources"
+    # Keep only standard bundle directories inside Contents so macOS codesign seals the app strictly.
     contents.mkdir(parents=True)
     executable.parent.mkdir()
-    link.parent.mkdir(parents=True)
+    resources.mkdir()
     shutil.copy2(source, executable)
     executable.chmod(0o755)
     info = {"CFBundleDevelopmentRegion": "en", "CFBundleExecutable": bundle_name, "CFBundleIdentifier": bundle_id,
@@ -1766,9 +1795,9 @@ def make_tier2_shim(private_python, site_packages, out_app, bundle_id="com.rook.
             "NSMicrophoneUsageDescription": "Rook listens for your voice when you press the talk key.",
             "NSAppleEventsUsageDescription": "Rook controls apps like Music when you ask it to."}
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
-    (contents / "pyvenv.cfg").write_text(f"home = {source.parent}\ninclude-system-site-packages = false\n",
-                                         encoding="utf-8")
-    link.symlink_to(packages, target_is_directory=True)
+    (resources / "rook-venv.json").write_text(
+        json.dumps({"python_home": str(source.parent.parent), "site_packages": str(packages)}, indent=2) + "\n",
+        encoding="utf-8")
     if sys.platform == "darwin" and shutil.which("codesign"):
         subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", bundle_id, str(out_app)],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -1875,9 +1904,10 @@ def self_check():
         info = plistlib.loads((contents / "Info.plist").read_bytes())
         assert exe == contents / "MacOS/Rook" and exe.read_bytes() == python.read_bytes() and exe.stat().st_mode & 0o111
         assert info["CFBundleExecutable"] == exe.name and info["LSUIElement"] and info["NSMicrophoneUsageDescription"]
-        assert f"home = {python.resolve().parent}\n" in (contents / "pyvenv.cfg").read_text()
-        link = contents / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
-        assert link.is_symlink() and link.resolve() == packages.resolve()
+        venv_meta = json.loads((contents / "Resources/rook-venv.json").read_text())
+        assert venv_meta["python_home"] == str(python.resolve().parent.parent)
+        assert venv_meta["site_packages"] == str(packages.resolve())
+        assert not (contents / "pyvenv.cfg").exists() and not (contents / "lib").exists()
     print("mac_host self-check: passed.")
     return 0
 

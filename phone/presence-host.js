@@ -1863,10 +1863,10 @@
         : RookPeek.tether_pos(d.anchor, pointer, d.press);
       if (!elastic.broken) {
         indicators(screen, panelOrigin ? {} : { zone: "dock", dock_glow: 1 });
-        const base = panelOrigin ? dockStage() : [screen.home.x - area.x - innerWidth / 2,
+        const base = panelOrigin ? dockStage() : [screen.home.x - area.x - area.w / 2,
           screen.home.y - area.y - ANCHOR_TOP, 1];
         d.home = base;
-        translateStage({ x: elastic.x - area.x - innerWidth / 2,
+        translateStage({ x: elastic.x - area.x - area.w / 2,
           y: elastic.y - area.y - ANCHOR_TOP - d.formDrop }, base[2]);
       } else {
         d.phase = "free";
@@ -1933,9 +1933,9 @@
     spatial = drag = null;
     if (!d.commit) return settle(d, d.home, false);
     const { mode, monitor, side, rx, ry, event } = d.commit;
-    const { area, width } = d.screen;
+    const { area, width, home } = d.screen;
     pendingMode = event === "mode_commit" ? d : null;
-    const from = [peekLayout.cx - area.x - innerWidth / 2,
+    const from = [peekLayout.cx - area.x - area.w / 2,
       peekLayout.cy - area.y + (atRest() ? 0 : peekLayout.fy) - ANCHOR_TOP, 1];
     peek = mode === "panel" ? d.base : { on: mode === "peek", revision: rrev, area, monitor,
       cx: area.x + rx * area.w, cy: area.y + ry * area.h };
@@ -1945,6 +1945,9 @@
       dock.style.opacity = 0;
       translateStage({ x: from[0], y: from[1] });
       settle(d, dockStage(), true);
+    } else if (mode === "overlay" && home) {
+      translateStage({ x: from[0], y: from[1] });
+      settle(d, [home.x - area.x - area.w / 2, home.y - area.y - ANCHOR_TOP, 1], false);
     } else render();
   }
 

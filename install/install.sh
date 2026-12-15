@@ -2978,7 +2978,8 @@ if [ "$IS_MAC" -eq 1 ]; then
     fi
     mkdir -p "$(dirname "$MAC_PLIST")" "$HOME/Library/Logs"
     ROOK_LAUNCHD_LABEL="$LAUNCHD_LABEL" sh "$PREFIX/launchd/install.sh" --host "$MAC_HOST" --tier "$MAC_TIER" --print --app "$MAC_APP" \
-      --python "$ROOK_VENV/bin/python" --workspace "$HOME" >"$DL_TMP/launchd.plist"
+      --python "$ROOK_VENV/bin/python" --python-home "$(dirname "$(dirname "$VENV_PYTHON")")" \
+      --site-packages "$ROOK_VENV/lib/python3.12/site-packages" --workspace "$HOME" >"$DL_TMP/launchd.plist"
     if install_unit_file "$MAC_PLIST" "$LAUNCHD_LABEL.plist" "launchd_plist" <"$DL_TMP/launchd.plist"; then
       INSTALL_SERVICE=1
       manifest_save_modes ""

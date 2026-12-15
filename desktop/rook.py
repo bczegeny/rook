@@ -18,7 +18,12 @@ import re
 import shlex
 import shutil
 import signal
+import site
 import socket
+
+_TIER2_PYTHON_HOME = os.environ.pop("PYTHONHOME", None)
+if _tier2_site := os.environ.get("ROOK_SITE_PACKAGES"):
+    site.addsitedir(_tier2_site)
 import sqlite3
 import stat
 import struct
@@ -13342,10 +13347,12 @@ class Companion:
             if self.use_keys:
                 args += ["--enable-keys", "--talk-keys", ",".join(self.talk_key_names)]
             try:
+                helper_env = {**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token}
+                if _TIER2_PYTHON_HOME:
+                    helper_env["PYTHONHOME"] = _TIER2_PYTHON_HOME
                 self.mac_helper = await asyncio.create_subprocess_exec(
                     *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    env={**os.environ, "ROOK_PRESENCE_TOKEN": self.phone.local_presence_token},
-                    **_desk.subprocess_kwargs())
+                    env=helper_env, **_desk.subprocess_kwargs())
                 if self.python_host_running():
                     _desk.PLATFORM.media_key_rpc = self.mac_media_key
                 try:
