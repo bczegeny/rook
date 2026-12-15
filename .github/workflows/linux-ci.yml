@@ -1,0 +1,291 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run full parallel CI or environment probe only
+        required: false
+        default: full
+        type: choice
+        options:
+          - full
+          - probe
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci:
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 15
+    env:
+      AIRTYPE_REPO: https://github.com/topmass/airtype-for-omarchy
+      AIRTYPE_COMMIT: fe4815a480e40a68b220dadc8b23d61dbd4c3340
+      PYTHON_PIN: "3.12.14"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Probe runner environment
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+          cache_root="$(mkdir -p "$HOME/.cache/rook-ci" && cd "$HOME/.cache/rook-ci" && pwd)"
+          echo "CI_CACHE_DIR=$cache_root" >> "$GITHUB_ENV"
+
+          cores="$(nproc --all 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+          mem="$(free -h | awk '/^Mem:/ {print $2 " total, " $7 " available"}')"
+          disk="$(df -h . | awk 'NR==2 {print $2 " total, " $4 " free (" $5 " used)"}')"
+          os_info="$(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME:-Linux}" || uname -sr)"
+
+          probe_cmd() {
+            if command -v "$1" >/dev/null 2>&1; then
+              shift
+              "$@" 2>&1 | head -n 1 || echo "installed"
+            else
+              echo "MISSING"
+            fi
+          }
+
+          py_ver="$(probe_cmd python3 python3 --version)"
+          uv_ver="$(probe_cmd uv uv --version)"
+          node_ver="$(probe_cmd node node --version)"
+          rustc_ver="$(probe_cmd rustc rustc --version)"
+          cargo_ver="$(probe_cmd cargo cargo --version)"
+          cc_ver="$(probe_cmd cc cc --version)"
+          dbus_ver="$(probe_cmd dbus-run-session echo available)"
+          xvfb_ver="$(probe_cmd xvfb-run echo available)"
+          ffmpeg_ver="$(probe_cmd ffmpeg ffmpeg -version)"
+          docker_ver="$(probe_cmd docker docker --version)"
+          podman_ver="$(probe_cmd podman podman --version)"
+
+          gtk4_status="$(python3 - <<'PY' 2>&1 || true
+          try:
+              import gi
+              gi.require_version("Gtk", "4.0")
+              gi.require_version("Gtk4LayerShell", "1.0")
+              print("Gtk 4.0 + Gtk4LayerShell 1.0")
+          except Exception as exc:
+              print(f"MISSING ({exc})")
+          PY
+          )"
+
+          has_uv="false"; command -v uv >/dev/null 2>&1 && has_uv="true"
+          has_cargo="false"; command -v cargo >/dev/null 2>&1 && has_cargo="true"
+          has_gtk4_layer="false"; [[ "$gtk4_status" == "Gtk 4.0 + Gtk4LayerShell 1.0" ]] && has_gtk4_layer="true"
+          has_dbus="false"; command -v dbus-run-session >/dev/null 2>&1 && has_dbus="true"
+
+          {
+            echo "cores=$cores"
+            echo "has_uv=$has_uv"
+            echo "has_cargo=$has_cargo"
+            echo "has_gtk4_layer=$has_gtk4_layer"
+            echo "has_dbus=$has_dbus"
+          } >> "$GITHUB_OUTPUT"
+
+          cat <<EOF
+          === Runner Environment Probe ===
+          OS:             $os_info
+          CPUs:           $cores
+          Memory:         $mem
+          Disk:           $disk
+          Cache dir:      $cache_root
+          python3:        $py_ver
+          uv:             $uv_ver
+          node:           $node_ver
+          rustc:          $rustc_ver
+          cargo:          $cargo_ver
+          cc:             $cc_ver
+          GTK4 LayerShell:$gtk4_status
+          dbus-run-session:$dbus_ver
+          xvfb-run:       $xvfb_ver
+          ffmpeg:         $ffmpeg_ver
+          docker:         $docker_ver
+          podman:         $podman_ver
+          EOF
+
+          {
+            echo "### Self-Hosted Runner Probe"
+            echo "| Resource / Tool | Status |"
+            echo "|---|---|"
+            echo "| OS | \`$os_info\` |"
+            echo "| CPUs | \`$cores\` |"
+            echo "| Memory | \`$mem\` |"
+            echo "| Disk | \`$disk\` |"
+            echo "| python3 | \`$py_ver\` |"
+            echo "| uv | \`$uv_ver\` |"
+            echo "| node | \`$node_ver\` |"
+            echo "| rustc / cargo | \`$rustc_ver\` / \`$cargo_ver\` |"
+            echo "| cc | \`$cc_ver\` |"
+            echo "| GTK4 + LayerShell | \`$gtk4_status\` |"
+            echo "| dbus-run-session | \`$dbus_ver\` |"
+            echo "| xvfb-run | \`$xvfb_ver\` |"
+            echo "| ffmpeg | \`$ffmpeg_ver\` |"
+            echo "| docker / podman | \`$docker_ver\` / \`$podman_ver\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install uv when missing
+        if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_uv != 'true' }}
+        uses: astral-sh/setup-uv@v7
+
+      - name: Prepare persistent Rook Python venv
+        if: ${{ inputs.mode != 'probe' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          venv_dir="$CI_CACHE_DIR/venv"
+          stamp_file="$venv_dir/.rook-ci-stamp"
+          uv_cache="$CI_CACHE_DIR/uv"
+          mkdir -p "$uv_cache"
+          export UV_CACHE_DIR="$uv_cache"
+
+          want_stamp="$(sha256sum install/requirements-rook.txt | awk '{print $1}')-${AIRTYPE_COMMIT}-${PYTHON_PIN}"
+          if [ -x "$venv_dir/bin/python" ] && [ "$(cat "$stamp_file" 2>/dev/null || true)" = "$want_stamp" ]; then
+            echo "Reusing cached Rook venv at $venv_dir"
+          else
+            echo "Building cached Rook venv at $venv_dir..."
+            rm -rf "$venv_dir"
+            if command -v uv >/dev/null 2>&1; then
+              uv venv --python "$PYTHON_PIN" "$venv_dir"
+              uv pip install --python "$venv_dir/bin/python" --require-hashes -r install/requirements-rook.txt
+              uv pip install --python "$venv_dir/bin/python" --no-deps "airtype @ git+${AIRTYPE_REPO}@${AIRTYPE_COMMIT}"
+            else
+              python3 -m venv "$venv_dir"
+              "$venv_dir/bin/pip" install --upgrade pip
+              "$venv_dir/bin/pip" install --require-hashes -r install/requirements-rook.txt
+              "$venv_dir/bin/pip" install --no-deps "airtype @ git+${AIRTYPE_REPO}@${AIRTYPE_COMMIT}"
+            fi
+            printf '%s\n' "$want_stamp" > "$stamp_file"
+          fi
+          "$venv_dir/bin/python" -c "import airtype, numpy, soundfile; print('venv ok:', airtype.__file__)"
+          echo "ROOK_PYTHON=$venv_dir/bin/python" >> "$GITHUB_ENV"
+
+      - name: Run parallel CI tracks across all cores
+        if: ${{ inputs.mode != 'probe' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          cores="${{ steps.probe.outputs.cores }}"
+          has_cargo="${{ steps.probe.outputs.has_cargo }}"
+          has_gtk4_layer="${{ steps.probe.outputs.has_gtk4_layer }}"
+
+          # Spread load cleanly across all available cores without desktop systemd throttling.
+          check_jobs=$(( cores / 2 ))
+          [ "$check_jobs" -gt 24 ] && check_jobs=24
+          [ "$check_jobs" -lt 6 ] && check_jobs=6
+
+          cargo_jobs=$(( cores / 4 ))
+          [ "$cargo_jobs" -gt 16 ] && cargo_jobs=16
+          [ "$cargo_jobs" -lt 4 ] && cargo_jobs=4
+
+          export ROOK_RELEASE_CHECKS_CAPPED=1
+          export ROOK_CHECK_JOBS="$check_jobs"
+          export ROOK_CHECK_BUDGET=120
+          export CARGO_TARGET_DIR="$CI_CACHE_DIR/cargo-target"
+          export CARGO_BUILD_JOBS="$cargo_jobs"
+          mkdir -p "$CARGO_TARGET_DIR"
+
+          log_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/rook-ci-tracks.XXXXXX")"
+          trap 'rm -rf "$log_dir"' EXIT
+
+          echo "Spreading load across $cores cores: release-checks=$check_jobs workers, cargo=$cargo_jobs jobs, parity + install-options in parallel."
+
+          run_track() {
+            local name="$1"; shift
+            local t0 rc t1
+            t0="$(date +%s)"
+            ( "$@" ) > "$log_dir/${name}.log" 2>&1
+            rc=$?
+            t1="$(date +%s)"
+            echo "$rc $((t1 - t0))" > "$log_dir/${name}.res"
+          }
+
+          # Track 1: release-checks --no-cache
+          if [ "$has_gtk4_layer" = "true" ]; then
+            run_track release-checks scripts/release-checks --no-cache &
+          else
+            # On headless VMs without Gtk4LayerShell typelibs, run every non-GTK-layer-shell check in the suite.
+            non_gtk_checks="$(awk '
+              /^run(_pure)? / {
+                name = $2
+                if (name != "overlay-placement" && name != "overlay-viewer" && name != "rook-start") printf "%s ", name
+              }
+            ' scripts/release-checks)"
+            run_track release-checks sh -c "scripts/release-checks --no-cache $non_gtk_checks" &
+          fi
+          pid_checks=$!
+
+          # Track 2: parity mutation self-check
+          run_track parity python3 scripts/parity.py --check &
+          pid_parity=$!
+
+          # Track 3: Rust native particle engine tests + release build
+          pid_rust=""
+          if [ "$has_cargo" = "true" ]; then
+            run_track rust-particles sh -c '
+              cd scripts/particles &&
+              cargo test --locked &&
+              cargo build --release --locked
+            ' &
+            pid_rust=$!
+          else
+            echo "SKIP 0" > "$log_dir/rust-particles.res"
+            echo "Skipped: cargo / rustc not installed on runner." > "$log_dir/rust-particles.log"
+          fi
+
+          # Track 4: Linux installer option tests
+          run_track install-options bash install/test_install_options.sh &
+          pid_install=$!
+
+          wait "$pid_checks" || true
+          wait "$pid_parity" || true
+          [ -n "$pid_rust" ] && wait "$pid_rust" || true
+          wait "$pid_install" || true
+
+          failed=0
+          {
+            echo "### Parallel CI Results ($cores cores)"
+            echo "| Track | Status | Duration |"
+            echo "|---|---|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for track in release-checks parity rust-particles install-options; do
+            read -r rc secs < "$log_dir/${track}.res"
+            if [ "$rc" = "SKIP" ]; then
+              status="SKIPPED"
+              echo "=== [$track] SKIPPED ==="
+              cat "$log_dir/${track}.log"
+            elif [ "$rc" -eq 0 ]; then
+              status="PASS"
+              echo "=== [$track] PASS (${secs}s) ==="
+              tail -n 15 "$log_dir/${track}.log"
+            else
+              status="FAIL (exit $rc)"
+              failed=$((failed + 1))
+              echo "=== [$track] FAIL (exit $rc, ${secs}s) ==="
+              cat "$log_dir/${track}.log"
+            fi
+            echo "| \`$track\` | $status | ${secs}s |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          if [ "$has_gtk4_layer" != "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> Note: \`overlay-placement\`, \`overlay-viewer\`, and \`rook-start\` were skipped because \`Gtk4LayerShell\` is not installed on this runner." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          exit "$failed"
