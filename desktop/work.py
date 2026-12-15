@@ -33,9 +33,14 @@ def _local_machine():
         table = None
     if isinstance(table, dict):
         for name, entry in table.items():
-            if isinstance(entry, dict) and entry.get("t3") and not (entry.get("run") or []):
-                return name
-    return socket.gethostname().split(".")[0] or "local"
+            if (isinstance(name, str) and name.strip() and isinstance(entry, dict)
+                    and entry.get("t3") and not (entry.get("run") or [])):
+                return one_line(name)
+    try:
+        host = socket.gethostname().split(".")[0].strip()
+    except OSError:
+        host = ""
+    return host or "local"
 STATES = ("drafted", "sent", "running", "waiting", "done", "live", "dropped")
 OPEN = ("drafted", "sent", "running", "waiting")
 FINISHED = ("done", "live")
@@ -67,34 +72,66 @@ def empty():
 
 
 def well_formed(entry):
-    """Whether an entry has every field the list's code reads, each of a type it can use. A hand edit can break that."""
+    """Whether an entry has every field the list's code reads, each of a type it can use. A hand edit can break that.
+    Null or blank machine is accepted here and normalized to the local machine on load so legacy drafts never brick
+    work.json."""
     def number(value):
         return isinstance(value, (int, float)) and not isinstance(value, bool)
-    return (isinstance(entry, dict) and isinstance(entry.get("id"), int) and entry.get("state") in STATES
-            and isinstance(entry.get("machine"), str) and isinstance(entry.get("thread"), (str, type(None)))
+    return (isinstance(entry, dict) and isinstance(entry.get("id"), int) and not isinstance(entry.get("id"), bool)
+            and entry.get("state") in STATES
+            and isinstance(entry.get("machine"), (str, type(None)))
+            and isinstance(entry.get("thread"), (str, type(None)))
             and number(entry.get("changed")) and (entry["state"] not in FINISHED or number(entry.get("finished")))
             and all(entry.get(key) is None or number(entry[key]) for key in ("finished", "live_at", "quiet_since"))
             and all(isinstance(entry.get(key), (str, type(None))) for key in ("news", "try", "waits_on", "name", "send")))
 
 
-def load(path=None):
-    """The list, as {"next_id", "entries"}. A missing file is an empty list. A damaged one, or one with an odd entry,
-    raises Unreadable, so every reader leaves it out and nothing writes over it."""
+def _heal_entry(entry):
+    """Normalize null/blank machine and missing nullable thread on an entry. Return True when modified."""
+    if not isinstance(entry, dict):
+        return False
+    healed = False
+    raw_machine = entry.get("machine")
+    if not isinstance(raw_machine, str) or not raw_machine.strip():
+        entry["machine"] = _local_machine()
+        healed = True
+    if "thread" not in entry:
+        entry["thread"] = None
+        healed = True
+    return healed
+
+
+def _load(path=None):
+    """Read and validate the list, returning (data, healed). A missing file is an empty list. A damaged one, or one
+    with an odd entry, raises Unreadable, so every reader leaves it out and nothing writes over it."""
     path = worklist() if path is None else path
     try:
         data = json.loads(path.read_text())
     except FileNotFoundError:
-        return empty()
+        return empty(), False
     except (OSError, ValueError) as error:
         raise Unreadable(f"Rook's work list at {path} cannot be read ({error}), so nothing changed.") from None
-    if not (isinstance(data, dict) and isinstance(data.get("next_id"), int) and isinstance(data.get("entries"), list)
-            and all(well_formed(e) for e in data["entries"])):
+    if not (isinstance(data, dict) and isinstance(data.get("next_id"), int) and not isinstance(data.get("next_id"), bool)
+            and isinstance(data.get("entries"), list) and all(well_formed(e) for e in data["entries"])):
         raise Unreadable(f"Rook's work list at {path} is not in the list's shape, so nothing changed.")
-    return data
+    healed = False
+    for entry in data["entries"]:
+        if _heal_entry(entry):
+            healed = True
+    return data, healed
+
+
+def load(path=None):
+    """The list, as {"next_id", "entries"}. A missing file is an empty list. Legacy entries with null/blank machine
+    self-heal to the local machine on load instead of bricking the whole file. A genuinely damaged file raises
+    Unreadable, so every reader leaves it out and nothing writes over it."""
+    return _load(path)[0]
 
 
 def save(data, path=None):
-    """Write the list atomically, private to the owner."""
+    """Write the list atomically, private to the owner. Normalizes entries so null/blank machine is never written."""
+    for entry in data.get("entries") or ():
+        _heal_entry(entry)
     path = worklist() if path is None else path
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = path.with_suffix(".tmp")
@@ -106,16 +143,16 @@ def save(data, path=None):
 
 @contextmanager
 def changing(path=None):
-    """Load the list under a lock, let the caller change it, and save it when it changed. relay.py and the watcher
-    both write it, so each change holds the lock from its read to its write."""
+    """Load the list under a lock, let the caller change it, and save it when it changed (or self-healed on load).
+    relay.py and the watcher both write it, so each change holds the lock from its read to its write."""
     path = worklist() if path is None else path
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(desk.open_file(path.with_suffix(".lock"), os.O_WRONLY | os.O_CREAT, 0o600), "w") as lock:
         desk.lock_file(lock)
-        data = load(path)
+        data, healed = _load(path)
         before = json.dumps(data)
         yield data
-        if json.dumps(data) != before:
+        if healed or json.dumps(data) != before:
             save(data, path)
 
 
@@ -936,8 +973,9 @@ def check():
         except Unreadable:
             pass
         assert path.read_text() == "{not json"  # Nothing wrote over it.
-        for odd in ({"id": 1}, {**data["entries"][0], "changed": "noon"}, {**data["entries"][0], "news": 5},
-                    {**data["entries"][0], "state": "done", "finished": None}):
+        for odd in ({"id": 1}, {"id": True, "state": "drafted", "machine": "oak", "changed": now},
+                    {**data["entries"][0], "machine": 42}, {**data["entries"][0], "changed": "noon"},
+                    {**data["entries"][0], "news": 5}, {**data["entries"][0], "state": "done", "finished": None}):
             path.write_text(json.dumps({"next_id": 2, "entries": [odd]}))
             try:  # An odd entry reads as damaged, so no reader raises anything else.
                 load(path)
@@ -971,6 +1009,28 @@ def check():
             assert sent_null["state"] == "running"
         reloaded = load(path)
         assert all(well_formed(e) for e in reloaded["entries"])
+        # Legacy/corrupted drafts with null, blank, or missing machine self-heal on load and persist on changing().
+        legacy = {
+            "next_id": 25,
+            "entries": [
+                {"id": 22, "state": "drafted", "project": None, "machine": None, "changed": now},
+                {"id": 23, "state": "drafted", "project": "rook", "machine": "   ", "changed": now},
+                {"id": 24, "state": "drafted", "project": "rook", "changed": now},
+            ],
+        }
+        path.write_text(json.dumps(legacy))
+        healed = load(path)
+        assert [e["machine"] for e in healed["entries"]] == [local, local, local], healed
+        assert all(e["thread"] is None and well_formed(e) for e in healed["entries"])
+        assert all(line(e, now) for e in listing(healed, now))
+        with changing(path) as saved:
+            pass  # Even a no-op changing() persists the healed machine fields atomically.
+        on_disk = json.loads(path.read_text())
+        assert [e["machine"] for e in on_disk["entries"]] == [local, local, local], on_disk
+        # save() itself never writes null or blank machine even if a caller mutates an entry directly.
+        healed["entries"][0]["machine"] = None
+        save(healed, path)
+        assert json.loads(path.read_text())["entries"][0]["machine"] == local
         # Boilerplate headers never become the title/wish; explicit work name leads display_title() and catch_up().
         vb = ("New work on Rook's list: Fix work-list titles and stale cleanup.\n\n"
               "From Rook, Test Owner's voice assistant on oak.\n\n"

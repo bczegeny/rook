@@ -15117,11 +15117,15 @@ def check_phone():
         assert set(snap) >= {"cursor", "state", "requests", "card", "notices", "work", "mailbox", "dark", "focus",
                              "restart"}, snap
         assert (await http(c, "GET", "/snapshot"))[0] == 401  # An unpaired request is refused.
-        # A damaged work.json (e.g. null machine) degrades cleanly to [] instead of breaking GET /snapshot with 503.
+        # A legacy work.json with a null machine self-heals cleanly, while a genuinely damaged work.json degrades to [].
         bad_work = work.worklist()
         bad_work.parent.mkdir(parents=True, exist_ok=True)
-        bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "machine": null, "changed": 1}]}')
+        bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "project": null, "machine": null, "changed": 1}]}')
         try:
+            st_heal, snap_heal, _ = await http(c, "GET", "/snapshot", cookie=cookie)
+            assert st_heal == 200 and len(snap_heal["work"]) == 1 and snap_heal["work"][0]["id"] == 1, (st_heal, snap_heal)
+            assert work.load(bad_work)["entries"][0]["machine"] == work._local_machine()
+            bad_work.write_text('{"next_id": 2, "entries": [{"id": 1, "state": "drafted", "machine": 42, "changed": 1}]}')
             st_bad, snap_bad, _ = await http(c, "GET", "/snapshot", cookie=cookie)
             assert st_bad == 200 and snap_bad["work"] == [], (st_bad, snap_bad)
             st_w, work_bad, _ = await http(c, "GET", "/work", cookie=cookie)
