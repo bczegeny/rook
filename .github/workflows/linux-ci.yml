@@ -167,24 +167,24 @@ jobs:
         if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_cargo != 'true' }}
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Ensure cached Noto Sans and Noto Serif fonts for headless GTK checks
+      - name: Ensure cached Noto Sans fonts for headless GTK checks
         if: ${{ inputs.mode != 'probe' && steps.probe.outputs.has_gtk4_layer == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
-          if fc-list : family 2>/dev/null | grep -qx 'Noto Sans' && fc-list : family 2>/dev/null | grep -qx 'Noto Serif'; then
-            echo "System Noto Sans and Noto Serif fonts already installed."
+          if fc-list : family 2>/dev/null | grep -qx 'Noto Sans'; then
+            echo "System Noto Sans font already installed."
             exit 0
           fi
           font_dir="$CI_CACHE_DIR/fonts"
-          mkdir -p "$font_dir"
+          fc_cache="$CI_CACHE_DIR/fc-cache"
+          mkdir -p "$font_dir" "$fc_cache"
+          rm -f "$font_dir"/NotoSerif-*.ttf
           base_url="https://raw.githubusercontent.com/notofonts/noto-fonts/main/hinted/ttf"
           for rel in \
             NotoSans/NotoSans-Regular.ttf \
             NotoSans/NotoSans-SemiBold.ttf \
-            NotoSans/NotoSans-Bold.ttf \
-            NotoSerif/NotoSerif-Regular.ttf \
-            NotoSerif/NotoSerif-Bold.ttf; do
+            NotoSans/NotoSans-Bold.ttf; do
             dest="$font_dir/$(basename "$rel")"
             if [ ! -s "$dest" ]; then
               curl -fsSL "$base_url/$rel" -o "$dest.tmp"
@@ -196,14 +196,16 @@ jobs:
           <?xml version="1.0"?>
           <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
           <fontconfig>
-            <include ignore_missing="yes">/etc/fonts/fonts.conf</include>
+            <dir>/usr/share/fonts</dir>
             <dir>$font_dir</dir>
+            <cachedir>/var/cache/fontconfig</cachedir>
+            <cachedir>$fc_cache</cachedir>
+            <include ignore_missing="yes">/etc/fonts/conf.d</include>
           </fontconfig>
           EOF
-          FONTCONFIG_FILE="$fc_conf" fc-cache -f "$font_dir"
+          FONTCONFIG_FILE="$fc_conf" fc-cache "$font_dir"
           echo "FONTCONFIG_FILE=$fc_conf" >> "$GITHUB_ENV"
           FONTCONFIG_FILE="$fc_conf" fc-match -f "Noto Sans -> %{family} (%{style})\n" "Noto Sans:semibold"
-          FONTCONFIG_FILE="$fc_conf" fc-match -f "Noto Serif -> %{family} (%{style})\n" "Noto Serif:bold"
 
       - name: Prepare persistent Rook Python venv
         if: ${{ inputs.mode != 'probe' }}
@@ -268,6 +270,69 @@ jobs:
 
           echo "Spreading load across $cores cores: release-checks=$check_jobs workers, cargo=$cargo_jobs jobs, parity + install-options in parallel."
 
+          # Lightweight 1 Hz hardware telemetry sampler (CPU %, loadavg, RAM used & delta).
+          wall_t0="$(date +%s)"
+          python3 - "$log_dir/stats.json" "$log_dir/stats.stop" <<'PY' &
+          import json, os, sys, time
+          out_path, stop_path = sys.argv[1], sys.argv[2]
+
+          def read_cpu():
+              with open("/proc/stat") as f:
+                  parts = [int(x) for x in f.readline().split()[1:]]
+              idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+              return sum(parts), idle
+
+          def read_mem_gib():
+              info = {}
+              with open("/proc/meminfo") as f:
+                  for line in f:
+                      k, v = line.split(":", 1)
+                      info[k] = int(v.split()[0]) / (1024 * 1024)
+              total = info.get("MemTotal", 0.0)
+              avail = info.get("MemAvailable", 0.0)
+              return total, max(0.0, total - avail)
+
+          def read_load():
+              with open("/proc/loadavg") as f:
+                  parts = f.read().split()
+              return float(parts[0]), int(parts[3].split("/")[0])
+
+          mem_total, base_used = read_mem_gib()
+          peak_used = base_used
+          peak_load, peak_runnable = read_load()
+          prev_tot, prev_idle = read_cpu()
+          cpu_samples = []
+          while not os.path.exists(stop_path):
+              time.sleep(1.0)
+              tot, idle = read_cpu()
+              dt = tot - prev_tot
+              if dt > 0:
+                  cpu_samples.append(100.0 * (1.0 - (idle - prev_idle) / dt))
+              prev_tot, prev_idle = tot, idle
+              _, used = read_mem_gib()
+              if used > peak_used:
+                  peak_used = used
+              ld, run = read_load()
+              if ld > peak_load:
+                  peak_load = ld
+              if run > peak_runnable:
+                  peak_runnable = run
+
+          with open(out_path, "w") as f:
+              json.dump({
+                  "mem_total_gib": round(mem_total, 2),
+                  "mem_base_gib": round(base_used, 2),
+                  "mem_peak_gib": round(peak_used, 2),
+                  "mem_delta_gib": round(max(0.0, peak_used - base_used), 2),
+                  "cpu_avg_pct": round(sum(cpu_samples) / len(cpu_samples), 1) if cpu_samples else 0.0,
+                  "cpu_peak_pct": round(max(cpu_samples), 1) if cpu_samples else 0.0,
+                  "load_peak_1m": round(peak_load, 2),
+                  "runnable_peak": peak_runnable,
+                  "samples": len(cpu_samples),
+              }, f)
+          PY
+          pid_sampler=$!
+
           run_track() {
             local name="$1"; shift
             local t0 rc t1
@@ -297,20 +362,22 @@ jobs:
           run_track parity python3 scripts/parity.py --check &
           pid_parity=$!
 
-          # Track 3: Rust native particle engine tests + release build
+          # Track 3: Rust native particle engine tests + release build (timed separately)
           pid_rust=""
-          if [ "$has_cargo" = "true" ] && [ "$has_vulkan" = "true" ]; then
-            run_track rust-particles sh -c '
-              cd scripts/particles &&
-              cargo test --locked &&
+          if [ "$has_cargo" = "true" ]; then
+            run_track rust-particles bash -c '
+              set -euo pipefail
+              cd scripts/particles
+              t0=$(date +%s)
+              if [ "'"$has_vulkan"'" = "true" ]; then
+                cargo test --locked
+              else
+                cargo test --no-run --locked
+              fi
+              t1=$(date +%s)
               cargo build --release --locked
-            ' &
-            pid_rust=$!
-          elif [ "$has_cargo" = "true" ]; then
-            run_track rust-particles sh -c '
-              cd scripts/particles &&
-              cargo test --no-run --locked &&
-              cargo build --release --locked
+              t2=$(date +%s)
+              echo "$((t1 - t0)) $((t2 - t1))" > "'"$log_dir"'/rust-split.res"
             ' &
             pid_rust=$!
           else
@@ -327,9 +394,13 @@ jobs:
           [ -n "$pid_rust" ] && wait "$pid_rust" || true
           wait "$pid_install" || true
 
+          wall_secs=$(( $(date +%s) - wall_t0 ))
+          touch "$log_dir/stats.stop"
+          wait "$pid_sampler" || true
+
           failed=0
           {
-            echo "### Parallel CI Results ($cores cores)"
+            echo "### Parallel CI Results ($cores cores, ${wall_secs}s wall clock)"
             echo "| Track | Status | Duration |"
             echo "|---|---|---:|"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -352,6 +423,67 @@ jobs:
             fi
             echo "| \`$track\` | $status | ${secs}s |" >> "$GITHUB_STEP_SUMMARY"
           done
+
+          # Lightweight nerd-stats card for hardware utilization, Rust timing, and speedup.
+          python3 - "$log_dir" "$cores" "$wall_secs" "$has_vulkan" "$CI_CACHE_DIR" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, os, re, subprocess, sys
+          log_dir, cores, wall_secs, has_vulkan, cache_dir = sys.argv[1], int(sys.argv[2]), max(1, int(sys.argv[3])), sys.argv[4] == "true", sys.argv[5]
+
+          stats = {}
+          sp = os.path.join(log_dir, "stats.json")
+          if os.path.exists(sp):
+              with open(sp) as f:
+                  stats = json.load(f)
+
+          track_secs = {}
+          for t in ("release-checks", "parity", "rust-particles", "install-options"):
+              rp = os.path.join(log_dir, f"{t}.res")
+              if os.path.exists(rp):
+                  parts = open(rp).read().split()
+                  track_secs[t] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+
+          rc_log = open(os.path.join(log_dir, "release-checks.log"), errors="replace").read() if os.path.exists(os.path.join(log_dir, "release-checks.log")) else ""
+          check_times = [int(m) for m in re.findall(r"^(?:ok|FAIL)\s+\S+\s+\((\d+)\s*s\)", rc_log, re.M)]
+          rc_cpu_sum = sum(check_times)
+          rc_count = len(check_times)
+
+          rust_split = None
+          rsp = os.path.join(log_dir, "rust-split.res")
+          if os.path.exists(rsp):
+              a, b = open(rsp).read().split()[:2]
+              rust_split = (int(a), int(b))
+
+          # Estimated sequential work: sum of every release-check + parity + rust + install-options.
+          serial_est = (rc_cpu_sum or track_secs.get("release-checks", 0)) + track_secs.get("parity", 0) + track_secs.get("rust-particles", 0) + track_secs.get("install-options", 0)
+          speedup_serial = serial_est / wall_secs if wall_secs else 1.0
+          # Rough 4-core single-job runner estimate: release-checks at ~4 workers + serialized parity, rust, install.
+          est_4core = int(round((rc_cpu_sum / 3.2 if rc_cpu_sum else track_secs.get("release-checks", 0)) + track_secs.get("parity", 0) + track_secs.get("rust-particles", 0) + track_secs.get("install-options", 0)))
+          speedup_4core = est_4core / wall_secs if wall_secs else 1.0
+
+          cache_size = "n/a"
+          try:
+              cache_size = subprocess.check_output(["du", "-sh", cache_dir], text=True).split()[0]
+          except Exception:
+              pass
+
+          print("")
+          print("### Hardware & Speedup Nerd Stats")
+          print("| Metric | Value |")
+          print("|---|---|")
+          if stats:
+              peak_cores = round(stats["cpu_peak_pct"] * cores / 100.0, 1)
+              avg_cores = round(stats["cpu_avg_pct"] * cores / 100.0, 1)
+              print(f"| CPU utilization | avg **{stats['cpu_avg_pct']}%** (~{avg_cores}/{cores} cores), peak **{stats['cpu_peak_pct']}%** (~{peak_cores}/{cores} cores) |")
+              print(f"| Peak load / runnable | 1m load **{stats['load_peak_1m']}**, peak **{stats['runnable_peak']}** runnable threads |")
+              print(f"| RAM usage (for VM sizing) | peak **{stats['mem_peak_gib']} GiB** of {stats['mem_total_gib']} GiB (baseline {stats['mem_base_gib']} GiB, CI delta **+{stats['mem_delta_gib']} GiB**) |")
+          if rust_split is not None:
+              test_s, build_s = rust_split
+              mode = "26 wgpu tests + compile" if has_vulkan else "test compile only"
+              print(f"| Rust particles (`scripts/particles`) | `cargo test` ({mode}): **{test_s}s**, `cargo build --release`: **{build_s}s** |")
+          print(f"| Total parallel wall clock | **{wall_secs}s** across {rc_count} checks + 3 tracks |")
+          print(f"| Speedup vs serial / est. 4-core | **{speedup_serial:.1f}x** vs serial (~{serial_est}s), **~{speedup_4core:.1f}x** vs est. 4-core single-job (~{est_4core}s) |")
+          print(f"| Persistent CI cache (`~/.cache/rook-ci`) | **{cache_size}** |")
+          PY
 
           if [ "$has_gtk4_layer" != "true" ]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
