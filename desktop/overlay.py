@@ -10459,9 +10459,19 @@ void main() {
 """
 
 
+def _load_gl_lib():
+    """Load desktop OpenGL via glvnd's libOpenGL.so.0, falling back to libGL.so.1 (e.g. Ubuntu/Debian)."""
+    for name in ("libOpenGL.so.0", "libGL.so.1"):
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            pass
+    return ctypes.CDLL("libOpenGL.so.0")
+
+
 def _gl_functions():
-    """The GL calls _DustGL makes, through ctypes on glvnd's libOpenGL."""
-    lib = ctypes.CDLL("libOpenGL.so.0")
+    """The GL calls _DustGL makes, through ctypes on glvnd's libOpenGL or libGL."""
+    lib = _load_gl_lib()
     u, i, f, p, n = ctypes.c_uint, ctypes.c_int, ctypes.c_float, ctypes.c_void_p, ctypes.c_ssize_t
     table = {
         "glCreateShader": (u, u), "glShaderSource": (None, u, i, ctypes.POINTER(ctypes.c_char_p), p),
@@ -24563,7 +24573,7 @@ def _check_send_window_gl_one():
     _use_theme("dark")
     try:
         ctx.make_current()
-        gl, read = _DustGL(None, ctx), ctypes.CDLL("libOpenGL.so.0").glReadPixels
+        gl, read = _DustGL(None, ctx), _load_gl_lib().glReadPixels
         frame = []
 
         def build(tex, sync, w, h):  # In place of a GDK texture: the frame's pixels, and the texture back for reuse.
