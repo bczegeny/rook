@@ -904,7 +904,7 @@ def check():
                "badhost": {**manifest, "detect": {"host_skill_present": "../omarchy"}},
                "badprefix": {**manifest, "hook_policy": {"activity_prefixes": {"omarchy": "Windows!"}}},
                "badallow": {**manifest, "host_skills_allow": ["omarchy/x"]},
-               "hostsettings": {**manifest, "host_skills_allow": ["settings"]},
+               "hostrook": {**manifest, "host_skills_allow": ["rook"]},
                "hostfixture": {**manifest, "host_skills_allow": ["fixture-skill"]},
                "selfclash": {**manifest, "skills": ["skills"], "host_skills_allow": ["selfclash"]},
                "badhold": {**manifest, "hold_command": "get"},
@@ -912,7 +912,7 @@ def check():
         for pid, data in bad.items():
             write(users / pid, {"plugin.json": json.dumps(data), "relay_commands.py": ""})
         (users / "escape/skills").symlink_to(root / "skills")
-        write(users / "dupskill", {"skills/settings/SKILL.md": "---\nname: settings\n---\n"})
+        write(users / "dupskill", {"skills/rook/SKILL.md": "---\nname: rook\n---\n"})
         write(users / "selfclash", {"skills/selfclash/SKILL.md": "---\nname: selfclash\n---\n"})
         write(users / "badjson", {"plugin.json": "{not json"})
         write(users / "huge", {"plugin.json": '{"name": "' + "x" * (5 * 1024 * 1024) + '"}'})
@@ -931,7 +931,7 @@ def check():
         assert code == 1 and listing.startswith(f"{herdr_off}\n{omarchy_off}\nfixture: on, turned on in settings."), listing
         for pid, words in (("dotdot", "must be a plain path"), ("absolute", "must be a plain path"),
                            ("escape", "leads outside the plugin folder"), ("dupget", "the command get is already Rook's"),
-                           ("dupskill", "the skill settings is already Rook's"), ("badjson", "is not valid JSON"),
+                           ("dupskill", "the skill rook is already Rook's"), ("badjson", "is not valid JSON"),
                            ("huge", "larger than 64 kilobytes"), ("linked", "its folder is a link"),
                            ("hostskill", "the skill omarchy is already a shared host skill's"),
                            ("fifo", "its plugin.json is not a regular file"),
@@ -940,7 +940,7 @@ def check():
                            ("badhost", "its detect host_skill_present must be a plain skill name"),
                            ("badprefix", "activity_prefixes must map program names to plain labels"),
                            ("badallow", "its host skills must be a list of plain names"),
-                           ("hostsettings", "the skill settings is already Rook's own"),
+                           ("hostrook", "the skill rook is already Rook's own"),
                            ("hostfixture", "the skill fixture-skill is already the fixture plugin's"),
                            ("selfclash", "it both ships and lets through the skill selfclash"),
                            ("badhold", "its hold_command must name one of its own relay commands"),

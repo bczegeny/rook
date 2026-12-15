@@ -1,8 +1,3 @@
----
-name: about
-description: "How Rook works inside and where each part of Rook is kept: how its prompt is built, its code, settings and state folders, skills and plugins, voices, the overlay, the thread watcher, mailbox, work list, timers and build threads. Use when ⟦owner⟧ asks a question about how Rook works or where something of Rook's is kept, such as \"how do you work\", \"where do you keep my timers\", \"how is your prompt built\", \"what happens when I talk to you\" or \"where do my skills go\". A request to change Rook goes to a build thread without this skill, and the rook:settings skill changes settings."
----
-
 # How Rook works
 
 Read this before you search Rook's code. Each part names the file that holds it. Read that file before you claim how it behaves. Rook's code is the folder two levels above this skill, `${CLAUDE_SKILL_DIR}/../..`.
@@ -40,14 +35,14 @@ Built-in skills live in `skills/`. Claude Code lists them as `rook:<name>`, and 
 - **Work list.** `desktop/work.py` keeps each wish handed to a thread, through `relay.py work`.
 - **Timers and dark mode.** `relay.py timer` and `relay.py dark` reach the running `Companion` in `desktop/rook.py`, which keeps both.
 - **Phone app.** `desktop/server.py` serves it, and `desktop/session.py` is its session.
-- **Memory.** In Rook's own memory, `relay.py remember` saves a fact at once, and `desktop/memory.py` folds the facts into notes each night. With shared agent memory, `relay.py remember` refuses and names the command to use instead. The rook:settings skill can turn Rook's memory off. Then the prompt has no memory lines, and `relay.py remember` and `recall.py search` refuse.
+- **Memory.** In Rook's own memory, `relay.py remember` saves a fact at once, and `desktop/memory.py` folds the facts into notes each night. With shared agent memory, `relay.py remember` refuses and names the command to use instead. The settings reference in [settings.md](settings.md) can turn Rook's memory off. Then the prompt has no memory lines, and `relay.py remember` and `recall.py search` refuse.
 - **Memory search.** `desktop/recall.py search` searches the journal's requests and answers and the memory notes. Its index is `search.db` in `~/.local/state/rook/`, and each search adds a line to `search.jsonl` there for the nightly reflection.
 
 ## Changing things
 
-Settings, such as the voice, its speed or the main agent, belong to the rook:settings skill. New skills belong to the rook:extend skill. Anything else, such as Rook's code, prompt or look, goes to a build thread, as your system prompt says. Never edit or restart yourself.
+Settings, such as the voice, its speed or the main agent, belong to [settings.md](settings.md). New skills belong to the rook:extend skill. Anything else, such as Rook's code, prompt or look, goes to a build thread, as your system prompt says. Never edit or restart yourself.
 
 ## Look closer
 
-- `/usr/bin/python ${CLAUDE_SKILL_DIR}/../../desktop/relay.py --help` lists every command.
+- `⟦python⟧ ${CLAUDE_SKILL_DIR}/../../desktop/relay.py --help` lists every command.
 - `relay.py get` prints each setting and where its value comes from.
