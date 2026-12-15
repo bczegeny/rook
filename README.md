@@ -1,4 +1,4 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/banner/banner-dark.webp"><img src="docs/banner/banner.webp" alt="Rook Agent listens, thinks, and launches orbiting planets for coding agents: T3 Code, Herdr, Claude Code, Codex, Antigravity, and Pi" width="100%"></picture></p>
+<p align="center"><img src="docs/banner/readme-hero.webp" alt="Run your coding agents by voice. Rook moves from Panel to Overlay mode and launches a third task into orbit." width="100%"></p>
 
 # Rook Agent
 

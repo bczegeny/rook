@@ -1,4 +1,4 @@
-"""The README banner (docs/banner/banner.webp and banner-dark.webp), rendered offscreen by live Rook's own path.
+"""Render the original six-planet banner offscreen with Rook's desktop engine.
 
 Rook rests on the infinity loop, listens on the helix, thinks as the chess rook, and launches six threads, one per
 coding agent: a Big Bang spawns six named planets that orbit it, they fold home, and the loop rests again. The
@@ -10,7 +10,7 @@ Build the library first (cargo build --release --lib in scripts/particles), then
   ROOK_PARTICLES_LIB=LIB /usr/bin/python docs/banner/capture.py OUT_DIR           every frame, then OUT_DIR/banner.webp,
                                                         banner-dark.webp, preview-dark.mp4 and preview-light.mp4
   ROOK_PARTICLES_LIB=LIB /usr/bin/python docs/banner/capture.py OUT_DIR 6.0 9.5   only the frames at those seconds
-LIB is the built librook_particles.so's absolute path. Use scratch XDG folders. Then copy both WebP files here.
+LIB is the built librook_particles.so's absolute path. Use scratch XDG folders. Keep these previews in OUT_DIR.
 """
 import os
 import subprocess
