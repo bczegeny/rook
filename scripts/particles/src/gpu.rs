@@ -445,10 +445,18 @@ impl Engine {
         self.time.orbit = next;
     }
 
-    pub(crate) fn pack(&mut self, pack: Pack) {
+    pub(crate) fn pack(&mut self, mut pack: Pack) {
+        pack.look[49][3] = self.presence.pack.look[49][3];
         self.queue
             .write_buffer(&self.raster.look, 0, cast_slice(&pack.look));
         self.presence.pack = pack;
+    }
+
+    pub(crate) fn loop_style(&mut self, name: &str) -> Option<()> {
+        self.presence.pack.look[49][3] = crate::pack::loop_style(name)?;
+        let look = self.presence.pack.look;
+        self.queue.write_buffer(&self.raster.look, 0, cast_slice(&look));
+        Some(())
     }
 
     #[cfg(feature = "player")]
@@ -463,6 +471,7 @@ impl Engine {
         let p = &mut self.presence;
         match key {
             "light" | "dark" => p.light = key == "light",
+            "loop_style" => _ = self.loop_style(value),
             "gold" | "family" => self.time.family = key == "family",
             "orrery" => self.time.opened = true,
             "rest" => {

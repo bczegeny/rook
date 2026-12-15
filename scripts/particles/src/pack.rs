@@ -136,6 +136,7 @@ impl Pack {
         let mut look = [[0.; 4]; 51];
         apply(&mut look, &devs()["look"]);
         apply(&mut look, &custom["look"]);
+        look[49][3] = std::env::var("ROOK_LOOP_STYLE").ok().and_then(|v| loop_style(&v)).unwrap_or(6.);
         Some(Self { look, custom })
     }
     pub fn form(&self, name: &str) -> Form {
@@ -174,6 +175,15 @@ impl Pack {
         };
         choice(self.entry("icons", key), turn).unwrap_or(key)
     }
+}
+/// Resting-loop styles. Look row 49, w. Style 6, classic lit, is the default.
+/// Style 0, classic, is the loop that shipped before it.
+pub fn loop_style(name: &str) -> Option<f32> {
+    Some(match name {
+        "classic" | "0" | "today" => 0.,
+        "" | "e" | "lit" => 6.,
+        _ => return None,
+    })
 }
 fn choice(v: &Json, turn: usize) -> Option<&str> {
     v.text()
