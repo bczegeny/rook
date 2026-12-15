@@ -1,0 +1,472 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B10000010000000000000001 /* RookiOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000010000000000000001 /* RookiOSApp.swift */; };
+		B10000020000000000000001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000020000000000000001 /* ContentView.swift */; };
+		B10000030000000000000001 /* BusyMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000030000000000000001 /* BusyMonitor.swift */; };
+		B10000040000000000000001 /* AudioController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000040000000000000001 /* AudioController.swift */; };
+		B10000050000000000000001 /* WatchBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000050000000000000001 /* WatchBridge.swift */; };
+		B10000060000000000000001 /* ProximityBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000060000000000000001 /* ProximityBeacon.swift */; };
+		B10000090000000000000001 /* RookPresenceOrb.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000080000000000000001 /* RookPresenceOrb.swift */; };
+		B100000A0000000000000001 /* NotificationHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000090000000000000001 /* NotificationHelper.swift */; };
+		B10000070000000000000001 /* RookCore in Frameworks */ = {isa = PBXBuildFile; productRef = P10000010000000000000001 /* RookCore */; };
+		B10000080000000000000001 /* RookWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = F20000990000000000000001 /* RookWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+
+		B20000010000000000000001 /* RookWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000010000000000000001 /* RookWatchApp.swift */; };
+		B20000020000000000000001 /* WatchContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000020000000000000001 /* WatchContentView.swift */; };
+		B20000030000000000000001 /* TalkToRookIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000030000000000000001 /* TalkToRookIntent.swift */; };
+		B20000040000000000000001 /* WatchAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000040000000000000001 /* WatchAudio.swift */; };
+		B20000050000000000000001 /* PhoneProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000050000000000000001 /* PhoneProxy.swift */; };
+		B20000060000000000000001 /* RookCore in Frameworks */ = {isa = PBXBuildFile; productRef = P20000010000000000000001 /* RookCore */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		D10000010000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A00000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = T20000010000000000000001;
+			remoteInfo = RookWatch;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C10000010000000000000001 /* Embed Watch Content */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/Watch";
+			dstSubfolderSpec = 16;
+			files = (
+				B10000080000000000000001 /* RookWatch.app in Embed Watch Content */,
+			);
+			name = "Embed Watch Content";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		F10000010000000000000001 /* RookiOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RookiOSApp.swift; sourceTree = "<group>"; };
+		F10000020000000000000001 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		F10000030000000000000001 /* BusyMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BusyMonitor.swift; sourceTree = "<group>"; };
+		F10000040000000000000001 /* AudioController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioController.swift; sourceTree = "<group>"; };
+		F10000050000000000000001 /* WatchBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchBridge.swift; sourceTree = "<group>"; };
+		F10000060000000000000001 /* ProximityBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProximityBeacon.swift; sourceTree = "<group>"; };
+		F10000080000000000000001 /* RookPresenceOrb.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RookPresenceOrb.swift; sourceTree = "<group>"; };
+		F10000090000000000000001 /* NotificationHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationHelper.swift; sourceTree = "<group>"; };
+		F10000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F10000990000000000000001 /* RookiOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RookiOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		F20000010000000000000001 /* RookWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RookWatchApp.swift; sourceTree = "<group>"; };
+		F20000020000000000000001 /* WatchContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchContentView.swift; sourceTree = "<group>"; };
+		F20000030000000000000001 /* TalkToRookIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkToRookIntent.swift; sourceTree = "<group>"; };
+		F20000040000000000000001 /* WatchAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAudio.swift; sourceTree = "<group>"; };
+		F20000050000000000000001 /* PhoneProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneProxy.swift; sourceTree = "<group>"; };
+		F20000060000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F20000990000000000000001 /* RookWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = RookWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		E10000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000070000000000000001 /* RookCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E20000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000060000000000000001 /* RookCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		G00000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				G10000010000000000000001 /* RookiOS */,
+				G20000010000000000000001 /* RookWatch */,
+				G90000010000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		G10000010000000000000001 /* RookiOS */ = {
+			isa = PBXGroup;
+			children = (
+				F10000010000000000000001 /* RookiOSApp.swift */,
+				F10000020000000000000001 /* ContentView.swift */,
+				F10000030000000000000001 /* BusyMonitor.swift */,
+				F10000040000000000000001 /* AudioController.swift */,
+				F10000050000000000000001 /* WatchBridge.swift */,
+				F10000060000000000000001 /* ProximityBeacon.swift */,
+				F10000080000000000000001 /* RookPresenceOrb.swift */,
+				F10000090000000000000001 /* NotificationHelper.swift */,
+				F10000070000000000000001 /* Info.plist */,
+			);
+			path = RookiOS;
+			sourceTree = "<group>";
+		};
+		G20000010000000000000001 /* RookWatch */ = {
+			isa = PBXGroup;
+			children = (
+				F20000010000000000000001 /* RookWatchApp.swift */,
+				F20000020000000000000001 /* WatchContentView.swift */,
+				F20000030000000000000001 /* TalkToRookIntent.swift */,
+				F20000040000000000000001 /* WatchAudio.swift */,
+				F20000050000000000000001 /* PhoneProxy.swift */,
+				F20000060000000000000001 /* Info.plist */,
+			);
+			path = RookWatch;
+			sourceTree = "<group>";
+		};
+		G90000010000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F10000990000000000000001 /* RookiOS.app */,
+				F20000990000000000000001 /* RookWatch.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		T10000010000000000000001 /* RookiOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L10000010000000000000001 /* Build configuration list for PBXNativeTarget "RookiOS" */;
+			buildPhases = (
+				S10000010000000000000001 /* Sources */,
+				E10000010000000000000001 /* Frameworks */,
+				R10000010000000000000001 /* Resources */,
+				C10000010000000000000001 /* Embed Watch Content */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D20000010000000000000001 /* PBXTargetDependency */,
+			);
+			name = RookiOS;
+			packageProductDependencies = (
+				P10000010000000000000001 /* RookCore */,
+			);
+			productName = RookiOS;
+			productReference = F10000990000000000000001 /* RookiOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+		T20000010000000000000001 /* RookWatch */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = L20000010000000000000001 /* Build configuration list for PBXNativeTarget "RookWatch" */;
+			buildPhases = (
+				S20000010000000000000001 /* Sources */,
+				E20000010000000000000001 /* Frameworks */,
+				R20000010000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RookWatch;
+			packageProductDependencies = (
+				P20000010000000000000001 /* RookCore */,
+			);
+			productName = RookWatch;
+			productReference = F20000990000000000000001 /* RookWatch.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A00000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					T10000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					T20000010000000000000001 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = L00000010000000000000001 /* Build configuration list for PBXProject "RookCompanion" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = G00000010000000000000001;
+			packageReferences = (
+				P00000010000000000000001 /* XCLocalSwiftPackageReference "RookCore" */,
+			);
+			productRefGroup = G90000010000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				T10000010000000000000001 /* RookiOS */,
+				T20000010000000000000001 /* RookWatch */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		R10000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		R20000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		S10000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000010000000000000001 /* RookiOSApp.swift in Sources */,
+				B10000020000000000000001 /* ContentView.swift in Sources */,
+				B10000030000000000000001 /* BusyMonitor.swift in Sources */,
+				B10000040000000000000001 /* AudioController.swift in Sources */,
+				B10000050000000000000001 /* WatchBridge.swift in Sources */,
+				B10000060000000000000001 /* ProximityBeacon.swift in Sources */,
+				B10000090000000000000001 /* RookPresenceOrb.swift in Sources */,
+				B100000A0000000000000001 /* NotificationHelper.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		S20000010000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000010000000000000001 /* RookWatchApp.swift in Sources */,
+				B20000020000000000000001 /* WatchContentView.swift in Sources */,
+				B20000030000000000000001 /* TalkToRookIntent.swift in Sources */,
+				B20000040000000000000001 /* WatchAudio.swift in Sources */,
+				B20000050000000000000001 /* PhoneProxy.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		D20000010000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = T20000010000000000000001 /* RookWatch */;
+			targetProxy = D10000010000000000000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		K00000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		K00000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		K10000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RookiOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rook.companion;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		K10000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RookiOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rook.companion;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		K20000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RookWatch/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rook.companion.watchkitapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = NO;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Debug;
+		};
+		K20000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = RookWatch/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.rook.companion.watchkitapp;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = watchos;
+				SKIP_INSTALL = NO;
+				SUPPORTED_PLATFORMS = "watchos watchsimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 4;
+				WATCHOS_DEPLOYMENT_TARGET = 10.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		L00000010000000000000001 /* Build configuration list for PBXProject "RookCompanion" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				K00000010000000000000001 /* Debug */,
+				K00000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		L10000010000000000000001 /* Build configuration list for PBXNativeTarget "RookiOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				K10000010000000000000001 /* Debug */,
+				K10000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		L20000010000000000000001 /* Build configuration list for PBXNativeTarget "RookWatch" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				K20000010000000000000001 /* Debug */,
+				K20000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		P00000010000000000000001 /* XCLocalSwiftPackageReference "RookCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = RookCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		P10000010000000000000001 /* RookCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = P00000010000000000000001 /* XCLocalSwiftPackageReference "RookCore" */;
+			productName = RookCore;
+		};
+		P20000010000000000000001 /* RookCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = P00000010000000000000001 /* XCLocalSwiftPackageReference "RookCore" */;
+			productName = RookCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A00000010000000000000001 /* Project object */;
+}
