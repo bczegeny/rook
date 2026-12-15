@@ -265,6 +265,7 @@ class MetalDust:
         self.peek = self.spatialDragging = self.failed = False
         self.idle = self.throttled = False
         self.idle_after = 0
+        self.hz = 60
         self.scale = self.backing = 1
         self.last_push = 0
         self.reset()

@@ -1605,12 +1605,18 @@ def app_classes(host):
     class PanelHeroView(A.NSView):
         def drawRect_(self, rect):
             w, h = self.bounds().size
-            ctx = A.NSGraphicsContext.currentContext().CGContext()
+            gctx = A.NSGraphicsContext.currentContext()
+            if w <= 0 or h <= 0 or not gctx:
+                return
+            ctx = gctx.CGContext()
+            Q.CGContextSetFillColorWithColor(ctx, outer)
+            Q.CGContextFillRect(ctx, self.bounds())
             Q.CGContextSaveGState(ctx)
             # CSS uses the farthest corner. AppKit measures y from the bottom.
             Q.CGContextTranslateCTM(ctx, w / 2, h * 0.45)
             Q.CGContextScaleCTM(ctx, w / 2, h * 0.55)
-            Q.CGContextDrawRadialGradient(ctx, gradient, (0, 0), 0, (0, 0), math.sqrt(2), 0)
+            Q.CGContextDrawRadialGradient(ctx, gradient, (0, 0), 0, (0, 0), math.sqrt(2),
+                                          Q.kCGGradientDrawsAfterEndLocation)
             Q.CGContextRestoreGState(ctx)
             x = w - 1 if host.dock.get("side", "right") == "left" else 0
             Q.CGContextSetFillColorWithColor(ctx, edge)
@@ -1669,7 +1675,8 @@ def app_classes(host):
             host.screens_changed()
 
         def windowDidResize_(self, note):
-            host.dust.bounds_changed()
+            if host.dust:
+                host.dust.bounds_changed()
             host.sync_hero()
 
         def userContentController_didReceiveScriptMessage_(self, controller, message):
