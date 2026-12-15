@@ -860,18 +860,54 @@ def _mac_load_libs():
     return _MAC_AUDIO_LIBS["ca"], _MAC_AUDIO_LIBS["cmio"]
 
 
+_MAC_LIBPROC = None
+
+
+def _mac_proc_pidpath(pid):
+    """Resolve a macOS PID's executable path in-process via libproc proc_pidpath (<0.1ms, zero subprocess)."""
+    global _MAC_LIBPROC
+    import ctypes
+    try:
+        if _MAC_LIBPROC is None:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            lib.proc_pidpath.restype = ctypes.c_int
+            _MAC_LIBPROC = lib
+        buf = ctypes.create_string_buffer(4096)
+        n = _MAC_LIBPROC.proc_pidpath(int(pid), buf, len(buf))
+        if n > 0:
+            return buf.value.decode("utf-8", "replace")
+    except (OSError, AttributeError, ValueError):
+        pass
+    return ""
+
+
 def _mac_pid_commands(pids, timeout=0.4):
-    """Resolve full command lines for a list of PIDs in one bounded ps call. Returns {pid: cmdline}."""
+    """Resolve executable paths/command lines for a list of PIDs. Uses in-process libproc proc_pidpath() on macOS
+    (avoiding /bin/ps fork/exec on hot CoreAudio polls), falling back to /bin/ps only for any unresolved PIDs."""
     import subprocess
     if not pids:
         return {}
-    pid_arg = ",".join(str(int(p)) for p in pids)
+    out = {}
+    missing = []
+    if IS_MAC:
+        for p in pids:
+            ip = int(p)
+            path = _mac_proc_pidpath(ip)
+            if path:
+                out[ip] = path
+            else:
+                missing.append(ip)
+    else:
+        missing = [int(p) for p in pids]
+    if not missing:
+        return out
+    pid_arg = ",".join(str(p) for p in missing)
     try:
         done = subprocess.run(["/bin/ps", "-p", pid_arg, "-o", "pid=,command="],
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
-        return {}
-    out = {}
+        return out
     for line in done.stdout.splitlines():
         parts = line.strip().split(None, 1)
         if len(parts) == 2 and parts[0].isdigit():
@@ -1593,6 +1629,38 @@ class _Mac(_HelperDesktop):
     # mpris_properties uses each row once.
     _player_pass = threading.local()
 
+    def _mac_scriptable_player_outputting(self):
+        """Fast (<1ms) CoreAudio check for whether Spotify or Apple Music is currently outputting audio (`piro == 1`).
+        Returns True if outputting, False if definitely silent, or None if CoreAudio cannot be queried."""
+        import ctypes
+        from ctypes import byref, c_int32, c_uint32
+
+        class _Addr(ctypes.Structure):
+            _fields_ = [("mSelector", c_uint32), ("mScope", c_uint32), ("mElement", c_uint32)]
+
+        try:
+            ca, _ = _mac_load_libs()
+            procs = _mac_audio_u32_list(ca, 1, _Addr(_mac_fourcc("prs#"), _mac_fourcc("glob"), 0))
+            if not isinstance(procs, list):
+                return None
+            out_addr = _Addr(_mac_fourcc("piro"), _mac_fourcc("glob"), 0)
+            pid_addr = _Addr(_mac_fourcc("ppid"), _mac_fourcc("glob"), 0)
+            out_pids = []
+            for po in procs:
+                rout, sz = c_uint32(0), c_uint32(4)
+                if ca.AudioObjectGetPropertyData(po, byref(out_addr), 0, None, byref(sz), byref(rout)) != 0 or not rout.value:
+                    continue
+                pid, psz = c_int32(0), c_uint32(4)
+                if ca.AudioObjectGetPropertyData(po, byref(pid_addr), 0, None, byref(psz), byref(pid)) == 0 and pid.value > 0:
+                    out_pids.append(pid.value)
+            if not out_pids:
+                return False
+            cmds = _mac_pid_commands(out_pids)
+            tokens = ("spotify", "/music.app/")
+            return any(any(tok in cmd.lower() for tok in tokens) for cmd in cmds.values())
+        except (OSError, AttributeError):
+            return None
+
     def _mac_players(self, timeout):
         """Read every running scriptable player in one osascript call: {bundle id: {status, volume, title, artist,
         album}}. None when the call fails or runs past timeout, so the players count as absent for that pass."""
@@ -1600,6 +1668,12 @@ class _Mac(_HelperDesktop):
         import subprocess
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return None
+        # Fast path: when neither Spotify nor Apple Music is outputting audio in CoreAudio (and neither was seen
+        # playing in the last pass), skip the ~128ms osascript subprocess completely.
+        were_playing = getattr(self._player_pass, "were_playing", False)
+        active = self._mac_scriptable_player_outputting()
+        if active is False and not were_playing:
+            return {}
         try:
             done = subprocess.run(["osascript", "-l", "JavaScript", "-e", _MAC_READ_PLAYERS, *(p[2] for p in self._players)],
                                   stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
@@ -1609,6 +1683,9 @@ class _Mac(_HelperDesktop):
             return None
         if not isinstance(rows, dict):
             return None
+        self._player_pass.were_playing = any(
+            isinstance(r, dict) and str(r.get("state") or "").lower() == "playing" for r in rows.values()
+        )
         players = {}
         for _, _, bundle, _ in self._players:
             row = rows.get(bundle)

@@ -869,6 +869,7 @@ class Server:
         # Each device's last LAN address and when it was seen, on the monotonic clock, and when the store last had it.
         self._peers: dict[str, tuple[str, float]] = {}
         self._peers_kept: dict[str, tuple[str, float]] = {}
+        self._m4a_cache: dict[tuple[str, str, bytes], bytes] = {}
 
     async def start(self) -> Server:
         """Bind to 127.0.0.1, and the LAN address when given, and start accepting HTTP/1.1 connections."""
@@ -956,6 +957,7 @@ class Server:
                 listening.close()
                 await listening.wait_closed()
         self._server = self._lan_server = self._tls_server = None
+        self._m4a_cache.clear()
         tasks = list(self._connections)
         for task in tasks:
             if not task.done():
@@ -1989,7 +1991,14 @@ class Server:
             await self._send_json(writer, 500, {"ok": False, "error": "Rook returned an unsupported audio type."})
             return
         if request.query and "format=m4a" in request.query and content_type != "audio/mp4":
-            converted = await asyncio.to_thread(_transcode_bytes_to_m4a, data)
+            cache_key = (device.id, speech_id, hashlib.sha256(data).digest())
+            converted = self._m4a_cache.get(cache_key)
+            if converted is None:
+                converted = await asyncio.to_thread(_transcode_bytes_to_m4a, data)
+                if converted:
+                    self._m4a_cache[cache_key] = converted
+                    if len(self._m4a_cache) > 32:
+                        self._m4a_cache.pop(next(iter(self._m4a_cache)))
             if converted:
                 content_type, data = "audio/mp4", converted
         if len(data) > self.max_speech_bytes:

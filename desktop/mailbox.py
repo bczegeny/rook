@@ -345,6 +345,7 @@ def _create_database(path):
 
 _VALIDATED_INODES_LOCK = threading.Lock()
 _VALIDATED_INODES = set()
+_CHECKED_INODES = set()  # (st_dev, st_ino, schema_version) already verified with PRAGMA quick_check(1).
 
 
 def _validate_existing_file(path):
@@ -422,6 +423,11 @@ def _connect(path=None, *, create=True):
         desk.ensure_dir(target.parent)
         _chmod_private(target)
     _validate_existing_file(target)
+    try:
+        st = os.stat(target)
+        inode_key = (st.st_dev, st.st_ino)
+    except OSError:
+        inode_key = None
     conn = None
     try:
         conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
@@ -434,28 +440,37 @@ def _connect(path=None, *, create=True):
             )
         if version < 1:
             raise Unavailable("The mailbox is unavailable: the database is not a Rook mailbox.")
-        check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
-        if not check_row or check_row[0] != "ok":
-            raise Unavailable("The mailbox is unavailable: the database file is corrupt.")
-        tables = {
-            row[0]
-            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        }
-        if not REQUIRED_TABLES <= tables:
-            raise Unavailable("The mailbox is unavailable: the database schema is incomplete.")
-        if version < SCHEMA_VERSION:
-            _migrate(conn, version)
-        try:
-            _single_asks(conn, target)
-        except (sqlite3.Error, MailboxError) as exc:  # A tidy-up only: the mailbox opens, and the next open tries again.
-            _say_once(f"mailbox: the one-time pass to single asks did not finish ({type(exc).__name__}). It tries again "
-                      "at the next open.")
-        mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
-        if mode != "wal":
-            conn.execute("PRAGMA journal_mode = WAL")
+        checked_key = (*inode_key, version) if inode_key is not None else None
+        with _VALIDATED_INODES_LOCK:
+            already_checked = checked_key is not None and checked_key in _CHECKED_INODES
+        if not already_checked:
+            check_row = conn.execute("PRAGMA quick_check(1)").fetchone()
+            if not check_row or check_row[0] != "ok":
+                raise Unavailable("The mailbox is unavailable: the database file is corrupt.")
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if not REQUIRED_TABLES <= tables:
+                raise Unavailable("The mailbox is unavailable: the database schema is incomplete.")
+            if version < SCHEMA_VERSION:
+                _migrate(conn, version)
+                version = SCHEMA_VERSION
+                checked_key = (*inode_key, version) if inode_key is not None else None
+            try:
+                _single_asks(conn, target)
+            except (sqlite3.Error, MailboxError) as exc:  # A tidy-up only: the mailbox opens, and the next open tries again.
+                _say_once(f"mailbox: the one-time pass to single asks did not finish ({type(exc).__name__}). It tries again "
+                          "at the next open.")
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            if mode != "wal":
+                conn.execute("PRAGMA journal_mode = WAL")
+            _chmod_private(target)
+            if checked_key is not None:
+                with _VALIDATED_INODES_LOCK:
+                    _CHECKED_INODES.add(checked_key)
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        _chmod_private(target)
     except Unavailable:
         if conn is not None:
             conn.close()
