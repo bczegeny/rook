@@ -3559,6 +3559,7 @@ class Companion:
             self.log)
         self.watcher.capture = self.capture_item
         self.watcher.promises = lambda machine, thread, why: self.work_job(self.promise_item, machine, thread, why)
+        self.watcher.mcp_bridge_factory = self._t3_mcp_bridge
         # Every open thread and agent, kept across restarts. The agent gets its directory once per conversation, then
         # only its changes: roster_given is (conversation, the directory as last given).
         self.roster = watch.Roster(roster_rows, lambda puts, drops: self.journal_write("roster_save", puts, drops))
@@ -10576,6 +10577,9 @@ class Companion:
     async def realtime_set_voice_setting(self, key, value):
         if key == "voice_muted" and isinstance(value, bool):
             value = "on" if value else "off"
+        elif key == "voice_medium" and isinstance(value, str):
+            norm = "-".join(value.strip().lower().split())
+            value = settings.MEDIUM_VOICE_RENAMES.get(norm, norm)
         elif key == "realtime_reasoning_budget":
             parsed = realtime_front.parse_reasoning_budget(value)
             if parsed is None:
@@ -10626,7 +10630,8 @@ class Companion:
             active = bool(flight or entry.get("busy") or watch.still_open(entry) or watch.classify(row) == "busy")
             status = "waiting" if waiting else "running" if active else row.get("status") or "idle"
             found.append({"thread_id": tid, "title": title, "project": project, "machine": host,
-                          "status": status, "in_flight": active, "waiting_on_owner": waiting})
+                          "status": status, "settled": bool(row.get("settled")),
+                          "in_flight": active, "waiting_on_owner": waiting})
         return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
     async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0) -> dict:
@@ -10790,7 +10795,8 @@ class Companion:
         messages = [{"role": m.get("role"), "text": m.get("text") or ""}
                     for m in (detail.get("messages") or [])[-limit:]]
         return {"ok": True, "thread_id": thread_id, "machine": machine, "title": thread.get("title"),
-                "status": thread.get("status"), "pending_requests": thread.get("pendingRequestCount") or 0,
+                "status": thread.get("status"), "settled": bool(thread.get("settled")),
+                "pending_requests": thread.get("pendingRequestCount") or 0,
                 "messages": messages}
 
     async def realtime_direct_t3_send(self, thread_id, machine, verbatim_words, brief_summary="", new_work_name="") -> dict:

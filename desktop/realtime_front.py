@@ -95,7 +95,8 @@ def _skill_files(root=ROOT):
                 found.append((kind, md))
     try:
         import plugin_loader
-        for folder in plugin_loader.skill_dirs():
+        bundled_dirs, user_dirs = plugin_loader.skill_dirs()
+        for folder in (*bundled_dirs, *user_dirs):
             p = Path(folder)
             if not p.is_dir():
                 continue
@@ -515,7 +516,8 @@ def _tool(name, description, properties=None, required=()):
 
 MEDIA_ACTIONS = ("status", "play", "pause", "toggle", "next", "prev")
 PRESENCE_MODES = ("overlay", "peek", "panel")
-VOICE_KEYS = ("voice_volume", "voice_pace", "voice_muted", "realtime_reasoning_budget")
+VOICE_KEYS = ("voice_medium", "voice", "voice_engine", "cloud_voice", "voice_temperature",
+              "voice_volume", "voice_pace", "voice_muted", "realtime_reasoning_budget")
 TOOLS = [
     _tool("get_local_time", "Read the local date, time and time zone."),
     _tool("list_active_work", "List open work and what it waits for."),
@@ -540,7 +542,7 @@ TOOLS = [
     _tool("set_presence_mode", "Choose a desktop view.",
           {"mode": {"type": "string", "enum": list(PRESENCE_MODES)}}, ("mode",)),
     _tool("set_voice_setting",
-          "Use volume 0 to 1.5, pace -0.5 to 0.5, muted on or off, or realtime_reasoning_budget (512 default, 64 to 4096, 0/off, -1/unlimited).",
+          "Change voice_medium (any Qwen voice, e.g. ember, fireside-alto, coastal-calm, late-night-architect), voice, voice_engine, cloud_voice, voice_temperature, voice_volume (0 to 1.5), voice_pace (-0.5 to 0.5), voice_muted (on or off), or realtime_reasoning_budget (512 default, 64 to 4096, 0/off, -1/unlimited). Switches immediately with no reload.",
           {"key": {"type": "string", "enum": list(VOICE_KEYS)}, "value": {"type": ["number", "string", "boolean"]}},
           ("key", "value")),
     _tool("set_dark_mode", "Enable or disable dark mode. Zero minutes means until disabled.",
@@ -589,12 +591,50 @@ def _mailbox():
         for item in items]}
 
 
+def _live_medium_voices(saved: dict) -> list[str]:
+    """Read live voice names from the configured medium voice server's /health endpoint (fast 1 s timeout)."""
+    url = (os.environ.get("ROOK_MEDIUM_VOICE_URL") or saved.get("medium_voice_url") or "").strip().rstrip("/")
+    if not url:
+        return []
+    parsed = urlsplit(url + "/health")
+    conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(parsed.scheme)
+    if conn_cls is None or not parsed.hostname:
+        return []
+    conn = None
+    try:
+        conn = conn_cls(parsed.hostname, parsed.port, timeout=1.0)
+        conn.request("GET", parsed.path or "/health", headers={"Accept": "application/json", "Connection": "close"})
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return []
+            body = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+        voices = body.get("voices")
+        if isinstance(voices, list):
+            return [str(v).strip() for v in voices if isinstance(v, str) and v.strip()]
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return []
+
+
 def _preferences(key):
     saved, _ = settings.read_settings()
     safe = {k: v for k, v in saved.items() if k in settings.SETTINGS
             and not re.search("key|token|secret|password|url|owner|projects_folder", k, re.I)
             and isinstance(v, (str, bool, float, int)) and "://" not in str(v)}
-    return {key: safe.get(key)} if key else safe
+    if not key or key in ("voice_medium", "voice", "voice_engine", "voices", "available_medium_voices"):
+        live = _live_medium_voices(saved)
+        merged = list(dict.fromkeys([*settings.MEDIUM_VOICES, *live]))
+        safe["available_medium_voices"] = [
+            {"id": name, "description": settings.MEDIUM_VOICE_LOOKS.get(name, name)} for name in merged
+        ]
+        safe["available_voice_engines"] = list(settings.VOICE_ENGINES)
+    return {key: safe.get(key)} if key and key != "voices" else safe
 
 
 def valid_web_url(url):
@@ -1799,6 +1839,15 @@ async def _check_companion():
     assert res == {"ok": True, "realtime_reasoning_budget": 1024}
     env["relay"].write_settings.assert_called_once()
     c.settings_request.assert_awaited_once_with("apply", "")
+    # Verify voice_medium switches directly (normalizing friendly names like "Ember" -> "ember").
+    env["relay"].write_settings.reset_mock()
+    c.settings_request.reset_mock()
+    res_vm = await env["realtime_set_voice_setting"](c, "voice_medium", "Ember")
+    assert res_vm == {"ok": True, "voice_medium": "ember"}
+    env["relay"].write_settings.assert_called_once()
+    c.settings_request.assert_awaited_once_with("apply", "")
+    prefs_voices = _preferences("voices")
+    assert any(v["id"] == "ember" for v in prefs_voices["available_medium_voices"])
     bad = await env["realtime_set_voice_setting"](c, "realtime_reasoning_budget", 12)
     assert not bad["ok"]
 

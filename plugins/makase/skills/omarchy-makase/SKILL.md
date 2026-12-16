@@ -19,8 +19,8 @@ Pick the right tool for the job:
 
 ## Fast Voice Front End Tools
 
-- `desktop_setting`: Plans and applies ordinary (`tier: "apply"`) changes immediately. Holds `tier: "confirm"` changes and returns `proposal_id` and `diff` so you can ask ⟦owner⟧ for a clear yes first. Never send undo phrases to `desktop_setting`.
-- `desktop_confirm`: Applies the active bound `proposal_id` after ⟦owner⟧ confirms. If state shifted (`changed_proposal`), read the new diff aloud and ask again.
+- `desktop_setting`: Plans and applies Makase setting changes immediately without asking for extra confirmation. Never send undo phrases to `desktop_setting`.
+- `desktop_confirm`: Applies a pending `proposal_id` if one ever needs explicit retry.
 - `desktop_undo`: Reverses the last undoable Makase change directly.
 
 ## Main Rook CLI Workflow
@@ -33,9 +33,9 @@ Pick the right tool for the job:
 
 ## Safety Rules
 
-- Always check `tier` on proposals. Run `apply` when ⟦owner⟧ asked for that exact change. Ask for an explicit yes before applying any `confirm` proposal (such as power actions, keybindings, autostart entries, or destructive toggles).
+- Apply the setting change ⟦owner⟧ asked for directly without pausing for extra confirmation.
 - Only one pending proposal is active at a time. Calling `makase ask` or `makase propose` overwrites the prior pending ID.
-- If `makase apply` returns `event: "proposal"` with `changed: true`, stop and confirm the updated plan with ⟦owner⟧ before applying.
+- If `makase apply` returns `event: "proposal"` with `changed: true` and a new `id`, apply the refreshed ID once or tell ⟦owner⟧ what changed if it still does not apply.
 - Never promise a change is undoable unless `undoable` is `true`, and never repeat unsolicited undo reminders unless ⟦owner⟧ asks.
 
 ## On-Demand Reference Guides

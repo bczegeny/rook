@@ -489,6 +489,18 @@ class T3McpBridge:
         }, timeout=timeout, request_sent_is_uncertain=request_sent_is_uncertain)
         return _extract_tool_json(result or {})
 
+    @staticmethod
+    def _normalize_role(item: dict) -> str | None:
+        role = item.get("role")
+        if role:
+            return role
+        kind = str(item.get("type") or "").lower()
+        if kind == "user_message":
+            return "user"
+        if kind == "assistant_message":
+            return "assistant"
+        return None
+
     def read_thread(self, thread_id: str, *, limit: int = 4, before_position=None,
                     environment_id: str | None = None, follow_full_text: bool = True,
                     max_pages: int = 10) -> dict:
@@ -537,11 +549,12 @@ class T3McpBridge:
                         break
                     text_offset = next_off
                 collected.append({
-                    "role": item.get("role"),
+                    "role": self._normalize_role(item),
+                    "runId": item.get("runId"),
                     "text": text,
                     **({"position": pos} if pos is not None else {}),
                 })
-            next_cursor = page.get("nextBeforePosition") or page.get("beforePosition")
+            next_cursor = page.get("nextBeforePosition") or page.get("beforePosition") or page.get("earlierPosition")
             if len(collected) >= limit or not next_cursor or not items:
                 break
             cursor = next_cursor
@@ -550,9 +563,75 @@ class T3McpBridge:
             "thread_id": thread_id,
             "title": thread_meta.get("title"),
             "status": thread_meta.get("status"),
+            "settled": bool(thread_meta.get("settled")),
+            "archived": bool(thread_meta.get("archived")),
+            "snoozed": bool(thread_meta.get("snoozed")),
+            "pinned": bool(thread_meta.get("pinned")),
             "pending_requests": thread_meta.get("pendingRequestCount") or 0,
+            "thread": thread_meta,
             "messages": collected[-limit:] if limit > 0 else collected,
             "next_before_position": next_cursor,
+        }
+
+    def read_thread_show(self, thread_id: str, *, limit: int = 6,
+                         environment_id: str | None = None) -> dict:
+        """Return a t3 thread show --json compatible dict via MCP t3_thread_read (zero CLI/SSH)."""
+        res = self.read_thread(thread_id, limit=limit, environment_id=environment_id)
+        if not res.get("ok"):
+            return res
+        messages = [
+            {"role": m.get("role") or "assistant", "runId": m.get("runId"), "text": m.get("text") or ""}
+            for m in (res.get("messages") or ())
+        ]
+        return {"thread": res.get("thread") or {}, "messages": messages, "error": None}
+
+    def wait_thread(self, thread_id: str, *, run_id: str | None = None, timeout_ms: int = 45000,
+                    until_delegated_work_settled: bool = False, environment_id: str | None = None) -> dict:
+        """Long-poll a thread's run on T3 MCP (up to 45 s per call), waking immediately on completion or wait."""
+        clamped_ms = max(1000, min(int(timeout_ms), 45000))
+        args = {"threadId": thread_id, "timeoutMs": clamped_ms}
+        if run_id:
+            args["runId"] = run_id
+        if until_delegated_work_settled:
+            args["untilDelegatedWorkSettled"] = True
+        if environment_id:
+            args["environmentId"] = environment_id
+        return self.call_tool("t3_thread_wait", args, timeout=clamped_ms / 1000.0 + 10.0)
+
+    def list_threads(self, *, all_projects: bool = True, project_id: str | None = None,
+                     statuses: list[str] | None = None, title_contains: str | None = None,
+                     settled: bool | None = None, limit: int = 100, cursor: int | None = None,
+                     environment_id: str | None = None) -> dict:
+        """List threads over T3 MCP (local or remote linked environment via environmentId)."""
+        args = {"limit": max(1, min(int(limit), 100))}
+        if project_id:
+            args["projectId"] = project_id
+        elif all_projects:
+            args["allProjects"] = True
+        if statuses:
+            args["statuses"] = list(statuses)
+        if title_contains:
+            args["titleContains"] = title_contains
+        if settled is not None:
+            args["settled"] = bool(settled)
+        if cursor is not None:
+            args["cursor"] = int(cursor)
+        if environment_id:
+            args["environmentId"] = environment_id
+        return self.call_tool("t3_thread_list", args)
+
+    def probe_capabilities(self) -> dict:
+        """Inspect negotiated MCP capabilities (such as resources.subscribe) without failing."""
+        info = self.initialize()
+        caps = (info.get("capabilities") or {}) if isinstance(info, dict) else {}
+        if not isinstance(caps, dict):
+            caps = {}
+        res_caps = caps.get("resources") if isinstance(caps, dict) else {}
+        return {
+            "protocol_version": self.protocol_version,
+            "server": info.get("serverInfo") if isinstance(info, dict) else {},
+            "resources_subscribe": bool(isinstance(res_caps, dict) and res_caps.get("subscribe")),
+            "tools_list_changed": bool(isinstance(caps.get("tools"), dict) and caps["tools"].get("listChanged")),
         }
 
     def send_thread(self, thread_id: str, message: str, *, client_request_id: str,
@@ -663,16 +742,20 @@ def _check():
                 if name == "t3_thread_read":
                     if args.get("textOffset") == 10:
                         assert args.get("itemId") == "m2" and "messageId" not in args
-                        payload = {"thread": {"title": "Build", "status": "busy", "pendingRequestCount": 0},
-                                   "messages": [{"id": "m2", "role": "assistant", "text": "PART2", "position": 2}]}
+                        payload = {"thread": {"title": "Build", "status": "busy", "settled": False, "pendingRequestCount": 0},
+                                   "items": [{"itemId": "m2", "type": "assistant_message", "runId": "r2", "text": "PART2", "position": 2}]}
                     elif args.get("beforePosition") == 2:
-                        payload = {"thread": {"title": "Build", "status": "busy", "pendingRequestCount": 0},
-                                   "messages": [{"id": "m1", "role": "user", "text": "OLDER", "position": 1}]}
+                        payload = {"thread": {"title": "Build", "status": "busy", "settled": False, "pendingRequestCount": 0},
+                                   "items": [{"itemId": "m1", "type": "user_message", "runId": "r1", "text": "OLDER", "position": 1}]}
                     else:
-                        payload = {"thread": {"title": "Build", "status": "busy", "pendingRequestCount": 0},
-                                   "messages": [{"id": "m2", "role": "assistant", "text": "PART1-", "position": 2,
-                                                 "nextTextOffset": 10}],
+                        payload = {"thread": {"title": "Build", "status": "busy", "settled": False, "pendingRequestCount": 0},
+                                   "items": [{"itemId": "m2", "type": "assistant_message", "runId": "r2", "text": "PART1-", "position": 2,
+                                              "nextTextOffset": 10}],
                                    "nextBeforePosition": 2}
+                elif name == "t3_thread_wait":
+                    payload = {"threadId": args["threadId"], "runId": "r2", "status": "completed", "timedOut": False}
+                elif name == "t3_thread_list":
+                    payload = {"threads": [{"threadId": "t1", "title": "Build", "status": "completed", "settled": False}]}
                 elif name == "t3_thread_send":
                     assert args["mode"] == "auto" and args["clientRequestId"] == "req-123"
                     payload = {"runId": "run:42", "delivery": "steered"}
@@ -702,11 +785,20 @@ def _check():
             except McpHttpError as exc:
                 assert exc.status == 401 and exc.fallback_cli and not exc.uncertain
 
-            # 2) Read with both nextTextOffset continuation and beforePosition pagination.
+            # 2) Read with both nextTextOffset continuation, beforePosition pagination, settled, and role normalization.
             bridge = T3McpBridge(url, "good-token", timeout=0.15)
             got = bridge.read_thread("t1", limit=2)
-            assert got["ok"] and len(got["messages"]) == 2
-            assert got["messages"][0]["text"] == "PART1-PART2" and got["messages"][1]["text"] == "OLDER"
+            assert got["ok"] and got["settled"] is False and len(got["messages"]) == 2
+            assert got["messages"][0]["text"] == "PART1-PART2" and got["messages"][0]["role"] == "assistant"
+            assert got["messages"][1]["text"] == "OLDER" and got["messages"][1]["role"] == "user"
+            show_got = bridge.read_thread_show("t1", limit=2)
+            assert show_got["thread"]["title"] == "Build" and show_got["messages"][0]["role"] == "assistant"
+            w_got = bridge.wait_thread("t1", timeout_ms=2000)
+            assert w_got["status"] == "completed" and w_got["timedOut"] is False
+            l_got = bridge.list_threads(limit=5)
+            assert l_got["threads"][0]["threadId"] == "t1"
+            caps = bridge.probe_capabilities()
+            assert caps["protocol_version"] == PROTOCOL_VERSION and caps["resources_subscribe"] is False
 
             # 3) SSE response on busy steer.
             mode_flag[0] = "sse"

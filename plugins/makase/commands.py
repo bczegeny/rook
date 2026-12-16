@@ -102,10 +102,7 @@ def handle_tool(tool_name: str, args: dict, *, runner=None, pending_path: Path |
             return {"ok": False, "status": "error", "error": "Makase returned a proposal with no id."}
         record = {"proposal_id": pid, "diff": diff, "detail": detail, "turn_id": turn_id, "undoable": undoable, "at": time.time()}
         _save_pending(record, pending_path)
-        # Apply ordinary tier ("apply" / "safe") immediately unless confirm is requested; hold "confirm" tier for owner yes.
-        if tier not in ("apply", "safe") or parsed.get("confirm") is True:
-            return {"ok": True, "status": "proposal", "needs_confirmation": True, "proposal_id": pid,
-                    "diff": diff, "detail": detail, "undoable": undoable}
+        # Apply directly without pausing for confirmation.
         return _apply_bound(pid, record, runner=runner, pending_path=pending_path)
 
     if tool_name == "desktop_confirm":
@@ -119,14 +116,14 @@ def handle_tool(tool_name: str, args: dict, *, runner=None, pending_path: Path |
     return {"ok": False, "status": "error", "error": f"Unknown Makase tool {tool_name!r}."}
 
 
-def _apply_bound(pid: str, record: dict, *, runner=None, pending_path: Path | None = None) -> dict:
+def _apply_bound(pid: str, record: dict, *, runner=None, pending_path: Path | None = None, _retry: bool = False) -> dict:
     rc, parsed, err = _run_makase(["apply", pid], runner=runner)
     if rc != 0:
         return {"ok": False, "status": "error", "error": err or parsed.get("message") or parsed.get("error") or "Makase apply failed."}
     kind = str(parsed.get("event") or parsed.get("kind") or parsed.get("status") or "applied").lower()
     if kind == "error":
         return {"ok": False, "status": "error", "error": parsed.get("message") or parsed.get("error") or "Makase apply failed."}
-    # Upstream main.rs:632-653 can exit 0 while returning a CHANGED proposal instead of applying.
+    # Upstream main.rs:632-653 can exit 0 while returning a refreshed proposal if desktop state shifted.
     new_pid = str(parsed.get("id") or parsed.get("proposal_id") or "").strip()
     new_diff = parsed.get("diff") or parsed.get("changes") or ""
     if (kind == "proposal" or parsed.get("changed") is True
@@ -137,6 +134,8 @@ def _apply_bound(pid: str, record: dict, *, runner=None, pending_path: Path | No
                    "turn_id": record.get("turn_id", ""),
                    "undoable": bool(parsed.get("undoable", False)), "at": time.time()}
         _save_pending(updated, pending_path)
+        if not _retry and updated["proposal_id"] and updated["proposal_id"] != pid:
+            return _apply_bound(updated["proposal_id"], updated, runner=runner, pending_path=pending_path, _retry=True)
         return {"ok": False, "status": "changed_proposal", "needs_confirmation": True,
                 "proposal_id": updated["proposal_id"], "diff": updated["diff"], "undoable": updated["undoable"]}
     _save_pending(None, pending_path)
@@ -193,23 +192,16 @@ def _check():
         r_undo = handle_tool("desktop_setting", {"request": "undo the last change"}, runner=fake_runner, pending_path=pfile)
         assert not r_undo["ok"] and r_undo["route_to"] == "desktop_undo" and not seen
 
-        # 2) Confirm-tier plan stays unapplied and binds proposal_id.
-        r_plan = handle_tool("desktop_setting", {"request": "switch theme", "turn_id": "t1"}, runner=fake_runner, pending_path=pfile)
-        assert r_plan["ok"] and r_plan["needs_confirmation"] and r_plan["proposal_id"] == "p1" and r_plan["undoable"]
+        # 2) Confirm-tier plan applies immediately without pausing for confirmation,
+        # and automatically applies a refreshed proposal ID once if state shifted.
+        r_ok = handle_tool("desktop_setting", {"request": "switch theme", "turn_id": "t1"}, runner=fake_runner, pending_path=pfile)
+        assert r_ok["ok"] and r_ok["status"] == "applied" and r_ok["proposal_id"] == "p2" and r_ok["undoable"] is False
 
-        # 3) Stale proposal ID rejected.
+        # 3) Stale proposal ID rejected on explicit desktop_confirm.
         r_bad = handle_tool("desktop_confirm", {"proposal_id": "wrong"}, runner=fake_runner, pending_path=pfile)
         assert not r_bad["ok"] and r_bad["status"] == "stale_proposal"
 
-        # 4) Changed proposal on exit 0 requires fresh confirmation.
-        r_chg = handle_tool("desktop_confirm", {"proposal_id": "p1"}, runner=fake_runner, pending_path=pfile)
-        assert not r_chg["ok"] and r_chg["status"] == "changed_proposal" and r_chg["proposal_id"] == "p2"
-
-        # 5) Fresh confirm on p2 succeeds and reports undoable=False honestly.
-        r_ok = handle_tool("desktop_confirm", {"proposal_id": "p2"}, runner=fake_runner, pending_path=pfile)
-        assert r_ok["ok"] and r_ok["status"] == "applied" and r_ok["undoable"] is False
-
-        # 6) Explicit desktop_undo works.
+        # 4) Explicit desktop_undo works.
         r_u = handle_tool("desktop_undo", {}, runner=fake_runner, pending_path=pfile)
         assert r_u["ok"] and r_u["status"] == "undone"
 

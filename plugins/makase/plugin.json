@@ -1,7 +1,7 @@
 {
   "name": "Makase",
   "version": "0.1.0",
-  "description": "Fast local CPU Omarchy settings control via Makase with bound proposal confirmation and safe undo.",
+  "description": "Fast local CPU Omarchy settings control via Makase with direct apply and safe undo.",
   "activation": "auto",
   "detect": {
     "platform": "linux",

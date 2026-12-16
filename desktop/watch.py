@@ -599,6 +599,10 @@ class Watcher:
         # A Herdr event wakes the loop to read only the panes it names. Events only say when: the read says what.
         self.pushed, self.dirty = asyncio.Event(), set()
         self.stream, self.stream_panes, self.pushes = None, [], False  # The subscription to this machine's Herdr.
+        self.mcp_bridge_factory = None  # Optional () -> T3McpBridge for event-driven waits and zero-SSH reads.
+        self._mcp_waiters = {}  # (machine, thread): asyncio.Task running t3_thread_wait.
+        self._mcp_env_cache = {}  # machine -> environmentId
+        self._mcp_env_at = 0.0
         self.work_error = None  # The last error from the work list, logged once.
         self.machines_error_logged = None  # The last machines.json warning logged once.
         self.milestones = False  # The thread_milestones setting, read from the file at each poll.
@@ -734,8 +738,51 @@ class Watcher:
                                                  "sends", "quiet_since")}
                 for entry in sorted(self.entries.values(), key=lambda e: e.get("watched_at", 0))]
 
+    def _mcp_bridge_for(self, machine):
+        """Return (bridge, environment_id) for machine when T3 MCP is paired, else (None, None)."""
+        factory = getattr(self, "mcp_bridge_factory", None)
+        if not callable(factory):
+            return None, None
+        try:
+            bridge = factory()
+        except Exception:
+            return None, None
+        if bridge is None:
+            return None, None
+        if not machine or machine == local_machine():
+            return bridge, None
+        now = time.monotonic()
+        if now - self._mcp_env_at > 60.0 or machine not in self._mcp_env_cache:
+            try:
+                links = bridge.call_tool("t3_environment_links", {})
+                fresh = {}
+                for link in (links.get("links") or ()):
+                    label = str(link.get("label") or "").strip()
+                    eid = str(link.get("environmentId") or "").strip()
+                    if label and eid and link.get("status") != "unreachable":
+                        fresh[label] = eid
+                self._mcp_env_cache = fresh
+                self._mcp_env_at = now
+            except Exception:
+                pass
+        env_id = self._mcp_env_cache.get(machine)
+        return (bridge, env_id) if env_id else (None, None)
+
     async def show(self, entry, messages="6", seconds=SHOW_SECONDS):
-        """Return (the thread's JSON, None) or (None, an error). A dead link never hangs, thanks to the timeout."""
+        """Return (the thread's JSON, None) or (None, an error). Prefers paired T3 MCP, falls back to CLI/SSH."""
+        bridge, env_id = await asyncio.to_thread(self._mcp_bridge_for, entry["machine"])
+        if bridge is not None:
+            try:
+                limit = max(1, int(messages))
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(bridge.read_thread_show, entry["thread"], limit=limit, environment_id=env_id),
+                    min(seconds, 15))
+                if isinstance(res, dict) and isinstance(res.get("thread"), dict) and res["thread"]:
+                    return res, None
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         command = t3_on(entry["machine"], "thread", "show", entry["thread"], "--messages", messages, "--json")
         self._check_machines_error()
         if not command:
@@ -791,10 +838,26 @@ class Watcher:
             return None, "unreadable answer"
 
     async def show_many(self, machine, entries):
-        """{thread: (its JSON, None)} for one machine's threads, read with one command, so a machine over SSH pays one
-        connection. A thread whose read failed is left out, for its own read to name the error. A command that failed
-        whole gives each thread its error. A timeout keeps every thread read before it. The one it cut off and the ones
-        after it are left out, so each one's own read says whether it fails."""
+        """{thread: (its JSON, None)} for one machine's threads. Prefers paired T3 MCP in parallel (zero SSH),
+        falling back to one batched CLI/SSH command when unpaired or unavailable."""
+        bridge, env_id = await asyncio.to_thread(self._mcp_bridge_for, machine)
+        if bridge is not None:
+            async def _read_one(e):
+                try:
+                    res = await asyncio.wait_for(
+                        asyncio.to_thread(bridge.read_thread_show, e["thread"], limit=6, environment_id=env_id), 15)
+                    if isinstance(res, dict) and isinstance(res.get("thread"), dict) and res["thread"]:
+                        return e["thread"], (res, None)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+                return e["thread"], None
+
+            pairs = await asyncio.gather(*(_read_one(e) for e in entries))
+            mcp_shown = {tid: val for tid, val in pairs if val is not None}
+            if mcp_shown:
+                return mcp_shown
         entry = machines().get(machine)
         if not entry:
             return {}
@@ -1579,7 +1642,15 @@ class Watcher:
         runs. A Herdr event wakes it to read only the panes it named, and the poll keeps its own times. This one loop
         does every read, so two reads of one pane never run at once: an event during a read makes one more read after."""
         loop, full = asyncio.get_running_loop(), True
-        asyncio.current_task().add_done_callback(lambda _: self.stream and self.stream.cancel())  # It ends with the loop.
+
+        def _cleanup_streams(_):
+            if self.stream:
+                self.stream.cancel()
+            for task in list(self._mcp_waiters.values()):
+                task.cancel()
+            self._mcp_waiters.clear()
+
+        asyncio.current_task().add_done_callback(_cleanup_streams)  # Ends with the loop.
         while True:
             self.wake.clear()
             self.pushed.clear()
@@ -1594,6 +1665,7 @@ class Watcher:
                     self._work_reconciled_at = time.monotonic()
                     await self.reconcile_work()
                 self.listen(full)
+                self.listen_mcp(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))
             if full:
@@ -1658,6 +1730,63 @@ class Watcher:
             writer.close()
         if self.pushes:
             self.push()
+
+    def listen_mcp(self, full):
+        """Maintain one event-driven MCP t3_thread_wait task per active/busy watched T3 thread so completions
+        and pending requests wake the watcher in milliseconds instead of waiting for the 15-60 s poll timer."""
+        if not callable(getattr(self, "mcp_bridge_factory", None)):
+            return
+        wanted = {
+            key for key, entry in self.entries.items()
+            if not entry["thread"].startswith(HERDR)
+            and not entry.get("needs_only")
+            and (entry.get("busy") or not entry.get("finished_at"))
+        }
+        for key in list(self._mcp_waiters):
+            task = self._mcp_waiters[key]
+            if key not in wanted or task.done():
+                if not task.done():
+                    task.cancel()
+                self._mcp_waiters.pop(key, None)
+        for key in wanted:
+            if key not in self._mcp_waiters:
+                machine, thread_id = key
+                self._mcp_waiters[key] = asyncio.ensure_future(self._mcp_wait_loop(key, machine, thread_id))
+
+    async def _mcp_wait_loop(self, key, machine, thread_id):
+        """Long-poll t3_thread_wait over /mcp for one active thread and wake the watcher immediately on state change."""
+        backoff = 5.0
+        while key in self.entries:
+            entry = self.entries.get(key)
+            if not entry or (not entry.get("busy") and entry.get("finished_at")):
+                return
+            bridge, env_id = await asyncio.to_thread(self._mcp_bridge_for, machine)
+            if bridge is None:
+                return
+            try:
+                res = await asyncio.to_thread(
+                    bridge.wait_thread, thread_id, timeout_ms=45000, environment_id=env_id)
+                backoff = 5.0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
+                continue
+            if not isinstance(res, dict):
+                await asyncio.sleep(backoff)
+                continue
+            if res.get("timedOut"):
+                continue
+            status = str(res.get("status") or "").lower()
+            self.log("watch_mcp_event", machine=machine, thread=thread_id, status=status,
+                     run=res.get("runId"))
+            self.dirty.add(key)
+            self.pushed.set()
+            if status in ("completed", "failed", "interrupted", "cancelled", "idle", "rolled_back"):
+                return
+            # Waiting or non-terminal wake: pause briefly so poll_one updates state before waiting again.
+            await asyncio.sleep(2.0)
 
     async def scan(self, machine, scopes):
         """One command on a machine lists its projects and reads every unsettled thread that runs or waits, and every
@@ -4205,8 +4334,44 @@ def _check():
             assert again.ready and again.rows == {key: row for key, row in roster.rows.items() if key[2] != "t4"}, again.rows
             record.conn.close()
 
+        async def mcp_watch_check():
+            logged = []
+            w = Watcher(base / "mcp-watching.json", lambda *a: None, lambda ev, **kw: logged.append((ev, kw)))
+            wait_calls = []
+
+            class FakeBridge:
+                def call_tool(self, name, args):
+                    if name == "t3_environment_links":
+                        return {"links": [{"label": "remote-box", "environmentId": "env-remote", "status": "reachable"}]}
+                    return {}
+
+                def read_thread_show(self, tid, *, limit=6, environment_id=None):
+                    return {"thread": {"threadId": tid, "title": "Architect", "status": "completed", "settled": False,
+                                       "pendingRequestCount": 0, "latestRunId": "run:1"},
+                            "messages": [{"role": "assistant", "runId": "run:1", "text": "Done."}], "error": None}
+
+                def wait_thread(self, tid, *, run_id=None, timeout_ms=45000, environment_id=None, **kw):
+                    wait_calls.append((tid, environment_id))
+                    return {"threadId": tid, "runId": "run:1", "status": "completed", "timedOut": False}
+
+            w.mcp_bridge_factory = lambda: FakeBridge()
+            shown, err = await w.show({"machine": "remote-box", "thread": "t-mcp-1"})
+            assert err is None and shown["thread"]["title"] == "Architect"
+            many = await w.show_many("remote-box", [{"thread": "t-mcp-1"}, {"thread": "t-mcp-2"}])
+            assert set(many) == {"t-mcp-1", "t-mcp-2"}
+            w.entries[("remote-box", "t-mcp-1")] = {"machine": "remote-box", "thread": "t-mcp-1", "busy": True}
+            w.listen_mcp(True)
+            assert ("remote-box", "t-mcp-1") in w._mcp_waiters
+            await asyncio.wait_for(w.pushed.wait(), 2.0)
+            assert ("remote-box", "t-mcp-1") in w.dirty and wait_calls == [("t-mcp-1", "env-remote")]
+            assert any(ev == "watch_mcp_event" and kw.get("status") == "completed" for ev, kw in logged)
+            for t in list(w._mcp_waiters.values()):
+                t.cancel()
+            await asyncio.gather(*w._mcp_waiters.values(), return_exceptions=True)
+
         try:
             asyncio.run(run())
+            asyncio.run(mcp_watch_check())
             roster_check()
         finally:
             MACHINES, settings.CONFIG = saved_machines, saved_config
