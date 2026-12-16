@@ -204,18 +204,30 @@ impl Atlas {
             }
             let [w, h] = b.size.map(|n| n as f32);
             let [x, y] = b.at.map(|n| n as f32);
+            let logical_w = w / b.scale;
+            let fit = (label.right - label.left).max(0.) as f32;
+            if fit <= 0.5 {
+                continue;
+            }
+            let drawn_w = logical_w.min(fit);
+            let src_w = (drawn_w * b.scale).min(w);
+            let clip_fade = if drawn_w + 0.5 < logical_w {
+                14.0_f32.min(drawn_w * 0.35) / drawn_w
+            } else {
+                0.
+            };
             rows[count] = [
                 ((label.left + label.right) * 0.5) as f32,
                 label.top as f32,
-                w / b.scale,
+                drawn_w,
                 h / b.scale,
                 x,
                 y,
-                w,
+                src_w,
                 h,
                 label.alpha as f32,
                 label.reveal as f32,
-                0.,
+                clip_fade,
                 0.,
             ];
             count += 1;

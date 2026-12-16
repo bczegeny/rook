@@ -2212,6 +2212,21 @@ fn gpu_planet_labels_render_and_repack() {
         let rejoined = draw(&mut h);
         assert!(clear(&mut h, b"a"));
         assert!(draw(&mut h) == rejoined);
+        // A bitmap wider than the planet's non-overlapping label span is clipped to [label_left, label_right]
+        // with a soft right-edge fade instead of spilling over neighboring planets.
+        let wide_green = [0, 255, 0, 255].repeat(160 * 16);
+        assert!(set(&mut h, b"a", &wide_green, 160, 16, 2.));
+        let clipped = draw(&mut h);
+        for (i, (a, b)) in clipped.chunks_exact(4).zip(rejoined.chunks_exact(4)).enumerate() {
+            let dx = (i % 771) as f32 + 0.5 - x;
+            let dy = (i / 771) as f32 + 0.5 - y;
+            if !((-24.0..24.).contains(&dx) && (0.0..12.).contains(&dy)) {
+                assert_eq!(a, b, "clipped label spilled outside span at {dx},{dy}");
+            }
+        }
+        let left_px = ((y as usize + 6) * 771 + (x - 16.0) as usize) * 4;
+        let right_px = ((y as usize + 6) * 771 + (x + 22.0) as usize) * 4;
+        assert!(clipped[left_px + 1] > clipped[right_px + 1], "expected soft right-edge fade when clipped");
         assert!(set(&mut h, b"a", &green, 64, 16, 2.));
         assert!(draw(&mut h) != rejoined);
     }

@@ -152,7 +152,7 @@ const RookFlights = (() => {
     const native = () => typeof RookPresence !== "undefined" && RookPresence.stats.metalV2;
     const v3 = () => RookPresence.stats.sceneV3;
     const metalBoxes = [];
-    let roster = [], metalOpen = false, metalCrescent = false, metalHover = null, metalColors = null;
+    let roster = [], metalOpen = false, metalCrescent = false, metalShowNames = false, metalHover = null, metalColors = null;
     let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
     let wakeTimer;
     const returning = new Set();
@@ -164,16 +164,33 @@ const RookFlights = (() => {
       if (index >= 0) RookPresence.sendCommand({ cmd, index });
     }
 
+    function maxLabelWidth() {
+      const scale = Math.max(1, (typeof RookPresence !== "undefined" && RookPresence.labelScale?.()) || window.devicePixelRatio || 1);
+      return Math.max(60, Math.floor(512 / scale) - 6);
+    }
+
+    function syncMetalLabels(font = metalContext?.face()) {
+      if (!metalShowNames || !font) {
+        RookPresence.setLabels([]);
+        return;
+      }
+      RookPresence.setLabels(roster.filter(p => bodies.has(p.id) && bodies.get(p.id).name).map(({ id }) => {
+        const b = bodies.get(id);
+        return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
+      }));
+    }
+
     // Keep a returning planet in Rust's roster until its last grains reach the loop.
     function metalRoster(now) {
       rosterDirty = false;
       const planets = [];
       const font = metalContext.face();
+      const cap = maxLabelWidth();
       for (const b of bodies.values()) {
         if (metalContext.mode === "panel" || planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: b.name ? metalContext.measure(b.name, font) / 2 : 0,
+                       family: b.hue, moons, name_half: b.name ? min(metalContext.measure(b.name, font), cap) / 2 : 0,
                        ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
@@ -193,10 +210,7 @@ const RookFlights = (() => {
         roster = planets;
         RookPresence.sendCommand({ cmd: "roster", planets });
       }
-      RookPresence.setLabels(planets.filter(p => bodies.has(p.id) && bodies.get(p.id).name).map(({ id }) => {
-        const b = bodies.get(id);
-        return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
-      }));
+      syncMetalLabels(font);
       if (v3() || !fanAtLoop(now)) return;
       for (const p of fresh) {
         const row = fl.fan.rows.find((r) => r.flight === p.id);
@@ -232,12 +246,18 @@ const RookFlights = (() => {
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
         (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always")));
+      // Match Linux familiars.ALWAYS: in "always" view, planets stay visible while names stay hidden until hovered.
+      const showNames = open && (ctx.mode === "companion" || hover || fan);
       const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !fan;
       if (metalOpen !== open || metalCrescent !== crescent) {
         metalOpen = open;
         metalCrescent = crescent;
         layoutFresh = false;  // Wait for a fresh post-transition layout before firing throws.
         RookPresence.sendCommand({ cmd: "orrery", open, crescent });
+      }
+      if (metalShowNames !== showNames) {
+        metalShowNames = showNames;
+        syncMetalLabels();
       }
       const drop = ctx.peek || ctx.mode === "panel" || ctx.mode === "companion" ? 0 : open ? (fan ? DROP : 0) : (snapshot?.open ? fl.drop : 0);
       if (fl.drop !== drop) {
@@ -301,7 +321,7 @@ const RookFlights = (() => {
         if (!b) continue;
         if (p.label_left !== undefined && p.label_right !== undefined && p.label_top !== undefined) {
           const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha ?? 0;
-          if (!gpuLabels && b.name && a > 0 && p.label_right > p.label_left) {
+          if (!gpuLabels && metalShowNames && b.name && a > 0 && p.label_right > p.label_left) {
             labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
                           hue: fl.planetColors ? b.hue : 0 });
           }
@@ -1158,7 +1178,7 @@ const RookFlights = (() => {
         if (fl.stage === ORRERY && fl.hovered !== b.id) a *= max(smooth((z + 0.25) / 0.4), fresh * (1 - b.behind));
         if (b.finishAt !== null) a *= 1 - smooth((now - b.finishAt) / 0.6);
         const top = (y + b.low + NAME_GAP) * s;
-        if (b.name && a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
+        if (fl.showNames && b.name && a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
           labels.push({ id: b.id, kind: "name", text: b.name, x, y: top + loopY, a: a * seen,
                         hue: fl.planetColors ? b.hue : 0 });
         }
@@ -1195,6 +1215,7 @@ const RookFlights = (() => {
       const companion = ctx.mode === "companion";
       const want = fan || companion ? ORRERY : CRESCENT;
       let out = (companion || hovered || fan || fl.view === "always") && want === fl.stage;
+      fl.showNames = out && (companion || hovered || fan);
       let give = fl.drawable && (companion || (ctx.resting && !fanActive(now)) || fan || infold);
       if (!bodies.size) out = give = false;  // Nothing in flight: nothing opens.
       if (!give || fan) {  // A send's orbit takes no pointer.
@@ -1279,7 +1300,7 @@ const RookFlights = (() => {
         RookPresence.sendCommand({ cmd: "orrery", open: false, crescent: false });
         RookPresence.sendCommand({ cmd: "roster", planets: [] });
         RookPresence.sendCommand({ cmd: "offset_y", value: 0 });
-        metalOpen = metalCrescent = layoutFresh = false;
+        metalOpen = metalCrescent = metalShowNames = layoutFresh = false;
         metalColors = snapshot = metalContext = null;
         roster = [];
         rosterDirty = true;

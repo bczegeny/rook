@@ -745,7 +745,12 @@ def check_presence(phone, scratch):
                       label_top:70, label_alpha:1}]});
           layout();
         """)
+        # Match Linux familiars.ALWAYS: planets stay visible in "always" view, while names stay hidden until hovered.
+        assert phone.js("el('flights').textContent === '' && panel().hits.length === 2")
+        phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter')); layout()")
         assert phone.js("el('flights').textContent === 'Build' && panel().hits.length === 2")
+        phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerleave')); now += 900; layout()")
+        assert phone.js("el('flights').textContent === ''")
         phone.js("""
           now += 2000; overlay({state:"thinking"}); overlay({send:[{id:"s", name:"Build", flight:"f"}]});
           now += 1000; overlay({planet_colors:true});
@@ -1100,6 +1105,10 @@ def check_presence(phone, scratch):
           RookPresence.sendCommand({cmd:"theme", value:"dark"});
           layout();
         """)
+        # Unhovered "always" view keeps planets hittable while hiding names (matching Linux familiars.ALWAYS).
+        assert phone.js("""!RookPresence.stats.gpuLabels && el("flights").textContent === "" &&
+            !labelsFor("f").length && document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
+        phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter')); layout()")
         assert phone.js("""!RookPresence.stats.gpuLabels && !el("flights").hidden &&
             el("flights").firstChild.textContent === "Build" && +el("flights").firstChild.style.opacity === 1 &&
             !labelsFor("f").length && document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")
@@ -1141,6 +1150,14 @@ def check_presence(phone, scratch):
         assert phone.js("probes().at(-1)") == {"cmd": "hit_test", "x": 190, "y": 65}
         phone.js("overlay({flights:[renamed]}); overlay({flights:[renamed]}); gpu()")
         assert phone.js('commands.filter(c => c.cmd === "clear_label")') == [{"cmd": "clear_label", "thread_id": "g"}]
+        # Leaving hover in "always" view clears GPU labels after VIEW_HOVER_GRACE; re-entering re-uploads cleanly.
+        phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerleave')); now += 900; gpu()")
+        assert phone.js('commands.filter(c => c.cmd === "clear_label").at(-1)') == {"cmd": "clear_label", "thread_id": "f"}
+        phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter')); gpu()")
+        assert phone.js('labelsFor("f").length === 5 && labelsFor("f").at(-1).text === "Check"')
+        # Panel round-trip empties snapshot.threads; pruning uploaded ensures labels re-upload when Overlay returns.
+        phone.js("dockPanel(13, true); dockPanel(14, false); el('swarm').dispatchEvent(new PointerEvent('pointerenter')); gpu()")
+        assert phone.js('labelsFor("f").length === 6 && labelsFor("f").at(-1).text === "Check"')
         phone.js("layout()")
         assert phone.js("""!el("flights").hidden && el("flights").textContent === "Check" &&
             document.querySelectorAll(".planet-hit:not([hidden])").length === 1""")

@@ -586,7 +586,7 @@ const RookPresence = (() => {
   let revision = 0, eventId = 0, scheduled = null;
   const pending = [];
 
-  let names = [], labelScale = 1, metalScale = 0;
+  let names = [], labelScale = 1, metalScale = 0, labelsQueued = false;
   const uploaded = new Map();
   const inks = {
     dark: [[255, 233, 180], [186, 242, 204], [163, 194, 255], [252, 194, 153]],
@@ -597,8 +597,14 @@ const RookPresence = (() => {
     names = next;
     if (!stats.gpuLabels) return;
     // Publish a new roster before its bitmaps. Rust discards entries outside the current roster.
-    if (scheduled) return queueMicrotask(() => setLabels());
-    for (const thread_id of uploaded.keys()) {
+    if (scheduled) {
+      if (!labelsQueued) {
+        labelsQueued = true;
+        queueMicrotask(() => { labelsQueued = false; setLabels(); });
+      }
+      return;
+    }
+    for (const thread_id of [...uploaded.keys()]) {
       if (names.some(l => l.thread_id === thread_id)) continue;
       uploaded.delete(thread_id);
       sendCommand({ cmd: "clear_label", thread_id });
@@ -633,6 +639,10 @@ const RookPresence = (() => {
     delete scene.voice.level;
     delete scene.voice.rms;
     if (scene.voice.diagram) scene.voice = { keep: true };
+    // Rust's atlas.retain() discards labels for threads absent from snapshot.threads; mirror that here
+    // so returning threads (e.g. after Panel closes) always re-upload their bitmaps instead of disappearing.
+    const live = new Set(snapshot.threads.map(t => t.id));
+    for (const id of [...uploaded.keys()]) if (!live.has(id)) uploaded.delete(id);
     const sent = postCommand(snapshot);
     for (const event of pending.splice(0)) postCommand(event);
     return sent;
@@ -1039,7 +1049,7 @@ const RookPresence = (() => {
   }
 
   return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, setSpatialMotion, form, stats, wake, halt,
-           sendCommand, setLabels, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           sendCommand, setLabels, labelScale: () => labelScale, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
            _onMetalScale: value => { if (metal) { metalScale = value; fit(); } },
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();
