@@ -366,14 +366,30 @@ def waiting_line(item):
 
 
 def last_words(messages):
-    """What the thread said last: its "For Rook:" paragraph when it wrote one, else the end of its message, capped
-    at SUMMARY_LIMIT characters. The proof lines follow it whole, each on its own line, wherever they stood."""
+    """What the thread said last: keeps the "For Rook:" summary up front when present plus the preceding reply up to
+    SUMMARY_LIMIT characters total, else the end of the message up to SUMMARY_LIMIT. Proof lines from anywhere in the
+    message follow it whole, each on its own line (last occurrence per label wins)."""
     text = next((m.get("text") or "" for m in reversed(messages or ()) if m.get("role") == "assistant"), "")
+    proof = {match[1].lower(): match[2] for match in PROOF_LINE.finditer(text)}  # The last of each counts.
     at = text.lower().rfind("for rook:")
-    report = text[at + len("for rook:"):] if at >= 0 else text
-    proof = {match[1].lower(): match[2] for match in PROOF_LINE.finditer(report)}  # The last of each counts.
-    words = " ".join(PROOF_LINE.sub("", report).split())
-    summary = words[:SUMMARY_LIMIT] if at >= 0 else words if len(words) <= SUMMARY_LIMIT else "..." + words[-SUMMARY_LIMIT:]
+    if at >= 0:
+        for_rook = " ".join(PROOF_LINE.sub("", text[at + len("for rook:"):]).split())
+        body = " ".join(PROOF_LINE.sub("", text[:at]).split())
+        if for_rook and body:
+            lead = f"For Rook: {for_rook}"[:SUMMARY_LIMIT]
+            room = SUMMARY_LIMIT - len(lead) - 1
+            if room > 0:
+                kept = body if len(body) <= room else "..." + body[-room:]
+                summary = f"{lead}\n{kept}"
+            else:
+                summary = lead
+        elif for_rook:
+            summary = for_rook[:SUMMARY_LIMIT]
+        else:
+            summary = body if len(body) <= SUMMARY_LIMIT else "..." + body[-SUMMARY_LIMIT:]
+    else:
+        words = " ".join(PROOF_LINE.sub("", text).split())
+        summary = words if len(words) <= SUMMARY_LIMIT else "..." + words[-SUMMARY_LIMIT:]
     lines = [f"{label}: {proof[label.lower()]}".rstrip() for label in PROOF if label.lower() in proof]
     return "\n".join(part for part in (summary, *lines) if part)
 
@@ -2624,6 +2640,13 @@ def _check():
     assert got_for_rook == body_7000[:6000] + "\nTested: ok", len(got_for_rook)
     got_fallback = last_words([{"role": "assistant", "text": body_7000}])
     assert got_fallback == "..." + body_7000[-6000:] and len(got_fallback) == 6003, len(got_fallback)
+    # A trailing "For Rook:" summary never discards the detailed body or proof lines above it.
+    got_mixed = last_words([{"role": "assistant", "text": "Found a timeout in retry.\nTested: retry failed\nFor Rook: Fixed."}])
+    assert got_mixed == "For Rook: Fixed.\nFound a timeout in retry.\nTested: retry failed", got_mixed
+    got_long_mixed = last_words([{"role": "assistant", "text": f"{body_7000}\nTested: suite green\nFor Rook: Short summary."}])
+    assert got_long_mixed.startswith("For Rook: Short summary.\n...") and got_long_mixed.endswith("\nTested: suite green")
+    assert len(got_long_mixed.split("\nTested:")[0]) <= SUMMARY_LIMIT + 3
+    assert last_words([{"role": "assistant", "text": "Detailed findings.\nFor Rook:"}]) == "Detailed findings."
     # A go-ahead asked in plain prose, as most tells ask one, is a decision. A Decision needed line opts out, and a
     # question in code, a quote or a link, or before the last paragraph, asks nothing.
     go = "The spec is updated.\nTested: none\nLinks: https://x.test/a?b=1"
