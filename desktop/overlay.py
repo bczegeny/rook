@@ -13249,11 +13249,8 @@ class Overlay(Gtk.Application):
         self._build_answer()
         self._build_reader()
         self._build_viewer()
-        if self.theme:
-            self._followed = self.theme
-            self._set_theme(self._theme_now())
-        else:
-            self._watch_theme()
+        self._followed = "dark"
+        self._set_theme("dark")
         _no_layer_anim("Rook started")  # Before the window first maps, so the rule holds from its first frame.
         self._place("Rook started")
         self._companion_connected = bool(self._pinned())
@@ -15053,26 +15050,18 @@ class Overlay(Gtk.Application):
 
     # ---- theme ----
     def _watch_theme(self):
-        """Follow Omarchy's theme: it sets the GNOME color-scheme on every theme change. Without the schema, stay dark."""
-        source = Gio.SettingsSchemaSource.get_default()
-        schema = source.lookup("org.gnome.desktop.interface", True) if source else None
-        if schema is None or not schema.has_key("color-scheme"):
-            return
-        self._interface = Gio.Settings.new("org.gnome.desktop.interface")
-        self._interface.connect("changed::color-scheme", lambda *_: self._follow_theme())
-        self._follow_theme()
-        # A running overlay once missed the change signal. A read sees the current value even then, so re-read
-        # every 2 seconds as a backstop: a missed signal costs at most that.
-        GLib.timeout_add_seconds(2, self._follow_theme)
+        """Light mode is disabled across the board: Rook always runs in dark mode."""
+        self._followed = "dark"
+        self._set_theme("dark")
 
     def _follow_theme(self):
-        self._followed = "light" if self._interface.get_string("color-scheme") == "prefer-light" else "dark"
-        self._set_theme(self._theme_now())
+        self._followed = "dark"
+        self._set_theme("dark")
         return True
 
     def _theme_now(self):
-        """The followed theme, except that WoW mode draws the game in the dark look the owner approved there."""
-        return "dark" if self.in_game else self._followed
+        """Rook uses dark mode only."""
+        return "dark"
 
     def _set_theme(self, name):
         if PALETTE is not THEMES[name]:
@@ -25121,14 +25110,16 @@ def main():
         FORM_FOR_STATE["listening"] = LISTEN_STYLES[styles[0]]
         if len(styles) > 1:
             LISTEN_CYCLE[:] = styles[-1:] + styles[:-1]  # The first turn rotates to the first style.
-    theme = None
+    theme = "dark"
     if "--theme" in args:
         at = args.index("--theme") + 1
-        theme = args[at] if at < len(args) else ""
-        if theme not in THEMES:
-            print("--theme takes light or dark", file=sys.stderr)
+        requested = args[at] if at < len(args) else ""
+        if requested not in THEMES:
+            print("--theme takes dark", file=sys.stderr)
             return 2
-        _use_theme(theme)
+        if requested == "light":
+            print("Light mode is disabled; using dark mode.", file=sys.stderr)
+        _use_theme("dark")
     if "--font" in args:
         at = args.index("--font") + 1
         name = args[at] if at < len(args) else ""

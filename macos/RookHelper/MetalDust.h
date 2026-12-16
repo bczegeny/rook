@@ -499,8 +499,7 @@ extern size_t rook_metal_engine_hit_test_thread(MetalEngine *, float, float, uin
     CGContextSetShouldAntialias(ctx, true);
     CGContextSetShouldSmoothFonts(ctx, true);
     CGContextSetTextPosition(ctx, 3, round((descent + 3) * scale) / scale);
-    BOOL light = [command[@"theme"] isEqual:@"light"];
-    NSColor *halo = light ? NSColor.whiteColor : [NSColor colorWithWhite:0.04 alpha:0.94];
+    NSColor *halo = [NSColor colorWithWhite:0.04 alpha:0.94];
     CGContextSetShadowWithColor(ctx, CGSizeZero, 1.4 * scale, halo.CGColor);
     CTLineDraw(line, ctx);
     CFRelease(line);
