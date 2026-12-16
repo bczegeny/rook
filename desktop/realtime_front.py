@@ -1996,7 +1996,7 @@ async def _check_companion():
     c._resolve_t3_machine = lambda thread_id="", machine="": env["_resolve_t3_machine"](c, thread_id=thread_id, machine=machine)
     c._t3_bridge_for_machine = lambda machine: env["_t3_bridge_for_machine"](c, machine)
     bridge = Mock()
-    bridge.list_projects.return_value = {"projects": [{"projectId": "p1", "name": "rook-research", "path": "/tmp/rook-research"}]}
+    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
     bridge.launch_thread.return_value = {"ok": True, "thread_id": "t-launched", "run_id": "run:thread:t-launched:ordinal:1", "title": "New thread"}
     bridge.organize_thread.return_value = {"ok": True, "thread_id": "t-launched", "action": "settle"}
     bridge.update_thread.return_value = {"ok": True, "thread_id": "t-launched", "title": "GPU Research"}
@@ -2008,7 +2008,7 @@ async def _check_companion():
     launch_data = work.empty()
     c.watcher.keep_work.side_effect = lambda step: step(launch_data, time.time())
     projs = await env["realtime_list_t3_projects"](c)
-    assert projs["ok"] and projs["projects"][0]["project_id"] == "p1"
+    assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "rook-research", "path": "/tmp/rook-research"}
     launched = await env["realtime_launch_t3_thread"](c, "rook-research", "Research GPU tuning.", role="research")
     assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "rook-research"
     assert bridge.launch_thread.call_args.kwargs["generate_title"] is True

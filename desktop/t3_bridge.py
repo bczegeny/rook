@@ -672,18 +672,22 @@ class T3McpBridge:
             args["environmentId"] = environment_id
         return self.call_tool("t3_thread_search", args)
 
-    def launch_thread(self, project_id: str, *, message: str, title: str = "New thread",
+    def launch_thread(self, project_id: str | None = None, *, message: str, title: str = "New thread",
                       generate_title: bool = True, model_selection: dict | None = None,
                       runtime_mode: str = "full-access", interaction_mode: str = "default",
-                      environment_id: str | None = None, client_request_id: str | None = None) -> dict:
+                      scratch: bool = False, environment_id: str | None = None,
+                      client_request_id: str | None = None) -> dict:
         """Launch a new top-level T3 thread over MCP with idempotent clientRequestId."""
         args = {
-            "projectId": project_id,
             "title": title or "New thread",
             "message": message,
             "runtimeMode": runtime_mode,
             "interactionMode": interaction_mode,
         }
+        if scratch:
+            args["scratch"] = True
+        elif project_id:
+            args["projectId"] = project_id
         if generate_title:
             args["generateTitle"] = True
         if isinstance(model_selection, dict) and model_selection:

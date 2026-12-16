@@ -10979,12 +10979,12 @@ class Companion:
             return {"ok": False, "error": res["error"]}
         projects = [
             {
-                "project_id": p.get("projectId") or p.get("id") or "",
-                "name": p.get("name") or "",
-                "path": p.get("path") or p.get("workspaceRoot") or "",
+                "project_id": p.get("id") or p.get("projectId") or "",
+                "name": p.get("title") or p.get("name") or "",
+                "path": p.get("workspaceRoot") or p.get("path") or "",
             }
             for p in (res.get("projects") or ())
-            if isinstance(p, dict)
+            if isinstance(p, dict) and not p.get("deletedAt")
         ]
         return {"ok": True, "machine": target, "projects": projects}
 
@@ -10996,28 +10996,33 @@ class Companion:
         bridge, env_id, err = await self._t3_bridge_for_machine(target)
         if err:
             return {"ok": False, "use_handoff": True, "reason": err}
-        try:
-            listed = await asyncio.to_thread(bridge.list_projects, environment_id=env_id)
-        except t3_bridge.McpHttpError as exc:
-            return {"ok": False, "use_handoff": True, "reason": str(exc)}
-        if listed.get("ok") is False and "error" in listed:
-            return {"ok": False, "use_handoff": True, "reason": listed["error"]}
-        projs = [p for p in (listed.get("projects") or ()) if isinstance(p, dict)]
         want = (project or "").strip()
         want_cf = want.casefold()
-        matched = None
-        for p in projs:
-            pid = str(p.get("projectId") or p.get("id") or "")
-            pname = str(p.get("name") or "")
-            ppath = str(p.get("path") or p.get("workspaceRoot") or "")
-            base = Path(ppath).name if ppath else ""
-            if want and (pid == want or pname.casefold() == want_cf or base.casefold() == want_cf or ppath.casefold() == want_cf):
-                matched = (pid, pname or base or want)
-                break
-        if matched is None:
-            names = [str(p.get("name") or "") for p in projs if p.get("name")]
-            return {"ok": False, "error": f"No T3 project matching {want!r} on {target}.", "projects": names}
-        project_id, proj_name = matched
+        is_scratch = want_cf == "scratch"
+        project_id, proj_name = None, "Scratch"
+        if not is_scratch:
+            try:
+                listed = await asyncio.to_thread(bridge.list_projects, environment_id=env_id)
+            except t3_bridge.McpHttpError as exc:
+                return {"ok": False, "use_handoff": True, "reason": str(exc)}
+            if listed.get("ok") is False and "error" in listed:
+                return {"ok": False, "use_handoff": True, "reason": listed["error"]}
+            projs = [p for p in (listed.get("projects") or ()) if isinstance(p, dict) and not p.get("deletedAt")]
+            matched = None
+            for p in projs:
+                pid = str(p.get("id") or p.get("projectId") or "")
+                pname = str(p.get("title") or p.get("name") or "")
+                ppath = str(p.get("workspaceRoot") or p.get("path") or "")
+                base = Path(ppath).name if ppath else ""
+                if want and (pid == want or pname.casefold() == want_cf or base.casefold() == want_cf
+                             or ppath.casefold() == want_cf):
+                    matched = (pid, pname or base or want)
+                    break
+            if matched is None:
+                names = [str(p.get("title") or p.get("name") or "") for p in projs
+                         if p.get("title") or p.get("name")]
+                return {"ok": False, "error": f"No T3 project matching {want!r} on {target}.", "projects": names}
+            project_id, proj_name = matched
 
         def resolve_model(spec: str):
             raw, pinned, explicit = models.load_with_overrides()
@@ -11045,7 +11050,7 @@ class Companion:
         req_key = journal.handoff_key() if hasattr(journal, "handoff_key") else uuid4().hex
         if self.journal:
             try:
-                self.journal.send_intent(req_key, "realtime_t3_launch", target, project_id, self.session,
+                self.journal.send_intent(req_key, "realtime_t3_launch", target, project_id or "scratch", self.session,
                                          getattr(self, "_rt_current_turn_id", "") or uuid4().hex,
                                          description=clean_title or proj_name, text=brief, project=proj_name)
             except Exception:
@@ -11055,7 +11060,7 @@ class Companion:
                 bridge.launch_thread, project_id, message=brief,
                 title=clean_title or "New thread", generate_title=not bool(clean_title),
                 model_selection=model_sel, runtime_mode=(runtime_mode or "full-access").strip(),
-                environment_id=env_id, client_request_id=req_key)
+                scratch=is_scratch, environment_id=env_id, client_request_id=req_key)
         except t3_bridge.McpHttpError as exc:
             if exc.uncertain:
                 self.log("realtime_t3_launch_uncertain", project=proj_name, key=req_key, error=str(exc))
