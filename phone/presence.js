@@ -554,7 +554,8 @@ const RookPresence = (() => {
   }
 
   // Cache each planet tone for the Canvas fallback.
-  const lightMode = matchMedia("(prefers-color-scheme: light)");
+  // Light mode is disabled across the board; Rook renders in dark mode only.
+  const lightMode = { matches: false, addEventListener() {}, removeEventListener() {} };
   const planetDust = [[], []];
   function planetColor(index, light) {
     const hue = data.look.hues[Math.floor(index / 3)];
@@ -685,7 +686,7 @@ const RookPresence = (() => {
         return postCommand(command);
       case "mic_rms": scene.voice.rms = args.value; break;
       case "speech_level": scene.voice.level = args.value; break;
-      case "theme": scene.theme = args.value; setLabels(); break;
+      case "theme": scene.theme = "dark"; setLabels(); break;
       case "colors": case "rest_y": case "orbit_y": case "form_y":
       case "loop_scale": case "offset_y": case "viewport": scene[cmd] = args.value; break;
       case "orbit_fit2": scene.orbit_fit = args; break;
@@ -730,7 +731,7 @@ const RookPresence = (() => {
   }
 
   function sendTheme() {
-    sendCommand({ cmd: "theme", value: lightMode.matches ? "light" : "dark" });
+    sendCommand({ cmd: "theme", value: "dark" });
   }
 
   function sendState() {

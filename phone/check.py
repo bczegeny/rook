@@ -707,7 +707,8 @@ def check_presence(phone, scratch):
         assert phone.js("!rookPresenceHost.info().panelOpen && el('swarm-hit').classList.contains('replay')")
         assert phone.js("el('dust').dataset.lightDust") == "umber"
         phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
-        assert phone.js("getComputedStyle(el('dust')).filter.includes('sepia')")
+        # Light mode is disabled across the board: Rook stays in dark mode even when the OS prefers light.
+        assert phone.js("getComputedStyle(el('dust')).filter") == "none"
         phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
         assert phone.js("getComputedStyle(el('dust')).filter") == "none"
         phone.js("""
@@ -1120,12 +1121,11 @@ def check_presence(phone, scratch):
         assert phone.js('labelsFor("f").map(l => l.text)') == ["Build", "Check"]
         assert phone.js('labelsFor("g").length') == 1
         phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
-        phone.wait('labelsFor("f").at(-1).theme === "light"')
-        assert phone.js('labelsFor("f").length === 3 && labelsFor("g").length === 2')
+        assert phone.js('labelsFor("f").at(-1).theme === "dark" && labelsFor("f").length === 2 && labelsFor("g").length === 1')
         phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=2, mobile=False)
         phone.js("RookPresence._onMetalScale(devicePixelRatio); RookPresence._onMetalScale(devicePixelRatio)")
         phone.wait('labelsFor("g").at(-1).scale === 2')
-        assert phone.js('labelsFor("f").length === 4 && labelsFor("g").length === 3 && !probes().length')
+        assert phone.js('labelsFor("f").length === 3 && labelsFor("g").length === 2 && !probes().length')
         phone.page.call("Input.dispatchMouseEvent", type="mouseMoved", x=550, y=175)
         phone.wait('hovered() === "g"')
         assert phone.js("probes()") == [{"cmd": "hit_test", "x": 180, "y": 65}]

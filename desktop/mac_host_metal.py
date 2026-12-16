@@ -172,7 +172,7 @@ def label_bitmap(command):
         Q.CGContextSetShouldAntialias(ctx, True)
         Q.CGContextSetShouldSmoothFonts(ctx, True)
         Q.CGContextSetTextPosition(ctx, 3, rounded((descent.value + 3) * scale) / scale)
-        halo = A.NSColor.whiteColor() if command.get("theme") == "light" else A.NSColor.colorWithWhite_alpha_(0.04, 0.94)
+        halo = A.NSColor.colorWithWhite_alpha_(0.04, 0.94)
         Q.CGContextSetShadowWithColor(ctx, (0, 0), 1.4 * scale, halo.CGColor())
         ct.CTLineDraw(line, objc.pyobjc_id(ctx))
         return bytes(rgba), w, h, scale

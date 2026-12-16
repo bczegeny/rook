@@ -1,5 +1,6 @@
 /* Each font in desktop/fonts.json has a macOS fallback. The page uses sans until Rook sends the owner's choice. */
 :root, [data-font="sans"] {
+  color-scheme: dark;
   --face: "Noto Sans", system-ui, sans-serif;
   --weight: 600; --size: 21px; --lines: 1.35; --label-weight: 600; --label-size: 12px; --track: 1.2px;
   /* The Devs pack's lettering (themes/devs text.outline): 1.25px of ink outside each letter. */
@@ -68,17 +69,6 @@ body.pack-mode #dust {
   paint-order: stroke fill;
 }
 
-@media (prefers-color-scheme: light) {
-  #flights > div, #label, #read-more, #guide {
-    color: #172033;
-    -webkit-text-stroke: 1.8px rgb(245 248 255 / 0.92);
-  }
-
-  #dust[data-light-dust="black"] { filter: brightness(0.16) grayscale(1); }
-  #dust[data-light-dust="umber"] { filter: grayscale(1) sepia(1) brightness(0.3); }
-  #dust[data-light-dust="gold"] { filter: grayscale(1) sepia(1) saturate(3); }
-}
-
 /* The threads' names under their planets and the pointed one's detail line, in the label's colours. The page sets
    each line's place and light every frame. */
 #flights {
@@ -117,12 +107,6 @@ body.pack-mode #dust {
 #flights > .name[data-hue="1"] { color: rgb(186 242 204); }
 #flights > .name[data-hue="2"] { color: rgb(163 194 255); }
 #flights > .name[data-hue="3"] { color: rgb(252 194 153); }
-
-@media (prefers-color-scheme: light) {
-  #flights > .name[data-hue="1"] { color: rgb(18 82 46); }
-  #flights > .name[data-hue="2"] { color: rgb(26 64 158); }
-  #flights > .name[data-hue="3"] { color: rgb(117 56 31); }
-}
 
 /* Where the pointer may rest on a planet: RookHelper passes the pointer to the page only over these boxes. */
 .planet-hit {
@@ -168,26 +152,6 @@ body.pack-mode #dust {
 
 #caption .plate + span {
   visibility: hidden;
-}
-
-@media (prefers-color-scheme: light) {
-  #caption {
-    color: #f5f8ff;
-    -webkit-text-stroke: 0;
-  }
-
-  /* A line is as tall as its plate before the plate shows, so no line moves when its first word comes in. */
-  #caption > div > div {
-    line-height: calc(var(--lines) * 1em + 12px);
-  }
-
-  #caption .plate {
-    line-height: var(--lines);
-    padding: 6px 11px;
-    margin-inline: -11px;
-    border-radius: 8px;
-    background: rgb(54 54 54 / 0.94);
-  }
 }
 
 /* The tool label grows up over the form so it never reaches the captions below. */
@@ -371,16 +335,6 @@ body.spatial:not(.peek, .docked, .companion) #swarm-hit {
   font: 600 14px / 1.45 var(--face);
   border: 1px solid color-mix(in oklch, var(--rim) 65%, transparent);
   border-radius: 10px;
-}
-
-@media (prefers-color-scheme: light) {
-  #permission, #stop {
-    --rim: oklch(48% 0.095 74);
-    --gold: oklch(28% 0.04 64);
-    --surface: oklch(98% 0.014 90 / 0.99);
-    --ink: oklch(32% 0.02 64);
-    --button-ink: oklch(99% 0.008 90);
-  }
 }
 
 /* Stop sits centred right over the bottom edge of whatever animation is playing. */
@@ -995,11 +949,6 @@ body.peek #answer-panel.quick-mode {
   inset-block-start: var(--box-y);
   inline-size: var(--box-width);
   max-block-size: min(264px, var(--box-room));
-}
-
-@media (prefers-color-scheme: light) {
-  #diagram-labels { color: oklch(30% 0.03 260); -webkit-text-stroke-color: oklch(98% 0.01 260); }
-  #diagram-labels > .lit { color: oklch(43% 0.11 60); }
 }
 
 body.companion #dust {

@@ -19,7 +19,7 @@ You may change only the settings in this table yourself. Everything else about y
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
-| `light_dust` | The look of the dust Rook draws in the light theme. The dark theme's gold dust never changes | One of the looks `relay.py dusts` lists |
+| `light_dust` | Legacy light-mode dust setting. Light mode is disabled across all platforms, so Rook always uses the dark theme's gold dust | One of the looks `relay.py dusts` lists |
 | `presence_mode` | Where Rook sits when the Panel is closed and no Companion Screen is connected | `overlay` (the default) or `peek` |
 | `quick_key` | The shortcut that shows or hides Quick-Type | A chord or `off`. Linux defaults to `Alt+Space`. macOS defaults to `Command+Space` |
 | `companion_screen` | Companion Screen mode: the one monitor you live on, on a centred stage, whatever has focus. Media you show opens on the focused monitor. It applies at once. Unplugging the monitor or choosing `off` removes the pin | `off` (the default), or a monitor's name or words of its description, as `relay.py screens` lists them |
@@ -152,18 +152,7 @@ Show a font on a demo line only when ⟦owner⟧ asks to preview or compare font
 
 ## The dust in light mode
 
-When ⟦owner⟧ asks to change the dust, the grains, or the particles in light mode, name the looks in a few words and switch to the one ⟦verb:he picks|they pick⟧. Use these spoken names:
-
-| ⟦verb:He says|They say⟧ | Look | What it is |
-|---|---|---|
-| "black with gold" | `ink_gold` | Black grains with a few gold ones. The default |
-| "black" | `black` | Black and near-black grains, like graphite |
-| "gold" | `gold` | Deep gold dust, every grain gold |
-| "the old dust" or "blue flecks" | `dust` | Deep gold dust with a few blue flecks |
-| "round grains" | `grains` | The first light look: round gold grains on a brown rim |
-| "brown" | `umber` | Warm brown ink grains |
-
-The swarm redraws at once in the light theme. In the dark theme the choice is saved and shows when the theme turns light. The command says which. "Go back" means `relay.py set light_dust previous`.
+Rook's light mode is disabled across all platforms. Rook always runs in dark mode with its gold dust even when the desktop switches to a light theme. The legacy `light_dust` setting is still stored if changed, but it does not change the live overlay.
 
 ## Listen after you talk
 

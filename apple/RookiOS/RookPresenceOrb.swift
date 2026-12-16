@@ -41,8 +41,6 @@ struct RookPresenceOrb: View {
     var recordingElapsed: TimeInterval = 0
     let onTap: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     private struct DustGrain {
         let angle: Double
         let radialOffset: Double
@@ -130,28 +128,15 @@ struct RookPresenceOrb: View {
 
     private func paletteColor(index: Int, dimmed: Bool) -> Color {
         if dimmed {
-            return colorScheme == .dark
-                ? Color(red: 0.56, green: 0.50, blue: 0.40)
-                : Color(red: 0.52, green: 0.46, blue: 0.36)
+            return Color(red: 0.56, green: 0.50, blue: 0.40)
         }
 
-        if colorScheme == .dark {
-            switch index {
-            case 0: return Color(red: 0.88, green: 0.57, blue: 0.14) // deep amber
-            case 1: return Color(red: 0.96, green: 0.74, blue: 0.28) // rich gold
-            case 2: return Color(red: 1.00, green: 0.85, blue: 0.48) // honey gold
-            case 3: return Color(red: 1.00, green: 0.93, blue: 0.72) // bright spark
-            default: return Color(red: 0.80, green: 0.50, blue: 0.16) // warm bronze
-            }
-        } else {
-            // Deepened warm golds for crisp readability on light surfaces (matching desktop light dust).
-            switch index {
-            case 0: return Color(red: 0.68, green: 0.41, blue: 0.06)
-            case 1: return Color(red: 0.78, green: 0.53, blue: 0.10)
-            case 2: return Color(red: 0.86, green: 0.63, blue: 0.16)
-            case 3: return Color(red: 0.92, green: 0.73, blue: 0.26)
-            default: return Color(red: 0.60, green: 0.35, blue: 0.06)
-            }
+        switch index {
+        case 0: return Color(red: 0.88, green: 0.57, blue: 0.14) // deep amber
+        case 1: return Color(red: 0.96, green: 0.74, blue: 0.28) // rich gold
+        case 2: return Color(red: 1.00, green: 0.85, blue: 0.48) // honey gold
+        case 3: return Color(red: 1.00, green: 0.93, blue: 0.72) // bright spark
+        default: return Color(red: 0.80, green: 0.50, blue: 0.16) // warm bronze
         }
     }
 
@@ -212,21 +197,21 @@ struct RookPresenceOrb: View {
         case .resting:
             let breath = 0.5 + 0.5 * sin(t * 1.1)
             glowRadius = baseRadius * (1.42 + 0.06 * breath)
-            coreOpacity = colorScheme == .dark ? 0.20 : 0.14
+            coreOpacity = 0.20
             glowCenter = center
         case .listening:
             let pulse = 0.5 + 0.5 * sin(t * 4.4)
             glowRadius = baseRadius * (1.58 + 0.14 * pulse)
-            coreOpacity = colorScheme == .dark ? (0.34 + 0.08 * pulse) : (0.24 + 0.06 * pulse)
+            coreOpacity = 0.34 + 0.08 * pulse
             glowCenter = center
         case .thinking:
             glowRadius = baseRadius * 1.50
-            coreOpacity = colorScheme == .dark ? 0.28 : 0.18
+            coreOpacity = 0.28
             glowCenter = CGPoint(x: center.x + cos(t * 1.8) * 6.0, y: center.y)
         case .speaking:
             let cadence = 0.5 + 0.5 * sin(t * 3.8)
             glowRadius = baseRadius * (1.48 + 0.16 * cadence)
-            coreOpacity = colorScheme == .dark ? (0.30 + 0.08 * cadence) : (0.20 + 0.06 * cadence)
+            coreOpacity = 0.30 + 0.08 * cadence
             glowCenter = center
         case .disconnected:
             glowRadius = baseRadius * 1.25
