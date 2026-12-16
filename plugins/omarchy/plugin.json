@@ -18,10 +18,35 @@
       "text": " Before you edit a config file under ~/.config, reload Hyprland or the shell, or move ⟦his⟧ windows or desktops, say in one sentence what you will change and wait for ⟦his⟧ yes, unless ⟦he⟧ asked for exactly that change."
     }
   },
+  "commands": {
+    "module": "commands.py",
+    "names": ["omarchy-window"]
+  },
   "hook_policy": {
     "read_only_commands": ["omarchy-cmd-terminal-cwd"],
+    "relay_commands": ["omarchy-window"],
     "activity_prefixes": {
       "omarchy": "windows"
     }
-  }
+  },
+  "front_tools": [
+    {
+      "name": "window",
+      "description": "List, focus, float, center, resize, fullscreen, move across workspaces or monitors, or undo the last live Hyprland window action on Omarchy.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["list", "focus", "move_workspace", "move_monitor", "float", "fullscreen", "center", "resize", "undo"]
+          },
+          "target": {"type": "string", "description": "Window app class or title substring, or empty for active window."},
+          "value": {"type": "string", "description": "Workspace number (1 to 10), monitor connector/index, or WxH size for resize."}
+        },
+        "required": ["action"]
+      },
+      "relay_command": "omarchy-window",
+      "timeout_s": 3.0
+    }
+  ]
 }

@@ -1,0 +1,17 @@
+# Template systemd user target for dedicated GPU servers running Rook's real-time stack.
+# Stopping this target yields the GPU cleanly to ComfyUI or local LLM servers without taking down
+# persistent CPU services (Main Rook, journal, watcher, or a Profile B hub).
+#
+# Install on the GPU server when ready:
+#   cp systemd/rook-gpu.target ~/.config/systemd/user/
+#   Add `PartOf=rook-gpu.target` to realtime1, vlm-sidecar, and qwen3-tts user units.
+#   Start voice mode: systemctl --user start rook-gpu.target
+#   Yield to ComfyUI: systemctl --user stop rook-gpu.target
+
+[Unit]
+Description=Rook GPU Inference Target (Realtime1, Optional Vision Sidecar, Qwen3-TTS)
+Wants=qwen3-tts-server.service
+After=network-online.target
+
+[Install]
+WantedBy=default.target

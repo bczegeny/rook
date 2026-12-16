@@ -21,7 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 BUNDLED = ROOT / "plugins"
 SCHEMA = 1
-SNAPSHOT_REVISION = 4  # The snapshot's own shape, apart from SCHEMA, which guard_policy.json shares.
+SNAPSHOT_REVISION = 5  # The snapshot's own shape, apart from SCHEMA, which guard_policy.json shares.
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}\Z")
 COMMAND = re.compile(r"[a-z][a-z0-9-]{0,39}\Z")
 SERVER = re.compile(r"[a-z][a-z0-9]{0,39}\Z")  # No underscore: the guard splits mcp_<server>_<tool> on it.
@@ -35,7 +35,7 @@ FRAGMENT_MAX = {"bundled": 4000, "user": 4000}  # Characters. Every fragment is 
 SLOT_MAX = 8000  # Characters of all fragments in one slot.
 ACTIVATIONS = ("always", "auto", "opt-in")
 FIELDS = {"name", "description", "version", "activation", "detect", "skills", "commands", "prompt_slots", "mcp",
-          "hook_policy", "host_skills_allow", "hold_command", "event_command"}
+          "hook_policy", "host_skills_allow", "hold_command", "event_command", "front_tools"}
 DETECTS = {"platform", "commands_on_path", "path_exists", "desktop_session", "host_skill_present"}
 BUILTIN_SERVERS = ("render", "t3", "wow")
 _CACHE = None
@@ -183,7 +183,7 @@ def _manifest(pid, folder, origin, notes):
               "activation": activation, "detect": detect, "skills": [], "skill_names": [], "commands": None,
               "prompt_slots": {}, "mcp": [], "hook_policy": {"read_only_commands": [], "relay_commands": [],
                                                                       "activity_prefixes": {}},
-              "host_skills_allow": [], "hold_command": None, "event_command": None}
+              "host_skills_allow": [], "hold_command": None, "event_command": None, "front_tools": []}
     skills = data.get("skills", [])
     if not isinstance(skills, list):
         raise ValueError("its skills must be a list of folders")
@@ -267,6 +267,39 @@ def _manifest(pid, folder, origin, notes):
         if events not in own:
             raise ValueError("its event_command must name one of its own relay commands")
         plugin["event_command"] = events
+    # Fast local tools exposed to the real-time voice front end, each bound to one of this plugin's own relay commands.
+    ftools = data.get("front_tools", [])
+    if not isinstance(ftools, list):
+        raise ValueError("its front_tools must be a list of tool objects")
+    seen_ftools = set()
+    for spec in ftools:
+        if not isinstance(spec, dict):
+            raise ValueError("each entry in front_tools must be an object")
+        tname = spec.get("name")
+        desc = spec.get("description")
+        params = spec.get("parameters")
+        rcmd = spec.get("relay_command")
+        timeout_s = spec.get("timeout_s", 3.0)
+        if not isinstance(tname, str) or not TOOL.match(tname):
+            raise ValueError(f"front_tools entry name {tname!r} is not a valid tool name")
+        if tname in seen_ftools:
+            raise ValueError(f"front_tools defines duplicate tool name {tname!r}")
+        seen_ftools.add(tname)
+        if not isinstance(desc, str) or not desc.strip() or len(desc) > 300:
+            raise ValueError(f"front_tools entry {tname!r} needs a short description")
+        if not isinstance(params, dict) or params.get("type") != "object":
+            raise ValueError(f"front_tools entry {tname!r} parameters must be a JSON Schema object")
+        if not isinstance(rcmd, str) or rcmd not in own:
+            raise ValueError(f"front_tools entry {tname!r} relay_command must name one of its own relay commands")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not (0.5 <= float(timeout_s) <= 10.0):
+            raise ValueError(f"front_tools entry {tname!r} timeout_s must be between 0.5 and 10.0")
+        plugin["front_tools"].append({
+            "name": tname,
+            "description": desc.strip(),
+            "parameters": params,
+            "relay_command": rcmd,
+            "timeout_s": float(timeout_s),
+        })
     return plugin
 
 
@@ -404,7 +437,7 @@ def resolve(raw=None):
             else:
                 totals[slot] = totals.get(slot, 0) + len(fragment["text"])
     keep = ("id", "origin", "root", "skills", "prompt_slots", "mcp", "hook_policy", "host_skills_allow", "hold_command",
-            "event_command")
+            "event_command", "front_tools")
     return {
         "schema_version": SCHEMA, "snapshot_revision": SNAPSHOT_REVISION, "checkout_root": str(ROOT), "settings_sha256": hashlib.sha256(raw).hexdigest(),
         "pid": os.getpid(), "written_at": time.time(),
@@ -469,6 +502,14 @@ def _whole(doc, sha):
             return False
         if plugin["event_command"] is not None and not COMMAND.match(plugin["event_command"]):
             return False
+        if not isinstance(plugin.get("front_tools", []), list):
+            return False
+        for spec in plugin.get("front_tools", []):
+            if (not isinstance(spec, dict) or not isinstance(spec.get("name"), str) or not TOOL.match(spec["name"])
+                    or not isinstance(spec.get("description"), str)
+                    or not isinstance(spec.get("parameters"), dict)
+                    or not isinstance(spec.get("relay_command"), str) or not COMMAND.match(spec["relay_command"])):
+                return False
     origins = {plugin["id"]: plugin["origin"] for plugin in doc["plugins"]}
     active = {plugin["id"] for plugin in doc["active_plugins"]}
     return all(COMMAND.match(name) and inside(entry["plugin"], entry["module"])  # A user plugin's only when active.
@@ -556,6 +597,33 @@ def hold_commands():
 def event_commands():
     """The event commands of active plugins. Rook keeps each running, and each JSON line it prints is one turn."""
     return [plugin["event_command"] for plugin in activation()["active_plugins"] if plugin["event_command"]]
+
+
+def front_tools(reserved_names=()):
+    """Validated front-end tool declarations from ACTIVE plugins only, rejecting collisions with core or other plugins."""
+    taken = set(reserved_names)
+    found = []
+    for plugin in activation()["active_plugins"]:
+        for spec in plugin.get("front_tools") or ():
+            name = spec["name"]
+            if name in taken:
+                _log(f"front tool {name!r} from {plugin['id']} collides with an existing tool and is skipped")
+                continue
+            taken.add(name)
+            found.append({**spec, "plugin": plugin["id"]})
+    return found
+
+
+def active_command(plugin_id, relay_command):
+    """Recheck at execution time that plugin_id is active and owns relay_command. Return module path or None."""
+    doc = activation()
+    active_ids = {p["id"] for p in doc["active_plugins"]}
+    if plugin_id not in active_ids:
+        return None
+    entry = doc["installed_commands"].get(relay_command)
+    if not entry or entry.get("plugin") != plugin_id:
+        return None
+    return entry["module"]
 
 
 def command(name):
@@ -814,7 +882,9 @@ def check():
                        "skill routing, browser link launcher, terminal folder lookup, and desktop confirmations.")
         herdr_off = ("herdr: off, its setup was not found on this computer. Herdr hand-offs: coding agents in Herdr's "
                      "terminal panes, here and on saved Herdr machines, and Pi's saved sessions.")
-        assert relay("plugin", "list") == (0, f"{herdr_off}\n{omarchy_off}\nfixture: off, a plugin you add stays off until you "
+        makase_off = ("makase: off, its setup was not found on this computer. Fast local CPU Omarchy settings "
+                      "control via Makase with bound proposal confirmation and safe undo.")
+        assert relay("plugin", "list") == (0, f"{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: off, a plugin you add stays off until you "
                                               "turn it on. A plugin written without editing Rook.\n")
         assert surface() == bare and relay("--help")[1] == bare_help
         assert relay("fixture-hello")[0] != 0
@@ -928,7 +998,7 @@ def check():
         started = time.monotonic()
         code, listing = relay("plugin", "check")
         assert time.monotonic() - started < 20, "a FIFO made the plugin check wait"
-        assert code == 1 and listing.startswith(f"{herdr_off}\n{omarchy_off}\nfixture: on, turned on in settings."), listing
+        assert code == 1 and listing.startswith(f"{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: on, turned on in settings."), listing
         for pid, words in (("dotdot", "must be a plain path"), ("absolute", "must be a plain path"),
                            ("escape", "leads outside the plugin folder"), ("dupget", "the command get is already Rook's"),
                            ("dupskill", "the skill rook is already Rook's"), ("badjson", "is not valid JSON"),
@@ -1017,6 +1087,48 @@ def check():
         assert omarchy_line() == omarchy_off.replace("its setup was not found on this computer", "turned off in settings")
         assert (dimmed := omarchy_surface()) == dark, dimmed
         assert relay("plugin", "enable", "omarchy")[0] == 0 and omarchy_surface() == lit
+        # Verify front_tools validation: active-only exposure, stray relay_command rejected, collision rejected.
+        ft_root = base / "ft-check"
+        write(ft_root, {
+            "home/.config/rook/plugins/good/plugin.json": json.dumps({
+                "name": "Good", "description": "Valid front tool", "activation": "always",
+                "commands": {"module": "cmds.py", "names": ["good-cmd"]},
+                "front_tools": [
+                    {"name": "demo_tool", "description": "Demo tool", "parameters": {"type": "object", "properties": {}},
+                     "relay_command": "good-cmd"},
+                    {"name": "core_hit", "description": "Collides with core", "parameters": {"type": "object", "properties": {}},
+                     "relay_command": "good-cmd"},
+                ],
+            }),
+            "home/.config/rook/plugins/good/cmds.py": "COMMANDS = {'good-cmd': lambda a: None}\n",
+            "home/.config/rook/plugins/badcmd/plugin.json": json.dumps({
+                "name": "BadCmd", "description": "Stray relay command", "activation": "always",
+                "commands": {"module": "cmds.py", "names": ["own-cmd"]},
+                "front_tools": [
+                    {"name": "stray_tool", "description": "Bad", "parameters": {"type": "object", "properties": {}},
+                     "relay_command": "other-cmd"},
+                ],
+            }),
+            "home/.config/rook/plugins/badcmd/cmds.py": "COMMANDS = {'own-cmd': lambda a: None}\n",
+        })
+        old_cache = _CACHE
+        old_user = globals()["user_dir"]
+        try:
+            globals()["user_dir"] = lambda: ft_root / "home/.config/rook/plugins"
+            # User plugins stay off until enabled: inactive plugin yields zero front_tools and active_command is None.
+            globals()["_CACHE"] = resolve(b"{}")
+            assert not any(t["plugin"] == "good" for t in front_tools(reserved_names={"core_hit"}))
+            assert active_command("good", "good-cmd") is None
+            # Once enabled, valid tool appears, core collision is dropped, and badcmd is rejected at parse time.
+            globals()["_CACHE"] = resolve(json.dumps({"plugins": {"good": True, "badcmd": True}}).encode())
+            fts = [t for t in front_tools(reserved_names={"core_hit"}) if t["plugin"] == "good"]
+            assert [t["name"] for t in fts] == ["demo_tool"]
+            assert active_command("good", "good-cmd") is not None
+            assert active_command("good", "other-cmd") is None
+            assert any("badcmd" in d and "relay_command" in d for d in _CACHE["diagnostics"])
+        finally:
+            globals()["user_dir"] = old_user
+            globals()["_CACHE"] = old_cache
     finally:
         shutil.rmtree(base)
     print("relay.py plugins check passed.")

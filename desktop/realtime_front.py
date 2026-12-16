@@ -1,0 +1,2662 @@
+"""Optional voice front end for conversation, quick reads and sends to idle T3 threads."""
+
+from array import array
+import asyncio
+import base64
+import http.client
+import inspect
+import io
+from itertools import chain
+import json
+import math
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+import wave
+
+import desk
+import jobs
+import mailbox
+import settings
+import speech
+import work
+
+ROOT = Path(__file__).resolve().parent.parent
+PERSONALITY = desk.LazyPath(lambda: desk.config_dir() / "rook/personality.md")
+OWNER_SKILLS = desk.LazyPath(lambda: desk.config_dir() / "rook/skills")
+REALTIME_TURNS = desk.LazyPath(lambda: desk.state_dir() / "rook/realtime-turns.jsonl")
+PERSONALITY_LIMIT = 12000
+SEED_TURNS_LIMIT = 25
+DEFAULT_URL = "http://127.0.0.1:8089/v1"
+DEFAULT_MODEL = "realtime1-mini-thinker"
+DEFAULT_REASONING_BUDGET = 512
+DEFAULT_COMPACT_TOKENS = 150000
+BUDGET_DONE_MARKER = "Enough thinking."
+MAX_TOOL_ROUNDS = 10
+FRONT_PROMPT_FILE = "prompts/realtime-front.md"
+HANDOFF_SECTION_MARKER = "## Silent Handoff Prefix"
+BACKEND_SILENT_PREFIX = (
+    "Silent action-only handoff from Rook's live voice front end. Execute the requested actions, tool calls, "
+    "planning, or agent delegations silently. Do not address the owner directly or add conversational filler. "
+    "Return only a brief plain-English summary of what you did and the exact current state.\n\n"
+)
+
+
+def _split_front_prompt(root=ROOT) -> tuple[str, str]:
+    try:
+        raw = (Path(root) / FRONT_PROMPT_FILE).read_text(errors="replace").strip()
+    except OSError:
+        return "", ""
+    if HANDOFF_SECTION_MARKER in raw:
+        front, handoff = raw.split(HANDOFF_SECTION_MARKER, 1)
+        return front.strip(), handoff.strip()
+    return raw, ""
+
+
+def backend_silent_prefix(root=ROOT) -> str:
+    _, handoff = _split_front_prompt(root)
+    return (handoff + "\n\n") if handoff else BACKEND_SILENT_PREFIX
+
+
+def _load_front_prompt(root, *, owner, pronouns, me) -> str:
+    raw, _ = _split_front_prompt(root)
+    if not raw:
+        return ""
+    rendered = settings.render(raw, owner=owner, pronouns=pronouns)
+    if me != settings.ASSISTANT:
+        rendered = rendered.replace("You are Rook,", f"You are {me},", 1)
+        rendered += f"\n\n{settings.render('⟦Owner⟧', owner=owner, pronouns=pronouns)} named you {me}, so call yourself {me}. Your software is still Rook, so skills, commands, and files say Rook."
+    return rendered
+
+
+def _file_stat(path):
+    try:
+        st = os.stat(path)
+        return (str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
+def _skill_files(root=ROOT):
+    found = []
+    seen = set()
+    for kind, folder in (("builtin", Path(root) / "skills"), ("owner", Path(OWNER_SKILLS))):
+        if not folder.is_dir():
+            continue
+        for md in sorted(folder.glob("*/SKILL.md")):
+            resolved = md.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append((kind, md))
+    try:
+        import plugin_loader
+        bundled_dirs, user_dirs = plugin_loader.skill_dirs()
+        for folder in (*bundled_dirs, *user_dirs):
+            p = Path(folder)
+            if not p.is_dir():
+                continue
+            for md in sorted(p.glob("*/SKILL.md")):
+                resolved = md.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(("plugin", md))
+    except Exception:
+        pass
+    return found
+
+
+def _context_files():
+    import memory
+
+    return {
+        "workspace": Path(OWNER_SKILLS) / "workspace/SKILL.md",
+        "model preferences": desk.config_dir() / "rook/model-preferences.md",
+        "memory": memory.memory_dir() / "MEMORY.md",
+    }
+
+
+def _model_table_stamp():
+    try:
+        import models
+        return models.stat_stamp()
+    except Exception:
+        return ()
+
+
+def _model_table_section():
+    try:
+        import models
+        import watch
+        live = models.collect_local_live(local_name=watch.local_machine())
+        _, table = models.render_prompt_table(live_by_machine=live)
+        return f"## Live T3 model table\n\n{table}" if table else ""
+    except Exception:
+        return ""
+
+
+def _prompt_stamp(root=ROOT):
+    watched = [
+        Path(root) / "prompts/house-style.md",
+        Path(root) / FRONT_PROMPT_FILE,
+        Path(PERSONALITY),
+        *_context_files().values(),
+        Path(speech.PRONUNCIATIONS),
+        Path(settings.CONFIG),
+    ]
+    watched.extend(md for _, md in _skill_files(root))
+    return tuple(_file_stat(path) for path in watched) + (_model_table_stamp(),)
+
+
+def _read_personality(path=None):
+    target = Path(PERSONALITY) if path is None else Path(path)
+    try:
+        text = target.read_text(errors="replace").strip()
+    except OSError:
+        return ""
+    if len(text) > PERSONALITY_LIMIT:
+        head, tail = int(PERSONALITY_LIMIT * 0.7), int(PERSONALITY_LIMIT * 0.2)
+        text = (text[:head] + f"\n\n[...cut: kept {head:,}+{tail:,} of {len(text):,} characters.]\n\n"
+                + text[-tail:])
+    return text
+
+
+def _parse_skill_frontmatter(path):
+    try:
+        with Path(path).open(errors="replace") as src:
+            text = src.read(20000)
+    except OSError:
+        return None, ""
+    match = re.match(r"^---\s*\n(.*?)\n---", text, re.S)
+    if not match:
+        return Path(path).parent.name, ""
+    head = match.group(1)
+    name_m = re.search(r"^name:\s*(.+)$", head, re.M)
+    desc_m = re.search(r"^description:\s*(.+)$", head, re.M)
+    name = name_m.group(1).strip().strip("\"'") if name_m else Path(path).parent.name
+    desc = desc_m.group(1).strip().strip("\"'") if desc_m else ""
+    desc = desc.replace('\\"', '"')
+    first = re.split(r"(?<=[.!?])\s+", desc, maxsplit=1)[0].strip() if desc else ""
+    if len(first) > 180:
+        first = first[:177].rstrip() + "..."
+    return name, first
+
+
+def _skill_section(root=ROOT, owner=None, pronouns=None):
+    lines = []
+    for kind, md in _skill_files(root):
+        name, desc = _parse_skill_frontmatter(md)
+        if not name:
+            continue
+        label = f"rook:{name}" if kind == "builtin" else name
+        rendered = settings.render(desc, owner=owner, pronouns=pronouns) if desc else ""
+        lines.append(f"- {label}: {rendered}" if rendered else f"- {label}")
+    if not lines:
+        return ""
+    return ("## Skills\n\n"
+            "Available skills. When you call handoff_to_rook, name the matching skill when one fits.\n\n"
+            + "\n".join(lines))
+
+
+def _prompt_sections(root, saved, personality_upgrade):
+    if saved is None:
+        saved = settings.read_settings()[0]
+    owner = saved.get("owner_name") or settings.PERSON
+    pronouns = saved.get("owner_pronouns") or settings.OWNER_PRONOUN
+    me = saved.get("assistant_name") or settings.ASSISTANT
+    render = lambda text: settings.render(text, owner=owner, pronouns=pronouns)
+
+    front_guide = _load_front_prompt(root, owner=owner, pronouns=pronouns, me=me)
+    try:
+        style = (Path(root) / "prompts/house-style.md").read_text(errors="replace").strip()
+    except OSError:
+        style = ""
+    personality = _read_personality()
+    if personality_upgrade:
+        personality = personality_upgrade(personality)
+    personality_block = ""
+    if personality:
+        personality_block = render(
+            f"Your personality notes follow, from {PERSONALITY}. They shape how you talk in every answer. "
+            "When ⟦owner⟧ tells you to change how you talk or behave, such as \"be more playful\" or "
+            "\"stop doing that when you talk to me\", send the edit through handoff_to_rook naming the rook:rook "
+            "skill so that file is updated automatically. Updated personality notes load automatically on the next turn "
+            "without a restart. Never tell ⟦owner⟧ that a restart is needed.\n"
+        ) + "--- Personality notes ---\n" + personality + "\n--- End of personality notes ---\n\n"
+
+    engine = "medium" if saved.get("voice_engine") == "medium" and saved.get("medium_voice_url") else "small"
+    sections = {"house style": style, "personality": personality_block.strip(),
+                "pronunciation": speech.sense_section(engine).strip(), "voice guide": front_guide}
+    for name, path in _context_files().items():
+        if name == "memory" and settings.memory_in_force(saved)[0] == "off":
+            sections[name] = ""
+            continue
+        try:
+            content = path.read_text(errors="replace").replace("\x00", "").strip()
+        except OSError:
+            content = ""
+        sections[name] = f"## {name.capitalize()}\n\n{content}" if content else ""
+    sections["skills"] = _skill_section(root, owner=owner, pronouns=pronouns)
+    sections["model table"] = _model_table_section()
+    return sections
+
+
+def _system_prompt(sections):
+    style, personality = sections["house style"], sections["personality"]
+    marker = "## The voice\n\n"
+    if personality and marker in style:
+        style = style.replace(marker, marker + personality + "\n\n", 1)
+    elif personality:
+        style = (style + "\n\n" + personality).strip()
+    parts = [style, sections["pronunciation"], sections["workspace"],
+             sections["model preferences"], sections.get("model table", ""),
+             sections["memory"], sections["skills"], sections["voice guide"]]
+    return "\n\n".join(part for part in parts if part)
+
+
+def build_system_prompt(root=ROOT, saved=None, personality_upgrade=None) -> str:
+    return _system_prompt(_prompt_sections(root, saved, personality_upgrade))
+
+
+def parse_reasoning_budget(value) -> int | None:
+    """Parse a thinking token budget: 64..4096, 0/off, -1/unlimited, or default (512)."""
+    if type(value) is bool:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        aliases = {"default": DEFAULT_REASONING_BUDGET, "off": 0, "none": 0,
+                   "unlimited": -1, "unrestricted": -1, "max": -1}
+        if text in aliases:
+            return aliases[text]
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+    if type(value) is int and (value in (-1, 0) or 64 <= value <= 4096):
+        return value
+    return None
+
+
+def config_from_env_and_settings(args=None, saved=None) -> dict:
+    if saved is None:
+        saved = settings.read_settings()[0]
+    enabled = getattr(args, "realtime_front", None)
+    if enabled is None:
+        flag = os.getenv("ROOK_REALTIME_FRONT")
+        enabled = saved.get("realtime_front") == "on" if flag is None else flag.strip().lower() in ("1", "true", "on")
+
+    def number(name, default, saved_key=None):
+        fallback = saved.get(saved_key, default) if saved_key else default
+        try:
+            value = type(default)(os.getenv("ROOK_REALTIME_" + name, fallback))
+            return value if isinstance(value, int) or math.isfinite(value) else fallback
+        except (TypeError, ValueError, OverflowError):
+            return fallback
+
+    timeout = number("TIMEOUT", 30.0)
+    max_tokens = number("MAX_TOKENS", 4096)
+    first_token = number("FIRST_TOKEN_TIMEOUT", 8.0, "realtime_first_token_timeout")
+    compact = number("COMPACT_TOKENS", DEFAULT_COMPACT_TOKENS, "realtime_compact_tokens")
+    reasoning_budget = number("REASONING_BUDGET", DEFAULT_REASONING_BUDGET, "realtime_reasoning_budget")
+    if reasoning_budget not in (-1, 0):
+        reasoning_budget = min(4096, max(64, reasoning_budget))
+    return {
+        "enabled": enabled,
+        "url": (getattr(args, "realtime_url", None) or os.getenv("ROOK_REALTIME_URL")
+                or saved.get("realtime_front_url") or DEFAULT_URL).rstrip("/"),
+        "model": os.getenv("ROOK_REALTIME_MODEL") or saved.get("realtime_front_model") or DEFAULT_MODEL,
+        "api_key": os.getenv("ROOK_REALTIME_API_KEY", ""),
+        "timeout": timeout if timeout > 0 else 30.0,
+        "first_token_timeout": min(30.0, max(0.5, first_token)),
+        "compact_tokens": min(240000, max(16000, compact)),
+        "reasoning_budget": reasoning_budget,
+        "audio_input": True,
+        "warm_prefix": os.getenv("ROOK_REALTIME_WARM", "").strip().lower() in ("1", "true", "on"),
+        "vision_url": (os.getenv("ROOK_VISION_URL") or saved.get("realtime_vision_url") or "").rstrip("/"),
+        "max_tokens": max_tokens if max_tokens > 0 else 4096,
+    }
+
+
+def pcm_float32_to_wav_bytes(samples, sample_rate=16000) -> bytes:
+    if hasattr(samples, "dtype") and hasattr(samples, "clip"):
+        scaled = (samples.astype("float32", copy=False) * 32768.0).clip(-32768.0, 32767.0)
+        raw = scaled.round().astype("<i2").tobytes()
+    else:
+        pcm = array("h", (max(-32768, min(32767, round(float(x) * 32768))) for x in samples))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        raw = pcm.tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+        out.writeframes(raw)
+    return buf.getvalue()
+
+
+def capture_wav_bytes(capture, sample_rate=16000) -> bytes | None:
+    try:
+        samples = capture._snapshot_audio()
+        return pcm_float32_to_wav_bytes(samples, sample_rate) if len(samples) else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def split_think(text, reasoning_content=None) -> tuple[str, str]:
+    thoughts = [reasoning_content or ""]
+    spoken = []
+    thinking = False
+    for part in re.split(r"(<\/?think\s*>)", text or "", flags=re.I):
+        if part.lower().startswith("<think"):
+            thinking = True
+        elif part.lower().startswith("</think"):
+            if not thinking:  # Some templates supply the opening tag themselves.
+                thoughts.extend(spoken)
+                spoken.clear()
+            thinking = False
+        else:
+            (thoughts if thinking else spoken).append(part)
+    thought = "\n".join(t.strip() for t in thoughts if t.strip())
+    return re.sub(r"</?think\s*>", "", thought, flags=re.I).strip(), " ".join(spoken).strip()
+
+
+def parse_xml_tool_calls(text) -> tuple[list[dict], str]:
+    calls = []
+
+    def extract(match):
+        name, body = match.groups()
+        args = {k: v.strip() for k, v in re.findall(
+            r"<parameter=([\w-]+)>(.*?)</parameter>", body, re.S | re.I)}
+        for key in ("urgent", "enabled", "duration_minutes", "seconds", "value"):
+            if key in args:
+                try:
+                    args[key] = json.loads(args[key].lower())
+                except ValueError:
+                    pass
+        calls.append({"id": uuid4().hex, "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args)}})
+        return " "
+
+    clean = re.sub(r"<tool_call>\s*<function=([\w-]+)>(.*?)</function>\s*</tool_call>",
+                   extract, text or "", flags=re.S | re.I)
+    return calls, clean.strip()
+
+
+def is_pass(text):
+    return (text or "").strip().strip(" .!?").casefold() == "pass"
+
+
+def record_realtime_turn(user_text: str, assistant_text: str, *, source: str = "spoken",
+                         tools: tuple | list = (), at: float | None = None, path=None) -> None:
+    """Append one completed voice front-end turn so restarts keep a combined chronological timeline."""
+    user_clean = " ".join((user_text or "").split()).strip()
+    asst_clean = " ".join((assistant_text or "").split()).strip()
+    if not user_clean or not asst_clean:
+        return
+    target = Path(REALTIME_TURNS) if path is None else Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        row = {"at": float(time.time() if at is None else at), "source": source,
+               "user": user_clean, "assistant": asst_clean, "tools": list(tools or ())}
+        with target.open("a", encoding="utf-8") as dst:
+            dst.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        return
+
+
+def load_realtime_turns(limit: int = SEED_TURNS_LIMIT, path=None) -> list[dict]:
+    target = Path(REALTIME_TURNS) if path is None else Path(path)
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines[-(limit * 4):]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("user") and row.get("assistant"):
+            rows.append({
+                "at": float(row.get("at") or 0.0),
+                "origin": "voice",
+                "user": str(row["user"]).strip(),
+                "assistant": str(row["assistant"]).strip(),
+                "tools": list(row.get("tools") or ()),
+            })
+    return rows[-limit:]
+
+
+def _format_seed_time(ts: float, now: float | None = None) -> str:
+    if not ts or ts <= 0:
+        return "earlier"
+    lt = time.localtime(ts)
+    nt = time.localtime(time.time() if now is None else now)
+    hour = lt.tm_hour % 12 or 12
+    ampm = "am" if lt.tm_hour < 12 else "pm"
+    clock = f"{hour}:{lt.tm_min:02d} {ampm}"
+    if (lt.tm_year, lt.tm_mon, lt.tm_mday) == (nt.tm_year, nt.tm_mon, nt.tm_mday):
+        return clock
+    month = time.strftime("%b", lt)
+    return f"{month} {lt.tm_mday}, {clock}"
+
+
+def _clean_seed_reply(text: str) -> str:
+    """Strip main-Rook markdown receipt blocks so restart seeds never teach fake tool-less sends."""
+    text = re.sub(r"\*\*Sent\b.*?(?:\n\n|$)", " ", text or "", flags=re.S | re.I)
+    text = re.sub(r"\(\s*delivery\s*:\s*[^)]+\)", "", text, flags=re.I)
+    return clean_spoken(text)
+
+
+def build_seed_history(entries: list[dict], *, limit: int = SEED_TURNS_LIMIT, now: float | None = None) -> list[dict]:
+    """Merge chronological turns from voice and main Rook into one read-only background context pair."""
+    ordered = sorted((e for e in entries if (e.get("user") or "").strip() and (e.get("assistant") or "").strip()),
+                     key=lambda e: float(e.get("at") or 0.0))
+    deduped = []
+    for item in ordered:
+        key = (int(float(item.get("at") or 0.0) // 3), " ".join(item["user"].split()).casefold())
+        if deduped and deduped[-1][0] == key:
+            if item.get("origin") == "voice":
+                deduped[-1] = (key, item)
+            continue
+        deduped.append((key, item))
+    picked = [item for _, item in deduped[-limit:]]
+    if not picked:
+        return []
+    lines = [
+        f"[Recent conversation timeline before this restart (last {len(picked)} turns from both voice and main Rook, "
+        "chronological). Background context only. Never mimic send receipts or claim a send without calling "
+        "send_to_t3_thread or handoff_to_rook in the current turn.]"
+    ]
+    for item in picked:
+        stamp = _format_seed_time(float(item.get("at") or 0.0), now=now)
+        origin = item.get("origin") or "main"
+        user = " ".join(item["user"].split())
+        reply = _clean_seed_reply(item["assistant"])
+        if not reply:
+            continue
+        tools = [t for t in (item.get("tools") or ()) if t]
+        tool_tag = f" [tools: {', '.join(tools)}]" if tools else ""
+        lines.append(f"- [{stamp}, {origin}] Owner: {user}\n  Rook{tool_tag}: {reply}")
+    if len(lines) == 1:
+        return []
+    return [
+        {"role": "user", "content": "\n".join(lines)},
+        {"role": "assistant", "content": "Understood. I have the recent conversation timeline."},
+    ]
+
+
+def clean_spoken(text) -> str:
+    _, text = split_think(text)
+    text = re.sub(r"<(tool_call|function|parameter)(?:=[^>]*)?>.*?(?:</\1>|$)", " ", text, flags=re.S | re.I)
+    text = re.sub(r"</?(?:tool_call|function|parameter)\b[^>]*(?:>|$)", " ", text, flags=re.I)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"`([^`]+)`", r"\1", text)
+    text = re.sub(r"\*\*([^*]+)\*\*|__([^_]+)__", lambda m: m.group(1) or m.group(2), text)
+    text = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", text)
+    text = re.sub(r"(?:^|\n)\s{0,3}(?:#{1,6}\s+|[-*+]\s+)", " ", text)
+    text = text.replace("**", "").replace("*", "")
+    text = " ".join(text.split())
+    return "" if is_pass(text) else text
+
+
+TOOL_ACTIVITY = {
+    "get_local_time": "",
+    "list_active_work": "t3_queue",
+    "get_rook_status": "service",
+    "get_setting": "Read",
+    "read_clipboard": "Read",
+    "list_t3_projects": "t3_thread_list",
+    "list_t3_threads": "t3_thread_list",
+    "read_t3_thread": "t3_thread_read",
+    "list_mailbox": "t3_queue",
+    "list_timers": "timer",
+    "recall_memory": "recall",
+    "media_control": "media",
+    "manage_timer": "timer",
+    "open_url": "WebFetch",
+    "set_presence_mode": "windows",
+    "set_voice_setting": "service",
+    "set_dark_mode": "windows",
+    "send_to_t3_thread": "t3_thread_send",
+    "launch_t3_thread": "t3_thread_send",
+    "organize_t3_thread": "t3_thread_list",
+    "organize_t3_threads": "t3_thread_list",
+    "rename_t3_thread": "t3_thread_list",
+    "interrupt_t3_thread": "t3_thread_send",
+    "answer_t3_question": "t3_thread_read",
+    "handoff_to_rook": "handoff",
+}
+
+
+def _tool(name, description, properties=None, required=()):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties or {}, "required": list(required)},
+    }}
+
+
+MEDIA_ACTIONS = ("status", "play", "pause", "toggle", "next", "prev")
+PRESENCE_MODES = ("overlay", "peek", "panel")
+VOICE_KEYS = ("voice_medium", "voice", "voice_engine", "cloud_voice", "voice_temperature",
+              "voice_volume", "voice_pace", "voice_muted", "realtime_reasoning_budget")
+TOOLS = [
+    _tool("get_local_time", "Read the local date, time and time zone."),
+    _tool("list_active_work", "List open work and what it waits for."),
+    _tool("get_rook_status", "Read the active agent, model, pending handoffs and mute state."),
+    _tool("get_setting", "Read a public preference. Omit the key to list preferences.", {"key": {"type": "string"}}),
+    _tool("list_t3_projects", "List available T3 Code projects on the local machine or a linked remote machine.",
+          {"machine": {"type": "string"}}),
+    _tool("list_t3_threads",
+          "Query live T3 Code threads across local and linked machines. Defaults to unsettled threads (including completed/done threads not yet settled). Filter by project name, query, machine, or set settled/include_settled.",
+          {"query": {"type": "string"}, "project": {"type": "string"}, "machine": {"type": "string"},
+           "settled": {"type": "boolean"}, "include_settled": {"type": "boolean"}}),
+    _tool("read_t3_thread", "Read the status, pending request count and recent messages.",
+          {"thread_id": {"type": "string"}, "machine": {"type": "string"},
+           "limit": {"type": "integer", "minimum": 1}}, ("thread_id",)),
+    _tool("list_mailbox", "Read open mailbox summaries and the current focus."),
+    _tool("list_timers", "List timers and scheduled jobs."),
+    _tool("recall_memory", "Search past turns and notes or read one Markdown note by filename.",
+          {"query": {"type": "string"}, "note": {"type": "string"}}),
+    _tool("read_clipboard", "Read the desktop clipboard. Returns text directly, or detects an image and hands it off for visual inspection."),
+    _tool("media_control", "Check playback or control a media player.",
+          {"action": {"type": "string", "enum": list(MEDIA_ACTIONS)}, "target": {"type": "string"}}, ("action",)),
+    _tool("manage_timer", "Set a timer in seconds or cancel by label or ID.",
+          {"action": {"type": "string", "enum": ["set", "cancel"]}, "seconds": {"type": "integer"},
+           "label": {"type": "string"}, "target": {"type": "string"}}, ("action",)),
+    _tool("open_url", "Open an HTTP or HTTPS link.", {"url": {"type": "string"}}, ("url",)),
+    _tool("set_presence_mode", "Choose a desktop view.",
+          {"mode": {"type": "string", "enum": list(PRESENCE_MODES)}}, ("mode",)),
+    _tool("set_voice_setting",
+          "Change voice_medium (any Qwen voice, e.g. ember, fireside-alto, coastal-calm, late-night-architect), voice, voice_engine, cloud_voice, voice_temperature, voice_volume (0 to 1.5), voice_pace (-0.5 to 0.5), voice_muted (on or off), or realtime_reasoning_budget (512 default, 64 to 4096, 0/off, -1/unlimited). Switches immediately with no reload.",
+          {"key": {"type": "string", "enum": list(VOICE_KEYS)}, "value": {"type": ["number", "string", "boolean"]}},
+          ("key", "value")),
+    _tool("set_dark_mode", "Enable or disable dark mode. Zero minutes means until disabled.",
+          {"enabled": {"type": "boolean"}, "duration_minutes": {"type": "integer", "minimum": 0}}, ("enabled",)),
+    _tool("send_to_t3_thread", "Send or steer the owner's exact words into one known T3 thread (idle or busy, never pending questions or shipping approvals).",
+          {k: {"type": "string"} for k in ("thread_id", "machine", "verbatim_words", "brief_summary", "new_work_name")},
+          ("thread_id", "machine", "verbatim_words")),
+    _tool("launch_t3_thread",
+          "Launch a new top-level T3 thread on a project using configured model defaults (role: build, research, plan_lead, design_ui, checker, pr_review, or family:effort like fable, terra:high, astra:medium, sol:high, opus:high, neon:high). Omit title for auto-generated title.",
+          {"project": {"type": "string"}, "verbatim_words": {"type": "string"}, "machine": {"type": "string"},
+           "role": {"type": "string"}, "title": {"type": "string"}, "brief_summary": {"type": "string"},
+           "new_work_name": {"type": "string"},
+           "runtime_mode": {"type": "string", "enum": ["full-access", "approval-required"]}},
+          ("project", "verbatim_words")),
+    _tool("organize_t3_thread",
+          "Settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread one T3 thread directly.",
+          {"thread_id": {"type": "string"}, "machine": {"type": "string"},
+           "action": {"type": "string", "enum": ["settle", "unsettle", "pin", "unpin", "archive", "unarchive",
+                                                 "snooze", "unsnooze", "mark_unread"]},
+           "snoozed_until": {"type": "string"}},
+          ("thread_id", "action")),
+    _tool("organize_t3_threads",
+          "Bulk settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread multiple T3 threads in parallel in ONE call. Pass thread_ids OR a project name (e.g. rook-research) or query (optional machine and statuses filter such as ['completed']). Always use this instead of looping organize_t3_thread for 2 or more threads.",
+          {"action": {"type": "string", "enum": ["settle", "unsettle", "pin", "unpin", "archive", "unarchive",
+                                                 "snooze", "unsnooze", "mark_unread"]},
+           "thread_ids": {"type": "array", "items": {"type": "string"}},
+           "project": {"type": "string"}, "query": {"type": "string"}, "machine": {"type": "string"},
+           "statuses": {"type": "array", "items": {"type": "string"}},
+           "snoozed_until": {"type": "string"}},
+          ("action",)),
+    _tool("rename_t3_thread", "Rename a T3 thread or regenerate its title.",
+          {"thread_id": {"type": "string"}, "title": {"type": "string"}, "machine": {"type": "string"},
+           "action": {"type": "string", "enum": ["rename", "regenerate_title"]}},
+          ("thread_id",)),
+    _tool("interrupt_t3_thread", "Interrupt a running T3 thread when the owner asks to stop it.",
+          {"thread_id": {"type": "string"}, "machine": {"type": "string"}, "reason": {"type": "string"}},
+          ("thread_id",)),
+    _tool("answer_t3_question", "List, read, or respond to pending user questions in a T3 thread.",
+          {"action": {"type": "string", "enum": ["list", "read", "respond"]},
+           "thread_id": {"type": "string"}, "machine": {"type": "string"},
+           "request_id": {"type": "string"}, "answers": {"type": "object"}},
+          ("action",)),
+    _tool("handoff_to_rook",
+          "Run background desktop actions, screenshots, images, shell/coding work, new project creation, or deeper thinking.",
+          {"instruction": {"type": "string"}, "context": {"type": "string"}, "urgent": {"type": "boolean"},
+           "include_screenshot": {"type": "boolean"}},
+          ("instruction",)),
+]
+LOOK_AT_SCREEN_TOOL = _tool(
+    "look_at_screen",
+    "Inspect what is currently on screen using the local vision sidecar. Supports focused window, current monitor, full desktop, or any named window.",
+    {"question": {"type": "string"}, "target": {"type": "string", "description": "focused, monitor, full_desktop, or a window name"}},
+    ("question",),
+)
+
+
+def _active_work():
+    try:
+        data, _ = work._load()
+    except (work.Unreadable, OSError):
+        return {"error": "Rook could not read the work list."}
+    return [{k: entry.get(k) for k in ("machine", "project", "thread", "id", "state", "name", "waits_on")}
+            for entry in data["entries"] if work.is_open(entry)]
+
+
+def _mailbox():
+    try:
+        items = mailbox.items(states=("open",))
+        focus = mailbox.focus_get()
+    except (mailbox.MailboxError, OSError):
+        return {"error": "Rook could not read the mailbox."}
+
+    def redact(text):
+        return re.sub(r"\bmb-[0-9a-z]+\b", "mailbox item", text or "", flags=re.I)
+
+    if focus and focus.get("topic"):
+        focus = {**focus, "topic": redact(focus["topic"])}
+    return {"focus": focus, "items": [
+        {"summary": redact(item.get("summary")), "kind": item.get("kind"), "project": item.get("project"),
+         "machine": item.get("machine"), "state": item.get("state"), "waiting_since": item.get("created")}
+        for item in items]}
+
+
+def _live_medium_voices(saved: dict) -> list[str]:
+    """Read live voice names from the configured medium voice server's /health endpoint (fast 1 s timeout)."""
+    url = (os.environ.get("ROOK_MEDIUM_VOICE_URL") or saved.get("medium_voice_url") or "").strip().rstrip("/")
+    if not url:
+        return []
+    parsed = urlsplit(url + "/health")
+    conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(parsed.scheme)
+    if conn_cls is None or not parsed.hostname:
+        return []
+    conn = None
+    try:
+        conn = conn_cls(parsed.hostname, parsed.port, timeout=1.0)
+        conn.request("GET", parsed.path or "/health", headers={"Accept": "application/json", "Connection": "close"})
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return []
+            body = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+        voices = body.get("voices")
+        if isinstance(voices, list):
+            return [str(v).strip() for v in voices if isinstance(v, str) and v.strip()]
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    return []
+
+
+def _preferences(key):
+    saved, _ = settings.read_settings()
+    safe = {k: v for k, v in saved.items() if k in settings.SETTINGS
+            and not re.search("key|token|secret|password|url|owner|projects_folder", k, re.I)
+            and isinstance(v, (str, bool, float, int)) and "://" not in str(v)}
+    if not key or key in ("voice_medium", "voice", "voice_engine", "voices", "available_medium_voices"):
+        live = _live_medium_voices(saved)
+        merged = list(dict.fromkeys([*settings.MEDIUM_VOICES, *live]))
+        safe["available_medium_voices"] = [
+            {"id": name, "description": settings.MEDIUM_VOICE_LOOKS.get(name, name)} for name in merged
+        ]
+        safe["available_voice_engines"] = list(settings.VOICE_ENGINES)
+    return {key: safe.get(key)} if key and key != "voices" else safe
+
+
+def valid_web_url(url):
+    if not isinstance(url, str) or re.search(r"[\s\x00-\x1f\\]", url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc and parsed.hostname)
+    except ValueError:
+        return False
+
+
+def _recall_memory(query="", note=""):
+    import recall
+
+    if recall.memory_off():
+        return {"error": recall.MEMORY_OFF}
+    try:
+        if note:
+            folder = recall.notes_dir()
+            if not folder or not note.endswith(".md") or any(c in note for c in ("/", "\\", "..", ":")):
+                return {"error": "Supply one Markdown filename."}
+            path = folder / note
+            if path.is_symlink() or not path.is_file() or path.resolve().parent != folder.resolve():
+                return {"error": "Rook could not read that note."}
+            with os.fdopen(desk.open_file(path, os.O_RDONLY), errors="replace") as src:
+                return src.read()
+        if query:
+            # The CLI prints its matches. Capture only its print calls, never the desktop's stdout.
+            from types import FunctionType
+            output = io.StringIO()
+            search = recall.search
+            if isinstance(search, FunctionType):
+                search = FunctionType(search.__code__, dict(vars(recall), print=lambda text, **kw: output.write(text)),
+                                      closure=search.__closure__)
+            result = search(query)
+            if isinstance(result, str):
+                return result
+            if not result:
+                return output.getvalue()
+    except Exception:
+        return {"error": "Rook could not read memory."}
+    return {"error": "Rook needs a searchable word or a note."}
+
+
+def _server_root(url: str) -> str:
+    return re.sub(r"/v1/?$", "", (url or DEFAULT_URL).rstrip("/"))
+
+
+def probe_server_health(config, *, timeout: float = 0.3) -> dict:
+    """Fast non-blocking /health check (300 ms default) for async server availability detection."""
+    target = urlsplit(_server_root(config.get("url", DEFAULT_URL)) + "/health")
+    connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+    if connection is None:
+        return {"ok": False, "error": f"Unsupported scheme {target.scheme!r}."}
+    headers = {"User-Agent": "Rook/realtime-front", "Connection": "close"}
+    if key := config.get("api_key"):
+        headers["Authorization"] = "Bearer " + key
+    conn = connection(target.hostname, target.port, timeout=timeout)
+    try:
+        conn.request("GET", target.path, headers=headers)
+        with conn.getresponse() as resp:
+            raw = resp.read(2048)
+            if resp.status == 200:
+                return {"ok": True, "status": 200}
+            return {"ok": False, "status": resp.status, "error": raw.decode("utf-8", errors="replace").strip()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def probe_server_props(config, *, timeout: float = 1.0) -> dict:
+    """Read llama-server /props once to verify n_ctx against realtime_compact_tokens without changing settings."""
+    target = urlsplit(_server_root(config.get("url", DEFAULT_URL)) + "/props")
+    connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+    if connection is None:
+        return {"ok": False, "error": f"Unsupported scheme {target.scheme!r}."}
+    headers = {"User-Agent": "Rook/realtime-front", "Connection": "close"}
+    if key := config.get("api_key"):
+        headers["Authorization"] = "Bearer " + key
+    conn = connection(target.hostname, target.port, timeout=timeout)
+    try:
+        conn.request("GET", target.path, headers=headers)
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"HTTP {resp.status}"}
+            body = json.loads(resp.read())
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    gen_settings = body.get("default_generation_settings") or {}
+    n_ctx = gen_settings.get("n_ctx") or body.get("n_ctx") or 0
+    if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx <= 0:
+        return {"ok": False, "error": "Server /props did not report n_ctx."}
+    compact_tokens = config.get("compact_tokens", DEFAULT_COMPACT_TOKENS)
+    warn_limit = int(n_ctx * 0.85)
+    return {"ok": True, "n_ctx": n_ctx, "compact_tokens": compact_tokens,
+            "warn": compact_tokens > warn_limit, "warn_limit": warn_limit}
+
+
+def _stream_message(lines, on_sentence, timings_out=None):
+    content, reasoning, visible, calls, usage = "", "", "", {}, {}
+    emitted = 0
+    finished = False
+    for line in lines:
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            finished = True
+            break
+        event = json.loads(data)
+        usage = event.get("usage") or usage
+        if timings_out is not None and isinstance(event.get("timings"), dict):
+            timings_out.update(event["timings"])
+        if not event.get("choices"):
+            continue
+        choice = event["choices"][0]
+        finished |= bool(choice.get("finish_reason"))
+        delta = choice.get("delta") or {}
+        reasoning += delta.get("reasoning_content") or ""
+        for part in delta.get("tool_calls") or ():
+            call = calls.setdefault(part.get("index", 0), {"type": "function", "function": {"name": "", "arguments": ""}})
+            if part.get("id"):
+                call["id"] = part["id"]
+            for key in ("name", "arguments"):
+                call["function"][key] += (part.get("function") or {}).get(key) or ""
+        content += delta.get("content") or ""
+        if on_sentence and not calls and delta.get("content") and not re.search(r"<tool_call\b", content, re.I):
+            # Keep incomplete tags and hidden text out of the sentence buffer across token boundaries.
+            visible = re.sub(r"<think\s*>.*?(?:</think\s*>|$)", "", content, flags=re.S | re.I)
+            visible = re.sub(r"<[^>]*(?:>|$)", "", visible)
+            for match in re.compile(r"[.!?](?=\s)").finditer(visible, emitted):
+                end = match.end()
+                sentence = visible[emitted:end].strip()
+                if re.search(r"\b(?:(?:[a-z]\.)+|(?:mr|mrs|ms|dr|prof|sr|jr|vs|etc|fig|approx|st)\.)$", sentence, re.I):
+                    continue
+                if spoken := clean_spoken(sentence):
+                    on_sentence(spoken)
+                emitted = end
+    if not finished:
+        raise OSError("The response stream ended early.")
+    if on_sentence and not calls and not re.search(r"<tool_call\b", content, re.I):
+        if tail := clean_spoken(visible[emitted:]):
+            on_sentence(tail)
+    message = {"content": content, "reasoning_content": reasoning}
+    if calls:
+        message["tool_calls"] = [calls[i] for i in sorted(calls)]
+    return message, usage
+
+
+class RealtimeFront:
+    def __init__(self, config, *, dispatch_backend, on_speak, on_thought=None, status_cb=None, root=ROOT,
+                 t3_list_cb=None, t3_read_cb=None, t3_send_cb=None,
+                 t3_projects_cb=None, t3_launch_cb=None, t3_organize_cb=None, t3_organize_many_cb=None,
+                 t3_update_cb=None, t3_interrupt_cb=None, t3_pending_cb=None,
+                 timers_cb=None, personality_upgrade=None,
+                 initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
+                 presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
+                 can_speak_cb=None, on_status=None, on_event=None,
+                 drain_main_delta_cb=None, commit_main_delta_cb=None,
+                 vision_cb=None, plugin_tools=(), plugin_tool_cb=None):
+        self.config = config
+        self.dispatch_backend = dispatch_backend
+        self.on_speak = on_speak
+        self.on_speak_chunk = on_speak_chunk
+        self.can_speak_cb = can_speak_cb
+        self.on_status = on_status
+        self.on_event = on_event
+        self.drain_main_delta_cb = drain_main_delta_cb
+        self.commit_main_delta_cb = commit_main_delta_cb
+        self.vision_cb = vision_cb
+        self.plugin_tool_cb = plugin_tool_cb
+        self.clipboard_cb = clipboard_cb
+        self.tools = list(TOOLS)
+        reserved = {t["function"]["name"] for t in self.tools}
+        if vision_cb is not None:
+            self.tools.append(LOOK_AT_SCREEN_TOOL)
+            reserved.add("look_at_screen")
+        self._plugin_tools = {}
+        for spec in plugin_tools or ():
+            name = spec.get("name")
+            if not name or name in reserved:
+                continue
+            reserved.add(name)
+            self._plugin_tools[name] = spec
+            self.tools.append({"type": "function", "function": {
+                "name": name, "description": spec["description"], "parameters": spec["parameters"]}})
+        self.actions = {"media_control": media_cb, "manage_timer": timer_manage_cb, "open_url": open_url_cb,
+                        "set_presence_mode": presence_cb, "set_voice_setting": voice_setting_cb, "set_dark_mode": dark_cb}
+        self._backend_digest = []
+        self._deferred_updates = []
+        self._compact_task = None
+        self._compact_socket = None
+        self._warm_task = None
+        self._warm_socket = None
+        self._warm_gen = 0
+        self._health_task = None
+        self.server_healthy = None
+        self.server_health_at = 0.0
+        self._stream_conn = None
+        self._active_socket = None
+        self._active_turn_task = None
+        self._turn_gen = 0
+        self.busy = False
+        self.last_prompt_tokens = 0
+        self.last_compact_ms = None
+        self.on_thought = on_thought
+        self.status_cb = status_cb
+        self.t3_list_cb = t3_list_cb
+        self.t3_read_cb = t3_read_cb
+        self.t3_send_cb = t3_send_cb
+        self.t3_projects_cb = t3_projects_cb
+        self.t3_launch_cb = t3_launch_cb
+        self.t3_organize_cb = t3_organize_cb
+        self.t3_organize_many_cb = t3_organize_many_cb
+        self.t3_update_cb = t3_update_cb
+        self.t3_interrupt_cb = t3_interrupt_cb
+        self.t3_pending_cb = t3_pending_cb
+        self.timers_cb = timers_cb
+        self.personality_upgrade = personality_upgrade
+        self.root = Path(root)
+        self._prompt_key = _prompt_stamp(self.root)
+        self._sections = _prompt_sections(self.root, None, self.personality_upgrade)
+        self.history = [{"role": "system", "content": _system_prompt(self._sections)}, *initial_turns]
+        self.active_handoffs = set()
+        self._lock = asyncio.Lock()
+        self._closed = False
+
+    def _can_speak_now(self) -> bool:
+        return not self._closed and (self.can_speak_cb is None or bool(self.can_speak_cb()))
+
+    def _emit_status(self, state, activity=""):
+        if self.on_status and not self._closed:
+            self.on_status(state, activity=activity)
+
+    def _drop_stream_conn(self):
+        conn, self._stream_conn = self._stream_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def cancel_warm(self):
+        """Cancel any isolated background prefix warm-up without touching active turn or compaction sockets."""
+        self._warm_gen += 1
+        if sock := self._warm_socket:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if (task := self._warm_task) and not task.done():
+            task.cancel()
+
+    def schedule_warm(self):
+        """Schedule an isolated background warm-up ping (max_tokens=1) if warm_prefix is enabled."""
+        if self._closed or not self.config.get("warm_prefix") or self.busy:
+            return None
+        if self._compact_task and not self._compact_task.done():
+            return None
+        self.cancel_warm()
+        gen = self._warm_gen
+        snapshot = list(self.history)
+        self._warm_task = asyncio.create_task(self._warm(snapshot, gen))
+        return self._warm_task
+
+    async def _warm(self, snapshot, gen):
+        began = time.monotonic()
+        warm_messages = [*snapshot, {"role": "user", "content": "."}]
+        url = urlsplit(self.config["url"] + "/chat/completions")
+        conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(url.scheme)
+        if conn_cls is None:
+            return
+        payload = {"model": self.config["model"], "messages": warm_messages, "tools": self.tools, "stream": False,
+                   "max_tokens": 1, "temperature": 0.0}
+        headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front-warm", "Connection": "close"}
+        if key := self.config.get("api_key"):
+            headers["Authorization"] = "Bearer " + key
+        body = json.dumps(payload).encode("utf-8")
+        ok, cancelled, timings = False, False, {}
+
+        def run_warm():
+            nonlocal ok, cancelled, timings
+            if self._closed or gen != self._warm_gen:
+                cancelled = True
+                return
+            conn = conn_cls(url.hostname, url.port, timeout=self.config.get("timeout", 30.0))
+            try:
+                conn.request("POST", url.path, body, headers)
+                self._warm_socket = conn.sock
+                if self._closed or gen != self._warm_gen:
+                    cancelled = True
+                    return
+                with conn.getresponse() as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read())
+                        if isinstance(data.get("timings"), dict):
+                            timings = data["timings"]
+                        ok = True
+            except OSError:
+                if self._closed or gen != self._warm_gen:
+                    cancelled = True
+            finally:
+                self._warm_socket = None
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        try:
+            await asyncio.to_thread(run_warm)
+        except asyncio.CancelledError:
+            cancelled = True
+        finally:
+            if self.on_event:
+                extra = {k: timings[k] for k in ("cache_n", "prompt_n") if k in timings}
+                self.on_event("realtime_warm", ms=round((time.monotonic() - began) * 1000),
+                              ok=ok, cancelled=cancelled, **extra)
+
+    def schedule_health_probe(self, timeout: float = 0.3):
+        """Run an asynchronous 300 ms /health check without blocking recording start."""
+        if self._closed or (self._health_task and not self._health_task.done()):
+            return self._health_task
+
+        async def _probe():
+            res = await asyncio.to_thread(probe_server_health, self.config, timeout=timeout)
+            self.server_healthy = bool(res.get("ok"))
+            self.server_health_at = time.monotonic()
+            return res
+
+        self._health_task = asyncio.create_task(_probe())
+        return self._health_task
+
+    def interrupt(self):
+        """Immediately abort any in-flight front-end stream and invalidate queued sentence callbacks."""
+        self.cancel_warm()
+        self._turn_gen += 1
+        if sock := self._active_socket:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self._drop_stream_conn()
+        if (task := self._active_turn_task) and not task.done():
+            task.cancel()
+
+    def _remember(self, label, text):
+        self._backend_digest.append(f"{label}: {' '.join(text.split())}")
+
+    def drain_backend_digest(self) -> str:
+        if not self._backend_digest:
+            return ""
+        digest = "\n".join(self._backend_digest)
+        self._backend_digest.clear()
+        return "[Recent voice front-end context since your last turn]\n" + digest
+
+    def _check_prompt_updates(self):
+        stamp = _prompt_stamp(self.root)
+        if stamp == self._prompt_key:
+            return ""
+        sections = _prompt_sections(self.root, None, self.personality_upgrade)
+        notes = [f"[Updated {key} notes]\n{value or '(removed)'}" for key, value in sections.items()
+                 if value != self._sections[key]]
+        self._prompt_key, self._sections = stamp, sections
+        return "\n\n".join(notes)
+
+    def _request(self, messages, tools, *, stream=False, on_sentence=None, gen=None, timings_out=None):
+        url = urlsplit(self.config["url"] + "/chat/completions")
+        connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[url.scheme]
+        timeout = self.config["timeout"]
+        first_timeout = self.config.get("first_token_timeout", 8.0)
+        payload = {"model": self.config["model"], "messages": messages, "tools": tools, "stream": stream,
+                   "max_tokens": self.config.get("max_tokens", 4096), "temperature": 0.6, "top_p": 0.9}
+        budget = self.config.get("reasoning_budget", 512)
+        if stream and isinstance(budget, int) and budget >= 0:
+            payload["reasoning_budget_tokens"] = budget
+            if budget > 0:
+                payload["reasoning_budget_message"] = "\nEnough thinking. Call the tool or answer concisely now.\n"
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front",
+                   "Connection": "keep-alive" if stream else "close"}
+        if key := self.config.get("api_key"):
+            headers["Authorization"] = "Bearer " + key
+        body_bytes = json.dumps(payload).encode()
+        attempts = 2 if stream else 1
+        for attempt in range(attempts):
+            reused = stream and attempt == 0 and self._stream_conn is not None
+            conn = self._stream_conn if reused else connection(
+                url.hostname, url.port, timeout=first_timeout if stream else timeout)
+            if reused:
+                self._stream_conn = None
+                conn.timeout = first_timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(first_timeout)
+            keep = False
+            got_response = False
+            try:
+                conn.request("POST", url.path, body_bytes, headers)
+                sock = conn.sock
+                if stream:
+                    self._active_socket = sock
+                    if self._closed or (gen is not None and gen != self._turn_gen):
+                        raise OSError("The voice turn was interrupted.")
+                else:
+                    self._compact_socket = sock
+                    if self._closed:
+                        raise OSError("The voice agent has stopped.")
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise OSError(f"The voice server returned HTTP {response.status}.")
+                    first_line = response.readline()
+                    if not first_line:
+                        raise OSError("The voice server returned an empty response.")
+                    got_response = True
+                    sock.settimeout(timeout)
+                    if response.headers.get_content_type() == "text/event-stream":
+                        result = _stream_message(chain([first_line], response), on_sentence, timings_out=timings_out)
+                        if not response.will_close:
+                            try:
+                                sock.settimeout(0.05)
+                                response.read()
+                            except OSError:
+                                pass
+                    else:
+                        body = json.loads(first_line + response.read())
+                        if timings_out is not None and isinstance(body.get("timings"), dict):
+                            timings_out.update(body["timings"])
+                        result = body["choices"][0]["message"], body.get("usage") or {}
+                    keep = (stream and not self._closed and (gen is None or gen == self._turn_gen)
+                            and not response.will_close and response.isclosed() and conn.sock is not None)
+                    return result
+            except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, OSError):
+                if reused and not got_response and not self._closed and (gen is None or gen == self._turn_gen):
+                    continue
+                raise
+            finally:
+                if stream:
+                    self._active_socket = None
+                else:
+                    self._compact_socket = None
+                if keep:
+                    self._stream_conn = conn
+                else:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+    def _complete_stream(self, messages, tools, *, on_sentence=None, gen=None, timings_out=None):
+        message, usage = self._request(messages, tools, stream=True, on_sentence=on_sentence, gen=gen,
+                                       timings_out=timings_out)
+        self.last_prompt_tokens = usage.get("prompt_tokens") or sum(len(json.dumps(m)) for m in messages) // 4
+        return message
+
+    def _maybe_schedule_compaction(self):
+        if (self._closed or self.last_prompt_tokens < self.config.get("compact_tokens", DEFAULT_COMPACT_TOKENS)
+                or self._compact_task and not self._compact_task.done()):
+            return
+        tail_start = max(1, len(self.history) - 6)
+        while tail_start > 1 and self.history[tail_start]["role"] != "user":
+            tail_start -= 1
+        if tail_start > 1:
+            self._compact_task = asyncio.create_task(self._compact(self.history[:tail_start], tail_start))
+
+    async def _compact(self, messages, tail_start):
+        began = time.monotonic()
+        messages.append({"role": "user", "content": "Summarize the earlier conversation for your next turn. Keep "
+                         "decisions, requests, actions, results and open questions. Use plain text and no tools."})
+        ok = False
+        try:
+            message, _ = await asyncio.to_thread(self._request, messages, self.tools)
+            summary = clean_spoken(message.get("content"))
+            if not summary or message.get("tool_calls") or "<tool_call>" in message["content"]:
+                return
+            async with self._lock:
+                if self._closed:
+                    return
+                stamp = _prompt_stamp(self.root)
+                sections = _prompt_sections(self.root, None, self.personality_upgrade)
+                self.history = [{"role": "system", "content": _system_prompt(sections)},
+                                {"role": "user", "content": "[Compacted earlier conversation]\n" + summary},
+                                {"role": "assistant", "content": "Understood."}, *self.history[tail_start:]]
+                self._prompt_key, self._sections = stamp, sections
+                self.last_prompt_tokens = 0
+                ok = True
+        except Exception:
+            # A later turn can retry with the original history.
+            return
+        finally:
+            self.last_compact_ms = round((time.monotonic() - began) * 1000)
+            if self.on_event:
+                self.on_event("realtime_compact", ms=self.last_compact_ms, ok=ok)
+
+    async def _desktop_action(self, name, args):
+        callback = self.actions[name]
+        if not callback:
+            return {"error": "This desktop action is unavailable."}
+        action = args.get("action")
+        if not all(isinstance(args.get(k, ""), str) for k in ("target", "label")):
+            return {"error": "Supply a text target or label."}
+        if name == "media_control" and action in MEDIA_ACTIONS:
+            values = action, args.get("target", "")
+        elif name == "manage_timer" and action in ("set", "cancel"):
+            seconds = args.get("seconds", 0)
+            if action == "set" and (type(seconds) is not int or seconds < 1):
+                return {"error": "Supply a positive number of seconds."}
+            values = action, seconds, args.get("label", ""), args.get("target", "")
+        elif name == "open_url" and valid_web_url(args.get("url")):
+            values = (args["url"],)
+        elif name == "set_presence_mode" and args.get("mode") in PRESENCE_MODES:
+            values = (args["mode"],)
+        elif name == "set_voice_setting" and args.get("key") in VOICE_KEYS and "value" in args:
+            values = args["key"], args["value"]
+        elif name == "set_dark_mode" and type(args.get("enabled")) is bool:
+            minutes = args.get("duration_minutes", 0)
+            if type(minutes) is not int or not 0 <= minutes <= 1440:
+                return {"error": "Supply zero to 1440 minutes."}
+            values = args["enabled"], minutes
+        else:
+            return {"error": "Invalid desktop action or value."}
+        result = callback(*values)
+        return await result if inspect.isawaitable(result) else result
+
+    async def _call(self, name, args, handoffs, followup):
+        if name == "get_local_time":
+            return desk.local_date("%A, %B {day}, %Y, %I:%M %p %Z").replace(", 0", ", ")
+        if name == "list_active_work":
+            return await asyncio.to_thread(_active_work)
+        if name == "get_rook_status":
+            return self.status_cb() if self.status_cb else {}
+        if name == "get_setting":
+            return await asyncio.to_thread(_preferences, args.get("key", ""))
+        if name == "list_t3_projects":
+            if not self.t3_projects_cb:
+                return {"ok": False, "use_handoff": True, "reason": "T3 project list is unavailable."}
+            res = self.t3_projects_cb(machine=args.get("machine", ""))
+            return await res if inspect.isawaitable(res) else res
+        if name == "list_t3_threads":
+            if not self.t3_list_cb:
+                return {"error": "T3 thread directory is unavailable."}
+            kw = {"query": args.get("query", ""), "machine": args.get("machine", "")}
+            if args.get("project"):
+                kw["project"] = args["project"]
+            if "settled" in args and isinstance(args["settled"], bool):
+                kw["settled"] = args["settled"]
+            if args.get("include_settled") is True:
+                kw["include_settled"] = True
+            res = self.t3_list_cb(**kw)
+            return await res if inspect.isawaitable(res) else res
+        if name == "answer_t3_question" and args.get("action") in ("list", "read"):
+            if not self.t3_pending_cb:
+                return {"ok": False, "use_handoff": True, "reason": "T3 pending request access is unavailable."}
+            res = self.t3_pending_cb(action=args["action"], thread_id=args.get("thread_id", ""),
+                                     machine=args.get("machine", ""), request_id=args.get("request_id", ""))
+            return await res if inspect.isawaitable(res) else res
+        if name == "list_mailbox":
+            return await asyncio.to_thread(_mailbox)
+        if name == "read_t3_thread":
+            if not self.t3_read_cb or not args.get("thread_id"):
+                return {"error": "T3 thread is unavailable."}
+            try:
+                limit = max(1, int(args.get("limit", 4)))
+            except (TypeError, ValueError):
+                return {"error": "Supply a message count."}
+            return await self.t3_read_cb(thread_id=args["thread_id"], machine=args.get("machine", ""), limit=limit)
+        if name == "list_timers":
+            timers = self.timers_cb() if self.timers_cb else []
+            try:
+                scheduled = await asyncio.to_thread(jobs.jobs)
+            except (OSError, ValueError):
+                return {"timers": timers, "error": "Rook could not read the jobs."}
+            return {"timers": timers, "jobs": [{"name": j.name, "schedule": j.wish[:200], "enabled": j.state == "running"}
+                                                for j in scheduled]}
+        if name == "recall_memory":
+            return await asyncio.to_thread(_recall_memory, args.get("query", ""), args.get("note", ""))
+        if name == "read_clipboard":
+            if not self.clipboard_cb:
+                return {"error": "Clipboard access is unavailable."}
+            result = self.clipboard_cb()
+            return await result if inspect.isawaitable(result) else result
+        if name == "look_at_screen":
+            if not self.vision_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Local vision sidecar is unavailable."}
+            question = str(args.get("question") or "").strip()
+            if not question:
+                return {"error": "Supply a question about the screen."}
+            target = str(args.get("target") or "focused").strip()
+            result = self.vision_cb(question=question, target=target)
+            return await result if inspect.isawaitable(result) else result
+        if followup or handoffs:
+            return {"error": "Action tools are disabled during completion follow-ups."}
+        if self._closed:
+            return {"error": "This tool is unavailable."}
+        if name in self._plugin_tools:
+            if not self.plugin_tool_cb:
+                return {"error": "Plugin tool runner is unavailable."}
+            spec = self._plugin_tools[name]
+            result = self.plugin_tool_cb(spec["plugin"], spec["relay_command"], name, args, spec.get("timeout_s", 3.0))
+            return await result if inspect.isawaitable(result) else result
+        if name in self.actions:
+            return await self._desktop_action(name, args)
+        if name == "send_to_t3_thread":
+            if any(not isinstance(args.get(k), str) or not args[k].strip()
+                   for k in ("thread_id", "machine", "verbatim_words")):
+                return {"error": "Supply the thread ID, machine and exact words."}
+            if not self.t3_send_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 send is unavailable."}
+            return await self.t3_send_cb(thread_id=args["thread_id"].strip(), machine=args["machine"].strip(),
+                                         verbatim_words=args["verbatim_words"], brief_summary=args.get("brief_summary", ""),
+                                         new_work_name=args.get("new_work_name", ""))
+        if name == "launch_t3_thread":
+            if any(not isinstance(args.get(k), str) or not args[k].strip() for k in ("project", "verbatim_words")):
+                return {"error": "Supply the project and exact words."}
+            if not self.t3_launch_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 thread launch is unavailable."}
+            res = self.t3_launch_cb(
+                project=args["project"].strip(), verbatim_words=args["verbatim_words"],
+                machine=args.get("machine", ""), role=args.get("role", "build"),
+                title=args.get("title", ""), brief_summary=args.get("brief_summary", ""),
+                new_work_name=args.get("new_work_name", ""), runtime_mode=args.get("runtime_mode", "full-access"))
+            return await res if inspect.isawaitable(res) else res
+        if name == "organize_t3_thread":
+            if any(not isinstance(args.get(k), str) or not args[k].strip() for k in ("thread_id", "action")):
+                return {"error": "Supply the thread ID and action."}
+            if not self.t3_organize_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 thread organize is unavailable."}
+            res = self.t3_organize_cb(
+                thread_id=args["thread_id"].strip(), action=args["action"].strip(),
+                machine=args.get("machine", ""), snoozed_until=args.get("snoozed_until", ""))
+            return await res if inspect.isawaitable(res) else res
+        if name == "organize_t3_threads":
+            if not isinstance(args.get("action"), str) or not args["action"].strip():
+                return {"error": "Supply an action."}
+            tids = args.get("thread_ids")
+            if tids is not None and not isinstance(tids, list):
+                return {"error": "thread_ids must be a list of thread ID strings."}
+            statuses = args.get("statuses")
+            if statuses is not None and not isinstance(statuses, list):
+                return {"error": "statuses must be a list of status strings."}
+            if not (tids or (isinstance(args.get("project"), str) and args["project"].strip())
+                    or (isinstance(args.get("query"), str) and args["query"].strip())):
+                return {"error": "Supply thread_ids, project, or query."}
+            if not self.t3_organize_many_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Bulk T3 thread organize is unavailable."}
+            res = self.t3_organize_many_cb(
+                action=args["action"].strip(), thread_ids=tids,
+                project=args.get("project", ""), query=args.get("query", ""),
+                machine=args.get("machine", ""), statuses=statuses,
+                snoozed_until=args.get("snoozed_until", ""))
+            return await res if inspect.isawaitable(res) else res
+        if name == "rename_t3_thread":
+            if not isinstance(args.get("thread_id"), str) or not args["thread_id"].strip():
+                return {"error": "Supply the thread ID."}
+            if not self.t3_update_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 thread rename is unavailable."}
+            res = self.t3_update_cb(
+                thread_id=args["thread_id"].strip(), title=args.get("title", ""),
+                machine=args.get("machine", ""), action=args.get("action", "rename"))
+            return await res if inspect.isawaitable(res) else res
+        if name == "interrupt_t3_thread":
+            if not isinstance(args.get("thread_id"), str) or not args["thread_id"].strip():
+                return {"error": "Supply the thread ID."}
+            if not self.t3_interrupt_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 thread interrupt is unavailable."}
+            res = self.t3_interrupt_cb(
+                thread_id=args["thread_id"].strip(), machine=args.get("machine", ""),
+                reason=args.get("reason", ""))
+            return await res if inspect.isawaitable(res) else res
+        if name == "answer_t3_question":
+            if args.get("action") != "respond" or not isinstance(args.get("request_id"), str) or not args["request_id"].strip():
+                return {"error": "Supply action respond and request_id."}
+            if not self.t3_pending_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Direct T3 question response is unavailable."}
+            res = self.t3_pending_cb(
+                action="respond", thread_id=args.get("thread_id", ""), machine=args.get("machine", ""),
+                request_id=args["request_id"].strip(), answers=args.get("answers"))
+            return await res if inspect.isawaitable(res) else res
+        if name != "handoff_to_rook":
+            return {"error": "This tool is unavailable."}
+        instruction = args.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            return {"error": "Supply an instruction."}
+        handoff_id = uuid4().hex
+        extra_kwargs = {}
+        if args.get("include_screenshot"):
+            extra_kwargs["include_screenshot"] = True
+        if args.get("_extra_shots"):
+            extra_kwargs["extra_shots"] = args["_extra_shots"]
+        if args.get("_shots_cb"):
+            extra_kwargs["shots_cb"] = args["_shots_cb"]
+        task = asyncio.create_task(self._dispatch(
+            handoff_id, instruction, args.get("context", ""), args.get("urgent") is True, **extra_kwargs))
+        self.active_handoffs.add(task)
+        task.add_done_callback(self.active_handoffs.discard)
+        handoffs.append(handoff_id)
+        return {"accepted": True, "handoff_id": handoff_id, "status": "running_silently"}
+
+    async def _dispatch(self, handoff_id, instruction, context, urgent, **extra_kwargs):
+        try:
+            result = await self.dispatch_backend(
+                instruction, context=context, urgent=urgent, handoff_id=handoff_id, **extra_kwargs)
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        await self._on_backend_done(handoff_id, instruction, result)
+
+    async def _on_backend_done(self, handoff_id, instruction, result):
+        summary = result.get("summary") or result.get("error") or "No summary returned."
+        update = {"handoff_id": handoff_id, "instruction": instruction, "ok": result["ok"], "summary": summary}
+        await self._turn("Completion update: " + json.dumps(update), details=summary)
+
+    async def handle_turn(self, text="", *, audio_wav=None, source="spoken", context_note="",
+                          glance_note="", shots_cb=None) -> dict:
+        combined_ctx = "\n\n".join(filter(None, (context_note, glance_note)))
+        return await self._turn(text, audio_wav=audio_wav if source == "spoken" else None,
+                                context_note=combined_ctx, shots_cb=shots_cb)
+
+    def schedule_rook_update(self, *, spoken, details="", source="watch", on_delivered=None):
+        if self._closed:
+            return None
+        task = asyncio.create_task(self.deliver_rook_update(
+            spoken=spoken, details=details, source=source, on_delivered=on_delivered))
+        self.active_handoffs.add(task)
+        task.add_done_callback(self.active_handoffs.discard)
+        return task
+
+    def _run_delivered(self, callback):
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    async def deliver_rook_update(self, *, spoken, details="", source="watch", on_delivered=None) -> dict:
+        async with self._lock:
+            if self._closed:
+                return {"ok": False}
+            clean = clean_spoken(spoken) or spoken
+            if not self._can_speak_now():
+                self._deferred_updates.append({
+                    "spoken": clean, "details": details or clean, "source": source, "on_delivered": on_delivered})
+                if self.on_event:
+                    self.on_event("realtime_rook_update", status="deferred", source=source, spoken_chars=len(clean))
+                return {"ok": True, "spoken": "", "deferred": True, "verbatim": True}
+            self.history.extend([{"role": "user", "content": f"[Update from main Rook ({source})]\n{details or clean}"},
+                                 {"role": "assistant", "content": clean}])
+            self.on_speak(clean, details=details or clean, answer=True)
+            self._run_delivered(on_delivered)
+            if self.on_event:
+                self.on_event("realtime_rook_update", status="delivered", source=source, spoken_chars=len(clean))
+            return {"ok": True, "spoken": clean, "verbatim": True}
+
+    async def flush_deferred_updates(self) -> list[dict]:
+        delivered = []
+        async with self._lock:
+            if self._closed or not self._deferred_updates or not self._can_speak_now():
+                return delivered
+            pending, self._deferred_updates = self._deferred_updates, []
+            for idx, item in enumerate(pending):
+                if not self._can_speak_now():
+                    self._deferred_updates = pending[idx:] + self._deferred_updates
+                    break
+                spoken, details, source = item["spoken"], item["details"], item["source"]
+                self.history.extend([{"role": "user", "content": f"[Update from main Rook ({source})]\n{details}"},
+                                     {"role": "assistant", "content": spoken}])
+                self.on_speak(spoken, details=details, answer=True)
+                self._run_delivered(item.get("on_delivered"))
+                if self.on_event:
+                    self.on_event("realtime_rook_update", status="flushed", source=source, spoken_chars=len(spoken))
+                delivered.append(item)
+        return delivered
+
+    def schedule_flush_deferred(self):
+        if self._closed or not self._deferred_updates:
+            return None
+        task = asyncio.create_task(self.flush_deferred_updates())
+        self.active_handoffs.add(task)
+        task.add_done_callback(self.active_handoffs.discard)
+        return task
+
+    async def _turn(self, text, *, audio_wav=None, details=None, context_note="", shots_cb=None):
+        expected_gen = self._turn_gen
+        self.cancel_warm()
+        async with self._lock:
+            if self._closed:
+                return {"ok": False, "error": "The voice agent has stopped."}
+            followup = details is not None
+            if not followup and expected_gen != self._turn_gen:
+                return {"ok": False, "interrupted": True, "spoken": "", "thought": "", "tools": [], "handoffs": []}
+            gen = self._turn_gen
+            self.busy = True
+            self._active_turn_task = asyncio.current_task()
+            previous = self._prompt_key, self._sections
+            delta = await asyncio.to_thread(self._check_prompt_updates)
+            main_delta_note, main_delta_seq = "", 0
+            if not followup and self.drain_main_delta_cb:
+                try:
+                    main_delta_note, main_delta_seq = self.drain_main_delta_cb()
+                except Exception:
+                    main_delta_note, main_delta_seq = "", 0
+            deferred_note, held_updates = "", []
+            if not followup and self._deferred_updates:
+                held_updates, self._deferred_updates = self._deferred_updates, []
+                deferred_note = "\n".join(
+                    f"[Unplayed update from main Rook ({u['source']}) that arrived while the owner was speaking; "
+                    f"mention briefly if still relevant]\n{u['details']}" for u in held_updates)
+            combined_note = "\n\n".join(filter(None, (context_note, main_delta_note, deferred_note, delta)))
+            content = "\n".join(filter(None, (combined_note, text or "[spoken audio turn]")))
+            user = {"role": "user", "content": content}
+            messages = [*self.history, user]
+            if audio_wav and self.config.get("audio_input", True):
+                audio = {"data": base64.b64encode(audio_wav).decode("ascii"), "format": "wav"}
+                parts = []
+                if combined_note:
+                    parts.append({"type": "text", "text": combined_note})
+                parts.append({"type": "input_audio", "input_audio": audio})
+                messages[-1] = {"role": "user", "content": parts}
+            used, handoffs, thoughts, chunks = [], [], [], []
+            sent_title = ""
+            acted = False
+            terminal_receipt = False
+            interrupted = False
+            rounds = 0
+            round_ms = []
+            tool_ms_total = 0.0
+            budget_hits = 0
+            last_timings = {}
+            compacting = bool(self._compact_task and not self._compact_task.done())
+            loop = asyncio.get_running_loop()
+            turn = asyncio.current_task()
+
+            def build_telemetry():
+                info = {"rounds": rounds, "round_ms": round_ms, "tool_ms": round(tool_ms_total),
+                        "budget_hits": budget_hits, "compacting": compacting}
+                if last_timings:
+                    if "cache_n" in last_timings:
+                        info["cache_n"] = last_timings["cache_n"]
+                    if "prompt_n" in last_timings:
+                        info["prompt_n"] = last_timings["prompt_n"]
+                    if "prompt_ms" in last_timings:
+                        info["prompt_ms"] = round(float(last_timings["prompt_ms"]), 1)
+                    if "predicted_per_second" in last_timings:
+                        info["tok_per_s"] = round(float(last_timings["predicted_per_second"]), 1)
+                return info
+
+            def enqueue(sentence):
+                loop.call_soon_threadsafe(speak, sentence)
+
+            def speak(sentence):
+                if (gen == self._turn_gen and self._can_speak_now()
+                        and not turn.cancelling() and not turn.done()):
+                    chunks.append(sentence)
+                    self.on_speak_chunk(sentence, first=len(chunks) == 1, answer=followup or not handoffs)
+
+            if not followup:
+                self._emit_status("thinking", "")
+            try:
+                for round_no in range(MAX_TOOL_ROUNDS + 1):
+                    # Check the thread name before speaking a direct send receipt.
+                    callback = enqueue if self.on_speak_chunk and not sent_title else None
+                    round_began = time.monotonic()
+                    round_timings = {}
+                    rounds += 1
+                    message = await asyncio.to_thread(self._complete_stream, messages, self.tools,
+                                                      on_sentence=callback, gen=gen, timings_out=round_timings)
+                    round_ms.append(round((time.monotonic() - round_began) * 1000))
+                    if round_timings:
+                        last_timings = round_timings
+                    if BUDGET_DONE_MARKER in (message.get("reasoning_content") or ""):
+                        budget_hits += 1
+                    if self._closed or gen != self._turn_gen:
+                        interrupted = True
+                        break
+                    if not followup and round_no == 0:
+                        self._remember("Owner", text or "[spoken audio turn]")
+                    thought, content = split_think(message.get("content"), message.get("reasoning_content"))
+                    if thought:
+                        thoughts.append(thought)
+                        if self.on_thought:
+                            self.on_thought(thought)
+                    xml_calls, content = parse_xml_tool_calls(content)
+                    calls = message.get("tool_calls") or xml_calls
+                    spoken = clean_spoken(content)
+                    if not calls:
+                        if sent_title and sent_title.casefold() not in spoken.casefold():
+                            spoken = f"I sent that to {sent_title}."
+                        if not spoken and not is_pass(content):
+                            raise ValueError("The server returned no answer.")
+                        messages.append({"role": "assistant", "content": spoken or "PASS"})
+                        break
+                    if round_no == MAX_TOOL_ROUNDS:
+                        raise ValueError("The voice agent reached its tool limit.")
+                    messages.append({"role": "assistant", "content": spoken, "tool_calls": calls})
+                    round_terminal_only = bool(calls) and not followup
+                    round_had_error = False
+                    for call in calls:
+                        if self._closed or gen != self._turn_gen:
+                            interrupted = True
+                            break
+                        function = call["function"]
+                        name = function["name"]
+                        if name not in ("send_to_t3_thread", "handoff_to_rook", "read_clipboard"):
+                            round_terminal_only = False
+                        self._emit_status("thinking", TOOL_ACTIVITY.get(name, ""))
+                        try:
+                            args = json.loads(function.get("arguments") or "{}")
+                            if not isinstance(args, dict):
+                                raise ValueError("Arguments must be a JSON object.")
+                        except (TypeError, ValueError) as exc:
+                            result = {"error": f"Invalid tool arguments: {exc}"}
+                            round_had_error = True
+                        else:
+                            used.append(name)
+                            restricted = followup or bool(sent_title) or bool(handoffs)
+                            mutating_t3 = name in ("send_to_t3_thread", "launch_t3_thread", "organize_t3_thread",
+                                                   "organize_t3_threads", "rename_t3_thread", "interrupt_t3_thread") or (
+                                                   name == "answer_t3_question" and args.get("action") == "respond")
+                            if not restricted and (name in self.actions or mutating_t3):
+                                acted = True
+                            call_args = dict(args)
+                            if name == "handoff_to_rook" and shots_cb is not None and call_args.get("include_screenshot"):
+                                call_args["_shots_cb"] = shots_cb
+                            tool_began = time.monotonic()
+                            result = await self._call(name, call_args, handoffs, restricted)
+                            tool_ms_total += (time.monotonic() - tool_began) * 1000
+                            if (name in self.actions or mutating_t3) and isinstance(result, dict) and result.get("ok"):
+                                self._remember(name, f"{result.get('title', '')} {json.dumps(args, ensure_ascii=False)}")
+                            if name == "read_clipboard" and result.get("kind") == "image" and result.get("use_handoff"):
+                                img_bytes = result.pop("image_bytes", None)
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": text or "Inspect the image copied to the clipboard.",
+                                    "context": result.get("reason", "Owner copied an image to the clipboard."),
+                                    "_extra_shots": (img_bytes,) if img_bytes else (),
+                                }, handoffs, False)
+                            elif name == "read_clipboard":
+                                round_terminal_only = False
+                            elif name == "look_at_screen" and result.get("use_handoff"):
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": args.get("question") or text or "Inspect what is on screen.",
+                                    "context": result.get("reason", "Local vision sidecar escalated screenshot."),
+                                    "include_screenshot": True,
+                                    **({"_shots_cb": shots_cb} if shots_cb is not None else {}),
+                                }, handoffs, False)
+                            elif name == "look_at_screen":
+                                round_terminal_only = False
+                            elif name == "send_to_t3_thread" and result.get("uncertain"):
+                                round_had_error = True
+                                round_terminal_only = False
+                            elif name == "send_to_t3_thread" and result.get("use_handoff"):
+                                work_note = f" Work item name: {args['new_work_name']}." if args.get("new_work_name") else ""
+                                context = (f"Use rook:delegate for T3 thread {args['thread_id']} on {args['machine']}. "
+                                           f"{result.get('reason', '')}{work_note} {args.get('brief_summary', '')}").strip()
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": args["verbatim_words"], "context": context}, handoffs, False)
+                            elif name == "send_to_t3_thread" and result.get("ok"):
+                                sent_title = result["title"]
+                            elif name == "launch_t3_thread" and isinstance(result, dict) and result.get("uncertain"):
+                                round_had_error = True
+                                round_terminal_only = False
+                            elif name == "launch_t3_thread" and isinstance(result, dict) and result.get("use_handoff"):
+                                role_note = f" Role/model: {args['role']}." if args.get("role") else ""
+                                mach_note = f" on {args['machine']}" if args.get("machine") else ""
+                                context = (f"Use rook:delegate to launch a T3 thread on project {args['project']}{mach_note}."
+                                           f"{role_note} {result.get('reason', '')} {args.get('brief_summary', '')}").strip()
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": args["verbatim_words"], "context": context}, handoffs, False)
+                            if isinstance(result, dict) and (result.get("error") or result.get("uncertain")):
+                                round_had_error = True
+                        messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
+                    if interrupted:
+                        break
+                    # Verified deterministic local receipt on confirmed terminal actions (saves a full LLM round).
+                    if round_terminal_only and not round_had_error and (sent_title or handoffs):
+                        spoken = f"I sent that to {sent_title}." if sent_title else "Working on that now."
+                        terminal_receipt = True
+                        messages.append({"role": "assistant", "content": spoken})
+                        break
+            except asyncio.CancelledError:
+                interrupted = True
+                spoken = " ".join(chunks)
+                messages = [*self.history, user, {"role": "assistant", "content": spoken or "[interrupted]"}]
+            except Exception as exc:
+                if gen != self._turn_gen or self._closed:
+                    interrupted = True
+                    spoken = " ".join(chunks)
+                    messages = [*self.history, user, {"role": "assistant", "content": spoken or "[interrupted]"}]
+                # A later failure must never replay an action or a sentence.
+                elif chunks:
+                    spoken = " ".join(chunks)
+                    messages = [*self.history, user, {"role": "assistant", "content": spoken}]
+                elif sent_title:
+                    spoken = f"I sent that to {sent_title}."
+                    messages = [*self.history, user, {"role": "assistant", "content": spoken}]
+                elif handoffs:
+                    spoken = "Working on that now."
+                    messages = [*self.history, user, {"role": "assistant", "content": spoken}]
+                elif acted:
+                    spoken = "I couldn't confirm the result."
+                    messages = [*self.history, user, {"role": "assistant", "content": spoken}]
+                else:
+                    self._prompt_key, self._sections = previous
+                    if held_updates:
+                        self._deferred_updates = held_updates + self._deferred_updates
+                    return {"ok": False, "fallback": not followup, "error": str(exc), "telemetry": build_telemetry()}
+            finally:
+                self.busy = False
+                if self._active_turn_task is turn:
+                    self._active_turn_task = None
+            if interrupted:
+                if held_updates:
+                    self._deferred_updates = held_updates + self._deferred_updates
+                spoken = " ".join(chunks)
+                messages = [*self.history, user, {"role": "assistant", "content": spoken or "[interrupted]"}]
+                messages[len(self.history)] = user
+                self.history.extend(messages[len(self.history):])
+                return {"ok": False, "interrupted": True, "spoken": spoken, "thought": "\n".join(thoughts),
+                        "tools": used, "handoffs": handoffs, "telemetry": build_telemetry()}
+            messages[len(self.history)] = user
+            self.history.extend(messages[len(self.history):])
+            if main_delta_seq and self.commit_main_delta_cb:
+                try:
+                    self.commit_main_delta_cb(main_delta_seq)
+                except Exception:
+                    pass
+            if spoken:
+                self._remember("Rook", spoken)
+                if not chunks:
+                    if self._can_speak_now():
+                        self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
+                    elif followup:
+                        self._deferred_updates.append({
+                            "spoken": spoken, "details": details or spoken, "source": "handoff", "on_delivered": None})
+                        if self.on_event:
+                            self.on_event("realtime_rook_update", status="deferred", source="handoff",
+                                          spoken_chars=len(spoken))
+            if held_updates:
+                if terminal_receipt:
+                    # A short deterministic receipt never mentioned pending proactive updates: keep and flush them.
+                    self._deferred_updates = held_updates + self._deferred_updates
+                    self.schedule_flush_deferred()
+                else:
+                    for item in held_updates:
+                        self._run_delivered(item.get("on_delivered"))
+            self._maybe_schedule_compaction()
+            if audio_wav and self.config.get("warm_prefix"):
+                self.schedule_warm()
+            return {"ok": True, "spoken": spoken, "thought": "\n".join(thoughts), "tools": used, "handoffs": handoffs,
+                    "telemetry": build_telemetry()}
+
+    async def close(self):
+        self._closed = True
+        self.interrupt()
+        tasks = list(self.active_handoffs)
+        if self._warm_task:
+            tasks.append(self._warm_task)
+        if self._health_task:
+            tasks.append(self._health_task)
+        if self._compact_task:
+            tasks.append(self._compact_task)
+            if sock := self._compact_socket:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.active_handoffs.clear()
+
+
+async def _check_companion():
+    # Run the real methods without importing the desktop audio stack into system Python.
+    import ast
+    from pathlib import Path
+    import time
+    from unittest.mock import AsyncMock, Mock
+    import journal
+    import models
+    import t3_bridge
+
+    path = Path(__file__).with_name("rook.py")
+    tree = ast.parse(path.read_bytes())
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
+    methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
+    methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
+                    "_norm_t3_name", "_t3_linked_environments", "_t3_environment_id",
+                    "_resolve_t3_machine", "_t3_bridge_for_machine",
+                    "realtime_list_t3_projects", "realtime_launch_t3_thread",
+                    "realtime_organize_t3_thread", "realtime_organize_t3_threads", "realtime_update_t3_thread",
+                    "realtime_interrupt_t3_thread", "realtime_t3_pending_request",
+                    "realtime_list_timers", "realtime_set_voice_setting", "is_listening",
+                    "realtime_speak", "realtime_speak_chunk", "realtime_drain_main_delta",
+                    "launch_realtime_front", "_realtime_task_done", "handle_realtime_front"})
+    tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
+    env = dict(asyncio=asyncio, os=os, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time, Path=Path,
+               re=re, watch=Mock(), t3_state=Mock(), t3_bridge=t3_bridge, journal=journal, models=models, work=work,
+               ROOT=ROOT, _desk=desk,
+               settings=settings, relay=Mock(settings=settings), OWNER=settings.OWNER_TOKEN,
+               OWNER_START=settings.OWNER_START_TOKEN,
+               messages=Mock(), DIAGRAM_MARK=re.compile("never"), undiagrammed=str, unmarked=str, spoken_lead=str,
+               passed=is_pass, speech=Mock(shown=str), lead_sentences=list, SPOKEN_SENTENCES=1,
+               failure_line=Mock(return_value="Failed."), SIGNIN_ERROR=re.compile("never"))
+    exec(compile(tree, str(path), "exec"), env)
+    c = Mock(loop=asyncio.get_running_loop(), waiters={}, backend_silent_turns=set(), handsoff_turns=set(),
+             front_relay_turns=set(), replay_rec=None, viewer=None, pending_video=None, journal=None,
+             pending_turns=set(), phone_turns=set(), turn_clients={}, permission=None, silenced_turn=None,
+             warming=False, handoff=None, cut_waiting=False, turn_reply=None, turn_spoken=[], spoken_from=0,
+             turn_started=0, stamp=None, stream_text=None, turn_answer_started=False, speak_thoughts="both",
+             turn_source="typed", turn_sent_quotes={}, pending_quote_calls={}, strip_pass=str)
+    c._t3_mcp_bridge.return_value = None
+    c.voice.returncode = None
+    c.dark_muted.return_value = c._away_routed_proactive.return_value = False
+    c.can_speak_stream = lambda: env["can_speak_stream"](c)
+    c.realtime_front.drain_backend_digest.return_value = "Recent voice context."
+
+    c.no_images = Mock(return_value="")
+    submitted_shots = []
+
+    async def submit(prompt, label="Images: none.", shots=(), *, source=None, turn=None):
+        assert prompt.startswith(backend_silent_prefix()) and source == "realtime_handoff"
+        assert "Recent voice context." in prompt
+        submitted_shots.append((label, tuple(shots)))
+        c.latest_turn = turn
+        c.pending_turns.add(turn)
+        assert not c.can_speak_stream() and not env["can_speak_thought"](c) and not env["can_phone_voice"](c)
+        await env["read_stream"](c)
+        assert turn not in c.waiters and turn not in c.backend_silent_turns
+
+    async def read(stream):
+        yield {"type": "result", "user_message_uuid": c.latest_turn, "result": answer, "is_error": failed}
+
+    answer = "Summary."
+    c.submit, c.harness.read = submit, read
+    for failed in (False, True):
+        result = await env["submit_backend_handoff"](c, "Check it.")
+        assert result["ok"] == (not failed) and result["summary"] == "Summary."
+        c.say.assert_not_called()
+        c.speak.assert_not_called()
+        c.phone.queue_speech.assert_not_called()
+        c.note_unplayed.assert_not_called()
+        assert not any(call.args[0] == "speaking" for call in c.show.call_args_list)
+
+    # Verify screenshot pass-through and clipboard image attachment on submit_backend_handoff.
+    failed = False
+    submitted_shots.clear()
+    shot_calls = []
+
+    async def fake_shots():
+        shot_calls.append(1)
+        return ("Images: 1 is a screenshot.", [b"PNG_SCREEN"])
+
+    res_shot = await env["submit_backend_handoff"](
+        c, "Look at my screen and clipboard.", include_screenshot=True, shots_cb=fake_shots, extra_shots=(b"PNG_CLIP",))
+    assert res_shot["ok"] and len(shot_calls) == 1
+    assert submitted_shots[-1][1] == (b"PNG_SCREEN", b"PNG_CLIP")
+    assert "clipboard" in submitted_shots[-1][0]
+
+    c.turn_source, failed = "watch", False
+    schedule = c.realtime_front.schedule_rook_update = Mock()
+    for answer in ("The build passed.", "PASS"):
+        c.latest_turn = uuid4().hex
+        c.pending_turns.add(c.latest_turn)
+        c.front_relay_turns.add(c.latest_turn)
+        assert not c.can_speak_stream() and not env["can_phone_voice"](c) and not env["can_speak_thought"](c)
+        await env["read_stream"](c)
+        assert not c.front_relay_turns
+        c.say.assert_not_called()
+        c.speak.assert_not_called()
+        c.phone.queue_speech.assert_not_called()
+        schedule.assert_called_once_with(spoken="The build passed.", details="The build passed.", source="watch")
+
+    env["watch"].local_machine.return_value = "local"
+    env["watch"].still_open.side_effect = lambda entry: bool(entry and entry.get("sends"))
+    env["watch"].classify.side_effect = lambda row: "needs" if row.get("pendingRequestCount") else "idle"
+    env["watch"].ordinal.return_value = 3
+    c.roster.rows = {("t3", "local", "test"): {"title": "Build", "project": "Demo"}}
+    c.roster.directory.return_value = {("t3", "local", "test"): ("Build", "Demo", False)}
+    c.watcher.entries = {}
+    c.watcher.send_thread = AsyncMock(return_value=({"runId": "run:thread:test:ordinal:3"}, None))
+    send = env["realtime_direct_t3_send"]
+    words = "Check the new build."
+    assert (await send(c, "unknown", "local", words))["use_handoff"]
+    assert (await send(c, "test", "local", "Merge and deploy."))["use_handoff"]
+    env["t3_state"].read.return_value = [{"thread": "test", "questions": 1}]
+    c._norm_t3_name = env["_norm_t3_name"]
+    c._t3_linked_environments = lambda bridge: env["_t3_linked_environments"](c, bridge)
+    c._t3_environment_id = lambda bridge, machine: env["_t3_environment_id"](c, bridge, machine)
+    assert (await env["realtime_list_t3_threads"](c, "demo"))[0]["waiting_on_owner"]
+    assert (await send(c, "test", "local", words))["use_handoff"]
+    env["t3_state"].read.return_value = []
+    c.watcher.entries["local", "test"] = {"sends": 1}
+    c.watcher.show = AsyncMock(return_value=({"thread": {"status": "waiting", "pendingRequestCount": 1},
+                                             "messages": [{"role": "assistant", "text": "x" * 700}]}, None))
+    detail = await env["realtime_read_t3_thread"](c, "test")
+    assert detail["pending_requests"] == 1 and len(detail["messages"][0]["text"]) == 700
+    assert (await send(c, "test", "local", words))["use_handoff"]
+    c.watcher.send_thread.assert_not_awaited()
+    c.watcher.entries.clear()
+    data = work.empty()
+    c.watcher.keep_work.side_effect = lambda step: step(data, time.time())
+    receipt = await send(c, "test", "local", words, "Latest build", "Check build.")
+    assert receipt["ok"] and receipt["title"] == "Build"
+    brief = c.watcher.send_thread.await_args.args[2]
+    assert brief.startswith("New work on Rook's list: Check build.\n\n")
+    assert f'verbatim words:\n"{words}"\n\nContext: Latest build\n' in brief and "relay.py tell" in brief
+    c.watcher.add.assert_called_once_with("test", "local", "Build", since=3, delivery="started", mark_work=False)
+    assert data["entries"][0]["state"] == "running" and data["entries"][0]["thread"] == "test"
+    c.roster.rows[("t3", "remote", "rtest")] = {"title": "Remote Build", "project": "Demo"}
+    c.watcher.show = AsyncMock(return_value=({"thread": {"status": "idle", "pendingRequestCount": 0}}, None))
+    assert (await send(c, "rtest", "remote", words))["ok"]
+    remote_brief = c.watcher.send_thread.await_args.args[2]
+    assert "For Rook:" in remote_brief and "relay.py tell" not in remote_brief
+    c.timers = [{"label": "Tea", "due": time.time() - 1}]
+    assert env["realtime_list_timers"](c) == [{"label": "Tea", "due_in_seconds": 0}]
+
+    # Verify listening suppression, thinking transition, and cut_note forwarding on barge-in.
+    c.talking.return_value = False
+    c.recording = True
+    c.capture_finished.is_set.return_value = True
+    c.is_listening = lambda: env["is_listening"](c)
+    c.say.reset_mock()
+    c.speak.reset_mock()
+    c.show.reset_mock()
+    env["realtime_speak"](c, "Do not talk over mic.", details="Do not talk over mic.")
+    env["realtime_speak_chunk"](c, "Chunk over mic.", first=True)
+    c.say.assert_not_called()
+    c.speak.assert_not_called()
+    c.recording = False
+    c.cut_note = {"at": 1, "why": "cut"}
+    c.cut_lines.return_value = 'Your voice was cut off.\nTester heard: "Hi"\nTester did not hear: "Rest"'
+    c.realtime_front.handle_turn = AsyncMock(return_value={"ok": True, "spoken": "Got it."})
+    await env["handle_realtime_front"](c, "Wait a second", source="spoken")
+    assert c.cut_note is None
+    assert any(call.args == ("thinking",) and call.kwargs.get("quiet") is False for call in c.show.call_args_list)
+    assert any(call.args == ("realtime_turn",) for call in c.log.call_args_list)
+    assert "Tester did not hear" in c.realtime_front.handle_turn.await_args.kwargs["context_note"]
+
+    # Verify launch_realtime_front decouples from recording_task, shows non-quiet thinking, and updates full details.
+    c.realtime_tasks = frozenset()
+    c.voice = Mock(returncode=None)
+    c.last_reply = {}
+    c.overlay_last = {}
+    c.handle_realtime_front = lambda *a, **kw: env["handle_realtime_front"](c, *a, **kw)
+    c._realtime_task_done = lambda task: env["_realtime_task_done"](c, task)
+    spoken_during_turn = []
+
+    async def fake_turn(**kw):
+        assert not c.is_listening(), "is_listening() must be False after record() returns"
+        env["realtime_speak_chunk"](c, "Hello Matt.", first=True)
+        c.overlay_last = {"state": "speaking"}
+        env["realtime_speak_chunk"](c, "All systems green.", first=False)
+        spoken_during_turn.append("Hello Matt. All systems green.")
+        return {"ok": True, "spoken": "Hello Matt. All systems green."}
+
+    c.realtime_front.handle_turn = AsyncMock(side_effect=fake_turn)
+    c.say.reset_mock()
+    c.show.reset_mock()
+    launched = []
+
+    async def fake_record():
+        launched.append(env["launch_realtime_front"](c, "Can you hear me?", source="spoken"))
+
+    rec_task = asyncio.create_task(fake_record())
+    c.talking = lambda: bool(rec_task and not rec_task.done())
+    await rec_task
+    assert len(launched) == 1
+    await launched[0]
+    await asyncio.sleep(0)
+    assert spoken_during_turn == ["Hello Matt. All systems green."]
+    assert c.say.call_count == 2
+    assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Matt. All systems green."
+               for call in c.show.call_args_list)
+    assert not c.realtime_tasks
+
+    # Verify realtime_drain_main_delta skips raw batch prompt wrappers and already-relayed turns.
+    c._front_relayed_turns = {"relayed-1"}
+    c.journal = Mock()
+    c.journal.read_main_turns_since_cursor.return_value = ([
+        {"seq": 10, "turn": "relayed-1", "source": "batch", "text": "HUGE WRAPPER", "answer": "Already spoken."},
+        {"seq": 11, "turn": "batch-2", "source": "batch", "text": "HUGE WRAPPER 2", "answer": "Fresh batch answer."},
+        {"seq": 12, "turn": "spoken-3", "source": "spoken", "text": "Real question", "answer": "Real answer."},
+    ], 12)
+    delta_text, delta_seq = env["realtime_drain_main_delta"](c)
+    assert delta_seq == 12
+    assert "Already spoken." not in delta_text and "HUGE WRAPPER" not in delta_text
+    assert "- (batch) Rook: Fresh batch answer." in delta_text
+    assert "- (spoken) Owner: Real question | Rook: Real answer." in delta_text
+    c.journal = None
+    # Verify handle_realtime_front updates presence fields (last_request, last_matt_wall, matt_turn_seq, save_presence).
+    c.matt_turn_seq = 0
+    c.save_presence = Mock()
+    c.away_asked = 123.0
+    c.realtime_front.handle_turn = AsyncMock(return_value={"ok": True, "spoken": "Here."})
+    await env["handle_realtime_front"](c, "Ping", source="spoken")
+    assert c.matt_turn_seq == 1 and c.away_asked is None and c.save_presence.call_count == 1
+
+    # Verify realtime_reasoning_budget parsing and live voice setting updates (default 512, off=0, unlimited=-1).
+    assert parse_reasoning_budget(512) == 512
+    assert parse_reasoning_budget("1024") == 1024
+    assert parse_reasoning_budget("off") == 0
+    assert parse_reasoning_budget("unlimited") == -1
+    assert parse_reasoning_budget("default") == 512
+    assert parse_reasoning_budget(32) is None and parse_reasoning_budget(True) is None
+    env["relay"].read_settings = Mock(return_value=({"realtime_reasoning_budget": 512}, {}))
+    env["relay"].write_settings = Mock()
+    c.settings_request = AsyncMock(return_value={"ok": True})
+    res = await env["realtime_set_voice_setting"](c, "realtime_reasoning_budget", "1024")
+    assert res == {"ok": True, "realtime_reasoning_budget": 1024}
+    env["relay"].write_settings.assert_called_once()
+    c.settings_request.assert_awaited_once_with("apply", "")
+    # Verify voice_medium switches directly (normalizing friendly names like "Ember" -> "ember").
+    env["relay"].write_settings.reset_mock()
+    c.settings_request.reset_mock()
+    res_vm = await env["realtime_set_voice_setting"](c, "voice_medium", "Ember")
+    assert res_vm == {"ok": True, "voice_medium": "ember"}
+    env["relay"].write_settings.assert_called_once()
+    c.settings_request.assert_awaited_once_with("apply", "")
+    prefs_voices = _preferences("voices")
+    assert any(v["id"] == "ember" for v in prefs_voices["available_medium_voices"])
+    bad = await env["realtime_set_voice_setting"](c, "realtime_reasoning_budget", 12)
+    assert not bad["ok"]
+
+    # Verify full T3 MCP delegation methods on Companion (projects, launch with config defaults, organize, rename, interrupt, pending).
+    c._resolve_t3_machine = lambda thread_id="", machine="": env["_resolve_t3_machine"](c, thread_id=thread_id, machine=machine)
+    c._t3_bridge_for_machine = lambda machine: env["_t3_bridge_for_machine"](c, machine)
+    bridge = Mock()
+    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
+    bridge.launch_thread.return_value = {"ok": True, "thread_id": "t-launched", "run_id": "run:thread:t-launched:ordinal:1", "title": "New thread"}
+    bridge.organize_thread.return_value = {"ok": True, "thread_id": "t-launched", "action": "settle"}
+    bridge.update_thread.return_value = {"ok": True, "thread_id": "t-launched", "title": "GPU Research"}
+    bridge.interrupt_thread.return_value = {"ok": True, "thread_id": "t-launched"}
+    bridge.pending_request.return_value = {"requestIds": ["q-1"]}
+    c._t3_mcp_bridge.return_value = bridge
+    c.watcher.add.reset_mock()
+    c.watcher.note_settled = Mock()
+    launch_data = work.empty()
+    c.watcher.keep_work.side_effect = lambda step: step(launch_data, time.time())
+    projs = await env["realtime_list_t3_projects"](c)
+    assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "rook-research", "path": "/tmp/rook-research"}
+    # Verify live MCP realtime_list_t3_threads finds unsettled completed threads across linked machines and matches hyphen/space names.
+    bridge.call_tool.return_value = {"links": [{"label": "nobara-pc", "environmentId": "env-nb", "status": "reachable"}]}
+    bridge.list_threads.return_value = {
+        "threads": [
+            {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
+            {"threadId": "t-done-2", "projectId": "p1", "title": "Research test 2", "status": "completed", "settled": False},
+        ],
+        "nextCursor": None,
+    }
+    live_rr = await env["realtime_list_t3_threads"](c, project="rook research", machine="nobara")
+    assert len(live_rr) == 2 and all(t["status"] == "completed" and t["settled"] is False and t["machine"] == "nobara-pc" for t in live_rr)
+    assert ("t3", "nobara-pc", "t-done-1") in c.roster.rows
+    live_rr_q = await env["realtime_list_t3_threads"](c, query="rook research", machine="nobara-pc")
+    assert len(live_rr_q) == 2
+    launched = await env["realtime_launch_t3_thread"](c, "rook-research", "Research GPU tuning.", role="research")
+    assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "rook-research"
+    assert bridge.launch_thread.call_args.kwargs["generate_title"] is True
+    assert isinstance(bridge.launch_thread.call_args.kwargs["model_selection"], dict)
+    assert ("t3", "local", "t-launched") in c.roster.rows and c.roster.rows[("t3", "local", "t-launched")]["settled"] is False
+    c.watcher.add.assert_called_once()
+    assert launch_data["entries"][0]["thread"] == "t-launched"
+    assert (await env["realtime_launch_t3_thread"](c, "rook-research", "Merge and deploy to main."))["use_handoff"]
+    assert not (await env["realtime_launch_t3_thread"](c, "rook-research", "Test", role="nonexistent_model_xyz"))["ok"]
+    settled = await env["realtime_organize_t3_thread"](c, "t-launched", "settle")
+    assert settled["ok"] and c.roster.rows[("t3", "local", "t-launched")]["settled"] is True
+    c.watcher.note_settled.assert_called_once_with("local", "t-launched")
+    # Verify bulk realtime_organize_t3_threads settles multiple threads in parallel by project or explicit thread_ids.
+    c.realtime_list_t3_threads = lambda **kw: env["realtime_list_t3_threads"](c, **kw)
+    c.watcher.note_settled.reset_mock()
+    bulk = await env["realtime_organize_t3_threads"](c, "settle", project="rook research", machine="nobara")
+    assert bulk["ok"] and bulk["matched"] == 2 and bulk["succeeded"] == 2 and bulk["failed"] == 0
+    assert c.roster.rows[("t3", "nobara-pc", "t-done-1")]["settled"] is True
+    assert c.roster.rows[("t3", "nobara-pc", "t-done-2")]["settled"] is True
+    assert c.watcher.note_settled.call_count == 2
+    assert not (await env["realtime_organize_t3_threads"](c, "settle"))["ok"]
+    renamed = await env["realtime_update_t3_thread"](c, "t-launched", "GPU Research")
+    assert renamed["ok"] and c.roster.rows[("t3", "local", "t-launched")]["title"] == "GPU Research"
+    interrupted = await env["realtime_interrupt_t3_thread"](c, "t-launched")
+    assert interrupted["ok"]
+    pending = await env["realtime_t3_pending_request"](c, action="list", thread_id="t-launched")
+    assert pending["ok"] and pending["requestIds"] == ["q-1"]
+    c._t3_mcp_bridge.return_value = None
+
+
+async def _check():
+    desk.refuse_real_state()
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    import time
+    import recall
+    from unittest.mock import AsyncMock, Mock, patch
+
+    requests, replies, speech, thoughts, dispatched, events = [], [], [], [], [], []
+    props_ctx = [196608]
+    health_ok = [True]
+    ready = asyncio.Event()
+    heard, hold, summarizing, resume = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/props":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"default_generation_settings": {"n_ctx": props_ctx[0]}}).encode())
+                return
+            if self.path == "/health":
+                self.send_response(200 if health_ok[0] else 503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}' if health_ok[0] else b'{"status":"loading"}')
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            assert self.path == "/v1/chat/completions" and self.headers.get("Authorization") == "Bearer test"
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if not requests[-1].get("stream") and requests[-1].get("max_tokens") == 1:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "choices": [{"message": {"content": "."}}],
+                    "timings": {"cache_n": 21500, "prompt_n": 1},
+                }).encode())
+                return
+            reply = replies.pop(0)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if isinstance(reply, list) else "application/json")
+            self.end_headers()
+            if reply == "stall":
+                time.sleep(0.6)
+                return
+            if isinstance(reply, list):
+                for delta in reply:
+                    if delta == "wait":
+                        assert heard.wait(0.8)
+                        continue
+                    if delta == "hold":
+                        hold.wait(0.8)
+                        continue
+                    if delta == "disconnect":
+                        return
+                    event = {"choices": [{"delta": delta}]}
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                self.wfile.write(
+                    b'data: {"choices":[],"usage":{"prompt_tokens":198000},'
+                    b'"timings":{"cache_n":195000,"prompt_n":3000,"prompt_ms":42.5,"predicted_per_second":315.4}}\n\n'
+                    b'data: [DONE]\n\n')
+                return
+            if not requests[-1]["stream"]:
+                summarizing.set()
+                assert resume.wait(0.8)
+            self.wfile.write(json.dumps({"choices": [{"message": reply}]}).encode())
+
+    def call(name, **args):
+        return {"id": uuid4().hex, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+    async def dispatch(instruction, **kwargs):
+        dispatched.append((instruction, kwargs["handoff_id"]))
+        await ready.wait()
+        return {"ok": True, "summary": "Checks passed."}
+
+    with patch.dict(os.environ, {}, clear=True):
+        config = config_from_env_and_settings(saved={})
+        assert not config["enabled"] and config["url"] == DEFAULT_URL
+        assert not config_from_env_and_settings(saved={"realtime_front": "true"})["enabled"]
+        assert config_from_env_and_settings(saved={"realtime_front": "on"})["enabled"]
+        assert (config["max_tokens"], config["compact_tokens"], config["first_token_timeout"],
+                config["reasoning_budget"]) == (4096, DEFAULT_COMPACT_TOKENS, 8.0, 512)
+        saved = {"realtime_compact_tokens": 198000, "realtime_first_token_timeout": 1.5, "realtime_reasoning_budget": 384}
+        assert settings.valid(saved) == saved and config_from_env_and_settings(saved=saved)["compact_tokens"] == 198000
+        assert settings.valid({"realtime_reasoning_budget": -1}) == {"realtime_reasoning_budget": -1}
+        assert settings.valid({"realtime_reasoning_budget": 0}) == {"realtime_reasoning_budget": 0}
+        for value in (True, 0, 240001, float("inf"), float("nan")):
+            assert not settings.valid(dict.fromkeys(("realtime_compact_tokens", "realtime_first_token_timeout"), value))
+        for value in (True, -2, 32, 4097, float("inf"), float("nan")):
+            assert not settings.valid({"realtime_reasoning_budget": value})
+        os.environ.update(ROOK_REALTIME_COMPACT_TOKENS="300000", ROOK_REALTIME_FIRST_TOKEN_TIMEOUT="0.1",
+                          ROOK_REALTIME_REASONING_BUDGET="-1")
+        tuned = config_from_env_and_settings(saved=saved)
+        assert tuned["compact_tokens"] == 240000 and tuned["first_token_timeout"] == 0.5 and tuned["reasoning_budget"] == -1
+    # Verify House Style, personality.md weaving, medium-voice senses, skills, and live personality hot-reload.
+    pers_path = Path(PERSONALITY)
+    pers_path.parent.mkdir(parents=True, exist_ok=True)
+    pers_path.write_text("Keep replies crisp and warm with a dry sense of humor.\n")
+    owner_skill = Path(OWNER_SKILLS) / "coffee" / "SKILL.md"
+    owner_skill.parent.mkdir(parents=True, exist_ok=True)
+    owner_skill.write_text("---\nname: coffee\ndescription: \"Brew notes for ⟦owner⟧.\"\n---\n# Coffee\n")
+    for name, file in _context_files().items():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(f"Sample {name}. Full context preserved.")
+    prompt = build_system_prompt(saved={"voice_engine": "medium", "medium_voice_url": "http://127.0.0.1:8090",
+                                        "owner_name": "Tester", "owner_pronouns": "they"})
+    assert "# How you talk and write" in prompt
+    assert "--- Personality notes ---\nKeep replies crisp and warm" in prompt
+    assert prompt.index("## The voice") < prompt.index("--- Personality notes ---") < prompt.index("## Before and after")
+    assert "lie've" in prompt and "- rook:rook:" in prompt and "- coffee: Brew notes for Tester." in prompt
+    assert "## One unified Rook" in prompt and "Full context preserved." in prompt
+    assert "Never use em dashes" in prompt and "## Completion updates" in prompt
+    assert "## Live T3 model table" in prompt and "--- Live model table ---" in prompt
+    assert all(ch not in (ROOT / FRONT_PROMPT_FILE).read_text() for ch in ("—", "–", ";"))
+    assert "Silent action-only handoff" in backend_silent_prefix()
+    assert all(f"Sample {name}." in prompt for name in _context_files())
+    assert "Sample memory." not in build_system_prompt(saved={"memory": "off"})
+    # Verify combined 25-turn timestamped restart seed (voice + main Rook, no fake receipt poisoning).
+    now = 1797446400.0
+    for i in range(15):
+        record_realtime_turn(f"Voice Q {i}", f"Voice A {i}", at=now - 3000 + i * 60, tools=["list_t3_threads"])
+    voice_rows = load_realtime_turns(limit=25)
+    assert len(voice_rows) == 15 and voice_rows[-1]["user"] == "Voice Q 14"
+    main_rows = [{"at": now - 2970 + i * 60, "origin": "main", "user": f"Main Q {i}",
+                  "assistant": f"Architect has it.\n\n**Sent to [Architect: rook](x) (delivery: started).**",
+                  "tools": ["mcp__t3__t3_thread_send"]} for i in range(15)]
+    seed_history = build_seed_history(voice_rows + main_rows, limit=25, now=now)
+    assert len(seed_history) == 2 and seed_history[0]["role"] == "user" and seed_history[1]["role"] == "assistant"
+    assert "last 25 turns" in seed_history[0]["content"]
+    assert "Voice Q 14" in seed_history[0]["content"] and "Main Q 14" in seed_history[0]["content"]
+    assert "delivery: started" not in seed_history[0]["content"] and "**Sent" not in seed_history[0]["content"]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        config.update(url=f"http://127.0.0.1:{server.server_port}/v1", api_key="test", timeout=1)
+        target = {"thread_id": "test", "machine": "local"}
+        directory = Mock(return_value=[{**target, "title": "Build", "status": "idle"}])
+        read = AsyncMock(return_value={"ok": True, "messages": [], "pending_requests": 0})
+        send = AsyncMock(return_value={"ok": True, "delivery": "started", "title": "Build"})
+        seed = [{"role": "user", "content": "Earlier?"}, {"role": "assistant", "content": "Earlier."}]
+        media, timer, link = [Mock(return_value={"ok": True}) for _ in range(3)]
+        presence, voice, dark = [AsyncMock(return_value={"ok": True}) for _ in range(3)]
+        front = RealtimeFront(config, dispatch_backend=dispatch, on_thought=thoughts.append,
+                              t3_list_cb=directory, t3_read_cb=read, t3_send_cb=send,
+                              initial_turns=seed, media_cb=media, timer_manage_cb=timer, open_url_cb=link,
+                              presence_cb=presence, voice_setting_cb=voice, dark_cb=dark,
+                              timers_cb=lambda: [{"label": "Tea", "due_in_seconds": 4}],
+                              personality_upgrade=lambda text: text + " Updated.",
+                              on_event=lambda name, **kw: events.append((name, kw)),
+                              on_speak=lambda text, **kw: speech.append((text, kw)))
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            replies.append({"reasoning_content": "First", "content": "<think>Second</think>Hello."})
+            result = await front.handle_turn("Hi", source="typed")
+            assert result["spoken"] == speech[-1][0] == "Hello." and thoughts == ["First\nSecond"]
+            assert "Keep replies crisp and warm" in requests[-1]["messages"][0]["content"]
+            assert split_think("Okay.<think>hidden") == ("hidden", "Okay.")
+            assert clean_spoken("**Handed to main Rook.** Check `rook` and [docs](https://example.com).") == (
+                "Handed to main Rook. Check rook and docs.")
+
+            pers_path.write_text("Be extra playful and upbeat today.\n")
+            replies.append({"content": "Playful mode on."})
+            await front.handle_turn("Check tone", source="typed")
+            assert requests[0]["messages"][1:3] == seed
+            assert requests[-1]["messages"][0] == requests[0]["messages"][0]
+            assert "today. Updated." in requests[-1]["messages"][-1]["content"]
+
+            wav = pcm_float32_to_wav_bytes([-2, 0.0, 2])
+            with wave.open(io.BytesIO(wav)) as audio:
+                assert audio.getparams()[:4] == (1, 2, 16000, 3)
+                assert audio.readframes(3) == b"\x00\x80\x00\x00\xff\x7f"
+            replies.append({"content": "Yes."})
+            await front.handle_turn("Can you hear me?", audio_wav=wav)
+            encoded = base64.b64encode(wav).decode()
+            assert requests[-1]["messages"][-1]["content"] == [
+                {"type": "input_audio", "input_audio": {"format": "wav", "data": encoded}}]
+            assert encoded not in json.dumps(front.history) and front.history[-2]["content"] == "Can you hear me?"
+
+            replies.extend([{"tool_calls": [call("get_local_time"), call("list_active_work")]}, {"content": "No work."}])
+            with patch.object(work, "_load", return_value=(work.empty(), False)):
+                result = await front.handle_turn("Time and work?")
+            assert result["tools"] == ["get_local_time", "list_active_work"] and not dispatched
+            assert requests[-1]["messages"][-1]["content"] == "[]" and encoded not in json.dumps(requests[-1])
+
+            replies.extend([{"content": "<tool_call><function=get_setting><parameter=key>voice</parameter>"
+                                        "</function></tool_call>"}, {"content": "The default voice."}])
+            with patch.object(settings, "read_settings", return_value=({"voice": "default", "token": "private"}, {})):
+                result = await front.handle_turn("Which voice?")
+            assert result["tools"] == ["get_setting"] and not dispatched
+            assert json.loads(requests[-1]["messages"][-1]["content"]) == {"voice": "default"}
+
+            replies.extend([{"tool_calls": [call("list_t3_threads", query="Build"), call("read_t3_thread", **target, limit=99),
+                                            call("list_mailbox"), call("list_timers")]}, {"content": "Tea is due."}])
+            item = {"id": "mb-1234", "summary": "Review mb-1234.", "created": 17}
+            job = Mock(wish="Every hour", state="running")
+            job.name = "hourly"
+            with (patch.object(mailbox, "items", return_value=[item]),
+                  patch.object(mailbox, "focus_get", return_value={"topic": "Build"}),
+                  patch.object(jobs, "jobs", return_value=[job])):
+                await front.handle_turn("Check the build, mail and timers.")
+            directory.assert_called_once_with(query="Build", machine="")
+            read.assert_awaited_once_with(**target, limit=99)
+            rows, detail, mail, timers = [json.loads(m["content"]) for m in requests[-1]["messages"][-4:]]
+            assert rows == directory.return_value and detail == read.return_value
+            assert "mb-" not in json.dumps(mail) and mail["items"][0]["waiting_since"] == 17
+            assert mail["focus"]["topic"] == "Build" and timers["timers"][0]["label"] == "Tea"
+            assert timers["jobs"] == [{"name": "hourly", "schedule": "Every hour", "enabled": True}]
+
+            async def tool(name, **args):
+                return await front._call(name, args, [], False)
+
+            with patch.object(recall, "search", return_value="x" * 3000) as search:
+                assert await tool("recall_memory", query="prior") == "x" * 3000
+                search.assert_called_once_with("prior")
+            with patch.object(recall, "notes_dir", return_value=pers_path.parent):
+                assert "extra «playful» and upbeat" in await tool("recall_memory", query="playful")
+                assert await tool("recall_memory", note="personality.md") == pers_path.read_text()
+                for bad in ("../secret.md", "/secret.md", "settings.json"):
+                    assert "error" in await tool("recall_memory", note=bad)
+                if not desk.IS_WINDOWS:
+                    (pers_path.parent / "escape.md").symlink_to(_context_files()["memory"])
+                    assert "error" in await tool("recall_memory", note="escape.md")
+            assert "error" in await tool("open_url", url="file:///secret")
+            assert "error" in await tool("open_url", url="https:///missing")
+            assert "error" in await tool("set_voice_setting", key="agent", value="test")
+            assert "error" in await tool("media_control", action="unknown")
+            assert "error" in await tool("set_presence_mode", mode="other")
+            assert "error" in await tool("set_dark_mode", enabled="false")
+            url = "https://example.org/"
+            replies.extend([{"tool_calls": [call("media_control", action="pause"), call("manage_timer", action="set",
+                            seconds=60, label="Tea"), call("open_url", url=url), call("set_presence_mode", mode="peek"),
+                            call("set_voice_setting", key="voice_volume", value=0.5),
+                            call("set_dark_mode", enabled=True, duration_minutes=10)]}, {"content": "Done."}])
+            await front.handle_turn("Pause and adjust the desktop.")
+            media.assert_called_once_with("pause", "")
+            timer.assert_called_once_with("set", 60, "Tea", "")
+            link.assert_called_once_with(url)
+            presence.assert_awaited_once_with("peek")
+            voice.assert_awaited_once_with("voice_volume", 0.5)
+            dark.assert_awaited_once_with(True, 10)
+            assert len(front._backend_digest) >= 12
+            digest = front.drain_backend_digest()
+            assert all(item in digest for item in ("Pause and adjust", "Done.", "manage_timer", "Tea", "media_control"))
+            assert not front.drain_backend_digest()
+
+            words = "Check the build exactly once."
+            direct = call("send_to_t3_thread", **target, verbatim_words=words)
+            # Verified deterministic local receipt: 1 LLM round, zero wasted second round.
+            replies.append({"tool_calls": [direct]})
+            result = await front.handle_turn(words)
+            send.assert_awaited_once_with(**target, verbatim_words=words, brief_summary="", new_work_name="")
+            assert not dispatched and result["tools"] == ["send_to_t3_thread"]
+            assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "I sent that to Build."
+            # Uncertain send timeout must NOT escalate to handoff_to_rook (zero auto-resend).
+            send.return_value = {"ok": False, "uncertain": True, "title": "Build", "error": "Timed out."}
+            replies.extend([{"tool_calls": [direct]}, {"content": "I could not confirm delivery to Build yet."}])
+            r_uncertain = await front.handle_turn(words)
+            assert not dispatched and r_uncertain["tools"] == ["send_to_t3_thread"]
+            assert "confirm delivery" in speech[-1][0]
+            send.return_value = {"ok": False, "use_handoff": True, "reason": "Busy."}
+            replies.extend([{"tool_calls": [direct]}, {"content": "PASS"}])
+            result = await front.handle_turn(words)
+            assert result["tools"] == ["send_to_t3_thread", "handoff_to_rook"]
+            assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "Working on that now."
+            ready.set()
+            await asyncio.gather(*front.active_handoffs)
+            assert dispatched == [(words, result["handoffs"][0])]
+
+            for update in ("<think>Done</think>Checks passed.", " PASS. "):
+                ready.clear()
+                replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Run checks.")]},
+                                {"content": update}])
+                result = await asyncio.wait_for(front.handle_turn("Check it."), 1)
+                await asyncio.sleep(0)
+                assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "Working on that now."
+                assert dispatched[-1] == ("Run checks.", result["handoffs"][0])
+                receipt = json.loads(front.history[-2]["content"])
+                assert receipt == {"accepted": True, "handoff_id": result["handoffs"][0], "status": "running_silently"}
+                count = len(speech)
+                ready.set()
+                await asyncio.gather(*front.active_handoffs)
+                assert requests[-1]["tools"] == TOOLS
+                assert "Checks passed." in requests[-1]["messages"][-1]["content"]
+                assert speech[count:] == ([] if is_pass(update) else [
+                    ("Checks passed.", {"details": "Checks passed.", "answer": True})])
+            replies.extend([{"tool_calls": [call("open_url", url=url)]}, {"content": "PASS"}])
+            await front._turn("Completion update", details="Done.")
+            assert json.loads(requests[-1]["messages"][-1]["content"]) == {
+                "error": "Action tools are disabled during completion follow-ups."}
+            link.assert_called_once()
+            count = len(requests)
+            result = await front.deliver_rook_update(spoken="Timer ended.", details="Tea timer ended.", source="timer")
+            assert len(requests) == count and result == {"ok": True, "spoken": "Timer ended.", "verbatim": True}
+            assert speech[-1] == ("Timer ended.", {"details": "Tea timer ended.", "answer": True})
+            assert front.history[-2:] == [{"role": "user", "content": "[Update from main Rook (timer)]\nTea timer ended."},
+                                          {"role": "assistant", "content": "Timer ended."}]
+            assert len(front.history) > 25 and front.history[1:3] == seed
+
+            chunks = []
+
+            def chunk(sentence, *, first, answer):
+                chunks.append((sentence, first, answer))
+                heard.set()
+
+            front.on_speak_chunk = chunk
+            config["compact_tokens"] = 240000
+            replies.append([{"reasoning_content": "Private."}, {"content": "<thi"}, {"content": "nk>Hidden. "},
+                            {"content": "</think>Try e.g. tea. "}, "wait", {"content": "Ready?"}])
+            result = await front.handle_turn("Which timer?")
+            assert chunks == [("Try e.g. tea.", True, True), ("Ready?", False, True)]
+            assert result["thought"] == "Private.\nHidden." and front.last_prompt_tokens == 198000
+            assert requests[-1]["stream_options"] == {"include_usage": True}
+            assert requests[-1]["messages"][-2]["content"] == "Timer ended."
+
+            listening = [True]
+            statuses = []
+            front.can_speak_cb = lambda: not listening[0]
+            front.on_status = lambda state, activity="": statuses.append((state, activity))
+            prior_speech = len(speech)
+            deferred = await front.deliver_rook_update(spoken="**Build done.**", details="Build done.", source="watch")
+            assert deferred["deferred"] and len(speech) == prior_speech
+            listening[0] = False
+            flushed = await front.flush_deferred_updates()
+            assert len(flushed) == 1 and speech[-1][0] == "Build done."
+            listening[0] = True
+            await front.deliver_rook_update(spoken="Second notice.", details="Second notice.", source="watch")
+            listening[0] = False
+            replies.append({"content": "All caught up."})
+            await front.handle_turn("What happened?", source="typed")
+            assert "Second notice." in requests[-1]["messages"][-1]["content"]
+            assert ("thinking", "") in statuses
+            front.can_speak_cb = None
+            front.on_status = None
+            replies.extend([[{"tool_calls": [{"index": 0, "id": "test", "function": {"name": "get_set",
+                              "arguments": '{"key":'}}]}, {"tool_calls": [{"index": 0, "function": {
+                                  "name": "ting", "arguments": '"voice"}'}}]}], [{"content": "PASS."}]])
+            assert (await front.handle_turn("Voice?"))["tools"] == ["get_setting"] and len(chunks) == 2
+            replies.append([{"content": "I heard you. "}, "disconnect"])
+            result = await front.handle_turn("Hello?")
+            assert result["ok"] and result["spoken"] == "I heard you." and len(chunks) == 3
+
+            heard.clear()
+            hold.clear()
+            replies.append([{"content": "First sentence. "}, "hold", {"content": "Should not speak."}])
+            task = asyncio.create_task(front.handle_turn("Tell me a story."))
+            assert await asyncio.to_thread(heard.wait, 0.8)
+            front.interrupt()
+            hold.set()
+            interrupted = await task
+            assert interrupted.get("interrupted") and not any("Should not speak." in c[0] for c in chunks)
+            config["first_token_timeout"] = 0.15
+            replies.append("stall")
+            started = time.monotonic()
+            result = await front.handle_turn("Slow")
+            assert not result["ok"] and result["fallback"] and time.monotonic() - started < 0.5
+            config["first_token_timeout"] = 3.0
+
+            config["compact_tokens"] = 150000
+            replies.extend([[{"content": "Sure."}], {"content": "We discussed tea."}])
+            await front.handle_turn("Remember this.")
+            assert await asyncio.to_thread(summarizing.wait, 0.5)
+            assert not requests[-1]["stream"] and requests[-1]["messages"][0] == requests[0]["messages"][0]
+            tail_start = len(requests[-1]["messages"]) - 1
+            tail = front.history[tail_start:]
+            assert len(tail) >= 6 and tail[0]["role"] == "user"
+            await front.deliver_rook_update(spoken="Another update.")
+            resume.set()
+            await front._compact_task
+            assert front.last_prompt_tokens == 0 and "today. Updated." in front.history[0]["content"]
+            assert front.history[1:3] == [{"role": "user", "content": "[Compacted earlier conversation]\nWe discussed tea."},
+                                          {"role": "assistant", "content": "Understood."}]
+            assert front.history[3:-2] == tail and front.history[-1]["content"] == "Another update."
+            assert len([m for m in front.history if m["role"] == "system"]) == 1
+
+            # Verify read_clipboard text direct + image auto-escalation, and fake-send guard (retry + fallback).
+            clip_state = [{"ok": True, "kind": "text", "text": "hello clipboard"}]
+            front.clipboard_cb = lambda: clip_state[0]
+            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "Your clipboard says hello clipboard."}])
+            r_clip = await front.handle_turn("What is on my clipboard?", source="typed")
+            assert r_clip["ok"] and r_clip["tools"] == ["read_clipboard"]
+            clip_state[0] = {"ok": True, "kind": "image", "use_handoff": True, "image_bytes": b"PNGDATA",
+                             "reason": "Clipboard holds an image."}
+            dispatched_extra = []
+            orig_dispatch = front.dispatch_backend
+
+            async def track_dispatch(instruction, **kw):
+                dispatched_extra.append((instruction, kw))
+                return await orig_dispatch(instruction, **kw)
+
+            front.dispatch_backend = track_dispatch
+            ready.set()
+            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "PASS"}])
+            r_img = await front.handle_turn("Look at what I copied.", source="typed")
+            await asyncio.gather(*list(front.active_handoffs), return_exceptions=True)
+            assert r_img["ok"] and r_img["telemetry"]["rounds"] == 1 and "handoff_to_rook" in r_img["tools"]
+            assert dispatched_extra and dispatched_extra[-1][1].get("extra_shots") == (b"PNGDATA",)
+            front.dispatch_backend = orig_dispatch
+
+            ready.clear()
+            replies.append({"tool_calls": [call("handoff_to_rook", instruction="Check again.")]})
+            await front.handle_turn("Check again.")
+            assert front.active_handoffs and not replies
+            assert all(request["tools"] == TOOLS for request in requests)
+            # Phase 0 & 1 checks: /props, /health probe, context_note-before-audio order, warm_prefix, journal delta.
+            props_ok = probe_server_props(config)
+            assert props_ok["ok"] and props_ok["n_ctx"] == 196608 and not props_ok["warn"]
+            props_ctx[0] = 98304
+            props_warn = probe_server_props(config)
+            assert props_warn["ok"] and props_warn["n_ctx"] == 98304 and props_warn["warn"]
+            assert config["compact_tokens"] == 150000
+            h_res = await front.schedule_health_probe(timeout=0.3)
+            assert h_res["ok"] and front.server_healthy is True
+            health_ok[0] = False
+            h_down = await front.schedule_health_probe(timeout=0.3)
+            assert not h_down["ok"] and front.server_healthy is False
+            health_ok[0] = True
+            committed_seqs = []
+            front.drain_main_delta_cb = lambda: ("[Main delta] Build green.", 42)
+            front.commit_main_delta_cb = committed_seqs.append
+            replies.append([{"reasoning_content": "Hmm.\nEnough thinking. Call the tool or answer concisely now.\n",
+                             "content": "Measured."}])
+            r_tel = await front.handle_turn("Measure me.", audio_wav=wav, context_note="Time: noon.")
+            # Verify context_note text precedes input_audio for prefix alignment.
+            audio_parts = requests[-1]["messages"][-1]["content"]
+            assert isinstance(audio_parts, list) and audio_parts[0]["type"] == "text" and audio_parts[1]["type"] == "input_audio"
+            assert "[Main delta] Build green." in audio_parts[0]["text"] and committed_seqs == [42]
+            front.drain_main_delta_cb = None
+            front.commit_main_delta_cb = None
+            tel = r_tel["telemetry"]
+            assert tel["rounds"] == 1 and tel["budget_hits"] == 1 and tel["cache_n"] == 195000
+            assert tel["prompt_n"] == 3000 and tel["prompt_ms"] == 42.5 and tel["tok_per_s"] == 315.4
+            assert any(name == "realtime_compact" and kw.get("ok") for name, kw in events)
+            if front._compact_task and not front._compact_task.done():
+                config["warm_prefix"] = True
+                assert front.schedule_warm() is None  # Never competes with active compaction.
+                resume.set()
+                await front._compact_task
+            config["warm_prefix"] = True
+            warm_task = front.schedule_warm()
+            assert warm_task is not None
+            await warm_task
+            assert any(name == "realtime_warm" and kw.get("ok") and kw.get("cache_n") == 21500 for name, kw in events)
+            config["warm_prefix"] = False
+            # Phase 2 glue check: look_at_screen (direct + escalation) and active plugin front_tools dispatch.
+            plugin_calls = []
+            vision_calls = []
+            front_ext = RealtimeFront(
+                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                vision_cb=lambda question, target="focused": (
+                    vision_calls.append((question, target))
+                    or ({"ok": True, "answer": "Green check on DP-1."} if target != "offline"
+                        else {"ok": False, "use_handoff": True, "reason": "Sidecar down."})),
+                plugin_tools=[{"plugin": "omarchy", "name": "window", "description": "Window control",
+                               "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
+                               "relay_command": "omarchy-window", "timeout_s": 3.0}],
+                plugin_tool_cb=lambda pid, rcmd, tname, a, t: (
+                    plugin_calls.append((pid, rcmd, tname, a)) or {"ok": True, "window": "Shell"}))
+            assert any(t["function"]["name"] == "look_at_screen" for t in front_ext.tools)
+            assert any(t["function"]["name"] == "window" for t in front_ext.tools)
+            replies.extend([{"tool_calls": [call("look_at_screen", question="Status?", target="monitor"),
+                                            call("window", action="center", target="Shell")]},
+                            {"content": "It is green and centered."}])
+            r_ext = await front_ext.handle_turn("Check monitor and center Shell.", source="typed",
+                                                glance_note="[Screen glance (DP-1)]\nTerminal visible.")
+            assert r_ext["ok"] and r_ext["tools"] == ["look_at_screen", "window"]
+            assert vision_calls == [("Status?", "monitor")]
+            assert plugin_calls == [("omarchy", "omarchy-window", "window", {"action": "center", "target": "Shell"})]
+            assert "[Screen glance (DP-1)]" in requests[-2]["messages"][-1]["content"]
+            # Verify deferred proactive update is NOT swallowed by a deterministic 1-round send receipt,
+            # flushes immediately afterward, and runs on_delivered once actually spoken.
+            speak_allowed = [False]
+            delivered_marks = []
+            front_def = RealtimeFront(
+                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                can_speak_cb=lambda: speak_allowed[0],
+                t3_send_cb=AsyncMock(return_value={"ok": True, "title": "Architect", "delivery": "started"}),
+                on_event=lambda name, **kw: events.append((name, kw)))
+            def_res = await front_def.deliver_rook_update(
+                spoken="Architect finished auditing Makase.", details="Full Makase audit.", source="batch",
+                on_delivered=lambda: delivered_marks.append("closed"))
+            assert def_res["deferred"] and not delivered_marks and len(front_def._deferred_updates) == 1
+            speak_allowed[0] = True
+            replies.append({"tool_calls": [call("send_to_t3_thread", thread_id="t1", machine="nobara-pc",
+                                                verbatim_words="Check status.")]})
+            r_rec = await front_def.handle_turn("Tell Architect to check status.", source="typed")
+            assert r_rec["ok"] and r_rec["spoken"] == "I sent that to Architect."
+            await asyncio.gather(*list(front_def.active_handoffs), return_exceptions=True)
+            assert delivered_marks == ["closed"] and not front_def._deferred_updates
+            assert speech[-2][0] == "I sent that to Architect."
+            assert speech[-1][0] == "Architect finished auditing Makase."
+            # Verify _on_backend_done (followup) defers spoken reply when owner is listening instead of dropping it.
+            speak_allowed[0] = False
+            replies.append({"content": "Background handoff finished."})
+            await front_def._on_backend_done("h-def", "Run task", {"ok": True, "summary": "Done."})
+            assert len(front_def._deferred_updates) == 1
+            speak_allowed[0] = True
+            flushed = await front_def.flush_deferred_updates()
+            assert len(flushed) == 1 and speech[-1][0] == "Background handoff finished."
+            await front_def.close()
+
+            # Verify direct T3 MCP delegation tools (list projects, launch, multi-thread settle, rename, interrupt, pending).
+            proj_cb = AsyncMock(return_value={"ok": True, "machine": "local", "projects": [{"project_id": "p1", "name": "rook-research"}]})
+            launch_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "New thread", "project": "rook-research", "model": "Opus 5.5 high"})
+            org_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-1", "action": "settle", "title": "Research 1"})
+            org_many_cb = AsyncMock(return_value={"ok": True, "action": "settle", "matched": 9, "succeeded": 9, "failed": 0, "titles": ["R1"]})
+            upd_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "GPU Notes"})
+            int_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "GPU Notes"})
+            pend_cb = AsyncMock(return_value={"ok": True, "action": "list", "requestIds": ["q1"]})
+            front_t3 = RealtimeFront(
+                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                t3_projects_cb=proj_cb, t3_launch_cb=launch_cb, t3_organize_cb=org_cb,
+                t3_organize_many_cb=org_many_cb,
+                t3_update_cb=upd_cb, t3_interrupt_cb=int_cb, t3_pending_cb=pend_cb)
+            replies.extend([
+                {"tool_calls": [
+                    call("list_t3_projects"),
+                    call("launch_t3_thread", project="rook-research", verbatim_words="Look into GPU tuning.", role="research"),
+                    call("organize_t3_thread", thread_id="t-1", action="settle"),
+                    call("organize_t3_threads", action="settle", project="rook-research"),
+                    call("rename_t3_thread", thread_id="t-9", title="GPU Notes"),
+                    call("interrupt_t3_thread", thread_id="t-9"),
+                    call("answer_t3_question", action="list", thread_id="t-9"),
+                ]},
+                {"content": "Launched the research thread and settled all nine old ones."},
+            ])
+            r_t3 = await front_t3.handle_turn("Start GPU research and settle the old ones.", source="typed")
+            assert r_t3["ok"] and r_t3["spoken"] == "Launched the research thread and settled all nine old ones."
+            assert proj_cb.await_count == 1 and launch_cb.await_count == 1 and org_cb.await_count == 1 and org_many_cb.await_count == 1
+            assert upd_cb.await_count == 1 and int_cb.await_count == 1 and pend_cb.await_count == 1
+            # Read-only T3 tools allowed during followups, mutating T3 tools blocked.
+            assert (await front_t3._call("list_t3_projects", {}, [], True))["ok"]
+            assert (await front_t3._call("answer_t3_question", {"action": "list"}, [], True))["ok"]
+            assert "error" in await front_t3._call("launch_t3_thread", {"project": "p1", "verbatim_words": "Hi"}, [], True)
+            assert "error" in await front_t3._call("organize_t3_thread", {"thread_id": "t-1", "action": "settle"}, [], True)
+            assert "error" in await front_t3._call("organize_t3_threads", {"action": "settle", "project": "rook-research"}, [], True)
+            await front_t3.close()
+
+            await front_ext.close()
+        finally:
+            server.shutdown()
+            thread.join()
+    result = await front.handle_turn("Offline")
+    assert not result["ok"] and result["fallback"]
+    await front.deliver_rook_update(spoken="Build complete.", details="All checks passed.")
+    assert speech[-1] == ("Build complete.", {"details": "All checks passed.", "answer": True})
+    assert front.history[-1]["content"] == "Build complete." and "All checks passed." in front.history[-2]["content"]
+    await front.close()
+    assert not front.active_handoffs and await front.deliver_rook_update(spoken="Closed.") == {"ok": False}
+    await _check_companion()
+    print("Realtime front checks passed.")
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--check"]:
+    asyncio.run(_check())

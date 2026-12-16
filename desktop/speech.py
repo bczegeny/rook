@@ -639,8 +639,15 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
     temp_range = None
     fallbacks = 0
     ffmpeg_warned = False
-    loaded, loading = threading.Event(), threading.Lock()
+    loaded, loading, held = threading.Event(), threading.Lock(), threading.Event()
     not_ready = "it has not answered yet"
+
+    def handover_active():
+        """Return True when GPU handover hold is active (server hold flag or local handover sentinel)."""
+        if held.is_set():
+            return True
+        sentinel = os.environ.get("ROOK_GPU_HANDOVER_FILE") or str(desk.runtime_dir() / "rook-gpu-handover")
+        return bool(sentinel and os.path.exists(sentinel))
 
     def ask(method, path, timeout, mark_loaded=True):
         """Send GET /health or POST /load, wait up to timeout seconds, and note whether the model is loaded."""
@@ -656,11 +663,19 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                 data = json.loads(answer.read() or b"{}")
                 if found := temperature_range(data):
                     temp_range = found
+                if isinstance(data, dict) and data.get("hold") is True:
+                    held.set()
+                    loaded.clear()
+                    not_ready = "GPU handover hold is active"
+                    return False
+                held.clear()
                 if isinstance(data, dict) and data.get("loaded") is True:
                     if mark_loaded:
                         loaded.set()
                     return True
             not_ready = f"{path} answered {answer.status} with the model not loaded"
+        except ConnectionRefusedError as error:
+            not_ready = f"{path} refused: {error}"
         except Exception as error:  # Any answer that is not a clear "loaded" leaves the small voice speaking.
             not_ready = f"{path} failed: {error if isinstance(error, OSError) else type(error).__name__}"
         finally:
@@ -669,9 +684,18 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
         return False
 
     def load_model():
-        """Ask the server to load its model in the background, unless a load already runs."""
+        """Ask the server to load its model in the background, unless held for GPU handover or already loading."""
+        if handover_active():
+            return
+
         def run():
             try:
+                # Re-check /health first so a held or cleanly stopped server is never forced back onto the GPU.
+                if ask("GET", "/health", FIRST_AUDIO_SECONDS, mark_loaded=False):
+                    loaded.set()
+                    return
+                if handover_active() or "refused:" in not_ready:
+                    return
                 if ask("POST", "/load", LOAD_SECONDS, mark_loaded=False):
                     if temp_range is None:
                         ask("GET", "/health", FIRST_AUDIO_SECONDS)
@@ -681,9 +705,9 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
         if loading.acquire(blocking=False):
             threading.Thread(target=run, daemon=True).start()
 
-    # /health answers at once. A warm model serves the first item; a cold one loads in the background.
+    # /health answers at once. A warm model serves the first item; a cold one loads in the background unless held.
     ask("GET", "/health", FIRST_AUDIO_SECONDS)
-    if not loaded.is_set():
+    if not loaded.is_set() and not handover_active() and "refused:" not in not_ready:
         load_model()
 
     def generate(text, stop, voices=None):
@@ -1492,6 +1516,35 @@ def check_warm():
         load, desk.play_pcm, sys.argv, sys.stdin, sys.stdout, sys.stderr = saved
         srv.shutdown()
     check_cloud()
+    # Verify GPU handover gating: hold=true suppresses POST /load and falls back cleanly to small voice.
+    loads_seen = []
+
+    class HoldHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"loaded":false,"hold":true}')
+
+        def do_POST(self):
+            loads_seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+    hold_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HoldHandler)
+    threading.Thread(target=hold_srv.serve_forever, daemon=True).start()
+    try:
+        small_out = []
+        hold_gen = medium(f"http://127.0.0.1:{hold_srv.server_port}", settings.MEDIUM_VOICES[0], 24000,
+                          lambda text, stop, voices=None: (small_out.append(text), iter([b"\x00\x00"]))[1])
+        pcm = list(hold_gen("Handover test.", threading.Event()))
+        time.sleep(0.05)
+        assert pcm == [b"\x00\x00"] and small_out == ["Handover test."] and not loads_seen
+    finally:
+        hold_srv.shutdown()
     print("Medium voice warm-up: all checks passed.")
 
 
