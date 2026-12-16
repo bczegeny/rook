@@ -30,9 +30,9 @@ out="$(dry_run --mac-host helper --build-particles)"
 [[ "$out" == *"librook_particles.a"* && "$out" == *"Would build"* && "$out" == *"skipping prebuilt download"* ]]
 stub xcode-select 'exit 97'
 out="$(dry_run)"
-[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" == *"Python shim"* && "$out" != *"build and sign"* ]]
-out="$(dry_run --mac-tier=1 --build-particles)"
-[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"Would build"* && "$out" != *"Python shim"* ]]
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"UV_PYTHON_INSTALL_DIR="* && "$out" == *"tier 1"* && "$out" != *"Python shim"* && "$out" != *"build and sign"* ]]
+out="$(dry_run --mac-tier=2 --build-particles)"
+[[ "$out" == *"librook_particles_v2.dylib"* && "$out" == *"Would build"* && "$out" == *"Python shim"* ]]
 stub xcode-select 'exit 0'
 out="$(ROOK_BUILD_PARTICLES=1 dry_run --no-particles)"
 [[ "$out" == *"Skipped native particles"* && "$out" != *"Would build"* ]]
@@ -326,19 +326,17 @@ install_python_host() {
 out="$(install_python_host --prebuilt-particles)"
 [[ "$out" == *"librook_particles_v2.dylib (prebuilt (native-main))"* && -s "$data/native/librook_particles_v2.dylib" ]]
 plist="$cache/empty-home/Library/LaunchAgents/com.rook.companion.plist"
-python3 - "$data" "$plist" <<'PY'
+python3 - "$data" "$plist" "$cache/empty-home/Applications/Rook.app" <<'PY'
 import json, plistlib, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 manifest = json.loads((root / "install-manifest.json").read_text())
-assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 2, "3.12.14")
+assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 1, "3.12.14")
+assert not Path(sys.argv[3]).exists()
 agent = plistlib.loads(Path(sys.argv[2]).read_bytes())
-program, script = agent["ProgramArguments"][:2]
-assert program.endswith("/Rook.app/Contents/MacOS/Rook") and Path(program).is_file()
-assert script == str(root / "live/desktop/rook.py")
+assert agent["ProgramArguments"][:2] == [str(root / "venv/bin/python"), str(root / "live/desktop/rook.py")]
 env = agent["EnvironmentVariables"]
-assert env["ROOK_MAC_HOST"] == "python" and env["ROOK_MAC_TIER"] == "2" and ".cargo/bin" in env["PATH"]
-assert env.get("PYTHONHOME") and env.get("ROOK_SITE_PACKAGES")
+assert env["ROOK_MAC_HOST"] == "python" and env["ROOK_MAC_TIER"] == "1" and ".cargo/bin" in env["PATH"]
 PY
 stub cargo 'exit 0'
 stub curl 'exit 97'
@@ -347,9 +345,9 @@ out="$(install_python_host --build-particles)"
 out="$(install_python_host)"
 [[ "$out" == *"already up to date at $data/native/librook_particles_v2.dylib"* ]]
 
-# Switch a loaded Tier 2 agent down to Tier 1 and verify reload without building or signing a helper.
+# Switch a loaded Tier 1 agent to opt-in Tier 2 and verify Rook.app creation and launchd reload.
 stub launchctl 'echo "$*" >>"$HOME/reload.log"'
-out="$(install_python_host --mac-tier 1)"
+out="$(install_python_host --mac-tier 2)"
 domain="gui/$(id -u)"
 job="$domain/com.rook.companion"
 diff -u "$cache/empty-home/reload.log" - <<EOF
@@ -364,9 +362,13 @@ import json, plistlib, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 manifest = json.loads((root / "install-manifest.json").read_text())
-assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 1, "3.12.14")
+assert (manifest["mac_host"], manifest["mac_tier"], manifest["mac_python"]) == ("python", 2, "3.12.14")
 agent = plistlib.loads(Path(sys.argv[2]).read_bytes())
-assert agent["ProgramArguments"][:2] == [str(root / "venv/bin/python"), str(root / "live/desktop/rook.py")]
-assert agent["EnvironmentVariables"]["ROOK_MAC_TIER"] == "1"
+program, script = agent["ProgramArguments"][:2]
+assert program.endswith("/Rook.app/Contents/MacOS/Rook") and Path(program).is_file()
+assert script == str(root / "live/desktop/rook.py")
+env = agent["EnvironmentVariables"]
+assert env["ROOK_MAC_HOST"] == "python" and env["ROOK_MAC_TIER"] == "2" and ".cargo/bin" in env["PATH"]
+assert env.get("PYTHONHOME") and env.get("ROOK_SITE_PACKAGES")
 PY
 printf 'Installer options passed.\n'

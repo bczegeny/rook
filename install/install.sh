@@ -145,7 +145,7 @@ Options:
   --service yes|no           Install the systemd user units or the Mac login agent.
   --no-service               Alias for --service no.
   --mac-host python|helper   Use the Python host (default) or the signed helper. Updates keep this choice.
-  --mac-tier 1|2             Run private Python as Rook.app (2, default) or directly (1).
+  --mac-tier 1|2             Run private Python directly (1, default) or as Rook.app (2).
   --prefix DIR               Install Rook checkout into DIR (default: $DEFAULT_PREFIX).
   --source PATH|URL          Git repository to clone Rook from (default: this checkout).
   --from PATH|URL            Alias for --source.
@@ -501,7 +501,7 @@ if [ "$IS_MAC" -eq 1 ]; then
     read -r saved_host saved_tier saved_pin < <(python3 - "$MANIFEST_PATH" <<'PY'
 import json, sys
 saved = json.load(open(sys.argv[1]))
-print(saved.get("mac_host", "python"), saved.get("mac_tier", 2), saved.get("mac_python", ""))
+print(saved.get("mac_host", "python"), saved.get("mac_tier", 1), saved.get("mac_python", ""))
 PY
     ) || die "Could not read the Mac host settings." "Check $MANIFEST_PATH."
     MAC_HOST="${MAC_HOST:-$saved_host}"
@@ -509,7 +509,7 @@ PY
     if [ "$MAC_HOST" = python ] && [[ "$saved_pin" =~ ^3\.12\.[0-9]+$ ]]; then PYTHON_PIN="$saved_pin"; fi
   fi
   MAC_HOST="${MAC_HOST:-python}"
-  MAC_TIER="${MAC_TIER:-2}"
+  MAC_TIER="${MAC_TIER:-1}"
   case "$MAC_HOST" in helper|python) ;; *) die "Invalid Mac host." "Use --mac-host helper or --mac-host python." ;; esac
   case "$MAC_TIER" in 1|2) ;; *) die "Invalid Mac tier." "Use --mac-tier 1 or --mac-tier 2." ;; esac
 else

@@ -25,7 +25,7 @@ Rook runs on Claude Code, Codex, Antigravity, or Pi. It hands long work to your 
 | Platform | Support | Notes |
 |---|---|---|
 | **Linux (Hyprland)** | Full | Built and tested on Omarchy (Arch + Hyprland) with Vulkan/DMA-BUF particles. Other Linux desktops are not supported yet. |
-| **macOS (Apple Silicon)** | Full | Native Metal particle engine and `Rook.app` login service. Run `brew install ffmpeg` before installing. |
+| **macOS (Apple Silicon)** | Full | Native Metal particle engine and direct private Python login service (no app bundle required). Run `brew install ffmpeg` before installing. |
 | **Windows 10/11 (x86_64)** | Preview | Windows 10 2004+ or Windows 11. Uses the small voice. See [windows/README.md](windows/README.md). |
 
 You also need:

@@ -61,3 +61,8 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 - If you do use a feature branch for an isolated experiment, once it is merged into `main`, delete the remote branch
   (`git push origin --delete <branch>`), remove the worktree once clean, and delete the local branch only when
   `git cherry origin/main <branch>` prints no line starting with `+`.
+
+## macOS Architecture Default (Tier 1 Pure Python)
+
+- macOS Rook defaults to **Tier 1 direct private Python** (`--mac-host python --mac-tier 1`, no `Rook.app` bundle and no `RookHelper` app) so locked-down corporate Macs can install and run Rook cleanly without fighting unsigned or ad-hoc-signed `.app` bundles.
+- Keep `--mac-tier 2` and `--mac-host helper` strictly opt-in. Do not change the macOS default back to an app bundle or native helper unless the owner explicitly decides to ship a notarized native Mac app.

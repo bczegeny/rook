@@ -1338,7 +1338,7 @@ def mac_install():
         mode = saved.get("mac_host", mode)
     if mode != "python":
         return "helper", "Rook.app"
-    tier = os.environ.get("ROOK_MAC_TIER") or saved.get("mac_tier", 2)
+    tier = os.environ.get("ROOK_MAC_TIER") or saved.get("mac_tier", 1)
     return "python", "Rook" if str(tier) == "2" else "python3.12"
 
 
@@ -3825,16 +3825,19 @@ def _check_portability():
         os.environ.pop("ROOK_HELPER", None)
         os.environ.pop("ROOK_MAC_TIER", None)
         with patch.object(Path, "read_text", return_value="{}"):
-            assert mac_install() == ("python", "Rook")
-        with patch.object(Path, "read_text", return_value='{"mac_tier":1}'):
             assert mac_install() == ("python", "python3.12")
+        with patch.object(Path, "read_text", return_value='{"mac_tier":2}'):
+            assert mac_install() == ("python", "Rook")
         if not IS_WINDOWS:
             import plistlib
             import subprocess
             launch = MAC_HOST.parents[1] / "launchd/install.sh"
             plist = plistlib.loads(subprocess.check_output(["sh", str(launch), "--print"]))
-            assert plist["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
-            assert plist["ProgramArguments"][0].endswith("/Rook.app/Contents/MacOS/Rook")
+            assert plist["EnvironmentVariables"]["ROOK_MAC_TIER"] == "1"
+            assert plist["ProgramArguments"][0].endswith("/.venv/bin/python")
+            plist2 = plistlib.loads(subprocess.check_output(["sh", str(launch), "--print", "--tier", "2"]))
+            assert plist2["EnvironmentVariables"]["ROOK_MAC_TIER"] == "2"
+            assert plist2["ProgramArguments"][0].endswith("/Rook.app/Contents/MacOS/Rook")
         mac = _Mac()
         assert uses_helper() and mac._helper_command("--smoke") == [sys.executable, str(MAC_HOST), "--smoke"]
         import json as _json
