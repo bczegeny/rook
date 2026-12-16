@@ -3675,6 +3675,8 @@ class Companion:
                 t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
                 t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
                 on_speak_chunk=self.realtime_speak_chunk, initial_turns=self.realtime_initial_turns(),
+                can_speak_cb=lambda: not self.is_listening(),
+                on_status=lambda state, activity="": self.show(state, activity=activity) if not self.is_listening() else None,
                 media_cb=self.realtime_media_control, timer_manage_cb=self.realtime_manage_timer,
                 open_url_cb=self.realtime_open_url, presence_cb=self.realtime_set_presence_mode,
                 voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
@@ -6502,6 +6504,8 @@ class Companion:
                 self.show_resting()
             self.log("stop_word", kind=kind, phrase=phrase, cut=0, tools=len(calls), changing=0)
             return True
+        if self.realtime_front is not None:
+            self.realtime_front.interrupt()
         self.cut_at = at = time.monotonic()  # A request still on its way to the agent is dropped.
         cut = list(self.pending_turns)
         calls = list((self.turn_calls or {}).values()) if cut else []
@@ -10223,6 +10227,7 @@ class Companion:
     def busy_with(self, quiet=False):
         """The names of what keeps Rook from being idle, for idle() and for the log row of a long wait."""
         flags = {"turn": self.pending_turns or self.cut_waiting or self.replay_task or self.typed_tasks, "warm-up": self.warming or self.warm_waits, "speech": quiet and self.voice_id,
+                 "realtime": bool(self.realtime_front and self.realtime_front.busy),
                  "recording": self.talking() or self.recording or not self.capture_finished.is_set(),
                  "restart": self.stopping(), "switch": self.switching,
                  "side": self.side_task is not None and not self.side_task.done()}
@@ -10551,31 +10556,54 @@ class Companion:
             else:
                 self.backend_silent_turns.discard(turn)
 
+    def is_listening(self):
+        return bool(self.talking() or self.recording or not self.capture_finished.is_set())
+
     def realtime_speak_chunk(self, sentence, *, first=False, answer=True):
-        spoken = sentence if first else self.last_reply["spoken"] + " " + sentence
+        if self.is_listening():
+            return
+        if first:
+            self.reply_said = {}
+        spoken = sentence if first else (self.last_reply["spoken"] + " " + sentence if self.last_reply else sentence)
         self.last_reply = {"spoken": spoken, "details": spoken}
         if self.voice and self.voice.returncode is None:
             self.say(sentence, loop=False, packed=not first, answer=answer)
             if first:
-                self.show("speaking", details=sentence)
+                self.show("speaking", details=sentence, activity="")
         else:
-            self.show("result", details=spoken)
+            self.show("result", details=spoken, activity="")
 
     def realtime_speak(self, spoken, *, details, answer=True):
+        if self.is_listening():
+            return
+        self.reply_said = {}
         self.last_reply = {"spoken": spoken, "details": details}
+        self.show(None, activity="")
         self.speak(answer=answer)
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=()):
-        result = await self.realtime_front.handle_turn(text=text, audio_wav=audio_wav, source=source)
+        cut, self.cut_note = self.cut_note, None
+        context_note = self.cut_lines(cut) if cut else ""
+        if not self.is_listening():
+            self.show("thinking", activity="")
+        result = await self.realtime_front.handle_turn(
+            text=text, audio_wav=audio_wav, source=source, context_note=context_note)
+        if result.get("interrupted"):
+            if shots_task is not None:
+                shots_task.cancel()
+            return
         if result.get("fallback"):
+            if cut is not None and self.cut_note is None:
+                self.cut_note = cut
             self.log("realtime_front_fallback", error=result["error"])
             if shots_task is not None:
                 return await self.submit(text, *await self.bounded_shots(shots_task, in_game), source=source)
             return await self.submit(text, shots=images, source=source)
         if shots_task is not None:
             shots_task.cancel()
-        if not result.get("spoken"):
+        if not result.get("spoken") and not self.is_listening():
+            self.show(None, activity="")
             self.show_resting()
 
     async def ask_typed(self, text, images=()):
@@ -10625,6 +10653,8 @@ class Companion:
         heard = (self.stamp if speaking and self.stamp and self.stamp.get("turns") and self.stamp.get("began")
                  and self.latest_turn not in self.pending_turns else None)
         self.stop_voice()
+        if self.realtime_front is not None:
+            self.realtime_front.interrupt()
         if self.voice and self.voice.returncode is None:  # An idle medium voice server wakes while the owner talks.
             send(self.voice, {"type": "warm"})
         return speaking, heard
@@ -11086,11 +11116,13 @@ class Companion:
                 self.speak(answer=False)
             else:
                 self.show_resting()
+                if self.realtime_front is not None and not speaking:
+                    self.realtime_front.schedule_flush_deferred()
 
     def show_resting(self):
         """After a talk that sends nothing, show what Rook showed before it: the turn in progress, the last reply,
         or nothing."""
-        if self.latest_turn in self.pending_turns:
+        if self.latest_turn in self.pending_turns or (self.realtime_front is not None and self.realtime_front.busy):
             self.show("thinking")
         elif self.last_reply:
             self.show("result", details=self.last_reply["details"])
