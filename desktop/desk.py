@@ -1945,7 +1945,7 @@ class _Mac(_HelperDesktop):
             return "light"
         return None
 
-    def _mac_audio_devices(self):
+    def _mac_output_uid(self, wanted=None):
         import ctypes
         ca = ctypes.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
         cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -1994,13 +1994,17 @@ class _Mac(_HelperDesktop):
             return ca.AudioObjectGetPropertyDataSize(dev, ctypes.byref(addr), 0, None, ctypes.byref(size)) == 0 and size.value > 0
 
         default_id = get_u32(1, "dOut")
+        if not wanted and default_id and has_output(default_id):
+            transport = get_u32(default_id, "tran")
+            if transport is not None and transport != fourcc("virt") and get_u32(default_id, "livn"):
+                return None
         addr = _Addr(fourcc("dev#"), glob, 0)
         size = ctypes.c_uint32(0)
         if ca.AudioObjectGetPropertyDataSize(1, ctypes.byref(addr), 0, None, ctypes.byref(size)) != 0 or size.value < 4:
-            return [], default_id
+            return wanted
         ids = (ctypes.c_uint32 * (size.value // 4))()
         if ca.AudioObjectGetPropertyData(1, ctypes.byref(addr), 0, None, ctypes.byref(size), ids) != 0:
-            return [], default_id
+            return wanted
         devices = []
         for dev in ids:
             if not has_output(dev):
@@ -2013,7 +2017,7 @@ class _Mac(_HelperDesktop):
                 "transport": tt.to_bytes(4, "big").decode("ascii", "replace") if tt is not None else "",
                 "alive": get_u32(dev, "livn") != 0,
             })
-        return devices, default_id
+        return self._choose_output_uid(devices, default_id, wanted=wanted)
 
     @staticmethod
     def _choose_output_uid(devices, default_id, wanted=None):
@@ -2156,8 +2160,7 @@ class _Mac(_HelperDesktop):
 
                 wanted = (os.environ.get("ROOK_AUDIO_DEVICE") or "").strip() or None
                 try:
-                    devices, default_id = mac_self._mac_audio_devices()
-                    device_uid = mac_self._choose_output_uid(devices, default_id, wanted=wanted)
+                    device_uid = mac_self._mac_output_uid(wanted)
                 except OSError:
                     device_uid = wanted
                 if device_uid:
@@ -4731,6 +4734,33 @@ def _check():
 
             from ctypes import c_double, c_uint32, cast, POINTER
             from types import SimpleNamespace
+
+            def output_property(obj, addr, _unused_size, _unused_data, size, out=None):
+                tag = addr._obj.mSelector.to_bytes(4, "big").decode()
+                queries.append((obj, tag))
+                if tag == "dev#":
+                    return -1
+                if tag == "stm#":
+                    size._obj.value = 4
+                    return 0
+                value = properties[tag]
+                if value is None:
+                    return -1
+                out._obj.value = value
+                return 0
+
+            with patch("ctypes.CDLL") as library:
+                library.return_value.AudioObjectGetPropertyData.side_effect = output_property
+                library.return_value.AudioObjectGetPropertyDataSize.side_effect = output_property
+                properties = {"dOut": 73, "tran": _mac_fourcc("bltn"), "livn": 1}
+                queries = []
+                assert mac._mac_output_uid() is None
+                assert queries == [(1, "dOut"), (73, "stm#"), (73, "tran"), (73, "livn")]
+                for transport, alive, wanted in (("virt", 1, None), ("bltn", 0, None), ("bltn", None, None),
+                                                  (None, 1, None), ("bltn", 1, "BlackHole 2ch")):
+                    queries.clear()
+                    properties.update(tran=_mac_fourcc(transport) if transport else None, livn=alive)
+                    assert mac._mac_output_uid(wanted) == wanted and (1, "dev#") in queries
 
             def input_property(obj, addr, _unused_size, _unused_data, size, out):
                 if addr._obj.mSelector == _mac_fourcc("dIn "):
