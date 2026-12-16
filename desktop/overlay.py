@@ -5003,7 +5003,7 @@ class DispatchState:
 
 
 FLIGHT_STATES = ("working", "asking", "landed")
-FLIGHT_VIEWS = ("hover", "always", "off")
+FLIGHT_VIEWS = ("hover", "peek", "always", "off")
 FLIGHT_NAME_ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's reveal spreads from, by its anchor.
 FLIGHT_MARGIN = 24.0  # How far inside a stage's edge the Familiars model keeps every body and name.
 
@@ -5448,7 +5448,8 @@ class FlightsState:
             self.flock.ripples.clear()
             self.flock.expire_events(now)
             return
-        out = (staged or hovered or fan or (self.view == "always" and scene.game_origin is None)
+        peek_always = self.view == "peek" and bool(self.orbit_fit)
+        out = (staged or hovered or fan or ((self.view == "always" or peek_always) and scene.game_origin is None)
                ) and (scene.engine is not None or want is self.flock.stage)
         # Peek can also paint the fitted flight rows in Cairo.
         resting = scene.home and (scene.engine is not None or scene.form == "loop") and not scene.dispatch_active(now)
@@ -21853,6 +21854,42 @@ def _check_rail_orrery():
         sc.rail_half = fl.rail_half = None
         run(sc, 2.82, 0.3, None)
         assert not fl.out and not fl.boxes and not fl.spots
+
+    # flights_view="peek" keeps planets and names visible without hover in Peek Mode only; Overlay still needs hover,
+    # Panel stays closed, parked Peek stays closed, and switching back to hover fades them out cleanly.
+    peek_fit = peek.layout(640, 400, dict(x=0, y=0, w=1280, h=800))["orbit"]
+    sc = Scene(0.0)
+    sc.orbit_fit = peek_fit
+    sc.handle({"state": "ready", "flights_view": "peek", "flights": flights(2)}, 0.0)
+    fl = sc.flights
+    run(sc, 0.0, 1.0, None)
+    assert fl.visible() and fl.out == 1.0 and fl.flock.stage is familiars.CRESCENT and fl.flock.stage.names
+    assert fl.spots and fl.boxes
+    sc.orbit_fit = {**peek_fit, "open": False}
+    run(sc, 1.0, 1.0, None)
+    assert not fl.visible() and not fl.out
+    sc.orbit_fit = peek_fit
+    run(sc, 2.0, 1.0, None)
+    assert fl.visible() and fl.out == 1.0 and fl.spots and fl.boxes
+    sc.rail_half = fl.rail_half = 180
+    fl.step(sc, 3.01, False)
+    assert not fl.visible() and not fl.spots and not fl.boxes
+    sc.rail_half = fl.rail_half = None
+    sc.orbit_fit = None  # Overlay Mode: unhovered stays closed, hover opens.
+    run(sc, 3.05, 1.0, None)
+    assert not fl.visible() and not fl.out
+    fl.pointer(True, 4.05)
+    run(sc, 4.05, 1.0, None)
+    assert fl.visible() and fl.spots and fl.boxes
+    fl.pointer(False, 5.05)
+    run(sc, 5.05, 2.0, None)
+    assert not fl.visible()
+    sc.orbit_fit = peek_fit
+    run(sc, 7.05, 1.0, None)
+    assert fl.visible() and fl.out == 1.0
+    sc.handle({"flights_view": "hover"}, 8.05)
+    run(sc, 8.05, 1.5, None)
+    assert not fl.visible() and not fl.out
 
     for rw in (280, 360, 480):
         half = rw / 2.0

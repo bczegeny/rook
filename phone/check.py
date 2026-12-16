@@ -1053,7 +1053,7 @@ def check_presence(phone, scratch):
             overlay({flights:[build]});
           };
         """)
-        for revision in (9, 11):
+        for revision in (9, 13):
             phone.js("hoverFlights()")
             assert phone.js("""lastFlight("orrery").open && lastFlight("hover").index === 0 &&
                 lastFlight("roster").planets.length === 2 && +el("flights").firstChild.style.opacity > 0""")
@@ -1064,8 +1064,22 @@ def check_presence(phone, scratch):
             phone.js(f"dockPanel({revision + 1}, false)")
             assert phone.js("""!lastFlight("orrery").open && lastFlight("roster").planets.map(p => p.id).join() === "f" """)
             if revision == 9:
-                phone.js("host.setPeek({on:false, revision:2}); park(100,44)")
-                assert phone.js("!host.info().peek && rect('dust').width === 740")
+                # flights_view="peek" keeps Peek Mode open with names without hover, stays closed in Panel,
+                # and behaves like hover in Overlay Mode.
+                phone.js("""
+                  el("swarm").dispatchEvent(new PointerEvent("pointerleave"));
+                  overlay({flights_view:"peek", flights:[build]});
+                  layout(["orbit_fit2"]);
+                """)
+                assert phone.js("""lastFlight("orrery").open && !el("flights").hidden &&
+                    el("flights").firstChild.textContent === "Build" && +el("flights").firstChild.style.opacity === 1""")
+                phone.js("dockPanel(11, true)")
+                assert phone.js("!lastFlight('orrery').open && !+el('flights').firstChild.style.opacity")
+                phone.js("dockPanel(12, false); layout(['orbit_fit2'])")
+                assert phone.js("lastFlight('orrery').open && !el('flights').hidden && el('flights').firstChild.textContent === 'Build'")
+                phone.js("host.setPeek({on:false, revision:2}); park(100,44); layout(['orbit_fit2'])")
+                assert phone.js("!host.info().peek && rect('dust').width === 740 && !lastFlight('orrery').open")
+                phone.js("overlay({flights_view:'hover'})")
         assert phone.js("""(async () => {
           const {sendCommand: send, _onMetalLayout: layout} = RookPresence;
           layout({capabilities:["scene_snapshot_v3"], form:"loop", open:0, planets:[], offset_y:0});
@@ -1175,7 +1189,7 @@ def check_presence(phone, scratch):
         phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerenter')); gpu()")
         assert phone.js('labelsFor("f").length === 5 && labelsFor("f").at(-1).text === "Check"')
         # Panel round-trip empties snapshot.threads; pruning uploaded ensures labels re-upload when Overlay returns.
-        phone.js("dockPanel(13, true); dockPanel(14, false); el('swarm').dispatchEvent(new PointerEvent('pointerenter')); gpu()")
+        phone.js("dockPanel(15, true); dockPanel(16, false); el('swarm').dispatchEvent(new PointerEvent('pointerenter')); gpu()")
         assert phone.js('labelsFor("f").length === 6 && labelsFor("f").at(-1).text === "Check"')
         phone.js("layout()")
         assert phone.js("""!el("flights").hidden && el("flights").textContent === "Check" &&

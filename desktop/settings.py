@@ -158,9 +158,9 @@ READBACK_LIMIT = 6000
 # turned on only by the owner, and named in no shipped skill.
 DEBUG_REPLAY_MODES = ("off", "on")
 DEBUG_REPLAY = "off"
-# How the overlay shows the threads and subagents in flight around Rook: on hover over the loop, always, or never. The
-# first is the default. Off also stops the daemon's reads of them.
-FLIGHTS_VIEW_MODES = ("hover", "always", "off")
+# How the overlay shows the threads and subagents in flight around Rook: on hover over the loop, always in Peek Mode,
+# always everywhere, or never. The first is the default. Off also stops the daemon's reads of them.
+FLIGHTS_VIEW_MODES = ("hover", "peek", "always", "off")
 FLIGHTS_VIEW = "hover"
 # All planets start gold. Agent colours apply to the planets, moons, pulses and names together.
 PLANET_COLORS_MODES = ("on", "off")

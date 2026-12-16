@@ -952,6 +952,7 @@ def settings_command(argv):
         else:
             utter(f"Saved flights_view = {value}. " + {
                 "hover": "The threads in flight show when the pointer rests on Rook's loop.",
+                "peek": "The threads in flight stay visible in Peek Mode, and still wait for hover in Overlay Mode.",
                 "always": "The threads in flight show around Rook's loop all the time.",
                 "off": "The threads in flight no longer show."}[value])
         return

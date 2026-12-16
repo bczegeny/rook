@@ -4165,7 +4165,7 @@ def check_agent():
                     kept = settings_file.read_text() if settings_file.exists() else None
                     c.__dict__.update(debug_replay_on=False, dark=None, held_waiting=None, gone_dark=lambda: False)
                     try:
-                        for mode in ("always", "off"):
+                        for mode in ("peek", "always", "off"):
                             settings_file.write_text(json.dumps({"flights_view": mode}))
                             heard.clear()
                             Companion.send_font(c)

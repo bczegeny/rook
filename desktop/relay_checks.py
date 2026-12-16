@@ -1444,7 +1444,12 @@ esac
                 os.environ.update({name: value for name, value in was.items() if value is not None})
             assert asked == [("ask --side", "What is this?")] and printed.getvalue() == "A side answer.\n", asked
             assert "flights_view: hover (" in run_cli("get", "flights_view").stdout  # "previous" saved it earlier.
-            assert "must be hover, always, off" in run_cli("set", "flights_view", "maybe").stderr
+            assert "must be hover, peek, always, off" in run_cli("set", "flights_view", "maybe").stderr
+            peek_fv = run_cli("set", "flights_view", "Peek")
+            assert peek_fv.stdout.strip() == ("Saved flights_view = peek. The threads in flight stay visible in Peek "
+                                              "Mode, and still wait for hover in Overlay Mode."), peek_fv.stdout
+            assert "flights_view: peek (settings file)" in run_cli("get", "flights_view").stdout
+            run_cli("set", "flights_view", "hover")
             # memory: off saves, remember refuses, and each reply says what stops at once and what at the next start.
             assert "memory: on (default)" in run_cli("get", "memory").stdout
             told = run_cli("set", "memory", "Off").stdout

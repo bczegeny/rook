@@ -244,10 +244,12 @@ const RookFlights = (() => {
       let next = !fl.hoverOn && fl.hoverUntil > now ? fl.hoverUntil : Infinity;
       if (fan) next = min(next, fl.fan.until);
       const hover = fl.hoverOn || now < fl.hoverUntil;
+      const peekAlways = fl.view === "peek" && Boolean(ctx.peek?.open);
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
-        (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always")));
+        (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always" || peekAlways)));
       // Match Linux familiars.ALWAYS: in "always" view, planets stay visible while names stay hidden until hovered.
-      const showNames = open && (ctx.mode === "companion" || hover || fan);
+      // In "peek" view, Peek Mode keeps both planets and names visible as if hovered.
+      const showNames = open && (ctx.mode === "companion" || hover || fan || peekAlways);
       const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !fan;
       if (metalOpen !== open || metalCrescent !== crescent) {
         metalOpen = open;
@@ -1215,9 +1217,10 @@ const RookFlights = (() => {
       // shows, until it has gone (Scene._infold).
       const infold = !fan && fl.stage === ORRERY && fl.visible;
       const companion = ctx.mode === "companion";
+      const peekAlways = fl.view === "peek" && Boolean(fit?.open);
       const want = fan || companion ? ORRERY : CRESCENT;
-      let out = (companion || hovered || fan || fl.view === "always") && want === fl.stage;
-      fl.showNames = out && (companion || hovered || fan);
+      let out = (companion || hovered || fan || fl.view === "always" || peekAlways) && want === fl.stage;
+      fl.showNames = out && (companion || hovered || fan || peekAlways);
       let give = fl.drawable && (companion || (ctx.resting && !fanActive(now)) || fan || infold);
       if (!bodies.size) out = give = false;  // Nothing in flight: nothing opens.
       if (!give || fan) {  // A send's orbit takes no pointer.
@@ -1310,7 +1313,7 @@ const RookFlights = (() => {
         fl.drop = 0;
       },
       setView(v) {
-        if (["hover", "always", "off"].includes(v)) fl.view = v;
+        if (["hover", "peek", "always", "off"].includes(v)) fl.view = v;
         if (v === "off") { bodies.clear(); fl.fan = fl.turnFire = null; fl.drawable = false; rosterDirty = true; }
       },
       // The planet_colors setting, true or false: every frame's rows and names read it.
