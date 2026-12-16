@@ -10532,7 +10532,7 @@ class Companion:
             brief += (f'\nReport back with: {_desk.python_exe()} {ROOT}/desktop/relay.py tell '
                       '"<one-sentence headline and short summary>"')
         else:
-            brief += "\nEnd your reply with a short 'For Rook:' summary in plain English for Rook's thread watcher."
+            brief += "\nEnd your reply with a short 'For Rook:' summary in plain English alongside your full details and Tested/Not tested lines."
         payload, err = await self.watcher.send_thread(machine, thread_id, brief)
         if err or not payload:
             return handoff(f"Direct T3 send failed ({err or 'no receipt'}). Hand this to main Rook.")
@@ -10551,7 +10551,7 @@ class Companion:
                 "delivery": delivery, "run_id": run_id}
 
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="") -> dict:
-        prompt = realtime_front.BACKEND_SILENT_PREFIX
+        prompt = realtime_front.backend_silent_prefix()
         if self.realtime_front is not None and (digest := self.realtime_front.drain_backend_digest()):
             prompt += f"{digest}\n\n"
         prompt += ("Urgent. " if urgent else "") + instruction

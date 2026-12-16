@@ -721,7 +721,7 @@ def settings_command(argv):
             else:
                 values["realtime_reasoning_budget"] = {"value": 512, "source": "default"}
         for rt_key, rt_default in (("realtime_front", "off"), ("realtime_front_url", None),
-                                   ("realtime_front_model", None), ("realtime_compact_tokens", 150000),
+                                   ("realtime_front_model", None), ("realtime_compact_tokens", 32000),
                                    ("realtime_first_token_timeout", 8.0)):
             if rt_key not in values:
                 values[rt_key] = {"value": saved_file.get(rt_key, rt_default),
