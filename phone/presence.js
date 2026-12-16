@@ -1011,14 +1011,20 @@ const RookPresence = (() => {
 
   function setLevel(value) {
     view.level = Math.max(0, Math.min(1, value));
-    if (metal && view.mood === "listening") sendCommand({ cmd: "mic_rms", value: view.level });
+    if (metal && view.mood === "listening") {
+      const send = stats.sceneV3 && !scheduled ? postCommand : sendCommand;
+      send({ cmd: "mic_rms", value: view.level });
+    }
   }
 
   // Rook's own speech level as it plays on this phone, 0 to 1, about every 50 ms.
   function setSpeech(value) {
     view.said = Math.max(0, Math.min(1, value));
     view.saidAt = view.clock;
-    if (metal && view.mood === "speaking") sendCommand({ cmd: "speech_level", value: view.said });
+    if (metal && view.mood === "speaking") {
+      const send = stats.sceneV3 && !scheduled ? postCommand : sendCommand;
+      send({ cmd: "speech_level", value: view.said });
+    }
   }
 
   // A layer draws grains of its own with the form's, as the desktop's flights do (phone/flights.js): fn(t, dt) returns

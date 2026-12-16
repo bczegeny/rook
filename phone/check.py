@@ -1087,6 +1087,25 @@ def check_presence(phone, scratch):
             commands[6].origin === null && commands[7].x === undefined && commands[8].origin === null &&
             commands[8].voice.state === "rest";
         })()""")
+        assert phone.js("""(async () => {
+          const {set, setLevel, setSpeech, sendCommand: send} = RookPresence;
+          commands.length = 0;
+          set("listening");
+          setLevel(0.25);
+          await send({cmd:"effect", effect:"shimmer"});
+          setLevel(0.5);
+          await Promise.resolve();
+          set("speaking");
+          send({cmd:"roster", planets:[{id:"f"}]});
+          setSpeech(0.75);
+          await send({cmd:"effect", effect:"shimmer"});
+          setSpeech(1);
+          await Promise.resolve();
+          return commands.map(c => c.cmd).join() === "snapshot,effect,mic_rms,snapshot,effect,speech_level" &&
+            commands[0].voice.state === "listening" && commands[0].voice.rms === 0.25 && commands[2].value === 0.5 &&
+            commands[3].voice.state === "speaking" && commands[3].voice.level === 0.75 &&
+            commands[3].threads[0].id === "f" && commands[5].value === 1;
+        })()""")
         # The native label cache follows the roster even when Metal sends no more coordinates.
         phone.page.call("Emulation.setDeviceMetricsOverride", width=740, height=680, deviceScaleFactor=1, mobile=False)
         phone.page.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark"}])
