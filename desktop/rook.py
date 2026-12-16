@@ -139,6 +139,7 @@ import media  # Desktop media attention, MPRIS playback control, and music ducki
 import memory  # Rook's own self-contained memory when the owner's shared hook is absent.
 import models  # Live T3 model table reconciliation and role/family selection.
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
+import realtime_front
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
 import session_record  # B2b: the record a planned stop leaves, so the next start can resume the agent's session.
@@ -3228,6 +3229,8 @@ class Companion:
     journal_settled = False  # Whether this start moved its notes and cuts into the record. If not, as before.
     sends_task = None  # The start's lookup of sends whose outcome the last runs never saw.
     phone = None  # The session for clients that attach, such as the owner's phone, from __init__.
+    realtime_front = None
+    backend_silent_turns = frozenset()
     phone_turns = frozenset()  # Turns a device sent, whose answers go to that device and are not spoken here.
     turn_clients = MappingProxyType({})  # turn: the device that sent it. __init__ gives each Companion its own.
     phone_task = None  # The phone server's start, which runs beside Rook's own.
@@ -3530,6 +3533,7 @@ class Companion:
         self.delegating = {}  # tool_use id: (tool name, input) of calls that may hand work to a T3 thread.
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
         self.phone_turns = set()  # Turns a device sent, whose answers go to that device and are not spoken here.
+        self.backend_silent_turns = set()
         self.turn_clients = {}  # turn: the device that sent it, while it runs, for that device's surface.
         self.restarts = {"overlay": [], "voice": []}  # When each child last died on its own.
         self.failure = None  # Why Rook stops with an error, so systemd restarts it.
@@ -3662,6 +3666,12 @@ class Companion:
         self.exit_code = 0
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
         saved_settings = relay.read_settings()[0]
+        front = realtime_front.config_from_env_and_settings(args, saved_settings)
+        if front["enabled"]:
+            self.realtime_front = realtime_front.RealtimeFront(
+                front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
+                status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
+                                   "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
         self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]
         self.media_ducker.call_hold = self.call_hold == "on"
         self.voice_muted = relay.settings.voice_muted_in_force(saved_settings)[0]
@@ -5790,6 +5800,7 @@ class Companion:
                     if not self.pending_turns.intersection(completed):
                         error = message.get("result") or "\n".join(message.get("errors") or [])
                         if (message.get("is_error") and SIGNIN_ERROR.search(error)
+                                and self.latest_turn not in self.backend_silent_turns
                                 and self.latest_turn in self.pending_turns and self.capture_finished.is_set()):
                             failed = failure_line(getattr(self, "agent_name", None), self.harness.name, error)
                             self.log("response", turns=sorted(self.pending_turns), status=message.get("subtype"),
@@ -5858,13 +5869,14 @@ class Companion:
                 whole = answer  # With its marks, for the slides of an answer that came whole.
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
                 away_routed = self.latest_turn in completed and self._away_routed_proactive()
+                backend = self.latest_turn in completed and self.latest_turn in self.backend_silent_turns
                 muted = self.latest_turn in completed and (
-                    self.dark_muted() or self.latest_turn in self.phone_turns or away_routed
+                    backend or self.dark_muted() or self.latest_turn in self.phone_turns or away_routed
                 )
-                silent = bool(self.handsoff_turns & set(completed))  # Rook acted on its news: nothing is given back.
+                silent = backend or bool(self.handsoff_turns & set(completed))
                 self.handsoff_turns = self.handsoff_turns - set(completed)
                 if self.phone:
-                    if (self.latest_turn in completed and self.phone.wants_voice(self.latest_turn)
+                    if (not backend and self.latest_turn in completed and self.phone.wants_voice(self.latest_turn)
                             and not message.get("is_error") and answer and not passed(spoken_lead(answer))):
                         spoken = spoken_lead(marked)
                         if spoken not in self.turn_spoken:
@@ -5886,6 +5898,8 @@ class Companion:
                     if (waiter := self.waiters.pop(turn, None)) and not waiter.done():
                         waiter.set_result({"ok": not message.get("is_error"), "answer": speech.shown(answer),
                                            "spoken": speech.shown(spoken_lead(answer)) if answer else ""})
+                if self.backend_silent_turns:
+                    self.backend_silent_turns.difference_update(completed)
                 self.journal_write("clear_wait", None, None, None, list(completed))
                 # An answer with nothing to say aloud uses its own news up untold. Any other answer the owner does not
                 # hear to its end, such as one his own words cut off, gives its news back to be told again.
@@ -5898,6 +5912,15 @@ class Companion:
                 if self.stamp and self.stamp["turn"] in completed:  # A steer merged into its turn: the answer is theirs.
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
+                if backend:
+                    self.show(None, activity="")
+                    self.settle_stamp(completed, False, True)
+                    self.settle_request(completed, answer, message.get("is_error"), False)
+                    self.finish_turn_timing(completed)
+                    self.maybe_restore_media_duck()
+                    if not self.pending_turns and not self.voice_id and self.capture_finished.is_set():
+                        self.show_resting()
+                    continue
                 if not self.capture_finished.is_set():
                     if answer and not message.get("is_error") and not passed(spoken_lead(answer)):
                         self.last_reply = {"spoken": spoken_lead(marked), "details": answer}
@@ -6548,6 +6571,10 @@ class Companion:
     def say_stalled(self, stuck, again, gone=""):
         """Tell the owner in one line that their agent stalled. The requests in again go to a new agent; for the others they
         say them again."""
+        stuck = [entry for entry in stuck if entry[4] != "realtime_handoff"]
+        if not stuck:
+            return
+        again = [entry for entry in again if entry[4] != "realtime_handoff"]
         owner_asked = any(entry[4] in ("spoken", "typed") for entry in stuck)
         line = STALL_AGAIN if again else STALL_ASK if owner_asked else "My agent stalled, so I stopped it."
         line = f"{line} {gone}" if gone else line  # Its cards went with it: said once, plainly.
@@ -7500,6 +7527,7 @@ class Companion:
         return not (self.warming or self.latest_turn not in self.pending_turns or not self.capture_finished.is_set()
                     or self.permission or not self.voice or self.voice.returncode is not None
                     or self.latest_turn == self.silenced_turn or self.dark_muted()
+                    or self.latest_turn in self.backend_silent_turns
                     or self.latest_turn in self.phone_turns  # A device's answer belongs to it: never spoken here.
                     or self._away_routed_proactive())  # Owner is away with a paired phone connected: keep desk quiet.
 
@@ -7507,6 +7535,7 @@ class Companion:
         """Return whether the current text block should queue rendered voice clips for a phone turn."""
         return bool(self.phone and self.latest_turn in self.pending_turns and not self.warming
                     and not self.permission and self.latest_turn != self.silenced_turn
+                    and self.latest_turn not in self.backend_silent_turns
                     and not self.dark_muted() and self.phone.wants_voice(self.latest_turn))
 
     def can_speak_thought(self):
@@ -10277,6 +10306,47 @@ class Companion:
             os.close(folder)
         return images
 
+    async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="") -> dict:
+        prompt = realtime_front.BACKEND_SILENT_PREFIX + ("Urgent. " if urgent else "") + instruction
+        if context:
+            prompt += f"\n\nContext: {context}"
+        turn = str(uuid4())
+        self.backend_silent_turns.add(turn)
+        fut = self.waiters[turn] = self.loop.create_future()
+        try:
+            await self.submit(prompt, source="realtime_handoff", turn=turn)
+            result = await asyncio.wait_for(fut, timeout=180.0)
+            answer = result.get("answer", "")
+            error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
+            return {"ok": result["ok"], "handoff_id": handoff_id, "summary": answer, "error": error}
+        except Exception as exc:
+            return {"ok": False, "handoff_id": handoff_id, "summary": "",
+                    "error": "Rook did not answer within 180 seconds." if isinstance(exc, TimeoutError) else str(exc)}
+        finally:
+            self.waiters.pop(turn, None)
+            if turn in self.pending_turns:
+                if self.latest_turn == turn:
+                    self.silenced_turn = turn  # A late result after a timeout must stay quiet.
+            else:
+                self.backend_silent_turns.discard(turn)
+
+    def realtime_speak(self, spoken, *, details, answer=True):
+        self.last_reply = {"spoken": spoken, "details": details}
+        self.speak(answer=answer)
+
+    async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
+                                    source="spoken", images=()):
+        result = await self.realtime_front.handle_turn(text=text, audio_wav=audio_wav, source=source)
+        if result.get("fallback"):
+            self.log("realtime_front_fallback", error=result["error"])
+            if shots_task is not None:
+                return await self.submit(text, *await self.bounded_shots(shots_task, in_game), source=source)
+            return await self.submit(text, shots=images, source=source)
+        if shots_task is not None:
+            shots_task.cancel()
+        if not result.get("spoken"):
+            self.show_resting()
+
     async def ask_typed(self, text, images=()):
         """Go as the owner's spoken words go once heard (record): Enter cuts Rook's speech as the talk key does, and
         the words steer a running turn or start one, with the same screenshot. A typed message waits only for the one
@@ -10286,9 +10356,16 @@ class Companion:
                 window = await self.hyprctl("activewindow") or {}
                 in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
                 _, heard = self.owner_cut()
-                shots = self.desk_shots(window, in_game)
                 if heard is not None and self.stamp is heard:
                     self.settle_cut(keep_news=True)  # As after spoken words with no stop in them.
+                if self.realtime_front is not None and not images:
+                    if self.talk_cut is not None and self.stamp is self.talk_cut:
+                        self.settle_cut(keep_news=True)
+                    if self.stopping():
+                        self.give_back(text)
+                        return
+                    return await self.handle_realtime_front(text, audio_wav=None, shots_task=None, source="typed")
+                shots = self.desk_shots(window, in_game)
                 label, shots = await self.bounded_shots(shots, in_game)
                 # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
                 if images and (refused := self.no_images()):
@@ -10684,7 +10761,7 @@ class Companion:
         self.recording_started.set()
         self.show("listening", level=0.0)
         shots = self.desk_shots(window, in_game)
-        result = capture = None
+        result = capture = audio_wav = None
         record_ms = transcribe_ms = 0
         try:
             record_began = time.monotonic()
@@ -10720,6 +10797,8 @@ class Companion:
                             await reservation.wait()
                         await self.wait_tail_text()
                         recorded, capture = capture, None
+                        if self.realtime_front is not None:
+                            audio_wav = await asyncio.to_thread(realtime_front.capture_wav_bytes, recorded)
                         result = await asyncio.to_thread(self.pipeline.stop_recording, recorded)
                         if heard is not None and self.stamp is heard:
                             self.settle_cut(keep_news=bool(result and result.text and not stop_intent(result.text)))
@@ -10753,6 +10832,9 @@ class Companion:
             shots.cancel()  # The fork reads no image.
             self.start_side(result.text)
             self.show_resting()
+        elif result and result.text and self.realtime_front is not None and not stop_intent(result.text):
+            await self.handle_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
+                                             in_game=in_game, source="spoken")
         elif result and result.text:
             await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
                 "record_ms": record_ms, "transcribe_ms": transcribe_ms,
@@ -14598,6 +14680,8 @@ class Companion:
         try:
             await self.exit.wait()
         finally:
+            if self.realtime_front is not None:
+                await self.realtime_front.close()
             # The next start counts the time Rook was down from this row, and reads what the stop cut off.
             planned = self.planned_stop()
             grant = self.restart_grant if planned and self.restart_grant["kind"] in ("restart", "daily") else None
@@ -14820,6 +14904,9 @@ def main():
                              "Several, separated by commas, take turns.")
     parser.add_argument("--voice-pace", type=float, default=relay.settings.DEFAULT_VOICE_PACE,
                         help="Negative speaks faster, positive slower, from about -0.5 to 0.5.")
+    parser.add_argument("--realtime-front", action=argparse.BooleanOptionalAction, default=None,
+                        help="Use the experimental voice agent for desktop requests.")
+    parser.add_argument("--realtime-url", default=None, help="Base URL for the experimental voice agent.")
     parser.add_argument("--voice-model", help="Default: phonon-31m-en. Takes hf://owner/name or a local folder.")
     parser.add_argument("--voice", help="A Phonon catalog voice (default Miles).")
     parser.add_argument("--voice-volume", type=float, default=0.5, help="Speech volume for pw-play. 0 is silent.")

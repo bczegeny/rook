@@ -239,6 +239,7 @@ run rook-timing "$PY" desktop/rook.py --check-timing
 run rook-steps "$PY" desktop/rook.py --check-steps
 run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run reflect "$SYS_PY" desktop/reflect.py
+run_pure realtime-front "$SYS_PY" desktop/realtime_front.py --check
 run_pure peek "$SYS_PY" desktop/peek.py --check
 run_pure boundaries "$SYS_PY" scripts/check_boundaries.py
 run lint "$SYS_PY" scripts/check_lint.py

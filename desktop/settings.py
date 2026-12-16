@@ -214,7 +214,8 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model", "presence_mode", "quick_key", "media_key")
-CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
+CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins",
+                   "realtime_front", "realtime_front_url", "realtime_front_model")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
 KNOWN_SETTINGS_KEYS = frozenset((*SETTINGS, *CONFIG_SETTINGS, "previous"))
@@ -389,7 +390,9 @@ def valid(data):
             url = valid_cloud_voice_url(value)
             if url is not None:
                 found[key] = url
-        elif key in ("cloud_voice_model", "cloud_voice") and isinstance(value, str):
+        elif key == "realtime_front" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
+            found[key] = value.strip().lower()
+        elif key in ("cloud_voice_model", "cloud_voice", "realtime_front_url", "realtime_front_model") and isinstance(value, str):
             cleaned = value.strip()
             if "\n" not in cleaned and "\r" not in cleaned:
                 found[key] = cleaned

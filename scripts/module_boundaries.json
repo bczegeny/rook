@@ -3,6 +3,7 @@
   "classes": {
     "core": [
       "desktop/rook.py",
+      "desktop/realtime_front.py",
       "desktop/rook_checks.py",
       "desktop/relay.py",
       "desktop/relay_checks.py",
