@@ -38,7 +38,7 @@ DEFAULT_REASONING_BUDGET = 512
 DEFAULT_COMPACT_TOKENS = 150000
 MAX_TOOL_ROUNDS = 10
 FRONT_PROMPT_FILE = "prompts/realtime-front.md"
-HANDOFF_PROMPT_FILE = "prompts/realtime-handoff.md"
+HANDOFF_SECTION_MARKER = "## Silent Handoff Prefix"
 BACKEND_SILENT_PREFIX = (
     "Silent action-only handoff from Rook's live voice front end. Execute the requested actions, tool calls, "
     "planning, or agent delegations silently. Do not address the owner directly or add conversational filler. "
@@ -46,21 +46,24 @@ BACKEND_SILENT_PREFIX = (
 )
 
 
-def backend_silent_prefix(root=ROOT) -> str:
-    try:
-        text = (Path(root) / HANDOFF_PROMPT_FILE).read_text(errors="replace").strip()
-        if text:
-            return text + "\n\n"
-    except OSError:
-        pass
-    return BACKEND_SILENT_PREFIX
-
-
-def _load_front_prompt(root, *, owner, pronouns, me) -> str:
+def _split_front_prompt(root=ROOT) -> tuple[str, str]:
     try:
         raw = (Path(root) / FRONT_PROMPT_FILE).read_text(errors="replace").strip()
     except OSError:
-        raw = ""
+        return "", ""
+    if HANDOFF_SECTION_MARKER in raw:
+        front, handoff = raw.split(HANDOFF_SECTION_MARKER, 1)
+        return front.strip(), handoff.strip()
+    return raw, ""
+
+
+def backend_silent_prefix(root=ROOT) -> str:
+    _, handoff = _split_front_prompt(root)
+    return (handoff + "\n\n") if handoff else BACKEND_SILENT_PREFIX
+
+
+def _load_front_prompt(root, *, owner, pronouns, me) -> str:
+    raw, _ = _split_front_prompt(root)
     if not raw:
         return ""
     rendered = settings.render(raw, owner=owner, pronouns=pronouns)
@@ -447,23 +450,6 @@ def build_seed_history(entries: list[dict], *, limit: int = SEED_TURNS_LIMIT, no
     ]
 
 
-_FAKE_RECEIPT_RE = re.compile(
-    r"\(\s*delivery\s*:\s*(?:started|steered|queued)\s*\)|\bdelivery\s*:\s*(?:started|steered|queued)\b", re.I)
-_FAKE_SEND_CLAIM_RE = re.compile(
-    r"(?:\b(?:sent|steered|handed(?:\s+(?:that|it|this))?\s+off|forwarded|relayed|"
-    r"passed(?:\s+(?:that|it|this))?\s+(?:to|over|along))\b.{0,80}\b(?:to|into)\s+"
-    r"(?:architect|designer|tech|fable|neon|opus|main\s+rook|main\s+thread|"
-    r"the\s+(?:architect|designer|builder|thread|main\s+thread))|"
-    r"\b(?:architect|designer|tech|fable|neon|opus)\s+(?:on\s+\S+\s+)?"
-    r"(?:has\s+(?:it|that|your|both)|got\s+it|is\s+on\s+it|received\s+it))",
-    re.I,
-)
-
-
-def looks_like_fake_send(text: str) -> bool:
-    return bool(text and (_FAKE_RECEIPT_RE.search(text) or _FAKE_SEND_CLAIM_RE.search(text)))
-
-
 def clean_spoken(text) -> str:
     _, text = split_think(text)
     text = re.sub(r"<(tool_call|function|parameter)(?:=[^>]*)?>.*?(?:</\1>|$)", " ", text, flags=re.S | re.I)
@@ -474,10 +460,6 @@ def clean_spoken(text) -> str:
     text = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", text)
     text = re.sub(r"(?:^|\n)\s{0,3}(?:#{1,6}\s+|[-*+]\s+)", " ", text)
     text = text.replace("**", "").replace("*", "")
-    text = re.sub(r"(?<=\d)\s*[—–]\s*(?=\d)", " to ", text)
-    text = re.sub(r"\s*[—–]+\s*", ", ", text)
-    text = re.sub(r"([.!?]),", r"\1", text)
-    text = re.sub(r",\s*,+", ",", text)
     text = " ".join(text.split())
     return "" if is_pass(text) else text
 
@@ -1084,7 +1066,6 @@ class RealtimeFront:
             sent_title = ""
             acted = False
             interrupted = False
-            retried_send_claim = False
             loop = asyncio.get_running_loop()
             turn = asyncio.current_task()
 
@@ -1092,9 +1073,6 @@ class RealtimeFront:
                 loop.call_soon_threadsafe(speak, sentence)
 
             def speak(sentence):
-                if (not followup and "send_to_t3_thread" not in used and "handoff_to_rook" not in used
-                        and looks_like_fake_send(sentence)):
-                    return
                 if (gen == self._turn_gen and self._can_speak_now()
                         and not turn.cancelling() and not turn.done()):
                     chunks.append(sentence)
@@ -1122,18 +1100,6 @@ class RealtimeFront:
                     calls = message.get("tool_calls") or xml_calls
                     spoken = clean_spoken(content)
                     if not calls:
-                        if (not followup and "send_to_t3_thread" not in used and "handoff_to_rook" not in used
-                                and (looks_like_fake_send(content) or looks_like_fake_send(spoken))):
-                            if not retried_send_claim and round_no < MAX_TOOL_ROUNDS:
-                                retried_send_claim = True
-                                messages.append({"role": "assistant", "content": content or spoken})
-                                messages.append({"role": "user", "content": (
-                                    "[System check: You claimed you sent, steered, or handed off work without calling "
-                                    "send_to_t3_thread or handoff_to_rook. Nothing was sent. Call the right tool now "
-                                    "before answering.]"
-                                )})
-                                continue
-                            raise ValueError("Voice model claimed a send without calling a tool.")
                         if sent_title and sent_title.casefold() not in spoken.casefold():
                             spoken = f"I sent that to {sent_title}."
                         if not spoken and not is_pass(content):
@@ -1547,9 +1513,9 @@ async def _check():
     assert prompt.index("## The voice") < prompt.index("--- Personality notes ---") < prompt.index("## Before and after")
     assert "lie've" in prompt and "- rook:rook:" in prompt and "- coffee: Brew notes for Tester." in prompt
     assert "## One unified Rook" in prompt and "Full context preserved." in prompt
-    assert "Never use em dashes" in prompt and all(ch not in (ROOT / FRONT_PROMPT_FILE).read_text() for ch in ("—", "–", ";"))
-    assert all(ch not in (ROOT / HANDOFF_PROMPT_FILE).read_text() for ch in ("—", "–", ";"))
-    assert clean_spoken("Got it — keep it 270–340.") == "Got it, keep it 270 to 340."
+    assert "Never use em dashes" in prompt and "## Completion updates" in prompt
+    assert all(ch not in (ROOT / FRONT_PROMPT_FILE).read_text() for ch in ("—", "–", ";"))
+    assert "Silent action-only handoff" in backend_silent_prefix()
     assert all(f"Sample {name}." in prompt for name in _context_files())
     assert "Sample memory." not in build_system_prompt(saved={"memory": "off"})
     # Verify combined 25-turn timestamped restart seed (voice + main Rook, no fake receipt poisoning).
@@ -1566,9 +1532,6 @@ async def _check():
     assert "last 25 turns" in seed_history[0]["content"]
     assert "Voice Q 14" in seed_history[0]["content"] and "Main Q 14" in seed_history[0]["content"]
     assert "delivery: started" not in seed_history[0]["content"] and "**Sent" not in seed_history[0]["content"]
-    assert looks_like_fake_send("Sent to Architect: rook on nobara-pc (delivery: started).")
-    assert looks_like_fake_send("Steered to main thread Rook on oma (delivery: started).")
-    assert not looks_like_fake_send("It is 10:45 am right now.")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         config.update(url=f"http://127.0.0.1:{server.server_port}/v1", api_key="test", timeout=1)
@@ -1824,24 +1787,6 @@ async def _check():
             assert r_img["ok"] and "handoff_to_rook" in r_img["tools"]
             assert dispatched_extra and dispatched_extra[-1][1].get("extra_shots") == (b"PNGDATA",)
             front.dispatch_backend = orig_dispatch
-
-            # Fake-send guard: first round hallucinates a send with no tool; retry invokes send_to_t3_thread cleanly!
-            replies.extend([
-                [{"content": "Sent to Architect: rook on nobara-pc (delivery: started)."}],
-                {"tool_calls": [call("send_to_t3_thread", thread_id="test", machine="local", verbatim_words="Fix it.")]},
-                {"content": "Sent that to Build."},
-            ])
-            r_guard = await front.handle_turn("Tell Build to fix it.", source="typed")
-            assert r_guard["ok"] and "send_to_t3_thread" in r_guard["tools"]
-            assert not any("delivery: started" in c[0] for c in chunks)
-
-            # Fake-send guard: repeated hallucination falls back cleanly to main Rook instead of silently dropping!
-            replies.extend([
-                [{"content": "Steered to Architect: rook (delivery: started)."}],
-                [{"content": "Architect on nobara-pc has it now."}],
-            ])
-            r_fb = await front.handle_turn("Tell Architect to check it.", source="typed")
-            assert not r_fb["ok"] and r_fb["fallback"]
 
             ready.clear()
             replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Check again.")]},
