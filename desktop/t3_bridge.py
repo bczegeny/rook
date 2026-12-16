@@ -49,7 +49,13 @@ def load_mcp_credential(path=None) -> dict | None:
     token = str(data.get("access_token") or data.get("token") or "").strip()
     if not token:
         return None
-    return {"token": token, "url": str(data.get("url") or "").strip()}
+    return {
+        "token": token,
+        "url": str(data.get("url") or "").strip(),
+        "method": str(data.get("method") or "token").strip(),
+        "scope": str(data.get("scope") or "").strip(),
+        "expires_at": data.get("expires_at"),
+    }
 
 
 def save_mcp_credential(token: str, url: str = "", path=None, *, extra: dict | None = None) -> Path:
@@ -728,7 +734,7 @@ def _check():
             saved_path = save_mcp_credential("secret-tok", url)
             assert (os.stat(saved_path).st_mode & 0o777) == 0o600
             loaded = load_mcp_credential(saved_path)
-            assert loaded == {"token": "secret-tok", "url": url}
+            assert loaded["token"] == "secret-tok" and loaded["url"] == url
 
             # 7) Full OAuth 2.1 + PKCE discovery, registration, callback, exchange, and /mcp verify.
             def sim_browser(auth_url):

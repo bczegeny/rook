@@ -3712,8 +3712,15 @@ class Companion:
                 plugin_tools=active_plugin_tools,
                 plugin_tool_cb=self.realtime_run_plugin_tool,
                 personality_upgrade=upgrade_starter_personality,
-                status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
-                                   "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
+                status_cb=lambda: {
+                    "agent": self.agent_name, "model": self.harness.model,
+                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted,
+                    "t3_mcp_auth": (lambda c: {"paired": True, "method": c.get("method", "token"),
+                                               "url": c.get("url", ""), "scope": c.get("scope", "")}
+                                    if c else {"paired": False})(t3_bridge.load_mcp_credential()),
+                    "vision_sidecar": bool(self.vision_sidecar is not None),
+                    "front_tools": [t["name"] for t in active_plugin_tools],
+                })
         self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]
         self.media_ducker.call_hold = self.call_hold == "on"
         self.voice_muted = relay.settings.voice_muted_in_force(saved_settings)[0]
