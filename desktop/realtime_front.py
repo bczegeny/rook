@@ -527,6 +527,7 @@ TOOL_ACTIVITY = {
     "send_to_t3_thread": "t3_thread_send",
     "launch_t3_thread": "t3_thread_send",
     "organize_t3_thread": "t3_thread_list",
+    "organize_t3_threads": "t3_thread_list",
     "rename_t3_thread": "t3_thread_list",
     "interrupt_t3_thread": "t3_thread_send",
     "answer_t3_question": "t3_thread_read",
@@ -589,12 +590,21 @@ TOOLS = [
            "runtime_mode": {"type": "string", "enum": ["full-access", "approval-required"]}},
           ("project", "verbatim_words")),
     _tool("organize_t3_thread",
-          "Settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread a T3 thread directly.",
+          "Settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread one T3 thread directly.",
           {"thread_id": {"type": "string"}, "machine": {"type": "string"},
            "action": {"type": "string", "enum": ["settle", "unsettle", "pin", "unpin", "archive", "unarchive",
                                                  "snooze", "unsnooze", "mark_unread"]},
            "snoozed_until": {"type": "string"}},
           ("thread_id", "action")),
+    _tool("organize_t3_threads",
+          "Bulk settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread multiple T3 threads in parallel in ONE call. Pass thread_ids OR a project name (e.g. rook-research) or query (optional machine and statuses filter such as ['completed']). Always use this instead of looping organize_t3_thread for 2 or more threads.",
+          {"action": {"type": "string", "enum": ["settle", "unsettle", "pin", "unpin", "archive", "unarchive",
+                                                 "snooze", "unsnooze", "mark_unread"]},
+           "thread_ids": {"type": "array", "items": {"type": "string"}},
+           "project": {"type": "string"}, "query": {"type": "string"}, "machine": {"type": "string"},
+           "statuses": {"type": "array", "items": {"type": "string"}},
+           "snoozed_until": {"type": "string"}},
+          ("action",)),
     _tool("rename_t3_thread", "Rename a T3 thread or regenerate its title.",
           {"thread_id": {"type": "string"}, "title": {"type": "string"}, "machine": {"type": "string"},
            "action": {"type": "string", "enum": ["rename", "regenerate_title"]}},
@@ -854,7 +864,7 @@ def _stream_message(lines, on_sentence, timings_out=None):
 class RealtimeFront:
     def __init__(self, config, *, dispatch_backend, on_speak, on_thought=None, status_cb=None, root=ROOT,
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None,
-                 t3_projects_cb=None, t3_launch_cb=None, t3_organize_cb=None,
+                 t3_projects_cb=None, t3_launch_cb=None, t3_organize_cb=None, t3_organize_many_cb=None,
                  t3_update_cb=None, t3_interrupt_cb=None, t3_pending_cb=None,
                  timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
@@ -915,6 +925,7 @@ class RealtimeFront:
         self.t3_projects_cb = t3_projects_cb
         self.t3_launch_cb = t3_launch_cb
         self.t3_organize_cb = t3_organize_cb
+        self.t3_organize_many_cb = t3_organize_many_cb
         self.t3_update_cb = t3_update_cb
         self.t3_interrupt_cb = t3_interrupt_cb
         self.t3_pending_cb = t3_pending_cb
@@ -1331,6 +1342,26 @@ class RealtimeFront:
                 thread_id=args["thread_id"].strip(), action=args["action"].strip(),
                 machine=args.get("machine", ""), snoozed_until=args.get("snoozed_until", ""))
             return await res if inspect.isawaitable(res) else res
+        if name == "organize_t3_threads":
+            if not isinstance(args.get("action"), str) or not args["action"].strip():
+                return {"error": "Supply an action."}
+            tids = args.get("thread_ids")
+            if tids is not None and not isinstance(tids, list):
+                return {"error": "thread_ids must be a list of thread ID strings."}
+            statuses = args.get("statuses")
+            if statuses is not None and not isinstance(statuses, list):
+                return {"error": "statuses must be a list of status strings."}
+            if not (tids or (isinstance(args.get("project"), str) and args["project"].strip())
+                    or (isinstance(args.get("query"), str) and args["query"].strip())):
+                return {"error": "Supply thread_ids, project, or query."}
+            if not self.t3_organize_many_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Bulk T3 thread organize is unavailable."}
+            res = self.t3_organize_many_cb(
+                action=args["action"].strip(), thread_ids=tids,
+                project=args.get("project", ""), query=args.get("query", ""),
+                machine=args.get("machine", ""), statuses=statuses,
+                snoozed_until=args.get("snoozed_until", ""))
+            return await res if inspect.isawaitable(res) else res
         if name == "rename_t3_thread":
             if not isinstance(args.get("thread_id"), str) or not args["thread_id"].strip():
                 return {"error": "Supply the thread ID."}
@@ -1595,7 +1626,7 @@ class RealtimeFront:
                             used.append(name)
                             restricted = followup or bool(sent_title) or bool(handoffs)
                             mutating_t3 = name in ("send_to_t3_thread", "launch_t3_thread", "organize_t3_thread",
-                                                   "rename_t3_thread", "interrupt_t3_thread") or (
+                                                   "organize_t3_threads", "rename_t3_thread", "interrupt_t3_thread") or (
                                                    name == "answer_t3_question" and args.get("action") == "respond")
                             if not restricted and (name in self.actions or mutating_t3):
                                 acted = True
@@ -1772,7 +1803,7 @@ async def _check_companion():
                     "_norm_t3_name", "_t3_linked_environments", "_t3_environment_id",
                     "_resolve_t3_machine", "_t3_bridge_for_machine",
                     "realtime_list_t3_projects", "realtime_launch_t3_thread",
-                    "realtime_organize_t3_thread", "realtime_update_t3_thread",
+                    "realtime_organize_t3_thread", "realtime_organize_t3_threads", "realtime_update_t3_thread",
                     "realtime_interrupt_t3_thread", "realtime_t3_pending_request",
                     "realtime_list_timers", "realtime_set_voice_setting", "is_listening",
                     "realtime_speak", "realtime_speak_chunk", "realtime_drain_main_delta",
@@ -2049,6 +2080,15 @@ async def _check_companion():
     settled = await env["realtime_organize_t3_thread"](c, "t-launched", "settle")
     assert settled["ok"] and c.roster.rows[("t3", "local", "t-launched")]["settled"] is True
     c.watcher.note_settled.assert_called_once_with("local", "t-launched")
+    # Verify bulk realtime_organize_t3_threads settles multiple threads in parallel by project or explicit thread_ids.
+    c.realtime_list_t3_threads = lambda **kw: env["realtime_list_t3_threads"](c, **kw)
+    c.watcher.note_settled.reset_mock()
+    bulk = await env["realtime_organize_t3_threads"](c, "settle", project="rook research", machine="nobara")
+    assert bulk["ok"] and bulk["matched"] == 2 and bulk["succeeded"] == 2 and bulk["failed"] == 0
+    assert c.roster.rows[("t3", "nobara-pc", "t-done-1")]["settled"] is True
+    assert c.roster.rows[("t3", "nobara-pc", "t-done-2")]["settled"] is True
+    assert c.watcher.note_settled.call_count == 2
+    assert not (await env["realtime_organize_t3_threads"](c, "settle"))["ok"]
     renamed = await env["realtime_update_t3_thread"](c, "t-launched", "GPU Research")
     assert renamed["ok"] and c.roster.rows[("t3", "local", "t-launched")]["title"] == "GPU Research"
     interrupted = await env["realtime_interrupt_t3_thread"](c, "t-launched")
@@ -2570,34 +2610,37 @@ async def _check():
             proj_cb = AsyncMock(return_value={"ok": True, "machine": "local", "projects": [{"project_id": "p1", "name": "rook-research"}]})
             launch_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "New thread", "project": "rook-research", "model": "Opus 5.5 high"})
             org_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-1", "action": "settle", "title": "Research 1"})
+            org_many_cb = AsyncMock(return_value={"ok": True, "action": "settle", "matched": 9, "succeeded": 9, "failed": 0, "titles": ["R1"]})
             upd_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "GPU Notes"})
             int_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "GPU Notes"})
             pend_cb = AsyncMock(return_value={"ok": True, "action": "list", "requestIds": ["q1"]})
             front_t3 = RealtimeFront(
                 config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
                 t3_projects_cb=proj_cb, t3_launch_cb=launch_cb, t3_organize_cb=org_cb,
+                t3_organize_many_cb=org_many_cb,
                 t3_update_cb=upd_cb, t3_interrupt_cb=int_cb, t3_pending_cb=pend_cb)
             replies.extend([
                 {"tool_calls": [
                     call("list_t3_projects"),
                     call("launch_t3_thread", project="rook-research", verbatim_words="Look into GPU tuning.", role="research"),
                     call("organize_t3_thread", thread_id="t-1", action="settle"),
-                    call("organize_t3_thread", thread_id="t-2", action="settle"),
+                    call("organize_t3_threads", action="settle", project="rook-research"),
                     call("rename_t3_thread", thread_id="t-9", title="GPU Notes"),
                     call("interrupt_t3_thread", thread_id="t-9"),
                     call("answer_t3_question", action="list", thread_id="t-9"),
                 ]},
-                {"content": "Launched the research thread and settled both old ones."},
+                {"content": "Launched the research thread and settled all nine old ones."},
             ])
             r_t3 = await front_t3.handle_turn("Start GPU research and settle the old ones.", source="typed")
-            assert r_t3["ok"] and r_t3["spoken"] == "Launched the research thread and settled both old ones."
-            assert proj_cb.await_count == 1 and launch_cb.await_count == 1 and org_cb.await_count == 2
+            assert r_t3["ok"] and r_t3["spoken"] == "Launched the research thread and settled all nine old ones."
+            assert proj_cb.await_count == 1 and launch_cb.await_count == 1 and org_cb.await_count == 1 and org_many_cb.await_count == 1
             assert upd_cb.await_count == 1 and int_cb.await_count == 1 and pend_cb.await_count == 1
             # Read-only T3 tools allowed during followups, mutating T3 tools blocked.
             assert (await front_t3._call("list_t3_projects", {}, [], True))["ok"]
             assert (await front_t3._call("answer_t3_question", {"action": "list"}, [], True))["ok"]
             assert "error" in await front_t3._call("launch_t3_thread", {"project": "p1", "verbatim_words": "Hi"}, [], True)
             assert "error" in await front_t3._call("organize_t3_thread", {"thread_id": "t-1", "action": "settle"}, [], True)
+            assert "error" in await front_t3._call("organize_t3_threads", {"action": "settle", "project": "rook-research"}, [], True)
             await front_t3.close()
 
             await front_ext.close()

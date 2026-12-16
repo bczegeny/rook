@@ -3701,6 +3701,7 @@ class Companion:
                 t3_projects_cb=self.realtime_list_t3_projects,
                 t3_launch_cb=self.realtime_launch_t3_thread,
                 t3_organize_cb=self.realtime_organize_t3_thread,
+                t3_organize_many_cb=self.realtime_organize_t3_threads,
                 t3_update_cb=self.realtime_update_t3_thread,
                 t3_interrupt_cb=self.realtime_interrupt_t3_thread,
                 t3_pending_cb=self.realtime_t3_pending_request,
@@ -11297,6 +11298,94 @@ class Companion:
             row["settled"] = False
         title = (row or {}).get("title") or (entry or {}).get("title") or thread_id
         return {"ok": True, "thread_id": thread_id, "machine": target, "action": act, "title": title}
+
+    async def realtime_organize_t3_threads(self, action, thread_ids=None, project="", query="", machine="",
+                                           statuses=None, snoozed_until="") -> dict:
+        """Organize (settle, unsettle, archive, pin, snooze, etc.) multiple T3 threads in parallel in one tool call."""
+        valid_actions = ("settle", "unsettle", "pin", "unpin", "archive", "unarchive",
+                         "snooze", "unsnooze", "mark_unread")
+        act = (action or "").strip().lower()
+        if act not in valid_actions:
+            return {"ok": False, "error": f"Invalid organize action {action!r}."}
+        ids_list = [str(tid).strip() for tid in (thread_ids or ()) if isinstance(tid, str) and tid.strip()]
+        has_selector = bool(ids_list or (project or "").strip() or (query or "").strip())
+        if not has_selector:
+            return {"ok": False, "error": "Supply thread_ids, project, or query so Rook knows which threads to update."}
+
+        targets = []
+        seen = set()
+        if ids_list:
+            for tid in ids_list:
+                host = self._resolve_t3_machine(thread_id=tid, machine=machine)
+                if (host, tid) in seen:
+                    continue
+                seen.add((host, tid))
+                row = self.roster.rows.get(("t3", host, tid)) or {}
+                entry = self.watcher.entries.get((host, tid)) or {}
+                targets.append((host, tid, row.get("title") or entry.get("title") or tid))
+        else:
+            want_settled = True if act == "unsettle" else (False if act == "settle" else None)
+            listed = await self.realtime_list_t3_threads(
+                query=query, machine=machine, project=project,
+                settled=want_settled, include_settled=(want_settled is None))
+            want_statuses = {str(s).strip().lower() for s in (statuses or ()) if isinstance(s, str) and s.strip()}
+            for item in listed:
+                if want_statuses and str(item.get("status") or "").lower() not in want_statuses:
+                    continue
+                host = item["machine"]
+                tid = item["thread_id"]
+                if (host, tid) in seen:
+                    continue
+                seen.add((host, tid))
+                targets.append((host, tid, item.get("title") or tid))
+
+        if not targets:
+            return {"ok": True, "action": act, "matched": 0, "succeeded": 0, "failed": 0, "titles": [], "errors": []}
+
+        # Pre-resolve environment IDs once per machine before fanning out concurrently.
+        env_map = {}
+        for host in {h for h, _, _ in targets}:
+            bridge, env_id, err = await self._t3_bridge_for_machine(host)
+            if err:
+                return {"ok": False, "use_handoff": True, "reason": err}
+            env_map[host] = env_id
+
+        sem = asyncio.Semaphore(8)
+        snooze_arg = (snoozed_until or "").strip() or None
+
+        async def apply_one(host, tid, title):
+            async with sem:
+                bridge = self._t3_mcp_bridge()
+                if bridge is None:
+                    return False, {"thread_id": tid, "title": title, "error": "T3 MCP bridge is not paired."}
+                try:
+                    res = await asyncio.to_thread(
+                        bridge.organize_thread, tid, act, snoozed_until=snooze_arg, environment_id=env_map[host])
+                except t3_bridge.McpHttpError as exc:
+                    return False, {"thread_id": tid, "title": title, "error": str(exc)}
+                if not res.get("ok"):
+                    return False, {"thread_id": tid, "title": title, "error": res.get("error") or "T3 organize failed."}
+                row = self.roster.rows.get(("t3", host, tid))
+                if act == "settle":
+                    self.watcher.note_settled(host, tid)
+                    if isinstance(row, dict):
+                        row["settled"] = True
+                elif act == "unsettle" and isinstance(row, dict):
+                    row["settled"] = False
+                return True, {"thread_id": tid, "machine": host, "title": title}
+
+        results = await asyncio.gather(*(apply_one(h, tid, title) for h, tid, title in targets))
+        succeeded = [info for ok, info in results if ok]
+        failed = [info for ok, info in results if not ok]
+        return {
+            "ok": len(failed) == 0,
+            "action": act,
+            "matched": len(targets),
+            "succeeded": len(succeeded),
+            "failed": len(failed),
+            "titles": [s["title"] for s in succeeded],
+            "errors": failed[:10],
+        }
 
     async def realtime_update_t3_thread(self, thread_id, title="", machine="", action="rename") -> dict:
         act = (action or "rename").strip().lower()
