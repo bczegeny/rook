@@ -329,6 +329,7 @@ struct Planet {
     id: PlanetId,
     landed: bool,
     family: Option<u32>,
+    hue: u32,
     kind: usize,
     range: [usize; 2],
     event: [f32; 4],
@@ -369,6 +370,7 @@ impl Planet {
             id: PlanetId::Legacy(0),
             landed: false,
             family: None,
+            hue: 0,
             kind: 0,
             range: [0; 2],
             event: [-1., 2., -1., 0.],
@@ -610,6 +612,7 @@ impl Orbit {
             p.lap = spec.lap.unwrap_or(p.lap);
             p.name_half = spec.name_half;
             p.family = Some(spec.family);
+            p.hue = spec.family;
             p.moon_sizes.clone_from(&spec.moons);
             p.phase = spec.seed as f64 % 100.;
             p.behind = 0.;
@@ -741,6 +744,9 @@ impl Orbit {
                             };
                         }
                     }
+                    if body == 0 && s[0] == 2. {
+                        p.hue = s[5] as u32;
+                    }
                     rows.push(s);
                 }
             }
@@ -829,6 +835,7 @@ impl Orbit {
             ]);
             bodies[SYSTEMS + index][4..8].copy_from_slice(&planet.event);
             bodies[SYSTEMS + index][8] = planet.spin as f32;
+            bodies[SYSTEMS + index][9] = planet.hue as f32;
             let pointed = self.hover == Some(index);
             let dim = if pointed {
                 1.0

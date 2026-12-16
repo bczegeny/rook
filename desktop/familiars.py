@@ -2357,6 +2357,8 @@ class Familiars:
         for i, b in enumerate(self.bodies.values()):
             if b.angle is None or not b.spin_rate:
                 continue
+            hue = self.tint(b.family)
+            tone = HUE_STEP * hue + 1.999 if hue else 1.0
             reach = max(-TRAIL_MAX, min(TRAIL_MAX, b.spin_rate * TRAIL_SECONDS))
             light = 0.55 * smooth(abs(reach) / 0.08) * self.open_k * (self.open_k if self.closing else 1.0)
             if self.hovered != b.tid:
@@ -2380,7 +2382,7 @@ class Familiars:
                 fade = _window_fade(0.5 + math.remainder(back - arc, TAU) / span) if span < TAU else 1.0
                 v = (light * (1 - f) ** 1.6 * fade) ** SCREEN_GAMMA
                 out[11 * grain:11 * grain + 11] = (x - dy * d, y + dx * d, v, 0.45 * z, 0.0, 0.0,
-                                                    st.grain_rad * 0.95, 0.5, 1.0, 1.0, 1.0)
+                                                    st.grain_rad * 0.95, 0.5, 1.0, tone, 1.0)
         return out
 
     def pour(self, tid, ports, at):

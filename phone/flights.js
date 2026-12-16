@@ -890,6 +890,7 @@ const RookFlights = (() => {
         const [x, y, , radius] = b.last;
         at(b.angle + 0.01, p3, fit);
         const speed = max(1, hypot(p3[0] - x, p3[1] - y) / 0.01);
+        tint(fl.planetColors ? b.hue : 0);
         for (let j = 0; j < m; j++) {
           const f = (j + 0.5) / m;
           const back = b.angle - Math.sign(reach) * 2.2 * radius / speed - reach * f;
@@ -900,10 +901,11 @@ const RookFlights = (() => {
           const hash = ((j * bodies.size + i) * 0.618034 + 0.17) % 1;
           const d = (hash - 0.5) * (2 + 5 * f) / hypot(dx, dy);
           const fade = span < TAU ? windowFade(0.5 + signed(back - (fit?.arc ?? 0)) / span) : 1;
-          put(px - dy * d, py + dx * d, (light * (1 - f) ** 1.6 * fade) ** SCREEN_GAMMA, 0.45 * z, 0, 0);
+          put(px - dy * d, py + dx * d, (light * (1 - f) ** 1.6 * fade) ** SCREEN_GAMMA, 0.45 * z, 0, 0, 0, 1);
         }
         i++;
       }
+      tint(0);
     }
 
     // Only a launch sends a shockwave out to the planet radius; it disappears as it hits the planets so no ring stays.

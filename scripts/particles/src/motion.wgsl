@@ -215,7 +215,9 @@ fn trail(s: Seed) -> Particle {
         v *= bang_formed(event.y) * (1.0 - smoothstep(0.0, 0.5, event.z));
     }
     v *= lane.open * select(1.0, lane.open, lane.closing > 0.0);
-    return Particle(vec4f(xy, pow(v, 2.2), 0.45 * pt.z), vec4f(0, 0, 1.064, 0.5), vec4f(1, 1, 1, 0));
+    let hue = select(0.0, rec.label.y, lane.family > 0.5);
+    let tone = select(1.0, 4.0 * hue + 1.999, hue > 0.0);
+    return Particle(vec4f(xy, pow(v, 2.2), 0.45 * pt.z), vec4f(0, 0, 1.064, 0.5), vec4f(1, tone, 1, 0));
 }
 
 fn lit(p: vec3f) -> f32 {

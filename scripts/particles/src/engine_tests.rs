@@ -2235,3 +2235,118 @@ fn gpu_planet_labels_render_and_repack() {
     assert!(set(&mut h, b"a", &green, 64, 16, 2.));
     assert!(draw(&mut h) == panel);
 }
+
+#[test]
+fn planet_trails_match_family_colors() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(
+        br#"{"cmd":"roster","planets":[
+            {"id":"pod","kind":0,"family":0},
+            {"id":"codex","kind":1,"family":1},
+            {"id":"antigravity","kind":2,"family":2},
+            {"id":"claude","kind":3,"family":3}
+        ]}"#,
+    )
+    .unwrap();
+    h.command(br#"{"cmd":"open"}"#).unwrap();
+    assert!(h.tick(1.0, None, 1., 0., 0.));
+    let (w, height, ox, oy) = (768u32, 448u32, 384f32, 224f32);
+    let draw = |h: &mut EngineHandle| {
+        let mut pixels = vec![0; (w * height * 4) as usize];
+        assert!(h.pixels(0., w, height, 1., ox, oy, &mut pixels));
+        pixels
+    };
+    let sample_trail = |pixels: &[u8], trails: &[[f32; 12]], planet: usize| -> [u64; 3] {
+        // Sum BGRA -> RGB over a 3x3 patch around the first 6 non-spark trail grains of `planet`.
+        let mut rgb = [0u64; 3];
+        let mut samples = 0;
+        for j in 0..(150 / 4) {
+            let k = j * 4 + planet;
+            // Skip spark grains (12% hash in dust.wgsl) so the sample reflects the family pigment.
+            if (k as u32).wrapping_mul(2654435761) % 100 < 12 {
+                continue;
+            }
+            let p = trails[k];
+            if p[2] <= 0.005 {
+                continue;
+            }
+            let px = (ox + p[0]).round() as i32;
+            let py = (oy + p[1]).round() as i32;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let x = (px + dx) as usize;
+                    let y = (py + dy) as usize;
+                    let idx = (y * w as usize + x) * 4;
+                    rgb[0] += u64::from(pixels[idx + 2]); // R
+                    rgb[1] += u64::from(pixels[idx + 1]); // G
+                    rgb[2] += u64::from(pixels[idx]); // B
+                }
+            }
+            samples += 1;
+            if samples == 6 {
+                break;
+            }
+        }
+        assert!(samples > 0, "no lit trail grains for planet {planet}");
+        rgb
+    };
+
+    for theme in ["dark", "light"] {
+        h.command(format!(r#"{{"cmd":"theme","value":"{theme}"}}"#).as_bytes())
+            .unwrap();
+        h.command(br#"{"cmd":"colors","value":"gold"}"#).unwrap();
+        let gold_pixels = draw(&mut h);
+        let gold_rows = read(&h.gpu, &h.gpu.rows);
+        let gold_trails = &bytemuck::cast_slice::<_, [f32; 12]>(&gold_rows)[640..790];
+        for (k, p) in gold_trails.iter().enumerate() {
+            if k / 4 < 150 / 4 {
+                assert!(p[2] > 0.0, "expected lit wake for grain {k}");
+                assert_eq!(p[9], 1.0, "gold trail grain {k} must stay tone 1.0");
+            }
+        }
+
+        h.command(br#"{"cmd":"colors","value":"family"}"#).unwrap();
+        let family_pixels = draw(&mut h);
+        let family_rows = read(&h.gpu, &h.gpu.rows);
+        let family_trails = &bytemuck::cast_slice::<_, [f32; 12]>(&family_rows)[640..790];
+        for (k, p) in family_trails.iter().enumerate() {
+            if k / 4 < 150 / 4 {
+                let family = k % 4;
+                let expected = if family == 0 {
+                    1.0
+                } else {
+                    4.0 * family as f32 + 1.999
+                };
+                assert!(
+                    (p[9] - expected).abs() < 1e-4,
+                    "trail grain {k} family {family}: expected {expected}, got {}",
+                    p[9]
+                );
+            }
+        }
+        let pod = sample_trail(&family_pixels, family_trails, 0);
+        let pod_gold = sample_trail(&gold_pixels, gold_trails, 0);
+        assert_eq!(pod, pod_gold, "{theme}: family 0 trail must match gold");
+        let codex = sample_trail(&family_pixels, family_trails, 1);
+        let antigravity = sample_trail(&family_pixels, family_trails, 2);
+        let claude = sample_trail(&family_pixels, family_trails, 3);
+        assert!(codex[1] > codex[0] && codex[1] > codex[2], "{theme} codex {codex:?}");
+        assert!(
+            antigravity[2] > antigravity[0] && antigravity[2] > antigravity[1],
+            "{theme} antigravity {antigravity:?}"
+        );
+        assert!(claude[0] > claude[1] && claude[0] > claude[2], "{theme} claude {claude:?}");
+
+        h.command(br#"{"cmd":"colors","value":"gold"}"#).unwrap();
+        assert_eq!(draw(&mut h), gold_pixels, "{theme}: gold mode must be exact");
+    }
+
+    // Demo planets (Orbit::new, family: None) also propagate their template hue into bodies[SYSTEMS + i][9].
+    let demo = Engine::create(&instance(), None, true, true, true);
+    let bodies = demo.time.orbit.bodies();
+    assert_eq!(
+        (0..4).map(|i| bodies[SYSTEMS + i][9] as u32).collect::<Vec<_>>(),
+        vec![1, 2, 3, 0]
+    );
+}
