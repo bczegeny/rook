@@ -3526,6 +3526,7 @@ class Companion:
         self.talk_keys, self.chord_keys, self.talk_key_names = set(), set(), []
         self.auditions = {}  # id: future of an audition line, set to the worker's end report for it.
         self.audition_guides = {}  # id: the overlay guide an audition line shows when it starts, such as its voice name.
+        self.guide_current, self.guide_heard = None, False  # Active overlay guide and whether listening started on it.
         self.renders = {}  # id: (speech worker, future, path) for render_speech() audio renders.
         self.delegating = {}  # tool_use id: (tool name, input) of calls that may hand work to a T3 thread.
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
@@ -3900,12 +3901,22 @@ class Companion:
             self.show(None, level=0.0)
         self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
 
+    @staticmethod
+    def _is_talk_key_guide(guide):
+        text = guide.get("text") if isinstance(guide, dict) else None
+        return (isinstance(guide, dict) and guide.get("until") == "listening"
+                and isinstance(text, str) and text.startswith("Hold ") and text.endswith(" to answer"))
+
     def guide(self, value):
         """Show an onboarding guide line or code on the overlay, or clear it with None. No overlay: nothing."""
         if getattr(self, "guide_timer", None):
             self.guide_timer.cancel()
             self.guide_timer = None
+        self.guide_heard = False
+        if value is None:
+            self.guide_current = None
         if surface := self.flights_surface():
+            self.guide_current = dict(value) if isinstance(value, dict) else None
             self.flights_out(surface, {"guide": value})
             if (isinstance(value, dict) and hasattr(self, "loop")
                     and isinstance(seconds := value.get("seconds"), (int, float))
@@ -3951,6 +3962,12 @@ class Companion:
         entering_speaking = False
         if state and state != self.overlay_last.get("state"):
             self.state_at = time.monotonic()
+            if getattr(self, "guide_heard", False):
+                self.guide_current = None
+                self.guide_heard = False
+            elif (isinstance(guide := getattr(self, "guide_current", None), dict)
+                  and guide.get("until") == "listening" and state == "listening"):
+                self.guide_heard = True
             if self.phone:
                 self.phone.live("state", {"state": state})
                 if self.phone.subscribers and state in ("thinking", "permission", "speaking") and self.latest_turn:
@@ -9952,9 +9969,19 @@ class Companion:
             self.restart_grant = None
             self.clear_handoff()
 
+    def _refresh_talk_key_guide(self, previous, names):
+        """Keep an active talk-key guide aligned with talk_keys changes."""
+        if (names != previous and self._is_talk_key_guide(getattr(self, "guide_current", None))
+                and not getattr(self, "guide_heard", False)):
+            if names:
+                self.guide({"text": f"Hold {relay.settings.key_words(names[0])} to answer", "until": "listening"})
+            else:
+                self.guide(None)
+
     def arm_talk_keys(self, saved):
         """Fill the talk key sets in place from the talk_keys setting, else --hold-key, so the key reader uses them at
         once. Return the names. An unknown name raises ValueError."""
+        previous = list(self.talk_key_names)
         names = relay.settings.talk_keys_in_force(saved, getattr(self.args, "hold_key", None))[0]
         if _desk.uses_helper():
             names = relay.settings.helper_talk_keys(names)
@@ -9966,6 +9993,7 @@ class Companion:
                 except (OSError, RuntimeError):
                     pass  # The helper just exited, so it has no keys to change.
             self.talk_key_names = names
+            self._refresh_talk_key_guide(previous, names)
             return names
         # Item 6: a side key is read as a talk key too. A key in both lists stays a talk key only.
         sides = [name for name in relay.settings.side_keys_in_force(saved)[0] if name not in names]
@@ -9979,6 +10007,7 @@ class Companion:
         self.chord_keys.update(code for name, code in codes.items() if name in relay.settings.CHORD_KEYS)
         self.side_codes = {codes[name] for name in sides if name in codes}
         self.talk_key_names, self.side_key_names = names, sides
+        self._refresh_talk_key_guide(previous, names)
         return names
 
     def start_talk(self, released, code=None):
@@ -10234,6 +10263,8 @@ class Companion:
         if self.stopping():  # As start_talk does. The words go back to the box.
             self.give_back(text)
             return
+        if isinstance(guide := getattr(self, "guide_current", None), dict) and guide.get("until") == "listening":
+            self.guide(None)  # The owner answered by typing, so drop the talk-key prompt.
         self.end_listen_after()  # Before the cut below lets a paused video play into the open microphone.
         task = asyncio.create_task(self.ask_typed(text, images))
         self.typed_tasks = self.typed_tasks | {task}

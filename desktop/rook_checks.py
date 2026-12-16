@@ -2049,9 +2049,69 @@ def check_agent():
             c.mac_helper.stdin, c.talk_key_names = stdin, []
             assert c.arm_talk_keys({"talk_keys": ["F14"]}) == c.talk_key_names == ["F14"]
         assert len(sent) == 2, sent
+
+        # Live talk-key guide sync on Mac: changing talk_keys to RightShift updates "Hold Right Option to answer",
+        # while a voice-name audition guide stays untouched and a completed listen never resurrects.
+        mac_lines = []
+        transport = SimpleNamespace(get_write_buffer_size=lambda: 0, get_write_buffer_limits=lambda: (0, 65536))
+        c.mac_helper.stdin = SimpleNamespace(write=mac_lines.append, is_closing=lambda: False, transport=transport)
+        c.talk_key_names = ["RightAlt"]
+        c.overlay_last, c.replay_rec, c.phone, c.overlay = {}, None, None, None
+        assert c.guide({"text": "Hold Right Option to answer", "until": "listening"})
+        assert c.arm_talk_keys({"talk_keys": ["RightShift"]}) == ["RightShift"]
+        assert [json.loads(line) for line in mac_lines] == [
+            {"event": "overlay", "overlay": {"guide": {"text": "Hold Right Option to answer", "until": "listening"}}},
+            {"event": "talk_keys", "keys": ["RightShift"]},
+            {"event": "overlay", "overlay": {"guide": {"text": "Hold Right Shift to answer", "until": "listening"}}},
+        ], mac_lines
+        mac_lines.clear()
+        assert c.guide({"text": "Sound Engineer", "until": "listening"})
+        assert c.arm_talk_keys({"talk_keys": ["RightCtrl"]}) == ["RightCtrl"]
+        assert [json.loads(line) for line in mac_lines] == [
+            {"event": "overlay", "overlay": {"guide": {"text": "Sound Engineer", "until": "listening"}}},
+            {"event": "talk_keys", "keys": ["RightCtrl"]},
+        ], mac_lines
+        mac_lines.clear()
+        assert c.guide({"text": "Hold Right Control to answer", "until": "listening"})
+        c.show("listening")
+        c.show("thinking")
+        assert c.guide_current is None
+        assert c.arm_talk_keys({"talk_keys": ["RightShift"]}) == ["RightShift"]
+        assert not any(json.loads(line).get("overlay", {}).get("guide") for line in mac_lines[1:]), mac_lines
     finally:
         _desk.IS_MAC = was_mac
         del c.mac_helper
+
+    # Answering by typing clears an active talk-key guide, while a pairing code guide stays up; talk_keys=[] clears too.
+    async def check_typed_guide():
+        buf = io.BytesIO()
+        g = Companion.__new__(Companion)
+        g.__dict__.update(args=SimpleNamespace(hold_key=relay.settings.HOLD_KEYS), talk_keys=set(), chord_keys=set(),
+                          talk_key_names=["RightCtrl"], side_codes=set(), side_key_names=[], guide_current=None,
+                          guide_heard=False, overlay=SimpleNamespace(stdin=buf, returncode=None), typed_tasks=set(),
+                          stopping=lambda: False, end_listen_after=lambda: None,
+                          ask_typed=lambda text, images=(): asyncio.sleep(0))
+        assert g.guide({"text": "Hold Right Control to answer", "until": "listening"})
+        g.typed("use right shift")
+        await asyncio.gather(*list(g.typed_tasks))
+        assert g.guide_current is None
+        assert g.guide({"code": "482 913", "text": "Enter this code", "seconds": 600})
+        g.typed("still pairing")
+        await asyncio.gather(*list(g.typed_tasks))
+        assert g.guide_current and g.guide_current["code"] == "482 913"
+        assert g.guide({"text": "Hold Right Control to answer", "until": "listening"})
+        assert g.arm_talk_keys({"talk_keys": []}) == []
+        assert g.guide_current is None
+        lines = [json.loads(line) for line in buf.getvalue().splitlines()]
+        assert lines == [
+            {"guide": {"text": "Hold Right Control to answer", "until": "listening"}},
+            {"guide": None},
+            {"guide": {"code": "482 913", "text": "Enter this code", "seconds": 600}},
+            {"guide": {"text": "Hold Right Control to answer", "until": "listening"}},
+            {"guide": None},
+        ], lines
+
+    asyncio.run(check_typed_guide())
 
     async def chord():
         fired = []

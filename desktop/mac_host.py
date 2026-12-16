@@ -1995,6 +1995,20 @@ def self_check():
                    {"type": "talk_key", "action": "down", "key": "F13", "ts": 5},
                    {"type": "talk_key", "action": "chord_cancel", "key": "F13", "ts": 6},
                    {"type": "talk_keys_armed", "keys": ["RightCtrl"]}]
+    out.clear()
+    tap.arm(["RightShift"], 7)
+    for event, code, down, ts in (
+        ("flags", 60, ["Shift"], 7.1), ("keyDown", 0, ["Shift"], 7.15), ("flags", 60, [], 7.2),
+        ("flags", 56, ["Shift"], 7.5), ("flags", 60, ["Shift"], 7.6), ("flags", 60, ["Shift"], 7.7),
+        ("flags", 56, [], 7.8), ("flags", 60, ["Shift"], 8.0), ("tick", 0, [], 8.15), ("flags", 60, [], 8.5),
+        ("flags", 60, ["Shift"], 9.0), ("flags", 60, [], 9.125),
+    ):
+        tap.simulate({"event": event, "keyCode": code, "down": down, "ts": ts})
+    assert out == [{"type": "talk_keys_armed", "keys": ["RightShift"]},
+                   {"type": "talk_key", "action": "down", "key": "RightShift", "ts": 8.0},
+                   {"type": "talk_key", "action": "up", "key": "RightShift", "ts": 8.5, "held": 0.5},
+                   {"type": "talk_key", "action": "down", "key": "RightShift", "ts": 9.0},
+                   {"type": "talk_key", "action": "up", "key": "RightShift", "ts": 9.125, "held": 0.125}]
     assert quick_chord("Alt+Shift+Space") == (49, 2560) and quick_chord("Ctrl+A") == (0, 4096)
     assert not any(quick_chord(s) for s in ("Shift+A", "Ctrl+Ctrl+A", "Ctrl+F21", "Meta+Alt+Ctrl+Shift+A"))
     shown = {"action": "shown", "media_id": "x" * 24, "width": 100, "height": 50, "kind": "image"}
