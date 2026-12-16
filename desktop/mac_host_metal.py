@@ -347,7 +347,8 @@ class MetalDust:
             self.wake()
 
     def update_rate(self):
-        if (not self.peek and not self.spatialDragging and hasattr(self, "rect")
+        if ((not self.peek or (self.compact and self.surface is not None)) and not self.spatialDragging
+                and hasattr(self, "rect")
                 and self.tier != self.surface_tier(*self.rect[2:]) and time.monotonic() >= self.shrink_after):
             self.dirty = True
         if self.idle:
@@ -410,15 +411,16 @@ class MetalDust:
         self.last_tick = now
         if self.dirty and not self.commit_surface():
             return False
+        skip_layout = self.pending or (self.sent and not self.gpu_labels and now - self.last_push < 1 / 30)
         length = N()
-        if not self.lib.rook_metal_engine_tick(self.engine, dt, self.width, self.height, self.scale, self.top,
-                                               self.layout, len(self.layout), C.byref(length)):
-            if not len(self.layout) < length.value <= 1024 * 1024:
+        output = (None, 0, None) if skip_layout else (self.layout, len(self.layout), C.byref(length))
+        if not self.lib.rook_metal_engine_tick(self.engine, dt, self.width, self.height, self.scale, self.top, *output):
+            if skip_layout or not len(self.layout) < length.value <= 1024 * 1024:
                 return False
             self.layout = C.create_string_buffer(length.value)
             return True
         self.frames += 1
-        if self.pending or (self.sent and not self.gpu_labels and now - self.last_push < 1 / 30):
+        if skip_layout:
             return True
         if not 0 < length.value <= len(self.layout):
             return False
@@ -528,7 +530,8 @@ class MetalDust:
         if self.tier == (0, 0) or desired[0] > self.tier[0] or desired[1] > self.tier[1]:
             self.tier = desired
             self.shrink_after = now + 2.0
-        elif desired != self.tier and not self.peek and not self.spatialDragging and now >= self.shrink_after:
+        elif (desired != self.tier and (not self.peek or (self.compact and self.surface is not None))
+              and not self.spatialDragging and now >= self.shrink_after):
             self.tier = desired
         tw, th = self.tier
         dx, dy = (tw - w) / 2, (th - h) / 2

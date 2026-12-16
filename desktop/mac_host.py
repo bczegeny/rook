@@ -2065,6 +2065,54 @@ def self_check():
         dust.interactive = True
         dust.update_rate()
         assert not dust.throttled
+    with patch.dict(sys.modules, AppKit=Mock(), Quartz=Mock(), WebKit=Mock()), patch.object(time, "monotonic") as now:
+        for tier in ((740, 600), (1480, 960)):
+            dust = metal.MetalDust(Mock())
+            dust.view, dust.layer = Mock(), Mock()
+            dust.view.superview().bounds().size.height = 1080
+            dust.set_peek(True)
+            now.return_value = 1
+            dust.apply_stage(None, [0, 0, *tier, 370, 110])
+            assert dust.commit_surface() and dust.tier == tier
+            dust.compact = True
+            dust.apply_stage(None, surface)
+            now.return_value = 2.99
+            assert dust.commit_surface() and dust.tier == tier
+            now.return_value = 3
+            dust.spatialDragging = True
+            dust.update_rate()
+            assert not dust.dirty
+            dust.set_dragging(False)
+            dust.compact = False
+            dust.apply_stage(None, [0, 0, 256, 200, 128, 100])
+            assert dust.commit_surface() and dust.tier == tier
+            dust.update_rate()
+            assert not dust.dirty
+            dust.compact = True
+            dust.update_rate()
+            assert dust.dirty and dust.commit_surface() and dust.tier == (256, 200) and dust.anchor == (128, 100)
+
+        def render(*args):
+            buf, cap, length = args[-3:]
+            assert buf is dust.layout and cap == len(buf)
+            buf.value = b'{}'
+            length._obj.value = 2
+            return True
+
+        dust.web, dust.layout, dust.last_tick = Mock(), C.create_string_buffer(64), 0
+        tick = dust.lib.rook_metal_engine_tick
+        dust.pending = True
+        assert dust.tick(1) and tick.call_args.args[-3:] == (None, 0, None)
+        tick.return_value = False
+        assert not dust.tick(2) and dust.frames == 1
+        dust.pending = False
+        tick.side_effect = render
+        assert dust.tick(3) and dust.pending and dust.frames == 2
+        dust.web.callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler_.call_args.args[-1](True, None)
+        tick.side_effect, tick.return_value = None, True
+        assert dust.tick(3.01) and tick.call_args.args[-3:] == (None, 0, None)
+        tick.side_effect = render
+        assert dust.tick(3.04) and dust.frames == 4 and not dust.pending
     assert park_point(-1, 2, 800, 600) == (100, 556) and dock_width({"width": 520}, 1000) == 300
     host = Host(argparse.Namespace(smoke_seconds=None), out.append)
     host.drag.origin = {"mode": "peek", "revision": 3}
