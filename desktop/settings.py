@@ -216,7 +216,7 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "recogniser_model", "presence_mode", "quick_key", "media_key")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins",
                    "realtime_front", "realtime_front_url", "realtime_front_model",
-                   "realtime_compact_tokens", "realtime_first_token_timeout")
+                   "realtime_compact_tokens", "realtime_first_token_timeout", "realtime_reasoning_budget")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
 KNOWN_SETTINGS_KEYS = frozenset((*SETTINGS, *CONFIG_SETTINGS, "previous"))
@@ -396,6 +396,8 @@ def valid(data):
         elif key == "realtime_compact_tokens" and type(value) is int and 16000 <= value <= 240000:
             found[key] = value
         elif key == "realtime_first_token_timeout" and type(value) in (int, float) and 0.5 <= value <= 30:
+            found[key] = value
+        elif key == "realtime_reasoning_budget" and type(value) is int and (value in (-1, 0) or 64 <= value <= 4096):
             found[key] = value
         elif key in ("cloud_voice_model", "cloud_voice", "realtime_front_url", "realtime_front_model") and isinstance(value, str):
             cleaned = value.strip()

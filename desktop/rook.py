@@ -3677,7 +3677,9 @@ class Companion:
                 t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
                 on_speak_chunk=self.realtime_speak_chunk, initial_turns=self.realtime_initial_turns(),
                 can_speak_cb=lambda: not self.is_listening(),
-                on_status=lambda state, activity="": self.show(state, activity=activity) if not self.is_listening() else None,
+                on_status=lambda state, activity="": self.show(
+                    state, **({"quiet": False} if state == "thinking" else {}), activity=activity
+                ) if not self.is_listening() else None,
                 media_cb=self.realtime_media_control, timer_manage_cb=self.realtime_manage_timer,
                 open_url_cb=self.realtime_open_url, presence_cb=self.realtime_set_presence_mode,
                 voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
@@ -10569,8 +10571,10 @@ class Companion:
         self.last_reply = {"spoken": spoken, "details": spoken}
         if self.voice and self.voice.returncode is None:
             self.say(sentence, loop=False, packed=not first, answer=answer)
-            if first:
-                self.show("speaking", details=sentence, activity="")
+            if first or self.overlay_last.get("state") != "speaking":
+                self.show("speaking", details=spoken, activity="")
+            else:
+                self.show(None, details=spoken)
         else:
             self.show("result", details=spoken, activity="")
 
@@ -10585,6 +10589,7 @@ class Companion:
     def launch_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                               source="spoken", images=()):
         """Run a realtime front-end turn outside record() so talking() clears immediately for speech and barge-in."""
+        self.show("thinking", quiet=False, activity="")
         task = asyncio.create_task(self.handle_realtime_front(
             text, audio_wav=audio_wav, shots_task=shots_task, in_game=in_game, source=source, images=images))
         self.realtime_tasks = self.realtime_tasks | {task}
@@ -10598,12 +10603,19 @@ class Companion:
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=()):
+        began = time.monotonic()
         cut, self.cut_note = self.cut_note, None
         context_note = self.cut_lines(cut) if cut else ""
         if not self.is_listening():
-            self.show("thinking", activity="")
+            self.show("thinking", quiet=False, activity="")
         result = await self.realtime_front.handle_turn(
             text=text, audio_wav=audio_wav, source=source, context_note=context_note)
+        self.log("realtime_turn", source=source, seconds=round(time.monotonic() - began, 2),
+                 tools=result.get("tools") or [], handoffs=len(result.get("handoffs") or ()),
+                 spoken_chars=len(result.get("spoken") or ""), thought_chars=len(result.get("thought") or ""),
+                 prompt_tokens=getattr(self.realtime_front, "last_prompt_tokens", 0),
+                 interrupted=bool(result.get("interrupted")), fallback=bool(result.get("fallback")),
+                 **({"error": result["error"]} if result.get("error") else {}))
         if result.get("interrupted"):
             if shots_task is not None:
                 shots_task.cancel()
@@ -11064,6 +11076,8 @@ class Companion:
                             await self.finish_capture(discarded, discard=True)
                         shots.cancel()  # A chord means typing: no screenshot is taken or kept.
                         self.show_resting()
+                        if self.realtime_front is not None and not speaking:
+                            self.realtime_front.schedule_flush_deferred()
                         return
                     if capture is not None:
                         self.transcribing_since = time.monotonic()
@@ -11139,7 +11153,7 @@ class Companion:
         or nothing."""
         if self.latest_turn in self.pending_turns or self.realtime_tasks or (
                 self.realtime_front is not None and self.realtime_front.busy):
-            self.show("thinking")
+            self.show("thinking", quiet=False)
         elif self.last_reply:
             self.show("result", details=self.last_reply["details"])
         else:

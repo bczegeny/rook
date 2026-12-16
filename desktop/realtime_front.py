@@ -54,6 +54,7 @@ SYSTEM = (
     "Include the owner's exact words, context and matching skill. Acknowledge the handoff briefly. "
     "Never claim success before the result arrives. Completion updates allow reads only. "
     "Speak in two to four short sentences without markdown, lists, links, code or paths. "
+    "Keep internal thinking brief and decisive so you start speaking or calling tools quickly. "
     "Return only PASS when nothing needs speech."
 )
 SPOKEN_RULES = (
@@ -239,8 +240,11 @@ def config_from_env_and_settings(args=None, saved=None) -> dict:
 
     timeout = number("TIMEOUT", 30.0)
     max_tokens = number("MAX_TOKENS", 4096)
-    first_token = number("FIRST_TOKEN_TIMEOUT", 3.0, "realtime_first_token_timeout")
+    first_token = number("FIRST_TOKEN_TIMEOUT", 8.0, "realtime_first_token_timeout")
     compact = number("COMPACT_TOKENS", 150000, "realtime_compact_tokens")
+    reasoning_budget = number("REASONING_BUDGET", 512, "realtime_reasoning_budget")
+    if reasoning_budget not in (-1, 0):
+        reasoning_budget = min(4096, max(64, reasoning_budget))
     return {
         "enabled": enabled,
         "url": (getattr(args, "realtime_url", None) or os.getenv("ROOK_REALTIME_URL")
@@ -250,19 +254,25 @@ def config_from_env_and_settings(args=None, saved=None) -> dict:
         "timeout": timeout if timeout > 0 else 30.0,
         "first_token_timeout": min(30.0, max(0.5, first_token)),
         "compact_tokens": min(240000, max(16000, compact)),
+        "reasoning_budget": reasoning_budget,
         "audio_input": True,
         "max_tokens": max_tokens if max_tokens > 0 else 4096,
     }
 
 
 def pcm_float32_to_wav_bytes(samples, sample_rate=16000) -> bytes:
-    pcm = array("h", (max(-32768, min(32767, round(float(x) * 32768))) for x in samples))
-    if sys.byteorder != "little":
-        pcm.byteswap()
+    if hasattr(samples, "dtype") and hasattr(samples, "clip"):
+        scaled = (samples.astype("float32", copy=False) * 32768.0).clip(-32768.0, 32767.0)
+        raw = scaled.round().astype("<i2").tobytes()
+    else:
+        pcm = array("h", (max(-32768, min(32767, round(float(x) * 32768))) for x in samples))
+        if sys.byteorder != "little":
+            pcm.byteswap()
+        raw = pcm.tobytes()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as out:
         out.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-        out.writeframes(pcm.tobytes())
+        out.writeframes(raw)
     return buf.getvalue()
 
 
@@ -333,23 +343,23 @@ def clean_spoken(text) -> str:
 
 
 TOOL_ACTIVITY = {
-    "get_local_time": "Checking the time",
-    "list_active_work": "Checking active work",
-    "get_rook_status": "Checking Rook status",
-    "get_setting": "Checking settings",
-    "list_t3_threads": "Checking threads",
-    "read_t3_thread": "Reading thread",
-    "list_mailbox": "Checking mailbox",
-    "list_timers": "Checking timers",
-    "recall_memory": "Searching memory",
-    "media_control": "Controlling media",
-    "manage_timer": "Updating timer",
-    "open_url": "Opening link",
-    "set_presence_mode": "Switching view",
-    "set_voice_setting": "Adjusting voice",
-    "set_dark_mode": "Updating dark mode",
-    "send_to_t3_thread": "Sending to thread",
-    "handoff_to_rook": "Handing off to Rook",
+    "get_local_time": "",
+    "list_active_work": "t3_queue",
+    "get_rook_status": "service",
+    "get_setting": "Read",
+    "list_t3_threads": "t3_thread_list",
+    "read_t3_thread": "t3_thread_read",
+    "list_mailbox": "t3_queue",
+    "list_timers": "timer",
+    "recall_memory": "recall",
+    "media_control": "media",
+    "manage_timer": "timer",
+    "open_url": "WebFetch",
+    "set_presence_mode": "windows",
+    "set_voice_setting": "service",
+    "set_dark_mode": "windows",
+    "send_to_t3_thread": "t3_thread_send",
+    "handoff_to_rook": "handoff",
 }
 
 
@@ -543,6 +553,7 @@ class RealtimeFront:
         self._deferred_updates = []
         self._compact_task = None
         self._compact_socket = None
+        self._stream_conn = None
         self._active_socket = None
         self._active_turn_task = None
         self._turn_gen = 0
@@ -570,6 +581,14 @@ class RealtimeFront:
         if self.on_status and not self._closed:
             self.on_status(state, activity=activity)
 
+    def _drop_stream_conn(self):
+        conn, self._stream_conn = self._stream_conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
     def interrupt(self):
         """Immediately abort any in-flight front-end stream and invalidate queued sentence callbacks."""
         self._turn_gen += 1
@@ -578,6 +597,7 @@ class RealtimeFront:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+        self._drop_stream_conn()
         if (task := self._active_turn_task) and not task.done():
             task.cancel()
 
@@ -605,42 +625,82 @@ class RealtimeFront:
         url = urlsplit(self.config["url"] + "/chat/completions")
         connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[url.scheme]
         timeout = self.config["timeout"]
+        first_timeout = self.config.get("first_token_timeout", 8.0)
         payload = {"model": self.config["model"], "messages": messages, "tools": tools, "stream": stream,
                    "max_tokens": self.config.get("max_tokens", 4096), "temperature": 0.6, "top_p": 0.9}
+        budget = self.config.get("reasoning_budget", 512)
+        if stream and isinstance(budget, int) and budget >= 0:
+            payload["reasoning_budget_tokens"] = budget
+            if budget > 0:
+                payload["reasoning_budget_message"] = "\nEnough thinking. Call the tool or answer concisely now.\n"
         if stream:
             payload["stream_options"] = {"include_usage": True}
-        headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front"}
+        headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front",
+                   "Connection": "keep-alive" if stream else "close"}
         if key := self.config.get("api_key"):
             headers["Authorization"] = "Bearer " + key
-        conn = connection(url.hostname, url.port, timeout=self.config.get("first_token_timeout", 3.0) if stream else timeout)
-        try:
-            conn.request("POST", url.path, json.dumps(payload).encode(), headers)
-            sock = conn.sock
-            if stream:
-                self._active_socket = sock
-                if self._closed or (gen is not None and gen != self._turn_gen):
-                    raise OSError("The voice turn was interrupted.")
-            else:
-                self._compact_socket = sock
-                if self._closed:
-                    raise OSError("The voice agent has stopped.")
-            with conn.getresponse() as response:
-                if response.status != 200:
-                    raise OSError(f"The voice server returned HTTP {response.status}.")
-                first_line = response.readline()
-                if not first_line:
-                    raise OSError("The voice server returned an empty response.")
-                sock.settimeout(timeout)
-                if response.headers.get_content_type() == "text/event-stream":
-                    return _stream_message(chain([first_line], response), on_sentence)
-                body = json.loads(first_line + response.read())
-                return body["choices"][0]["message"], body.get("usage") or {}
-        finally:
-            if stream:
-                self._active_socket = None
-            else:
-                self._compact_socket = None
-            conn.close()
+        body_bytes = json.dumps(payload).encode()
+        attempts = 2 if stream else 1
+        for attempt in range(attempts):
+            reused = stream and attempt == 0 and self._stream_conn is not None
+            conn = self._stream_conn if reused else connection(
+                url.hostname, url.port, timeout=first_timeout if stream else timeout)
+            if reused:
+                self._stream_conn = None
+                conn.timeout = first_timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(first_timeout)
+            keep = False
+            got_response = False
+            try:
+                conn.request("POST", url.path, body_bytes, headers)
+                sock = conn.sock
+                if stream:
+                    self._active_socket = sock
+                    if self._closed or (gen is not None and gen != self._turn_gen):
+                        raise OSError("The voice turn was interrupted.")
+                else:
+                    self._compact_socket = sock
+                    if self._closed:
+                        raise OSError("The voice agent has stopped.")
+                with conn.getresponse() as response:
+                    if response.status != 200:
+                        raise OSError(f"The voice server returned HTTP {response.status}.")
+                    first_line = response.readline()
+                    if not first_line:
+                        raise OSError("The voice server returned an empty response.")
+                    got_response = True
+                    sock.settimeout(timeout)
+                    if response.headers.get_content_type() == "text/event-stream":
+                        result = _stream_message(chain([first_line], response), on_sentence)
+                        if not response.will_close:
+                            try:
+                                sock.settimeout(0.05)
+                                response.read()
+                            except OSError:
+                                pass
+                    else:
+                        body = json.loads(first_line + response.read())
+                        result = body["choices"][0]["message"], body.get("usage") or {}
+                    keep = (stream and not self._closed and (gen is None or gen == self._turn_gen)
+                            and not response.will_close and response.isclosed() and conn.sock is not None)
+                    return result
+            except (http.client.HTTPException, BrokenPipeError, ConnectionResetError, OSError):
+                if reused and not got_response and not self._closed and (gen is None or gen == self._turn_gen):
+                    continue
+                raise
+            finally:
+                if stream:
+                    self._active_socket = None
+                else:
+                    self._compact_socket = None
+                if keep:
+                    self._stream_conn = conn
+                else:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
 
     def _complete_stream(self, messages, tools, *, on_sentence=None, gen=None):
         message, usage = self._request(messages, tools, stream=True, on_sentence=on_sentence, gen=gen)
@@ -832,10 +892,13 @@ class RealtimeFront:
         return task
 
     async def _turn(self, text, *, audio_wav=None, details=None, context_note=""):
+        expected_gen = self._turn_gen
         async with self._lock:
             if self._closed:
                 return {"ok": False, "error": "The voice agent has stopped."}
             followup = details is not None
+            if not followup and expected_gen != self._turn_gen:
+                return {"ok": False, "interrupted": True, "spoken": "", "thought": "", "tools": [], "handoffs": []}
             gen = self._turn_gen
             self.busy = True
             self._active_turn_task = asyncio.current_task()
@@ -909,7 +972,7 @@ class RealtimeFront:
                             break
                         function = call["function"]
                         name = function["name"]
-                        self._emit_status("thinking", TOOL_ACTIVITY.get(name, f"Running {name}"))
+                        self._emit_status("thinking", TOOL_ACTIVITY.get(name, ""))
                         try:
                             args = json.loads(function.get("arguments") or "{}")
                             if not isinstance(args, dict):
@@ -1127,13 +1190,15 @@ async def _check_companion():
     c.realtime_front.handle_turn = AsyncMock(return_value={"ok": True, "spoken": "Got it."})
     await env["handle_realtime_front"](c, "Wait a second", source="spoken")
     assert c.cut_note is None
-    assert any(call.args == ("thinking",) for call in c.show.call_args_list)
+    assert any(call.args == ("thinking",) and call.kwargs.get("quiet") is False for call in c.show.call_args_list)
+    assert any(call.args == ("realtime_turn",) for call in c.log.call_args_list)
     assert "Tester did not hear" in c.realtime_front.handle_turn.await_args.kwargs["context_note"]
 
-    # Verify launch_realtime_front decouples from recording_task so talking() clears and speech is NOT suppressed!
+    # Verify launch_realtime_front decouples from recording_task, shows non-quiet thinking, and updates full details.
     c.realtime_tasks = frozenset()
     c.voice = Mock(returncode=None)
     c.last_reply = {}
+    c.overlay_last = {}
     c.handle_realtime_front = lambda *a, **kw: env["handle_realtime_front"](c, *a, **kw)
     c._realtime_task_done = lambda task: env["_realtime_task_done"](c, task)
     spoken_during_turn = []
@@ -1141,8 +1206,10 @@ async def _check_companion():
     async def fake_turn(**kw):
         assert not c.is_listening(), "is_listening() must be False after record() returns"
         env["realtime_speak_chunk"](c, "Hello Matt.", first=True)
-        spoken_during_turn.append("Hello Matt.")
-        return {"ok": True, "spoken": "Hello Matt."}
+        c.overlay_last = {"state": "speaking"}
+        env["realtime_speak_chunk"](c, "All systems green.", first=False)
+        spoken_during_turn.append("Hello Matt. All systems green.")
+        return {"ok": True, "spoken": "Hello Matt. All systems green."}
 
     c.realtime_front.handle_turn = AsyncMock(side_effect=fake_turn)
     c.say.reset_mock()
@@ -1158,8 +1225,10 @@ async def _check_companion():
     assert len(launched) == 1
     await launched[0]
     await asyncio.sleep(0)
-    assert spoken_during_turn == ["Hello Matt."]
-    c.say.assert_called_once()
+    assert spoken_during_turn == ["Hello Matt. All systems green."]
+    assert c.say.call_count == 2
+    assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Matt. All systems green."
+               for call in c.show.call_args_list)
     assert not c.realtime_tasks
 
 
@@ -1173,7 +1242,7 @@ async def _check():
 
     requests, replies, speech, thoughts, dispatched = [], [], [], [], []
     ready = asyncio.Event()
-    heard, summarizing, resume = threading.Event(), threading.Event(), threading.Event()
+    heard, hold, summarizing, resume = threading.Event(), threading.Event(), threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -1193,6 +1262,9 @@ async def _check():
                 for delta in reply:
                     if delta == "wait":
                         assert heard.wait(0.8)
+                        continue
+                    if delta == "hold":
+                        hold.wait(0.8)
                         continue
                     if delta == "disconnect":
                         return
@@ -1218,14 +1290,20 @@ async def _check():
         assert not config["enabled"] and config["url"] == DEFAULT_URL
         assert not config_from_env_and_settings(saved={"realtime_front": "true"})["enabled"]
         assert config_from_env_and_settings(saved={"realtime_front": "on"})["enabled"]
-        assert (config["max_tokens"], config["compact_tokens"], config["first_token_timeout"]) == (4096, 150000, 3.0)
-        saved = {"realtime_compact_tokens": 198000, "realtime_first_token_timeout": 1.5}
+        assert (config["max_tokens"], config["compact_tokens"], config["first_token_timeout"],
+                config["reasoning_budget"]) == (4096, 150000, 8.0, 512)
+        saved = {"realtime_compact_tokens": 198000, "realtime_first_token_timeout": 1.5, "realtime_reasoning_budget": 384}
         assert settings.valid(saved) == saved and config_from_env_and_settings(saved=saved)["compact_tokens"] == 198000
+        assert settings.valid({"realtime_reasoning_budget": -1}) == {"realtime_reasoning_budget": -1}
+        assert settings.valid({"realtime_reasoning_budget": 0}) == {"realtime_reasoning_budget": 0}
         for value in (True, 0, 240001, float("inf"), float("nan")):
-            assert not settings.valid(dict.fromkeys(saved, value))
-        os.environ.update(ROOK_REALTIME_COMPACT_TOKENS="300000", ROOK_REALTIME_FIRST_TOKEN_TIMEOUT="0.1")
+            assert not settings.valid(dict.fromkeys(("realtime_compact_tokens", "realtime_first_token_timeout"), value))
+        for value in (True, -2, 32, 4097, float("inf"), float("nan")):
+            assert not settings.valid({"realtime_reasoning_budget": value})
+        os.environ.update(ROOK_REALTIME_COMPACT_TOKENS="300000", ROOK_REALTIME_FIRST_TOKEN_TIMEOUT="0.1",
+                          ROOK_REALTIME_REASONING_BUDGET="-1")
         tuned = config_from_env_and_settings(saved=saved)
-        assert tuned["compact_tokens"] == 240000 and tuned["first_token_timeout"] == 0.5
+        assert tuned["compact_tokens"] == 240000 and tuned["first_token_timeout"] == 0.5 and tuned["reasoning_budget"] == -1
     # Verify House Style, personality.md weaving, medium-voice senses, skills, and live personality hot-reload.
     pers_path = Path(PERSONALITY)
     pers_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1443,10 +1521,12 @@ async def _check():
             assert result["ok"] and result["spoken"] == "I heard you." and len(chunks) == 3
 
             heard.clear()
-            replies.append([{"content": "First sentence. "}, "wait", {"content": "Should not speak."}])
+            hold.clear()
+            replies.append([{"content": "First sentence. "}, "hold", {"content": "Should not speak."}])
             task = asyncio.create_task(front.handle_turn("Tell me a story."))
             assert await asyncio.to_thread(heard.wait, 0.8)
             front.interrupt()
+            hold.set()
             interrupted = await task
             assert interrupted.get("interrupted") and not any("Should not speak." in c[0] for c in chunks)
             config["first_token_timeout"] = 0.15
