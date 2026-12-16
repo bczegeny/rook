@@ -555,6 +555,17 @@ def updated(thread):
         return None
 
 
+def settled_time(thread):
+    """When T3 settled the thread, falling back to updatedAt, as a Unix time or None."""
+    raw = thread.get("settledAt") if isinstance(thread, dict) else None
+    if isinstance(raw, str) and raw:
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return updated(thread)
+
+
 class Watcher:
     def __init__(self, path, announce, log):
         """announce(text, delivered, source) queues a message. Rook calls delivered() once the owner has it, or once it
@@ -682,10 +693,11 @@ class Watcher:
                 self.drop(key, "The settings no longer name it a build thread, so Rook's watcher let it go.")
 
     def note_settled(self, machine, thread):
-        """Rook settled the thread: its routine finishes are no longer news. A wait on the owner still is."""
+        """Rook settled the thread: its routine finishes are no longer news, and its open work entries close."""
         if entry := self.entries.get((machine, thread)):
             entry["settled"] = True
             self.save()
+        self.keep_work(work.thread_settled, machine, thread)
 
     def poll_seconds(self):
         """FAST_POLL_SECONDS while a watch is fresh or a watched thread waits on the owner, else POLL_SECONDS."""
@@ -1160,9 +1172,13 @@ class Watcher:
                 self._clear_needs_wait(key, entry)
             if self.capture:
                 await self.capture(None, None, {"machine": entry["machine"], "thread": entry["thread"], "observed_at": now})
+        entry["busy"] = state == "busy"
         if entry.get("needs_only") and state != "needs":  # Only a wait is news. A scanned watch ends with it.
             if entry.pop("asked", None):  # The wait ended, so the work entry that waited on it runs again.
                 self.keep_work(work.thread_news, *(parent[:2] if parent else key), "busy", None, None)
+            if thread.get("settled") and state != "busy":
+                self.keep_work(lambda data, stamp, k=key, st=settled_time(thread): work.thread_settled(
+                    data, *k, stamp, settled_at=st))
             if entry.get("scanned"):
                 self.drop(key, f"Its wait on {OWNER} ended, so Rook's watcher let it go. It shows {state}.")
             else:
@@ -1311,6 +1327,9 @@ class Watcher:
             if settled or told and (updated(thread) or now) - reported["at"] <= TELL_COVERS_SECONDS:
                 # The thread's own tell already said this, or the thread is settled. Hide this one outcome, and only
                 # this one. A wait on the owner is never hidden: another thread may wake a settled one and block it.
+                if thread.get("settled") and state != "needs" and not parent:
+                    self.keep_work(lambda data, stamp, k=key, st=settled_time(thread): work.thread_settled(
+                        data, *k, stamp, settled_at=st))
                 entry["announced"] = (entry["announced"] + [mark])[-10:]
                 if state != "needs":
                     self.finished(key, entry, run, held)
@@ -1459,6 +1478,58 @@ class Watcher:
         for text, delivered, source in held:
             self.announce(text, delivered, source)
 
+    async def reconcile_work(self):
+        """Reconcile work.json against active watches, merged commits, and T3 settled/gone state for open entries."""
+        active = {k for k, e in self.entries.items() if not e.get("needs_only") or e.get("busy") or e.get("asked")}
+        settled_threads, gone_threads = {}, set()
+        work_path = self.path.with_name("work.json")
+        if work_path.exists():
+            try:
+                entries = work.load(work_path)["entries"]
+            except (work.Unreadable, OSError):
+                entries = []
+            by_machine = {}
+            seen = set()
+            for item in entries:
+                if not work.is_open(item) or item.get("state") not in ("sent", "running", "waiting"):
+                    continue
+                tid = item.get("thread")
+                if not tid or tid.startswith(HERDR):
+                    continue
+                key = (item["machine"], tid)
+                if key in active or key in seen:
+                    continue
+                seen.add(key)
+                by_machine.setdefault(key[0], []).append({"machine": key[0], "thread": tid})
+                if len(seen) >= 20:
+                    break
+
+            async def probe_machine(machine, items):
+                try:
+                    shown = await self.show_many(machine, items) if len(items) > 1 else {}
+                except Exception:
+                    shown = {}
+                for probe in items:
+                    key = (machine, probe["thread"])
+                    try:
+                        detail, error = shown.get(probe["thread"]) or await self.show(probe)
+                    except Exception:
+                        continue
+                    if error:
+                        if any(word in error.lower() for word in GONE):
+                            gone_threads.add(key)
+                        continue
+                    thread = (detail or {}).get("thread") or {}
+                    if (thread.get("settled") and (thread.get("pendingRequestCount") or 0) == 0
+                            and classify(thread) != "busy"):
+                        settled_threads[key] = settled_time(thread)
+
+            if by_machine:
+                await asyncio.gather(*(probe_machine(m, items) for m, items in by_machine.items()))
+        merged = await asyncio.to_thread(recent_main_commits)
+        self.keep_work(lambda data, now, a=active, m=merged, s=settled_threads, g=gone_threads: work.reconcile(
+            data, a, now, m, settled_threads=s, gone_threads=g))
+
     async def run(self):
         """Poll about once a minute, faster while it matters. A new watch wakes it at once, even one added while a poll
         runs. A Herdr event wakes it to read only the panes it named, and the poll keeps its own times. This one loop
@@ -1477,8 +1548,7 @@ class Watcher:
                 if full and (getattr(self, "_work_reconciled_at", None) is None
                              or time.monotonic() - self._work_reconciled_at >= 600):
                     self._work_reconciled_at = time.monotonic()
-                    merged = await asyncio.to_thread(recent_main_commits)
-                    self.keep_work(lambda data, now, m=merged: work.reconcile(data, set(self.entries), now, m))
+                    await self.reconcile_work()
                 self.listen(full)
             except Exception as exc:  # The watcher must never take Rook down.
                 self.log("watch_error", error=str(exc))
@@ -3358,6 +3428,34 @@ def _check():
             assert build_state() == "waiting"
             await news({build: thread(build, "running", 0)})
             assert build_state() == "running"
+            # Passive idle needs_only build threads do not shield stale running entries from retirement, and
+            # reconcile_work closes unwatched open entries whose T3 threads are settled or gone.
+            old_ts = time.time() - work.STALE_RUNNING - 60
+            with work.changing(work_file) as data:
+                e_stale_build = work.add(data, {"wish": "old build task", "thread": build, "machine": "host-a",
+                                                "state": "running"}, "rook", old_ts)
+                e_settled_unwatched = work.add(data, {"wish": "old settled wait", "thread": "mcp:uw-set",
+                                                      "machine": "host-a", "state": "waiting", "waits_on": "decision"},
+                                               "rook", time.time() - 3600)
+                e_gone_unwatched = work.add(data, {"wish": "deleted unwatched", "thread": "mcp:uw-gone",
+                                                   "machine": "host-a", "state": "sent"}, "rook", time.time() - 3600)
+                e_note_set = work.add(data, {"wish": "settled via tool", "thread": "mcp:note-set",
+                                             "machine": "host-a", "state": "waiting", "waits_on": "decision"},
+                                      "rook", time.time() - 60)
+            watcher.entries[("host-a", build)]["busy"] = False
+            set_replies({
+                build: thread(build, "completed", 0),
+                "mcp:uw-set": thread("mcp:uw-set", "completed", 0, settled=True),
+                "mcp:uw-gone": {"rc": 1, "stderr": "thread not found"},
+                "mcp:note-set": thread("mcp:note-set", "running", 0),
+            })
+            await watcher.reconcile_work()
+            watcher.note_settled("host-a", "mcp:note-set")
+            by_id = {e["id"]: e for e in work.load(work_file)["entries"]}
+            assert by_id[e_stale_build["id"]]["state"] == "dropped" and by_id[e_stale_build["id"]]["closed_by"] == "stale"
+            assert by_id[e_settled_unwatched["id"]]["state"] == "done" and by_id[e_settled_unwatched["id"]]["closed_by"] == "settled"
+            assert by_id[e_gone_unwatched["id"]]["state"] == "dropped" and by_id[e_gone_unwatched["id"]]["closed_by"] == "gone"
+            assert by_id[e_note_set["id"]]["state"] == "done" and by_id[e_note_set["id"]]["closed_by"] == "settled"
             settings_file.write_text("{}")
             watcher.sync_build_threads()
 

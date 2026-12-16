@@ -47,8 +47,11 @@ FINISHED = ("done", "live")
 # A finished entry leaves the default listing this long after it finished. It stays in the file.
 WEEK = 7 * 86400
 STALE_FAILED_DRAFT = 86400  # Failed unsent drafts auto-retire after 24 hours.
+STALE_UNCONFIRMED_DRAFT = 6 * 3600  # Attempted sends never confirmed in T3 Code auto-retire after 6 hours.
 STALE_RUNNING = 3 * 86400  # Unwatched running/sent entries auto-close after 3 days.
+STALE_UNSENT_DRAFT = STALE_RUNNING  # Unsent drafts with no send auto-retire after 3 days.
 STALE_ORPHAN = 5 * 86400  # Running/sent entries with no change for 5 days auto-close even without watcher state.
+SETTLED_GRACE_SECONDS = 300  # Allow post-send watcher bookkeeping right after settledAt.
 LINE = 300  # A one-line field is cut to this many characters.
 BRIEF = 20000  # The longest brief the list keeps.
 # The watcher's words for what a thread waits on: a question or approval in T3 Code, one that may have lapsed when
@@ -542,6 +545,35 @@ def thread_gone(data, machine, thread, reason, now):
     return dropped
 
 
+def thread_settled(data, machine, thread, now, settled_at=None):
+    """A thread was settled in T3 Code: close open work entries for (machine, thread). When settled_at is given,
+    skip a brand-new entry created well after settled_at (so a fresh follow-up waking a settled build thread stays
+    open), while still retiring entries predating settled_at, post-send bookkeeping within SETTLED_GRACE_SECONDS, or
+    entries idle for at least STALE_UNCONFIRMED_DRAFT."""
+    if not thread:
+        return []
+    machine = _machine_name(machine)
+    closed = []
+    for entry in data["entries"]:
+        if not is_open(entry) or entry["state"] not in OPEN:
+            continue
+        if entry["machine"] != machine or entry["thread"] != thread:
+            continue
+        if (settled_at is not None and entry["changed"] > settled_at + SETTLED_GRACE_SECONDS
+                and now - entry["changed"] < STALE_UNCONFIRMED_DRAFT):
+            continue
+        if entry["state"] == "drafted":
+            change(entry, {"state": "dropped", "news": "Thread settled."}, "watcher", now)
+        else:
+            fields = {"state": "done"}
+            if not entry.get("news"):
+                fields["news"] = "Thread settled."
+            change(entry, fields, "watcher", now)
+        entry["closed"], entry["closed_by"] = now, "settled"
+        closed.append(entry["id"])
+    return closed
+
+
 def _commit_merged(commit, merged_commits):
     if not commit or not isinstance(commit, str):
         return False
@@ -551,13 +583,20 @@ def _commit_merged(commit, merged_commits):
     return any(len(m) >= 7 and (m.startswith(c) or c.startswith(m)) for m in merged_commits)
 
 
-def reconcile(data, active_threads=None, now=None, merged_commits=None):
-    """Heal boilerplate wishes on open entries and retire stale failed drafts, stale unwatched/idle running entries,
-    and entries whose commits have merged. Returns the list of entry ids modified."""
+def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_threads=None, gone_threads=None):
+    """Heal boilerplate wishes on open entries and retire stale drafts, stale unwatched/idle running entries,
+    settled or deleted threads, and entries whose commits have merged. Returns the list of entry ids modified."""
     now = time.time() if now is None else now
     active = None if active_threads is None else {(_machine_name(m), t) for m, t in active_threads if t}
     merged = {str(c).strip().lower() for c in (merged_commits or ()) if len(str(c).strip()) >= 7}
+    if isinstance(settled_threads, dict):
+        settled_map = {(_machine_name(m), t): ts for (m, t), ts in settled_threads.items() if t}
+    else:
+        settled_map = {(_machine_name(m), t): None for m, t in (settled_threads or ()) if t}
+    gone = {(_machine_name(m), t) for m, t in (gone_threads or ()) if t}
     touched = []
+    for (m, t), ts in settled_map.items():
+        touched.extend(thread_settled(data, m, t, now, settled_at=ts))
     for entry in data["entries"]:
         if not is_open(entry):
             continue
@@ -573,12 +612,32 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None):
                 changed = True
         age = now - entry["changed"]
         state = entry["state"]
-        # 2. Auto-retire stale failed drafts so failed launches never pile up in Waits on owner forever.
-        if state == "drafted" and entry.get("failed") and age >= STALE_FAILED_DRAFT:
-            change(entry, {"state": "dropped", "news": "Retired stale failed draft."}, "rook", now)
-            entry["closed"], entry["closed_by"] = now, "stale draft"
+        key = (entry["machine"], entry.get("thread"))
+        # 1b. Retire open entries whose T3 thread is confirmed deleted/gone.
+        if key in gone and state in OPEN:
+            change(entry, {"state": "dropped", "news": "Retired automatically: thread is no longer available."},
+                   "rook", now)
+            entry["closed"], entry["closed_by"] = now, "gone"
             touched.append(entry["id"])
             continue
+        # 2. Auto-retire stale failed, unconfirmed, or forgotten unsent drafts.
+        if state == "drafted":
+            if entry.get("failed") and age >= STALE_FAILED_DRAFT:
+                change(entry, {"state": "dropped", "news": "Retired stale failed draft."}, "rook", now)
+                entry["closed"], entry["closed_by"] = now, "stale draft"
+                touched.append(entry["id"])
+                continue
+            if entry.get("send") and not entry.get("failed") and age >= STALE_UNCONFIRMED_DRAFT:
+                change(entry, {"state": "dropped", "news": "Retired automatically: send was never confirmed in T3 Code."},
+                       "rook", now)
+                entry["closed"], entry["closed_by"] = now, "stale send"
+                touched.append(entry["id"])
+                continue
+            if not entry.get("send") and age >= STALE_UNSENT_DRAFT:
+                change(entry, {"state": "dropped", "news": "Retired stale unsent draft."}, "rook", now)
+                entry["closed"], entry["closed_by"] = now, "stale draft"
+                touched.append(entry["id"])
+                continue
         # 3. Auto-close running/sent (or aged finished) entries whose commit is already merged into main;
         # never auto-close a wait on the owner or a fresh unheard finish.
         if merged and _commit_merged(entry.get("commit"), merged) and (
@@ -591,7 +650,6 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None):
             continue
         # 4. Auto-retire multi-day stale running/sent entries whose thread is no longer actively watched.
         # Drop rather than stamping done so abandoned threads never crowd Panel Recent Work or --since today.
-        key = (entry["machine"], entry.get("thread"))
         is_watched = active is not None and key in active
         if state in ("running", "sent") and not is_watched and (
                 (active is not None and age >= STALE_RUNNING) or age >= STALE_ORPHAN):
@@ -1095,6 +1153,36 @@ def check():
         gone_ids = thread_gone(rec, "oak", "t-active", "404 not found", now)
         assert gone_ids == [e_watched["id"]] and e_watched["state"] == "dropped" and not e_watched.get("closed")
         assert not is_open(e_watched)
+        # Stale unconfirmed sends (>6h), stale unsent drafts (>3d), settled threads, and gone threads retire cleanly
+        # without closing a fresh follow-up on an older settled thread.
+        e_unconf_old = add(rec, {"wish": "stuck launch", "project": "rook", "machine": "oak"}, "rook",
+                           now - STALE_UNCONFIRMED_DRAFT - 60)
+        e_unconf_old["send"] = "call:stuck"
+        e_unconf_fresh = add(rec, {"wish": "fresh launch", "project": "rook", "machine": "oak"}, "rook", now - 60)
+        e_unconf_fresh["send"] = "call:fresh"
+        e_unsent_old = add(rec, {"wish": "old unsent", "project": "rook", "machine": "oak"}, "rook",
+                           now - STALE_UNSENT_DRAFT - 60)
+        e_settled_wait = add(rec, {"wish": "settled decision", "project": "rook", "thread": "t-set", "machine": "oak",
+                                   "state": "waiting", "waits_on": "decision"}, "rook", now - 3600)
+        e_settled_book = add(rec, {"wish": "post-settle bookkeeping", "project": "rook", "thread": "t-set2",
+                                   "machine": "oak", "state": "sent"}, "rook", now - 3600)
+        e_settled_fresh = add(rec, {"wish": "woke settled build", "project": "rook", "thread": "t-set-wake",
+                                    "machine": "oak", "state": "running"}, "rook", now - 30)
+        e_gone = add(rec, {"wish": "deleted thread", "project": "rook", "thread": "t-gone", "machine": "oak",
+                           "state": "waiting", "waits_on": "check"}, "rook", now - 60)
+        reconcile(rec, active_threads=set(), now=now,
+                  settled_threads={("oak", "t-set"): now - 3500, ("oak", "t-set2"): now - 3720,
+                                   ("oak", "t-set-wake"): now - 86400},
+                  gone_threads={("oak", "t-gone")})
+        assert (e_unconf_old["state"], e_unconf_old["closed_by"]) == ("dropped", "stale send"), e_unconf_old
+        assert e_unconf_fresh["state"] == "drafted" and is_open(e_unconf_fresh), e_unconf_fresh
+        assert (e_unsent_old["state"], e_unsent_old["closed_by"]) == ("dropped", "stale draft"), e_unsent_old
+        assert (e_settled_wait["state"], e_settled_wait["closed_by"]) == ("done", "settled") and not is_open(e_settled_wait)
+        assert (e_settled_book["state"], e_settled_book["closed_by"]) == ("done", "settled") and not is_open(e_settled_book)
+        assert e_settled_fresh["state"] == "running" and is_open(e_settled_fresh), e_settled_fresh
+        assert (e_gone["state"], e_gone["closed_by"]) == ("dropped", "gone") and not is_open(e_gone)
+        assert thread_settled(rec, "oak", "t-set-wake", now) == [e_settled_fresh["id"]]
+        assert not is_open(e_settled_fresh) and e_settled_fresh["closed_by"] == "settled"
         assert all(well_formed(e) for e in rec["entries"])
     print("Work list: all checks passed.")
 

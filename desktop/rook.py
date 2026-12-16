@@ -1926,13 +1926,8 @@ def work_lines(started, log=None):
                     raw_watch = json.loads(watch_path.read_text())
                     if isinstance(raw_watch, list):
                         active = {(work._machine_name(item.get("machine")), item.get("thread")) for item in raw_watch
-                                  if isinstance(item, dict) and item.get("thread")}
-                        # Include needs_only build threads (omitted from watching.json, synced from settings).
-                        for value in relay.settings.build_thread_details().values():
-                            thread = value.get("thread") if isinstance(value, dict) else value
-                            if isinstance(thread, str) and thread:
-                                machine = (value.get("machine") if isinstance(value, dict) else None) or watch.local_machine()
-                                active.add((work._machine_name(machine), thread))
+                                  if isinstance(item, dict) and item.get("thread")
+                                  and (not item.get("needs_only") or item.get("busy") or item.get("asked"))}
                 except (OSError, ValueError):
                     active = None
             with work.changing(work_path) as data:
@@ -9478,7 +9473,12 @@ class Companion:
         now, facts = time.time(), facts if isinstance(facts, dict) else None
         rows = getattr(getattr(self, "roster", None), "rows", None) or {}
         sent = facts["sent"] if facts else {}
-        threads = dict.fromkeys([*getattr(getattr(self, "watcher", None), "entries", {}),
+        watcher_entries = getattr(getattr(self, "watcher", None), "entries", None) or {}
+        watched = [
+            key for key, entry in watcher_entries.items()
+            if not isinstance(entry, dict) or not entry.get("needs_only") or entry.get("busy") or entry.get("asked")
+        ]
+        threads = dict.fromkeys([*watched,
                                  *((item["machine"], item["thread"]) for item in (facts or {}).get("items", ())
                                    if item["thread"])])
         lines = []
@@ -9495,6 +9495,9 @@ class Companion:
         items = [f"- {item['id']}, {item['kind']}" + (f" from thread {item['thread']}" if item["thread"] else "")
                  + f": {item['summary']}, open for {relay.span(now - item['created'])}."
                  for item in (facts or {}).get("items", ())]
+        if facts is not None and not lines and not items:
+            self.log("handsoff_wake_skipped", reason="idle")
+            return
         text = relay.settings.render(
             f"Hands-off wake at {relay.time_of_day()}. Judge whether a thread needs a nudge, or an answer within your "
             "hands-off rules. When nothing needs you, answer exactly PASS.\n\n") + (

@@ -5961,6 +5961,27 @@ def check_dark():
             (_, (kind, wake)), = c.inbox.entries()
             assert kind == "wake" and "Hands-off wake" in wake and "(id t-acme)" in wake, wake
             assert "you last sent to it" in wake and "mb-1, question from thread t-acme" in wake, wake
+            # Passive idle needs_only build threads with an empty mailbox do not queue empty overnight wakes.
+            c.inbox.take(("wake",))
+            had_watcher = hasattr(c, "watcher")
+            saved_watcher = getattr(c, "watcher", None)
+            c.watcher = SimpleNamespace(entries={(here, "t-idle-build"): {
+                "machine": here, "thread": "t-idle-build", "needs_only": True, "busy": False, "title": "Idle Build"}})
+            real_facts = c.store_write_async
+            async def empty_facts(name, *a):
+                return {"sent": {}, "items": []} if name == "handsoff_facts" else await real_facts(name, *a)
+            c.store_write_async = empty_facts
+            try:
+                c.handsoff_wake_at = 0.0
+                c.handsoff_tick()
+                await asyncio.sleep(0.05)
+                assert c.inbox.entries() == [], c.inbox.entries()
+            finally:
+                c.store_write_async = real_facts
+                if had_watcher:
+                    c.watcher = saved_watcher
+                else:
+                    delattr(c, "watcher")
             c.dark["until"] = time.time() - 1
             c.handsoff_tick()
             assert [entry[1][0] for entry in c.inbox.entries()] == ["back"], c.inbox.entries()
