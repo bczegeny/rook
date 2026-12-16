@@ -166,7 +166,7 @@ const RookFlights = (() => {
 
     function maxLabelWidth() {
       const scale = Math.max(1, (typeof RookPresence !== "undefined" && RookPresence.labelScale?.()) || window.devicePixelRatio || 1);
-      return Math.max(60, Math.floor(512 / scale) - 6);
+      return Math.max(60, Math.floor(512 / scale));
     }
 
     function syncMetalLabels(font = metalContext?.face()) {
@@ -189,8 +189,11 @@ const RookFlights = (() => {
       for (const b of bodies.values()) {
         if (metalContext.mode === "panel" || planets.length === 16) break;
         const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
+        // Include the 6 px CoreText halo padding (3 px each side) plus a small metric cushion so uncrowded
+        // titles never trigger Rust's neighbor-clip fade on the right edge.
+        const measured = b.name ? Math.ceil(metalContext.measure(b.name, font) * 1.06) + 8 : 0;
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: b.name ? min(metalContext.measure(b.name, font), cap) / 2 : 0,
+                       family: b.hue, moons, name_half: b.name ? min(measured, cap) / 2 : 0,
                        ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));

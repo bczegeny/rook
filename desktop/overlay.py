@@ -5004,6 +5004,7 @@ class DispatchState:
 
 FLIGHT_STATES = ("working", "asking", "landed")
 FLIGHT_VIEWS = ("hover", "peek", "always", "off")
+LABEL_PAD_X = 3  # Left and right outline/halo margin inside GPU planet label bitmaps (matching macOS).
 FLIGHT_NAME_ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's reveal spreads from, by its anchor.
 FLIGHT_MARGIN = 24.0  # How far inside a stage's edge the Familiars model keeps every body and name.
 
@@ -5563,11 +5564,14 @@ class FlightsState:
             b.behind, b.name_a = float(p["behind"]), p["label_alpha"]
             left, right = b.span = p["label_left"], p["label_right"]
             top = p["label_top"] - self.y_anchor
-            b.low, b.half = top - y - familiars.NAME_GAP, (right - left) / 2
-            b.shown, b.cut = b.name, right - left if b.half + 0.01 < b.name_half else None
+            pad = LABEL_PAD_X + 0.5 if b.name else 0.0
+            ink_left = left + pad
+            ink_right = max(ink_left, right - pad)
+            b.low, b.half = top - y - familiars.NAME_GAP, (ink_right - ink_left) / 2
+            b.shown, b.cut = b.name, ink_right - ink_left if b.half + 0.01 < b.name_half else None
             b.swap = float(b.cut is not None and b.told and b.tid == flock.hovered)
             if b.name and b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
-                self.spots.append((_cased(b.name, "name"), left + b.name_half, top, b.name_a, -1.0, "c",
+                self.spots.append((_cased(b.name, "name"), ink_left + b.name_half, top, b.name_a, -1.0, "c",
                                    grow * familiars.NAME_SIZE, "name", b.cut, _name_tint(b.family)))
         if self.native_open and self.out == 1 and not scene.flights_hidden and not scene.dispatch:
             self.boxes = self.body_boxes()
@@ -5605,17 +5609,19 @@ class FlightsState:
     # ---- names ----
     @staticmethod
     def label_bitmap(text, scale, grow, tint):
-        """Rust anchors the bitmap at the ink top. Keep the outline and fade long names at the atlas edge."""
+        """Rust anchors the bitmap at the ink top. Crop tightly around ink plus outline padding and fade at the atlas edge."""
         font, spacing = _flight_type("name")
         ink, box = _type_layout(text, _grown(font, grow), spacing * grow).get_pixel_extents()
+        left = max(0, round((14 - box.x + ink.x - LABEL_PAD_X) * scale))
         top = round((14 - box.y + ink.y - 1) * scale)
-        w, h = min(512, math.ceil((box.width + 28) * scale)), min(128, math.ceil((ink.height + 8) * scale))
+        raw_w = max(1, math.ceil((ink.width + 2 * LABEL_PAD_X) * scale))
+        w, h = min(512, raw_w), min(128, max(1, math.ceil((ink.height + 8) * scale)))
         sprite = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         sprite.set_device_scale(scale, scale)
         cr = cairo.Context(sprite)
         source = _flight_sprite(cr, text, scale, grow, color=tint)
-        cr.set_source_surface(source, 0, -top / scale)
-        if source.get_width() > w:
+        cr.set_source_surface(source, -left / scale, -top / scale)
+        if raw_w > w:
             fade = cairo.LinearGradient(w / scale - familiars.NAME_FADE, 0, w / scale, 0)
             fade.add_color_stop_rgba(0, 0, 0, 0, 1)
             fade.add_color_stop_rgba(1, 0, 0, 0, 0)
@@ -12018,8 +12024,10 @@ class _ParticleEngine:
             self.aliases.clear()
             for i, tid in enumerate(ids):
                 b = flock.bodies[tid]
-                b.name_half = (fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE) / 2
-                               if b.name else 0.0)
+                ink_w = (fl.width(_cased(b.name, "name"), flock.stage.name_scale * familiars.NAME_SIZE)
+                         if b.name else 0.0)
+                b.name_half = ink_w / 2
+                label_half = (ink_w + 2 * LABEL_PAD_X + 1.0) / 2 if b.name else 0.0
                 wire_id = tid
                 if v3 and not 0 < len(tid.encode()) <= 800:
                     wire_id = hashlib.sha256(tid.encode()).hexdigest()
@@ -12030,7 +12038,7 @@ class _ParticleEngine:
                     wire_id = i
                 planets.append(dict(id=wire_id, size=b.spec.size, rhythm=b.rhythm,
                                     lap=b.spec.lap, family=familiars.HUES.get(b.family, 0), seed=b.seed,
-                                    moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=b.name_half))
+                                    moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=label_half))
                 if v3:
                     planets[-1]["status"] = fl.known.get(tid, {}).get("state", "landed")
             self.change("roster", planets=planets)
@@ -21880,6 +21888,22 @@ def _check_rail_orrery():
     run(sc, 8.05, 1.5, None)
     assert not fl.visible() and not fl.out
 
+    # GPU planet label bitmaps must crop tightly around ink + LABEL_PAD_X and fit inside Rust's 2 * label_half span
+    # across integer and fractional scales so short titles like "Architect" never trigger right-edge clipping or fade.
+    grow = familiars.CRESCENT.name_scale * familiars.NAME_SIZE
+    for title in ("Architect", "Thread 0", "A"):
+        cased = _cased(title, "name")
+        ink_w = fl.width(cased, grow)
+        span = ink_w + 2 * LABEL_PAD_X + 1.0
+        for scale in (1.0, 1.25, 1.5, 2.0):
+            rgba, bw, bh = FlightsState.label_bitmap(cased, scale, grow, None)
+            logical_w = bw / scale
+            assert logical_w <= span, (title, scale, logical_w, span)
+            cols = [x for x in range(bw) if any(rgba[(y * bw + x) * 4 + 3] > 20 for y in range(bh))]
+            assert cols, (title, scale)
+            margin = round((LABEL_PAD_X + 3) * scale)
+            assert cols[0] <= margin and (bw - 1 - cols[-1]) <= margin, (title, scale, cols[0], cols[-1], bw)
+
     for rw in (280, 360, 480):
         half = rw / 2.0
         # Sweep a full orbit, including the largest seed at maximum hover. Project the tilted moon orbit
@@ -23154,7 +23178,8 @@ def _check_rust_engine():
             assert p["moons"] == 1 and fl.spots and len(fl.boxes) == 4
             assert all(pl["depth"] > 0 and pl["y"] > fl.y_anchor for pl in engine.layout["planets"])
             left, top, right, _ = fl.box(fl.spots[0])
-            assert abs(left - p["label_left"]) < 0.01 and abs(right - p["label_right"]) < 0.01
+            pad = LABEL_PAD_X + 0.5
+            assert abs(left - (p["label_left"] + pad)) < 0.01 and abs(right - (p["label_right"] - pad)) < 0.01
             assert abs(top + fl.y_anchor - p["label_top"]) < 0.01
             assert engine.lib.rook_engine_hit_test(engine.handle, p["x"], p["y"]) == p["index"]
             assert engine.lib.rook_engine_hit_test(engine.handle, 999, 999) == -1
