@@ -356,6 +356,7 @@ class PhoneSession:
         self.running = set()  # (device, command id) of asks dispatched in this run.
         self.tasks = set()
         self.server = None
+        self.local_ready = asyncio.Event()
         self.lists_task = None
         self.marks = None  # The lists' marks as a client last read them, the watcher's baseline.
         self.lines = deque(maxlen=ACTIVITY_LINES)  # The running turn's activity, while a client is attached.
@@ -1348,6 +1349,7 @@ class PhoneSession:
     async def start(self, port=PORT, secure_cookies=True, pair_on_loopback=False):
         """Start the server on loopback, then learn the tailnet name. Rook starts it as a task of its own, after the
         agent, so it never holds Rook up. A server that cannot start leaves Rook working, with one journal line."""
+        self.local_ready.clear()
         try:
             store = await asyncio.to_thread(lambda: server.DeviceStore(devices_path()).open())
             self.registered = {row.device_id: row for row in await asyncio.to_thread(store.surfaces)}
@@ -1404,11 +1406,13 @@ class PhoneSession:
                 elif lan:
                     local_host = await asyncio.to_thread(local_tls.local_hostname)
                     self.server.allow_hosts([f"{local_host}:{hp}" for hp in http_ports])
+            self.c.journal.on_event = self.stored
         except Exception as error:
             print(f"rook: the phone server did not start: {type(error).__name__}", file=sys.stderr)
             self.server = None
             return None
-        self.c.journal.on_event = self.stored
+        finally:
+            self.local_ready.set()
         await self.read_name()
         if os.environ.get(BLE_PROXIMITY_ENV, "").strip().lower() in ("1", "true", "yes"):
             scanner = ble_proximity.MacBleScanner(self.proximity)

@@ -15345,7 +15345,28 @@ def check_phone():
         relay.CONFIG.write_text(json.dumps(values))
 
     async def run():
+        from unittest.mock import patch
+
         session.LIST_POLL_SECONDS = 0.2
+        local = session.PhoneSession(SimpleNamespace(journal=SimpleNamespace()))
+        local.read_name = asyncio.Event().wait
+        starting = asyncio.create_task(local.start(port=0))
+        await asyncio.wait_for(local.local_ready.wait(), 2)
+        assert local.server and local.c.journal.on_event == local.stored and not starting.done()
+        port = local.server.port
+        blocked = session.PhoneSession(SimpleNamespace(journal=SimpleNamespace()))
+        binding = asyncio.create_task(blocked.start(port=port))
+        await asyncio.wait_for(blocked.local_ready.wait(), 2)
+        assert await binding is None and blocked.server is None
+        starting.cancel()
+        await asyncio.gather(starting, return_exceptions=True)
+        await local.stop()
+        assert starting.cancelled() and local.server is None
+        with patch.object(session, "tailnet_name", return_value="desk.example.ts.net"):
+            server = await blocked.start(port=port)
+            assert server and f"desk.example.ts.net:{session.SERVE_PORT}" in server._allowed_hosts
+            await blocked.stop()
+
         agent = Agent()
         c = await start(agent)
         await report(c, agent)

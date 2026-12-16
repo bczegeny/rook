@@ -14592,7 +14592,15 @@ class Companion:
             override = getattr(self.args, "mac_helper", None)
             command = [override] if override else _desk.PLATFORM.helper_command()
             if Path(command[-1]).is_file():
-                if self.phone_task is not None:
+                if self.phone_task is not None and _desk.IS_MAC:
+                    def phone_started(task):
+                        self.phone.local_ready.set()  # The task can be cancelled before start() runs.
+                        if not task.cancelled() and task.exception():
+                            self.log("task_failed", task="phone start", error=repr(task.exception()))
+
+                    self.phone_task.add_done_callback(phone_started)
+                    await self.phone.local_ready.wait()
+                elif self.phone_task is not None:
                     await self.phone_task
                 if self.phone and self.phone.server is not None:
                     host_task = self.loop.create_task(self.supervise_mac_helper(command))
