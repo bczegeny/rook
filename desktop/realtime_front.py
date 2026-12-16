@@ -552,8 +552,10 @@ TOOLS = [
     _tool("get_setting", "Read a public preference. Omit the key to list preferences.", {"key": {"type": "string"}}),
     _tool("list_t3_projects", "List available T3 Code projects on the local machine or a linked remote machine.",
           {"machine": {"type": "string"}}),
-    _tool("list_t3_threads", "Find open threads by title, project or ID.",
-          {"query": {"type": "string"}, "machine": {"type": "string"}}),
+    _tool("list_t3_threads",
+          "Query live T3 Code threads across local and linked machines. Defaults to unsettled threads (including completed/done threads not yet settled). Filter by project name, query, machine, or set settled/include_settled.",
+          {"query": {"type": "string"}, "project": {"type": "string"}, "machine": {"type": "string"},
+           "settled": {"type": "boolean"}, "include_settled": {"type": "boolean"}}),
     _tool("read_t3_thread", "Read the status, pending request count and recent messages.",
           {"thread_id": {"type": "string"}, "machine": {"type": "string"},
            "limit": {"type": "integer", "minimum": 1}}, ("thread_id",)),
@@ -1239,7 +1241,15 @@ class RealtimeFront:
         if name == "list_t3_threads":
             if not self.t3_list_cb:
                 return {"error": "T3 thread directory is unavailable."}
-            return self.t3_list_cb(query=args.get("query", ""), machine=args.get("machine", ""))
+            kw = {"query": args.get("query", ""), "machine": args.get("machine", "")}
+            if args.get("project"):
+                kw["project"] = args["project"]
+            if "settled" in args and isinstance(args["settled"], bool):
+                kw["settled"] = args["settled"]
+            if args.get("include_settled") is True:
+                kw["include_settled"] = True
+            res = self.t3_list_cb(**kw)
+            return await res if inspect.isawaitable(res) else res
         if name == "answer_t3_question" and args.get("action") in ("list", "read"):
             if not self.t3_pending_cb:
                 return {"ok": False, "use_handoff": True, "reason": "T3 pending request access is unavailable."}
@@ -1759,6 +1769,7 @@ async def _check_companion():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
+                    "_norm_t3_name", "_t3_linked_environments", "_t3_environment_id",
                     "_resolve_t3_machine", "_t3_bridge_for_machine",
                     "realtime_list_t3_projects", "realtime_launch_t3_thread",
                     "realtime_organize_t3_thread", "realtime_update_t3_thread",
@@ -1857,7 +1868,10 @@ async def _check_companion():
     assert (await send(c, "unknown", "local", words))["use_handoff"]
     assert (await send(c, "test", "local", "Merge and deploy."))["use_handoff"]
     env["t3_state"].read.return_value = [{"thread": "test", "questions": 1}]
-    assert env["realtime_list_t3_threads"](c, "demo")[0]["waiting_on_owner"]
+    c._norm_t3_name = env["_norm_t3_name"]
+    c._t3_linked_environments = lambda bridge: env["_t3_linked_environments"](c, bridge)
+    c._t3_environment_id = lambda bridge, machine: env["_t3_environment_id"](c, bridge, machine)
+    assert (await env["realtime_list_t3_threads"](c, "demo"))[0]["waiting_on_owner"]
     assert (await send(c, "test", "local", words))["use_handoff"]
     env["t3_state"].read.return_value = []
     c.watcher.entries["local", "test"] = {"sends": 1}
@@ -2009,6 +2023,20 @@ async def _check_companion():
     c.watcher.keep_work.side_effect = lambda step: step(launch_data, time.time())
     projs = await env["realtime_list_t3_projects"](c)
     assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "rook-research", "path": "/tmp/rook-research"}
+    # Verify live MCP realtime_list_t3_threads finds unsettled completed threads across linked machines and matches hyphen/space names.
+    bridge.call_tool.return_value = {"links": [{"label": "nobara-pc", "environmentId": "env-nb", "status": "reachable"}]}
+    bridge.list_threads.return_value = {
+        "threads": [
+            {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
+            {"threadId": "t-done-2", "projectId": "p1", "title": "Research test 2", "status": "completed", "settled": False},
+        ],
+        "nextCursor": None,
+    }
+    live_rr = await env["realtime_list_t3_threads"](c, project="rook research", machine="nobara")
+    assert len(live_rr) == 2 and all(t["status"] == "completed" and t["settled"] is False and t["machine"] == "nobara-pc" for t in live_rr)
+    assert ("t3", "nobara-pc", "t-done-1") in c.roster.rows
+    live_rr_q = await env["realtime_list_t3_threads"](c, query="rook research", machine="nobara-pc")
+    assert len(live_rr_q) == 2
     launched = await env["realtime_launch_t3_thread"](c, "rook-research", "Research GPU tuning.", role="research")
     assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "rook-research"
     assert bridge.launch_thread.call_args.kwargs["generate_title"] is True

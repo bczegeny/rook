@@ -10614,8 +10614,174 @@ class Companion:
         now = time.time()
         return [{"label": t["label"], "due_in_seconds": max(0, round(t["due"] - now))} for t in self.timers]
 
-    def realtime_list_t3_threads(self, query="", machine="") -> list[dict]:
+    @staticmethod
+    def _norm_t3_name(text: str) -> str:
+        return re.sub(r"[-_\s]+", " ", (text or "").strip().casefold())
+
+    def _t3_linked_environments(self, bridge) -> dict[str, str]:
+        """Return {label: environmentId} for reachable linked T3 environments, refreshed at least every 60 s."""
+        now = time.monotonic()
+        cache = getattr(self, "_t3_env_cache", None)
+        cache_at = getattr(self, "_t3_env_cache_at", 0.0)
+        if isinstance(cache, dict) and cache and (now - cache_at) < 60.0:
+            return dict(cache)
+        fresh = {}
+        try:
+            res = bridge.call_tool("t3_environment_links", {})
+            for link in res.get("links") or ():
+                if link.get("status") and str(link.get("status")).lower() not in ("reachable", "connected", "online", "ok"):
+                    continue
+                label = str(link.get("label") or "").strip()
+                eid = str(link.get("environmentId") or "").strip()
+                if label and eid:
+                    fresh[label] = eid
+        except Exception:
+            return dict(cache) if isinstance(cache, dict) else {}
+        self._t3_env_cache = fresh
+        self._t3_env_cache_at = now
+        return dict(fresh)
+
+    async def realtime_list_t3_threads(self, query="", machine="", project="", settled=None,
+                                       include_settled=False) -> list[dict]:
+        """Query live T3 Code threads over MCP across local and linked machines (roster fallback when unpaired)."""
         here = watch.local_machine()
+        norm = self._norm_t3_name
+        q_norm = norm(query)
+        p_norm = norm(project)
+        m_want = (machine or "").strip()
+        m_norm = norm(m_want)
+        # Default to unsettled threads (running, waiting, idle, completed/done) unless caller asks for settled/all.
+        settled_filter = None if include_settled else (bool(settled) if settled is not None else False)
+
+        bridge = self._t3_mcp_bridge()
+        if bridge is not None:
+            try:
+                links = await asyncio.to_thread(self._t3_linked_environments, bridge)
+            except Exception:
+                links = {}
+            targets = [(here, None), *links.items()]
+            if m_want:
+                exact = [(lbl, eid) for lbl, eid in targets if lbl == m_want or lbl.casefold() == m_want.casefold()]
+                fuzzy = exact or [(lbl, eid) for lbl, eid in targets if m_norm and m_norm in norm(lbl)]
+                targets = fuzzy or [(m_want, links.get(m_want))]
+
+            def fetch_env(host_label, env_id):
+                env_bridge = self._t3_mcp_bridge()
+                if env_bridge is None:
+                    return []
+                try:
+                    proj_res = env_bridge.list_projects(environment_id=env_id)
+                except Exception:
+                    proj_res = {}
+                projs = [p for p in (proj_res.get("projects") or ()) if isinstance(p, dict) and not p.get("deletedAt")]
+                proj_names = {}
+                matched_pids = []
+                query_matched_pids = []
+                for p in projs:
+                    pid = str(p.get("id") or p.get("projectId") or "")
+                    title = str(p.get("title") or p.get("name") or "")
+                    root = str(p.get("workspaceRoot") or p.get("path") or "")
+                    base = Path(root).name if root else ""
+                    if not pid:
+                        continue
+                    proj_names[pid] = title or base or pid
+                    fields = (pid, norm(title), norm(base), norm(root))
+                    if p_norm and (project.strip() == pid or any(p_norm == f or (len(p_norm) >= 3 and p_norm in f) for f in fields if f)):
+                        matched_pids.append(pid)
+                    if q_norm and any(q_norm == f or (len(q_norm) >= 3 and q_norm in f) for f in fields if f):
+                        query_matched_pids.append(pid)
+
+                def paginate(pid=None, all_projects=False, sf=settled_filter):
+                    collected = []
+                    cursor = None
+                    for _ in range(5):
+                        res = env_bridge.list_threads(
+                            project_id=pid, all_projects=all_projects, settled=sf,
+                            limit=100, cursor=cursor, environment_id=env_id)
+                        batch = [t for t in (res.get("threads") or ()) if isinstance(t, dict)]
+                        collected.extend(batch)
+                        nxt = res.get("nextCursor")
+                        if not batch or nxt is None or nxt == cursor:
+                            break
+                        cursor = nxt
+                    return collected
+
+                raw_threads = []
+                seen_ids = set()
+                if p_norm:
+                    for pid in matched_pids:
+                        for t in paginate(pid=pid, all_projects=False):
+                            tid = str(t.get("threadId") or t.get("id") or "")
+                            if tid and tid not in seen_ids:
+                                seen_ids.add(tid)
+                                raw_threads.append(t)
+                else:
+                    for pid in query_matched_pids:
+                        for t in paginate(pid=pid, all_projects=False):
+                            tid = str(t.get("threadId") or t.get("id") or "")
+                            if tid and tid not in seen_ids:
+                                seen_ids.add(tid)
+                                raw_threads.append(t)
+                    for t in paginate(all_projects=True):
+                        tid = str(t.get("threadId") or t.get("id") or "")
+                        if tid and tid not in seen_ids:
+                            seen_ids.add(tid)
+                            raw_threads.append(t)
+
+                # If a specific query found nothing in open/unsettled threads, try live search_threads as fallback.
+                if q_norm and not raw_threads and settled is None and not include_settled:
+                    try:
+                        sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
+                        for t in (sr.get("threads") or sr.get("results") or ()):
+                            if isinstance(t, dict):
+                                tid = str(t.get("threadId") or t.get("id") or "")
+                                if tid and tid not in seen_ids:
+                                    seen_ids.add(tid)
+                                    raw_threads.append(t)
+                    except Exception:
+                        pass
+
+                out = []
+                for t in raw_threads:
+                    tid = str(t.get("threadId") or t.get("id") or "")
+                    if not tid:
+                        continue
+                    title = str(t.get("title") or "")
+                    pid = str(t.get("projectId") or "")
+                    pname = proj_names.get(pid) or str(t.get("projectTitle") or t.get("project") or "")
+                    if q_norm and q_norm not in norm(f"{title} {pname} {tid}"):
+                        continue
+                    status = str(t.get("status") or "idle")
+                    is_settled = bool(t.get("settled"))
+                    waiting = bool(t.get("waitingForInput") or (t.get("pendingRequestCount") or 0) > 0 or status == "waiting")
+                    active = status in ("running", "starting", "preparing", "queued")
+                    out.append({
+                        "thread_id": tid, "title": title, "project": pname, "machine": host_label,
+                        "status": status, "settled": is_settled,
+                        "in_flight": active, "waiting_on_owner": waiting,
+                    })
+                return out
+
+            try:
+                per_env = await asyncio.gather(*(asyncio.to_thread(fetch_env, lbl, eid) for lbl, eid in targets))
+                live_found = [item for group in per_env for item in group]
+                # Sync roster rows so follow-up send/organize calls know every discovered thread immediately.
+                for item in live_found:
+                    key = ("t3", item["machine"], item["thread_id"])
+                    prev = self.roster.rows.get(key) or {}
+                    self.roster.rows[key] = {
+                        **prev, "machine": item["machine"], "thread": item["thread_id"],
+                        "title": item["title"] or prev.get("title") or "",
+                        "project": item["project"] or prev.get("project") or "",
+                        "status": item["status"], "settled": item["settled"],
+                    }
+                return sorted(live_found, key=lambda t: (
+                    not (t["in_flight"] or t["waiting_on_owner"]),
+                    bool(t["settled"]),
+                ))
+            except Exception as exc:
+                self.log("t3_bridge_list_error", error=str(exc))
+
         directory = {(host, tid): (title, project)
                      for (kind, host, tid), (title, project, _) in self.roster.directory().items() if kind == "t3"}
         for key, entry in self.watcher.entries.items():
@@ -10625,10 +10791,12 @@ class Companion:
         for tid, row in live.items():
             directory.setdefault((here, tid), (row.get("title") or "", ""))
         found = []
-        for (host, tid), (title, project) in directory.items():
-            if machine and host != machine:
+        for (host, tid), (title, proj_name) in directory.items():
+            if m_want and host != m_want and m_norm not in norm(host):
                 continue
-            if query and query.casefold() not in f"{title} {project} {tid}".casefold():
+            if p_norm and p_norm not in norm(proj_name):
+                continue
+            if q_norm and q_norm not in norm(f"{title} {proj_name} {tid}"):
                 continue
             entry = self.watcher.entries.get((host, tid), {})
             row = self.roster.rows.get(("t3", host, tid), {})
@@ -10636,8 +10804,11 @@ class Companion:
             waiting = bool(entry.get("pending") or entry.get("asked") or flight.get("questions") or flight.get("approvals"))
             active = bool(flight or entry.get("busy") or watch.still_open(entry) or watch.classify(row) == "busy")
             status = "waiting" if waiting else "running" if active else row.get("status") or "idle"
-            found.append({"thread_id": tid, "title": title, "project": project, "machine": host,
-                          "status": status, "settled": bool(row.get("settled")),
+            is_settled = bool(row.get("settled"))
+            if settled_filter is not None and is_settled != settled_filter:
+                continue
+            found.append({"thread_id": tid, "title": title, "project": proj_name, "machine": host,
+                          "status": status, "settled": is_settled,
                           "in_flight": active, "waiting_on_owner": waiting})
         return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
@@ -10708,25 +10879,17 @@ class Companion:
         return t3_bridge.T3McpBridge(url, cred["token"])
 
     def _t3_environment_id(self, bridge, machine: str) -> str | None:
-        """Resolve a remote machine label (e.g. nobara-pc) to its T3 environmentId via t3_environment_links."""
+        """Resolve a remote machine label (e.g. nobara-pc or nobara) to its T3 environmentId via t3_environment_links."""
         if not machine or machine == watch.local_machine():
             return None
-        cache = getattr(self, "_t3_env_cache", None)
-        if not isinstance(cache, dict):
-            cache = {}
-            self._t3_env_cache = cache
-        if machine in cache:
-            return cache[machine]
-        try:
-            res = bridge.call_tool("t3_environment_links", {})
-            for link in res.get("links") or ():
-                label = str(link.get("label") or "").strip()
-                eid = str(link.get("environmentId") or "").strip()
-                if label and eid:
-                    cache[label] = eid
-        except Exception:
-            return None
-        return cache.get(machine)
+        links = self._t3_linked_environments(bridge)
+        if machine in links:
+            return links[machine]
+        want = self._norm_t3_name(machine)
+        for label, eid in links.items():
+            if self._norm_t3_name(label) == want or (want and want in self._norm_t3_name(label)):
+                return eid
+        return None
 
     def realtime_front_digest_for_main(self) -> str:
         """Read unconsumed real-time front turns from the durable journal cursor (plus in-memory digest)."""
@@ -11009,13 +11172,14 @@ class Companion:
                 return {"ok": False, "use_handoff": True, "reason": listed["error"]}
             projs = [p for p in (listed.get("projects") or ()) if isinstance(p, dict) and not p.get("deletedAt")]
             matched = None
+            want_norm = self._norm_t3_name(want)
             for p in projs:
                 pid = str(p.get("id") or p.get("projectId") or "")
                 pname = str(p.get("title") or p.get("name") or "")
                 ppath = str(p.get("workspaceRoot") or p.get("path") or "")
                 base = Path(ppath).name if ppath else ""
-                if want and (pid == want or pname.casefold() == want_cf or base.casefold() == want_cf
-                             or ppath.casefold() == want_cf):
+                if want and (pid == want or self._norm_t3_name(pname) == want_norm
+                             or self._norm_t3_name(base) == want_norm or ppath.casefold() == want_cf):
                     matched = (pid, pname or base or want)
                     break
             if matched is None:
