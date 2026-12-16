@@ -3686,11 +3686,17 @@ class Companion:
                 self.vision_sidecar = vision_glance.VisionSidecar(front["vision_url"], api_key=front.get("api_key", ""))
             reserved_tools = {t["function"]["name"] for t in realtime_front.TOOLS} | {"look_at_screen"}
             active_plugin_tools = plugin_loader.front_tools(reserved_names=reserved_tools)
+            initial_seed = self.realtime_initial_turns()
+            if self.journal and hasattr(self.journal, "sync_front_cursor_to_latest"):
+                try:
+                    self.journal.sync_front_cursor_to_latest()
+                except Exception:
+                    pass
             self.realtime_front = realtime_front.RealtimeFront(
                 front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
                 t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
                 t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
-                on_speak_chunk=self.realtime_speak_chunk, initial_turns=self.realtime_initial_turns(),
+                on_speak_chunk=self.realtime_speak_chunk, initial_turns=initial_seed,
                 can_speak_cb=lambda: not self.is_listening(),
                 on_status=lambda state, activity="": self.show(
                     state, **({"quiet": False} if state == "thinking" else {}), activity=activity
@@ -10794,6 +10800,11 @@ class Companion:
             except Exception:
                 pass
         payload, err = None, None
+        thread_is_busy = bool(
+            (fresh_thread is not None and watch.classify(fresh_thread) == "busy")
+            or (live is not None and any(t["thread"] == thread_id for t in live or ()))
+            or watch.still_open(entry) or (entry and entry.get("busy"))
+        )
         if bridge is not None:
             try:
                 sent = await asyncio.to_thread(bridge.send_thread, thread_id, brief,
@@ -10801,7 +10812,17 @@ class Companion:
                 if sent.get("ok"):
                     payload = {"runId": sent.get("run_id"), "delivery": sent.get("delivery") or "started"}
                 else:
-                    err = sent.get("error") or "MCP send rejected"
+                    mcp_err = sent.get("error") or "MCP send rejected"
+                    if "runtime_mode_escalation_denied" in mcp_err or "above this caller" in mcp_err:
+                        self.log("t3_bridge_escalation_denied", thread=thread_id, busy=thread_is_busy)
+                        if not thread_is_busy:
+                            # Idle thread: fall back cleanly to T3 CLI without bouncing to Main Rook.
+                            err = None
+                        else:
+                            err = ("Direct MCP bridge credential is capped at approval-required; "
+                                   "handing busy full-access steer to main Rook.")
+                    else:
+                        err = mcp_err
             except t3_bridge.McpHttpError as exc:
                 if exc.uncertain:
                     # Leave send_intent open for reconciliation. Never auto-resend via CLI or main Rook.

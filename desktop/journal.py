@@ -1267,20 +1267,31 @@ class Journal:
 
     def _get_cursor(self, key):
         row = self.conn.execute("SELECT value FROM journal_meta WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return None
         try:
-            return int(row["value"]) if row else 0
+            return int(row["value"])
         except (TypeError, ValueError):
-            return 0
+            return None
 
     def _set_cursor(self, key, value):
         self.conn.execute("INSERT OR REPLACE INTO journal_meta (key, value) VALUES (?, ?)", (key, str(int(value))))
+
+    def sync_front_cursor_to_latest(self, *, client=None):
+        """Pin front_cursor to the current highest requests rowid after building the 25-turn seed."""
+        key = self._cursor_key("front_cursor", client)
+        with self.lock:
+            row = self.conn.execute("SELECT COALESCE(MAX(rowid), 0) AS hi FROM requests").fetchone()
+            hi = int(row["hi"]) if row else 0
+            self._set_cursor(key, hi)
+            return hi
 
     def read_front_turns_since_cursor(self, *, client=None, limit=25):
         """Return (rows, max_seq) of front-end turns completed since Main Rook's committed cursor."""
         sender = client or self.client
         key = self._cursor_key("main_cursor", sender)
         with self.lock:
-            cur = self._get_cursor(key)
+            cur = self._get_cursor(key) or 0
             rows = self.conn.execute(
                 "SELECT seq, turn_id, at, source, user_text, assistant_text, tools FROM front_turns "
                 "WHERE client = ? AND brain = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
@@ -1293,29 +1304,35 @@ class Journal:
     def advance_main_cursor(self, seq, *, client=None):
         key = self._cursor_key("main_cursor", client)
         with self.lock:
-            if int(seq) > self._get_cursor(key):
+            if int(seq) > (self._get_cursor(key) or 0):
                 self._set_cursor(key, int(seq))
 
     def read_main_turns_since_cursor(self, *, client=None, limit=15):
-        """Return (rows, max_rowid) of completed Main Rook requests since the front end's committed cursor."""
+        """Return (rows, max_rowid) of the newest completed Main Rook requests since front_cursor.
+        Never replays ancient history when front_cursor is uninitialized."""
         sender = client or self.client
         key = self._cursor_key("front_cursor", sender)
         with self.lock:
+            hi_row = self.conn.execute("SELECT COALESCE(MAX(rowid), 0) AS hi FROM requests").fetchone()
+            hi = int(hi_row["hi"]) if hi_row else 0
             cur = self._get_cursor(key)
+            if cur is None:
+                self._set_cursor(key, hi)
+                return [], hi
             rows = self.conn.execute(
                 "SELECT rowid AS seq, turn, at, source, text, answer, tools FROM requests "
                 "WHERE client = ? AND brain = ? AND rowid > ? AND state IN ('closed', 'answered') "
-                "AND source != 'realtime_handoff' ORDER BY rowid ASC LIMIT ?",
+                "AND source != 'realtime_handoff' ORDER BY rowid DESC LIMIT ?",
                 (sender, self.client, cur, limit),
             ).fetchall()
-            items = [dict(r) for r in rows]
-            max_seq = items[-1]["seq"] if items else cur
+            items = [dict(r) for r in reversed(rows)]
+            max_seq = max(items[-1]["seq"] if items else cur, hi)
             return items, max_seq
 
     def advance_front_cursor(self, seq, *, client=None):
         key = self._cursor_key("front_cursor", client)
         with self.lock:
-            if int(seq) > self._get_cursor(key):
+            if int(seq) > (self._get_cursor(key) or 0):
                 self._set_cursor(key, int(seq))
 
     def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None,
@@ -1902,9 +1919,22 @@ def check():
         assert len(frows) == 1 and frows[0]["turn_id"] == "ft-1" and fmax == frows[0]["seq"]
         record.advance_main_cursor(fmax)
         assert record.read_front_turns_since_cursor()[0] == []
+        # Uninitialized front_cursor must pin to MAX(rowid) and NEVER replay ancient turns from rowid=1.
+        mrows_init, mmax_init = record.read_main_turns_since_cursor()
+        assert mrows_init == [] and mmax_init > 0
+        # A brand-new Main Rook turn after initialization IS returned cleanly.
+        record.accept("e-fresh", "s12", "spoken", "Fresh question")
+        record.answer(["e-fresh"], "Fresh answer.")
+        record.close(["e-fresh"])
         mrows, mmax = record.read_main_turns_since_cursor()
-        assert any(r["turn"] == "e1" for r in mrows) and mmax > 0
+        assert [r["turn"] for r in mrows] == ["e-fresh"] and mmax > mmax_init
         record.advance_front_cursor(mmax)
+        assert record.read_main_turns_since_cursor()[0] == []
+        # sync_front_cursor_to_latest pins cursor cleanly past any newly added turns.
+        record.accept("e-seeded", "s12", "spoken", "Already in seed")
+        record.answer(["e-seeded"], "Seeded.")
+        record.close(["e-seeded"])
+        record.sync_front_cursor_to_latest()
         assert record.read_main_turns_since_cursor()[0] == []
     print("Request journal: all checks passed.")
 
