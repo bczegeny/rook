@@ -212,6 +212,15 @@ def _check():
         # 6) Explicit desktop_undo works.
         r_u = handle_tool("desktop_undo", {}, runner=fake_runner, pending_path=pfile)
         assert r_u["ok"] and r_u["status"] == "undone"
+
+    # 7) Bundled optional omarchy-makase skill and 3 reference guides exist and follow House Style.
+    skill_dir = Path(__file__).resolve().parent / "skills" / "omarchy-makase"
+    for rel in ("SKILL.md", "references/commands-and-menus.md", "references/settings.md",
+                "references/bindings-wire-and-json.md"):
+        doc = skill_dir / rel
+        assert doc.is_file(), f"Missing {doc}"
+        text = doc.read_text(encoding="utf-8")
+        assert all(ch not in text for ch in ("—", "–", ";")), f"House Style punctuation violation in {rel}"
     print("Makase plugin checks passed.")
 
 

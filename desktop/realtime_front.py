@@ -84,11 +84,28 @@ def _file_stat(path):
 
 def _skill_files(root=ROOT):
     found = []
+    seen = set()
     for kind, folder in (("builtin", Path(root) / "skills"), ("owner", Path(OWNER_SKILLS))):
         if not folder.is_dir():
             continue
         for md in sorted(folder.glob("*/SKILL.md")):
-            found.append((kind, md))
+            resolved = md.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append((kind, md))
+    try:
+        import plugin_loader
+        for folder in plugin_loader.skill_dirs():
+            p = Path(folder)
+            if not p.is_dir():
+                continue
+            for md in sorted(p.glob("*/SKILL.md")):
+                resolved = md.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(("plugin", md))
+    except Exception:
+        pass
     return found
 
 
