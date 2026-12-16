@@ -23,6 +23,8 @@ Typed request without images ----------------+-> Realtime1 Mini Thinker
 
 **Rook still handles** spoken stop commands and pasted images directly. If the front end cannot answer, Rook uses the transcript or typed text. Once a handoff starts, Rook avoids a second submission. The front end keeps up to 24 recent messages plus its instructions. It replaces audio with the transcript after each turn.
 
+**Voice and personality stay in sync.** The front end builds its system prompt from `prompts/house-style.md`, the live `~/.config/rook/personality.md` file, Rook's spoken voice and phonetic rules, and the available skills list. Personality edits route through `handoff_to_rook` using the `rook:rook` skill, and the front end reloads updated personality, pronunciation, or skill files on the next turn without a restart.
+
 **The model uses** a mixture of experts with 35 billion parameters and 3 billion active per token. It accepts speech and returns text and tool calls. Rook uses its existing Qwen3-TTS or Phonon speech worker.
 
 **The local test used** `llama.cpp` build `b13361` and the official `ggml-org/Realtime1-Mini-Thinker-GGUF` files. The model file `Realtime1-Mini-Thinker-Q4_K_M.gguf` takes 20.56 GB. The audio projector `mmproj-Realtime1-Mini-Thinker-Q8_0.gguf` takes 0.70 GB, for 21.26 GB total.
