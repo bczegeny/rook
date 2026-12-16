@@ -3697,7 +3697,14 @@ class Companion:
             self.realtime_front = realtime_front.RealtimeFront(
                 front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
                 t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
-                t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
+                t3_send_cb=self.realtime_direct_t3_send,
+                t3_projects_cb=self.realtime_list_t3_projects,
+                t3_launch_cb=self.realtime_launch_t3_thread,
+                t3_organize_cb=self.realtime_organize_t3_thread,
+                t3_update_cb=self.realtime_update_t3_thread,
+                t3_interrupt_cb=self.realtime_interrupt_t3_thread,
+                t3_pending_cb=self.realtime_t3_pending_request,
+                timers_cb=self.realtime_list_timers,
                 on_speak_chunk=self.realtime_speak_chunk, initial_turns=initial_seed,
                 can_speak_cb=lambda: not self.is_listening(),
                 on_status=lambda state, activity="": self.show(
@@ -10934,6 +10941,256 @@ class Companion:
         self.watcher.keep_work(record)
         return {"ok": True, "thread_id": thread_id, "machine": machine, "title": title,
                 "delivery": delivery, "run_id": run_id}
+
+    def _resolve_t3_machine(self, thread_id: str = "", machine: str = "") -> str:
+        target = (machine or "").strip()
+        if target:
+            return target
+        if thread_id:
+            found = next((host for kind, host, tid in self.roster.rows if kind == "t3" and tid == thread_id), None)
+            if found:
+                return found
+            found = next((host for host, tid in self.watcher.entries if tid == thread_id), None)
+            if found:
+                return found
+        return watch.local_machine()
+
+    async def _t3_bridge_for_machine(self, machine: str):
+        bridge = self._t3_mcp_bridge()
+        if bridge is None:
+            return None, None, "T3 MCP bridge is not paired."
+        if machine == watch.local_machine():
+            return bridge, None, None
+        env_id = await asyncio.to_thread(self._t3_environment_id, bridge, machine)
+        if not env_id:
+            return None, None, f"No linked T3 environment found for {machine}."
+        return bridge, env_id, None
+
+    async def realtime_list_t3_projects(self, machine="") -> dict:
+        target = self._resolve_t3_machine(machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            res = await asyncio.to_thread(bridge.list_projects, environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if res.get("ok") is False and "error" in res:
+            return {"ok": False, "error": res["error"]}
+        projects = [
+            {
+                "project_id": p.get("projectId") or p.get("id") or "",
+                "name": p.get("name") or "",
+                "path": p.get("path") or p.get("workspaceRoot") or "",
+            }
+            for p in (res.get("projects") or ())
+            if isinstance(p, dict)
+        ]
+        return {"ok": True, "machine": target, "projects": projects}
+
+    async def realtime_launch_t3_thread(self, project, verbatim_words, machine="", role="build", title="",
+                                        brief_summary="", new_work_name="", runtime_mode="full-access") -> dict:
+        if reason := t3_bridge.needs_shipping_approval(verbatim_words, brief_summary, new_work_name):
+            return {"ok": False, "use_handoff": True, "reason": reason}
+        target = self._resolve_t3_machine(machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            listed = await asyncio.to_thread(bridge.list_projects, environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if listed.get("ok") is False and "error" in listed:
+            return {"ok": False, "use_handoff": True, "reason": listed["error"]}
+        projs = [p for p in (listed.get("projects") or ()) if isinstance(p, dict)]
+        want = (project or "").strip()
+        want_cf = want.casefold()
+        matched = None
+        for p in projs:
+            pid = str(p.get("projectId") or p.get("id") or "")
+            pname = str(p.get("name") or "")
+            ppath = str(p.get("path") or p.get("workspaceRoot") or "")
+            base = Path(ppath).name if ppath else ""
+            if want and (pid == want or pname.casefold() == want_cf or base.casefold() == want_cf or ppath.casefold() == want_cf):
+                matched = (pid, pname or base or want)
+                break
+        if matched is None:
+            names = [str(p.get("name") or "") for p in projs if p.get("name")]
+            return {"ok": False, "error": f"No T3 project matching {want!r} on {target}.", "projects": names}
+        project_id, proj_name = matched
+
+        def resolve_model(spec: str):
+            raw, pinned, explicit = models.load_with_overrides()
+            live = models.collect_local_live(local_name=watch.local_machine())
+            rec, have, _ = models.reconcile(raw, live, pinned, explicit)
+            chosen = models.lookup(rec, (spec or "build").strip(), have)
+            return models.selection(chosen), models.said(chosen)
+
+        try:
+            model_sel, model_spoken = await asyncio.to_thread(resolve_model, role or "build")
+        except (ValueError, OSError, KeyError, SystemExit) as exc:
+            return {"ok": False, "error": str(exc)}
+
+        brief = f"New work on Rook's list: {new_work_name.strip().rstrip('.')}.\n\n" if (new_work_name or "").strip() else ""
+        brief += relay.settings.render(f"{OWNER_START}'s verbatim words:\n\"{verbatim_words.strip()}\"\n")
+        if (brief_summary or "").strip():
+            brief += f"\nContext: {brief_summary.strip()}\n"
+        if target == watch.local_machine():
+            brief += (f'\nReport back with: {_desk.python_exe()} {ROOT}/desktop/relay.py tell '
+                      '"<one-sentence headline and short summary>"')
+        else:
+            brief += "\nEnd your reply with a short 'For Rook:' summary in plain English alongside your full details and Tested/Not tested lines."
+
+        clean_title = (title or "").strip()
+        req_key = journal.handoff_key() if hasattr(journal, "handoff_key") else uuid4().hex
+        if self.journal:
+            try:
+                self.journal.send_intent(req_key, "realtime_t3_launch", target, project_id, self.session,
+                                         getattr(self, "_rt_current_turn_id", "") or uuid4().hex,
+                                         description=clean_title or proj_name, text=brief, project=proj_name)
+            except Exception:
+                pass
+        try:
+            launched = await asyncio.to_thread(
+                bridge.launch_thread, project_id, message=brief,
+                title=clean_title or "New thread", generate_title=not bool(clean_title),
+                model_selection=model_sel, runtime_mode=(runtime_mode or "full-access").strip(),
+                environment_id=env_id, client_request_id=req_key)
+        except t3_bridge.McpHttpError as exc:
+            if exc.uncertain:
+                self.log("realtime_t3_launch_uncertain", project=proj_name, key=req_key, error=str(exc))
+                return {"ok": False, "uncertain": True,
+                        "error": f"Launch in {proj_name} timed out after transmission; outcome is unconfirmed."}
+            if self.journal:
+                try:
+                    self.journal.send_settle(req_key, "failed", str(exc))
+                except Exception:
+                    pass
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if not launched.get("ok") or not launched.get("thread_id"):
+            err_msg = launched.get("error") or "T3 thread launch failed."
+            if self.journal:
+                try:
+                    self.journal.send_settle(req_key, "failed", err_msg)
+                except Exception:
+                    pass
+            return {"ok": False, "use_handoff": True, "reason": err_msg}
+
+        tid = launched["thread_id"]
+        run_id = launched.get("run_id") or ""
+        res_title = launched.get("title") or clean_title or "New thread"
+        if self.journal:
+            try:
+                self.journal.send_settle(req_key, "landed", f"started {tid} {run_id}".strip())
+            except Exception:
+                pass
+        self.roster.rows[("t3", target, tid)] = {
+            "machine": target, "thread": tid, "title": res_title,
+            "project": proj_name, "status": "running", "settled": False,
+        }
+        self.watcher.add(tid, target, res_title, since=watch.ordinal(run_id), delivery="started", mark_work=False)
+
+        def record(data, now):
+            item = work.for_send(data, "t3_thread_launch", target, tid, res_title, brief, req_key,
+                                 "rook", now, proj_name)
+            work.thread_sent(data, target, tid, res_title, "started", now, item["id"])
+            work.supersede(data, item, now)
+
+        self.watcher.keep_work(record)
+        return {"ok": True, "thread_id": tid, "run_id": run_id, "title": res_title,
+                "project": proj_name, "machine": target, "model": model_spoken}
+
+    async def realtime_organize_t3_thread(self, thread_id, action, machine="", snoozed_until="") -> dict:
+        valid_actions = ("settle", "unsettle", "pin", "unpin", "archive", "unarchive",
+                         "snooze", "unsnooze", "mark_unread")
+        act = (action or "").strip().lower()
+        if act not in valid_actions:
+            return {"ok": False, "error": f"Invalid organize action {action!r}."}
+        target = self._resolve_t3_machine(thread_id=thread_id, machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            res = await asyncio.to_thread(bridge.organize_thread, thread_id, act,
+                                          snoozed_until=(snoozed_until or "").strip() or None,
+                                          environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "T3 organize failed."}
+        row = self.roster.rows.get(("t3", target, thread_id))
+        entry = self.watcher.entries.get((target, thread_id))
+        if act == "settle":
+            self.watcher.note_settled(target, thread_id)
+            if isinstance(row, dict):
+                row["settled"] = True
+        elif act == "unsettle" and isinstance(row, dict):
+            row["settled"] = False
+        title = (row or {}).get("title") or (entry or {}).get("title") or thread_id
+        return {"ok": True, "thread_id": thread_id, "machine": target, "action": act, "title": title}
+
+    async def realtime_update_t3_thread(self, thread_id, title="", machine="", action="rename") -> dict:
+        act = (action or "rename").strip().lower()
+        if act not in ("rename", "regenerate_title"):
+            return {"ok": False, "error": f"Invalid update action {action!r}."}
+        clean_title = (title or "").strip()
+        if act == "rename" and not clean_title:
+            return {"ok": False, "error": "Supply a new thread title."}
+        target = self._resolve_t3_machine(thread_id=thread_id, machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            res = await asyncio.to_thread(bridge.update_thread, thread_id, action=act,
+                                          title=clean_title or None, environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "T3 thread update failed."}
+        new_title = res.get("title") or clean_title
+        if new_title:
+            if isinstance(row := self.roster.rows.get(("t3", target, thread_id)), dict):
+                row["title"] = new_title
+            if isinstance(entry := self.watcher.entries.get((target, thread_id)), dict):
+                entry["title"] = new_title
+        return {"ok": True, "thread_id": thread_id, "machine": target, "action": act, "title": new_title}
+
+    async def realtime_interrupt_t3_thread(self, thread_id, machine="", reason="") -> dict:
+        target = self._resolve_t3_machine(thread_id=thread_id, machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            res = await asyncio.to_thread(bridge.interrupt_thread, thread_id,
+                                          reason=(reason or "").strip() or "Owner asked to interrupt.",
+                                          environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if not res.get("ok"):
+            return {"ok": False, "error": res.get("error") or "T3 thread interrupt failed."}
+        row = self.roster.rows.get(("t3", target, thread_id))
+        entry = self.watcher.entries.get((target, thread_id))
+        title = (row or {}).get("title") or (entry or {}).get("title") or thread_id
+        return {"ok": True, "thread_id": thread_id, "machine": target, "title": title}
+
+    async def realtime_t3_pending_request(self, action="list", thread_id="", machine="", request_id="",
+                                          answers=None) -> dict:
+        act = (action or "list").strip().lower()
+        if act not in ("list", "read", "respond"):
+            return {"ok": False, "error": f"Invalid pending request action {action!r}."}
+        target = self._resolve_t3_machine(thread_id=thread_id, machine=machine)
+        bridge, env_id, err = await self._t3_bridge_for_machine(target)
+        if err:
+            return {"ok": False, "use_handoff": True, "reason": err}
+        try:
+            res = await asyncio.to_thread(
+                bridge.pending_request, act, thread_id=(thread_id or "").strip() or None,
+                request_id=(request_id or "").strip() or None, answers=answers, environment_id=env_id)
+        except t3_bridge.McpHttpError as exc:
+            return {"ok": False, "use_handoff": True, "reason": str(exc)}
+        if res.get("ok") is False and "error" in res:
+            return {"ok": False, "error": res["error"]}
+        return {"ok": True, "action": act, "machine": target, **res}
 
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="",
                                      include_screenshot=False, shots_cb=None, extra_shots=()) -> dict:

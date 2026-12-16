@@ -655,6 +655,112 @@ class T3McpBridge:
             "raw": res,
         }
 
+    def list_projects(self, *, environment_id: str | None = None) -> dict:
+        """List T3 projects on the local or linked remote environment."""
+        args = {}
+        if environment_id:
+            args["environmentId"] = environment_id
+        return self.call_tool("t3_project_list", args)
+
+    def search_threads(self, query: str, *, project_id: str | None = None, limit: int = 20,
+                       environment_id: str | None = None) -> dict:
+        """Search active T3 threads by title, branch, PR, project, or message text."""
+        args = {"query": query, "limit": max(1, min(int(limit), 50))}
+        if project_id:
+            args["projectId"] = project_id
+        if environment_id:
+            args["environmentId"] = environment_id
+        return self.call_tool("t3_thread_search", args)
+
+    def launch_thread(self, project_id: str, *, message: str, title: str = "New thread",
+                      generate_title: bool = True, model_selection: dict | None = None,
+                      runtime_mode: str = "full-access", interaction_mode: str = "default",
+                      environment_id: str | None = None, client_request_id: str | None = None) -> dict:
+        """Launch a new top-level T3 thread over MCP with idempotent clientRequestId."""
+        args = {
+            "projectId": project_id,
+            "title": title or "New thread",
+            "message": message,
+            "runtimeMode": runtime_mode,
+            "interactionMode": interaction_mode,
+        }
+        if generate_title:
+            args["generateTitle"] = True
+        if isinstance(model_selection, dict) and model_selection:
+            args["modelSelection"] = model_selection
+        if environment_id:
+            args["environmentId"] = environment_id
+        if client_request_id:
+            args["clientRequestId"] = client_request_id
+        res = self.call_tool("t3_thread_launch", args, request_sent_is_uncertain=True)
+        if res.get("ok") is False and "error" in res:
+            return res
+        return {
+            "ok": True,
+            "thread_id": res.get("threadId") or res.get("id") or "",
+            "run_id": res.get("runId") or res.get("latestRunId") or "",
+            "title": res.get("title") or title or "New thread",
+            "link": res.get("link") or "",
+            "raw": res,
+        }
+
+    def organize_thread(self, thread_id: str, action: str, *, snoozed_until: str | None = None,
+                        environment_id: str | None = None) -> dict:
+        """Settle, unsettle, pin, unpin, snooze, unsnooze, archive, unarchive, or mark a thread unread."""
+        args = {"threadId": thread_id, "action": action}
+        if snoozed_until:
+            args["snoozedUntil"] = snoozed_until
+        if environment_id:
+            args["environmentId"] = environment_id
+        res = self.call_tool("t3_thread_organize", args)
+        if res.get("ok") is False and "error" in res:
+            return res
+        return {"ok": True, "thread_id": thread_id, "action": action, "raw": res}
+
+    def update_thread(self, thread_id: str, action: str = "rename", *, title: str | None = None,
+                      environment_id: str | None = None, client_request_id: str | None = None) -> dict:
+        """Rename a thread or regenerate its title."""
+        args = {"threadId": thread_id, "action": action}
+        if title:
+            args["title"] = title
+        if environment_id:
+            args["environmentId"] = environment_id
+        if client_request_id:
+            args["clientRequestId"] = client_request_id
+        res = self.call_tool("t3_thread_update", args)
+        if res.get("ok") is False and "error" in res:
+            return res
+        return {"ok": True, "thread_id": thread_id, "title": res.get("title") or title or "", "raw": res}
+
+    def interrupt_thread(self, thread_id: str, *, reason: str | None = None,
+                         environment_id: str | None = None, client_request_id: str | None = None) -> dict:
+        """Interrupt a thread's running turn (never passes stop)."""
+        args = {"threadId": thread_id}
+        if reason:
+            args["reason"] = reason
+        if environment_id:
+            args["environmentId"] = environment_id
+        if client_request_id:
+            args["clientRequestId"] = client_request_id
+        res = self.call_tool("t3_thread_interrupt", args)
+        if res.get("ok") is False and "error" in res:
+            return res
+        return {"ok": True, "thread_id": thread_id, "raw": res}
+
+    def pending_request(self, action: str, *, thread_id: str | None = None, request_id: str | None = None,
+                        answers: dict | None = None, environment_id: str | None = None) -> dict:
+        """List, read, or respond to pending user questions in a T3 thread."""
+        args = {"action": action}
+        if thread_id:
+            args["threadId"] = thread_id
+        if request_id:
+            args["requestId"] = request_id
+        if answers is not None:
+            args["answers"] = answers
+        if environment_id:
+            args["environmentId"] = environment_id
+        return self.call_tool("t3_pending_request", args)
+
 
 def _check():
     desk.refuse_real_state()
@@ -756,6 +862,20 @@ def _check():
                     payload = {"threadId": args["threadId"], "runId": "r2", "status": "completed", "timedOut": False}
                 elif name == "t3_thread_list":
                     payload = {"threads": [{"threadId": "t1", "title": "Build", "status": "completed", "settled": False}]}
+                elif name == "t3_project_list":
+                    payload = {"projects": [{"projectId": "p1", "name": "rook-research", "path": "/tmp/rook-research"}]}
+                elif name == "t3_thread_launch":
+                    assert args["projectId"] == "p1" and args.get("generateTitle") is True
+                    payload = {"threadId": "t-new", "runId": "run:1", "title": "New thread"}
+                elif name == "t3_thread_organize":
+                    payload = {"threadId": args["threadId"], "action": args["action"]}
+                elif name == "t3_thread_update":
+                    payload = {"threadId": args["threadId"], "title": args.get("title") or "Renamed"}
+                elif name == "t3_thread_interrupt":
+                    assert "stop" not in args
+                    payload = {"threadId": args["threadId"], "interrupted": True}
+                elif name == "t3_pending_request":
+                    payload = {"requestIds": ["q1"]} if args["action"] == "list" else {"ok": True}
                 elif name == "t3_thread_send":
                     assert args["mode"] == "auto" and args["clientRequestId"] == "req-123"
                     payload = {"runId": "run:42", "delivery": "steered"}
@@ -797,6 +917,15 @@ def _check():
             assert w_got["status"] == "completed" and w_got["timedOut"] is False
             l_got = bridge.list_threads(limit=5)
             assert l_got["threads"][0]["threadId"] == "t1"
+            p_got = bridge.list_projects()
+            assert p_got["projects"][0]["projectId"] == "p1"
+            ln_got = bridge.launch_thread("p1", message="Research TTS", generate_title=True,
+                                          model_selection={"instanceId": "antigravity", "model": "gemini-4-neon"})
+            assert ln_got["ok"] and ln_got["thread_id"] == "t-new"
+            assert bridge.organize_thread("t1", "settle")["ok"]
+            assert bridge.update_thread("t1", "rename", title="Architect")["title"] == "Architect"
+            assert bridge.interrupt_thread("t1", reason="Owner asked to stop")["ok"]
+            assert bridge.pending_request("list", thread_id="t1")["requestIds"] == ["q1"]
             caps = bridge.probe_capabilities()
             assert caps["protocol_version"] == PROTOCOL_VERSION and caps["resources_subscribe"] is False
 
