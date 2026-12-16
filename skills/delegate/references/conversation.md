@@ -4,7 +4,7 @@
 
 ## Reading a thread
 
-Read the latest messages with `t3_thread_read`: `view: "messages"`, `beforePosition` set to the thread's `itemCount`, `limit: 4`, `maxCharsPerItem: 600`, and the thread's `environmentId`. Without `beforePosition`, the tool returns the oldest messages. When you do not know `itemCount`, read once with `limit: 1` and take it from the answer's `thread` part.
+Read the latest messages with `t3_thread_read`: `view: "messages"`, `beforePosition` set to the thread's `itemCount`, `limit: 4`, `maxCharsPerItem: 6000`, and the thread's `environmentId`. Without `beforePosition`, the tool returns the oldest messages. When you do not know `itemCount`, read once with `limit: 1` and take it from the answer's `thread` part.
 
 | What the thread shows | Meaning |
 |---|---|
