@@ -5976,12 +5976,23 @@ class Companion:
                 if (front_relay and not quiet and answer.strip() and self.silenced_turn not in completed
                         and not away_routed and not self.dark_muted()):
                     self.show(None, activity="")
-                    # The front end owns this news now. An unheard stamp would queue it for a second telling.
-                    self.settle_stamp(completed, False, bool(self.stamp))
+                    # The front end owns this news now: close its stamp once the update is actually delivered.
+                    relay_stamp = self.stamp if self.stamp and self.stamp["turn"] in completed else None
+                    if relay_stamp is not None:
+                        self.stamp = None
                     self.settle_request(completed, answer, False, False)
                     self.finish_turn_timing(completed)
+                    relayed_turns = set(completed)
+                    if not isinstance(getattr(self, "_front_relayed_turns", None), set):
+                        self._front_relayed_turns = set()
+                    self._front_relayed_turns.update(relayed_turns)
+                    if len(self._front_relayed_turns) > 64:
+                        self._front_relayed_turns = set(list(self._front_relayed_turns)[-32:])
+                    kwargs = {}
+                    if relay_stamp is not None:
+                        kwargs["on_delivered"] = lambda s=relay_stamp: self.close_stamp(s)
                     self.realtime_front.schedule_rook_update(
-                        spoken=spoken_lead(marked), details=answer, source=self.turn_source or "watch")
+                        spoken=spoken_lead(marked), details=answer, source=self.turn_source or "watch", **kwargs)
                     continue
                 if backend:
                     self.show(None, activity="")
@@ -7944,12 +7955,13 @@ class Companion:
                 if text is None:  # A late start of a piece a cut dropped: it never plays, and marks no turn as speaking.
                     continue
                 self.playing.add(message.get("id"))
-                if (rt_item := self._rt_voice_items.pop(message.get("id"), None)) is not None:
+                rt_items = getattr(self, "_rt_voice_items", None)
+                if isinstance(rt_items, dict) and (rt_item := rt_items.pop(message.get("id"), None)) is not None:
                     rt_seq, rt_began = rt_item
                     play_ms = round((time.monotonic() - rt_began) * 1000)
-                    if rt_seq == self._rt_turn_seq and self._rt_first_audio_play_ms is None:
+                    if rt_seq == getattr(self, "_rt_turn_seq", 0) and getattr(self, "_rt_first_audio_play_ms", None) is None:
                         self._rt_first_audio_play_ms = play_ms
-                    if rt_seq <= self._rt_turn_logged_seq:
+                    if rt_seq <= getattr(self, "_rt_turn_logged_seq", 0):
                         self.log("realtime_audio_start", turn_seq=rt_seq, first_audio_play_ms=play_ms)
                 if self.stamp and message.get("id") in self.stamp.get("said", ()):
                     self.stamp.setdefault("began", True)  # The owner begins to hear it, unless a give-back came first.
@@ -8022,6 +8034,9 @@ class Companion:
                         self.stream_ended = message
                 else:
                     self.finish_speech(message)
+                if (self.realtime_front is not None and not self.is_listening()
+                        and not self.voice_texts and self.voice_id is None):
+                    self.realtime_front.schedule_flush_deferred()
             if text is not None or was_playing:
                 self.maybe_restore_media_duck(after_speech=was_playing)
         if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
@@ -10608,7 +10623,7 @@ class Companion:
         """Capture focused screen strictly in memory on talk-key press and summarize via the stateless VLM sidecar."""
         if self.vision_sidecar is None or self.gone_dark():
             return ""
-        allowed = relay.settings.screenshots_in_force(relay.read_settings()[0])[0] == "on"
+        allowed = relay.read_settings()[0].get("screenshots") != "off"
         cap = await asyncio.to_thread(vision_glance.capture_in_memory, "focused",
                                       screenshots_allowed=allowed, dark_mode=self.gone_dark())
         if not cap.get("ok"):
@@ -10623,7 +10638,7 @@ class Companion:
         """On-demand full-res in-memory screen inspection across focused window, monitor, full desktop, or named window."""
         if self.vision_sidecar is None:
             return {"ok": False, "use_handoff": True, "reason": "No local vision sidecar configured."}
-        allowed = relay.settings.screenshots_in_force(relay.read_settings()[0])[0] == "on"
+        allowed = relay.read_settings()[0].get("screenshots") != "off"
         cap = await asyncio.to_thread(vision_glance.capture_in_memory, target,
                                       screenshots_allowed=allowed, dark_mode=self.gone_dark())
         if not cap.get("ok"):
@@ -10688,12 +10703,19 @@ class Companion:
         rows, max_seq = self.journal.read_main_turns_since_cursor()
         if not rows:
             return "", 0
+        relayed = getattr(self, "_front_relayed_turns", None) or ()
         lines = []
         for r in rows:
-            user_t = " ".join((r.get("text") or "").split())
+            if r.get("turn") in relayed:
+                continue
+            src = r.get("source") or "main"
             ans_t = " ".join((r.get("answer") or "").split())
-            if user_t or ans_t:
-                lines.append(f"- ({r.get('source', 'main')}) Owner: {user_t} | Rook: {ans_t}")
+            if src in ("spoken", "typed"):
+                user_t = " ".join((r.get("text") or "").split())
+                if user_t or ans_t:
+                    lines.append(f"- ({src}) Owner: {user_t} | Rook: {ans_t}")
+            elif ans_t:
+                lines.append(f"- ({src}) Rook: {ans_t}")
         if not lines:
             return "", max_seq
         return "[Completed main Rook updates since your last turn]\n" + "\n".join(lines), max_seq
@@ -10982,6 +11004,14 @@ class Companion:
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=(), asr_ms=None):
         began = time.monotonic()
+        if source in ("spoken", "typed"):
+            self.last_request = began
+            self.last_matt_wall = time.time()
+            prev_matt_seq = getattr(self, "matt_turn_seq", 0)
+            self.matt_turn_seq = (prev_matt_seq if isinstance(prev_matt_seq, int) and not isinstance(prev_matt_seq, bool) else 0) + 1
+            if hasattr(self, "save_presence"):
+                self.save_presence()
+            self.away_asked = None
         rt_turn_id = str(uuid4())
         self._rt_current_turn_id = rt_turn_id
         prev_seq = getattr(self, "_rt_turn_seq", 0)
@@ -13371,6 +13401,30 @@ class Companion:
                 held, self.dark_held = self.dark_held, []
                 self.inbox.requeue_first(held)
 
+    def close_stamp(self, stamp):
+        """Close mailbox items, finished work entries, notices, and watched news carried by a delivered stamp."""
+        if not stamp:
+            return
+        if stamp.get("ask"):  # Any other turn: the agent marks the item it asked about.
+            self.loop.create_task(self.mail(mailbox.mark_asked, stamp["ask"]))
+        if stamp.get("release"):
+            self.loop.create_task(self.mail(close_held))
+            self.release_shows()
+        if stamp.get("ids"):
+            self.loop.create_task(self.mail(mailbox.close_delivered, stamp["ids"]))
+        if stamp.get("checkin"):  # A nudge heard to its end counts one mention, which starts the item's next wait.
+            self.loop.create_task(self.mail(mailbox.checkin_done, stamp["checkin"]))
+        if stamp.get("notices"):  # The owner heard the turn that carried them to its end.
+            self.notices_heard(stamp["notices"])
+        if stamp.get("work"):  # The finished work entries it carried close: the owner heard their outcome.
+            self.work_job(self.close_heard, stamp["work"])
+        # Told: the kept row and the watcher news of what went along, and of what the turn told itself, end.
+        for arrived, event, text, extra in (*stamp.get("along", ()), *stamp.get("news", ())):
+            self.inbox.done(arrived, event, text)
+            self.forget_cut_news((arrived, event, text))
+            if event == "watch":
+                extra[1]()
+
     def heard_check(self):
         """Stamp once the turn ended and its last speech played to the end. A stop, a silence, or a new recording
         clears spoke_turn first, so a cut answer stamps nothing."""
@@ -13381,25 +13435,7 @@ class Companion:
             return
         if stamp and "turns" in stamp and self.voice_id is None and self.spoke_turn in stamp["turns"]:
             self.stamp = None
-            if stamp.get("ask"):  # Any other turn: the agent marks the item it asked about.
-                self.loop.create_task(self.mail(mailbox.mark_asked, stamp["ask"]))
-            if stamp.get("release"):
-                self.loop.create_task(self.mail(close_held))
-                self.release_shows()
-            if stamp.get("ids"):
-                self.loop.create_task(self.mail(mailbox.close_delivered, stamp["ids"]))
-            if stamp.get("checkin"):  # A nudge heard to its end counts one mention, which starts the item's next wait.
-                self.loop.create_task(self.mail(mailbox.checkin_done, stamp["checkin"]))
-            if stamp.get("notices"):  # The owner heard the turn that carried them to its end.
-                self.notices_heard(stamp["notices"])
-            if stamp.get("work"):  # The finished work entries it carried close: the owner heard their outcome.
-                self.work_job(self.close_heard, stamp["work"])
-            # Told: the kept row and the watcher news of what went along, and of what the turn told itself, end.
-            for arrived, event, text, extra in (*stamp.get("along", ()), *stamp.get("news", ())):
-                self.inbox.done(arrived, event, text)
-                self.forget_cut_news((arrived, event, text))
-                if event == "watch":
-                    extra[1]()
+            self.close_stamp(stamp)
 
     def forget_cut_news(self, key):
         if self.cut_news_notes:

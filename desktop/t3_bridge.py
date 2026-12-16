@@ -515,17 +515,13 @@ class T3McpBridge:
             for item in items:
                 text = item.get("text") or ""
                 text_offset = item.get("nextTextOffset")
-                msg_id = item.get("id") or item.get("messageId")
+                item_id = item.get("itemId") or item.get("id") or item.get("messageId")
                 pos = item.get("position")
                 # Follow nextTextOffset chunks so long messages are never silently truncated.
                 chunk_guard = 0
-                while follow_full_text and isinstance(text_offset, int) and text_offset > 0 and chunk_guard < 20:
+                while follow_full_text and item_id and isinstance(text_offset, int) and text_offset > 0 and chunk_guard < 20:
                     chunk_guard += 1
-                    cont_args = {"threadId": thread_id, "limit": 1, "textOffset": text_offset}
-                    if msg_id:
-                        cont_args["messageId"] = msg_id
-                    elif pos is not None:
-                        cont_args["position"] = pos
+                    cont_args = {"threadId": thread_id, "itemId": item_id, "limit": 1, "textOffset": text_offset}
                     if environment_id:
                         cont_args["environmentId"] = environment_id
                     cont = self.call_tool("t3_thread_read", cont_args)
@@ -666,6 +662,7 @@ def _check():
                     return
                 if name == "t3_thread_read":
                     if args.get("textOffset") == 10:
+                        assert args.get("itemId") == "m2" and "messageId" not in args
                         payload = {"thread": {"title": "Build", "status": "busy", "pendingRequestCount": 0},
                                    "messages": [{"id": "m2", "role": "assistant", "text": "PART2", "position": 2}]}
                     elif args.get("beforePosition") == 2:

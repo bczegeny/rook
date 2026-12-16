@@ -1208,25 +1208,39 @@ class RealtimeFront:
         return await self._turn(text, audio_wav=audio_wav if source == "spoken" else None,
                                 context_note=combined_ctx, shots_cb=shots_cb)
 
-    def schedule_rook_update(self, *, spoken, details="", source="watch"):
+    def schedule_rook_update(self, *, spoken, details="", source="watch", on_delivered=None):
         if self._closed:
             return None
-        task = asyncio.create_task(self.deliver_rook_update(spoken=spoken, details=details, source=source))
+        task = asyncio.create_task(self.deliver_rook_update(
+            spoken=spoken, details=details, source=source, on_delivered=on_delivered))
         self.active_handoffs.add(task)
         task.add_done_callback(self.active_handoffs.discard)
         return task
 
-    async def deliver_rook_update(self, *, spoken, details="", source="watch") -> dict:
+    def _run_delivered(self, callback):
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
+
+    async def deliver_rook_update(self, *, spoken, details="", source="watch", on_delivered=None) -> dict:
         async with self._lock:
             if self._closed:
                 return {"ok": False}
             clean = clean_spoken(spoken) or spoken
             if not self._can_speak_now():
-                self._deferred_updates.append({"spoken": clean, "details": details or clean, "source": source})
+                self._deferred_updates.append({
+                    "spoken": clean, "details": details or clean, "source": source, "on_delivered": on_delivered})
+                if self.on_event:
+                    self.on_event("realtime_rook_update", status="deferred", source=source, spoken_chars=len(clean))
                 return {"ok": True, "spoken": "", "deferred": True, "verbatim": True}
             self.history.extend([{"role": "user", "content": f"[Update from main Rook ({source})]\n{details or clean}"},
                                  {"role": "assistant", "content": clean}])
             self.on_speak(clean, details=details or clean, answer=True)
+            self._run_delivered(on_delivered)
+            if self.on_event:
+                self.on_event("realtime_rook_update", status="delivered", source=source, spoken_chars=len(clean))
             return {"ok": True, "spoken": clean, "verbatim": True}
 
     async def flush_deferred_updates(self) -> list[dict]:
@@ -1235,14 +1249,17 @@ class RealtimeFront:
             if self._closed or not self._deferred_updates or not self._can_speak_now():
                 return delivered
             pending, self._deferred_updates = self._deferred_updates, []
-            for item in pending:
+            for idx, item in enumerate(pending):
                 if not self._can_speak_now():
-                    self._deferred_updates.insert(0, item)
+                    self._deferred_updates = pending[idx:] + self._deferred_updates
                     break
                 spoken, details, source = item["spoken"], item["details"], item["source"]
                 self.history.extend([{"role": "user", "content": f"[Update from main Rook ({source})]\n{details}"},
                                      {"role": "assistant", "content": spoken}])
                 self.on_speak(spoken, details=details, answer=True)
+                self._run_delivered(item.get("on_delivered"))
+                if self.on_event:
+                    self.on_event("realtime_rook_update", status="flushed", source=source, spoken_chars=len(spoken))
                 delivered.append(item)
         return delivered
 
@@ -1274,12 +1291,12 @@ class RealtimeFront:
                     main_delta_note, main_delta_seq = self.drain_main_delta_cb()
                 except Exception:
                     main_delta_note, main_delta_seq = "", 0
-            deferred_note = ""
+            deferred_note, held_updates = "", []
             if not followup and self._deferred_updates:
-                held, self._deferred_updates = self._deferred_updates, []
+                held_updates, self._deferred_updates = self._deferred_updates, []
                 deferred_note = "\n".join(
                     f"[Unplayed update from main Rook ({u['source']}) that arrived while the owner was speaking; "
-                    f"mention briefly if still relevant]\n{u['details']}" for u in held)
+                    f"mention briefly if still relevant]\n{u['details']}" for u in held_updates)
             combined_note = "\n\n".join(filter(None, (context_note, main_delta_note, deferred_note, delta)))
             content = "\n".join(filter(None, (combined_note, text or "[spoken audio turn]")))
             user = {"role": "user", "content": content}
@@ -1294,6 +1311,7 @@ class RealtimeFront:
             used, handoffs, thoughts, chunks = [], [], [], []
             sent_title = ""
             acted = False
+            terminal_receipt = False
             interrupted = False
             rounds = 0
             round_ms = []
@@ -1437,6 +1455,7 @@ class RealtimeFront:
                     # Verified deterministic local receipt on confirmed terminal actions (saves a full LLM round).
                     if round_terminal_only and not round_had_error and (sent_title or handoffs):
                         spoken = f"I sent that to {sent_title}." if sent_title else "Working on that now."
+                        terminal_receipt = True
                         messages.append({"role": "assistant", "content": spoken})
                         break
             except asyncio.CancelledError:
@@ -1463,12 +1482,16 @@ class RealtimeFront:
                     messages = [*self.history, user, {"role": "assistant", "content": spoken}]
                 else:
                     self._prompt_key, self._sections = previous
+                    if held_updates:
+                        self._deferred_updates = held_updates + self._deferred_updates
                     return {"ok": False, "fallback": not followup, "error": str(exc), "telemetry": build_telemetry()}
             finally:
                 self.busy = False
                 if self._active_turn_task is turn:
                     self._active_turn_task = None
             if interrupted:
+                if held_updates:
+                    self._deferred_updates = held_updates + self._deferred_updates
                 spoken = " ".join(chunks)
                 messages = [*self.history, user, {"role": "assistant", "content": spoken or "[interrupted]"}]
                 messages[len(self.history)] = user
@@ -1484,8 +1507,23 @@ class RealtimeFront:
                     pass
             if spoken:
                 self._remember("Rook", spoken)
-                if not chunks and self._can_speak_now():
-                    self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
+                if not chunks:
+                    if self._can_speak_now():
+                        self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
+                    elif followup:
+                        self._deferred_updates.append({
+                            "spoken": spoken, "details": details or spoken, "source": "handoff", "on_delivered": None})
+                        if self.on_event:
+                            self.on_event("realtime_rook_update", status="deferred", source="handoff",
+                                          spoken_chars=len(spoken))
+            if held_updates:
+                if terminal_receipt:
+                    # A short deterministic receipt never mentioned pending proactive updates: keep and flush them.
+                    self._deferred_updates = held_updates + self._deferred_updates
+                    self.schedule_flush_deferred()
+                else:
+                    for item in held_updates:
+                        self._run_delivered(item.get("on_delivered"))
             self._maybe_schedule_compaction()
             if audio_wav and self.config.get("warm_prefix"):
                 self.schedule_warm()
@@ -1528,7 +1566,7 @@ async def _check_companion():
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
                     "realtime_list_timers", "realtime_set_voice_setting", "is_listening",
-                    "realtime_speak", "realtime_speak_chunk",
+                    "realtime_speak", "realtime_speak_chunk", "realtime_drain_main_delta",
                     "launch_realtime_front", "_realtime_task_done", "handle_realtime_front"})
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
     env = dict(asyncio=asyncio, os=os, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
@@ -1707,6 +1745,28 @@ async def _check_companion():
     assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Matt. All systems green."
                for call in c.show.call_args_list)
     assert not c.realtime_tasks
+
+    # Verify realtime_drain_main_delta skips raw batch prompt wrappers and already-relayed turns.
+    c._front_relayed_turns = {"relayed-1"}
+    c.journal = Mock()
+    c.journal.read_main_turns_since_cursor.return_value = ([
+        {"seq": 10, "turn": "relayed-1", "source": "batch", "text": "HUGE WRAPPER", "answer": "Already spoken."},
+        {"seq": 11, "turn": "batch-2", "source": "batch", "text": "HUGE WRAPPER 2", "answer": "Fresh batch answer."},
+        {"seq": 12, "turn": "spoken-3", "source": "spoken", "text": "Real question", "answer": "Real answer."},
+    ], 12)
+    delta_text, delta_seq = env["realtime_drain_main_delta"](c)
+    assert delta_seq == 12
+    assert "Already spoken." not in delta_text and "HUGE WRAPPER" not in delta_text
+    assert "- (batch) Rook: Fresh batch answer." in delta_text
+    assert "- (spoken) Owner: Real question | Rook: Real answer." in delta_text
+    c.journal = None
+    # Verify handle_realtime_front updates presence fields (last_request, last_matt_wall, matt_turn_seq, save_presence).
+    c.matt_turn_seq = 0
+    c.save_presence = Mock()
+    c.away_asked = 123.0
+    c.realtime_front.handle_turn = AsyncMock(return_value={"ok": True, "spoken": "Here."})
+    await env["handle_realtime_front"](c, "Ping", source="spoken")
+    assert c.matt_turn_seq == 1 and c.away_asked is None and c.save_presence.call_count == 1
 
     # Verify realtime_reasoning_budget parsing and live voice setting updates (default 512, off=0, unlimited=-1).
     assert parse_reasoning_budget(512) == 512
@@ -2201,6 +2261,38 @@ async def _check():
             assert vision_calls == [("Status?", "monitor")]
             assert plugin_calls == [("omarchy", "omarchy-window", "window", {"action": "center", "target": "Shell"})]
             assert "[Screen glance (DP-1)]" in requests[-2]["messages"][-1]["content"]
+            # Verify deferred proactive update is NOT swallowed by a deterministic 1-round send receipt,
+            # flushes immediately afterward, and runs on_delivered once actually spoken.
+            speak_allowed = [False]
+            delivered_marks = []
+            front_def = RealtimeFront(
+                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                can_speak_cb=lambda: speak_allowed[0],
+                t3_send_cb=AsyncMock(return_value={"ok": True, "title": "Architect", "delivery": "started"}),
+                on_event=lambda name, **kw: events.append((name, kw)))
+            def_res = await front_def.deliver_rook_update(
+                spoken="Architect finished auditing Makase.", details="Full Makase audit.", source="batch",
+                on_delivered=lambda: delivered_marks.append("closed"))
+            assert def_res["deferred"] and not delivered_marks and len(front_def._deferred_updates) == 1
+            speak_allowed[0] = True
+            replies.append({"tool_calls": [call("send_to_t3_thread", thread_id="t1", machine="nobara-pc",
+                                                verbatim_words="Check status.")]})
+            r_rec = await front_def.handle_turn("Tell Architect to check status.", source="typed")
+            assert r_rec["ok"] and r_rec["spoken"] == "I sent that to Architect."
+            await asyncio.gather(*list(front_def.active_handoffs), return_exceptions=True)
+            assert delivered_marks == ["closed"] and not front_def._deferred_updates
+            assert speech[-2][0] == "I sent that to Architect."
+            assert speech[-1][0] == "Architect finished auditing Makase."
+            # Verify _on_backend_done (followup) defers spoken reply when owner is listening instead of dropping it.
+            speak_allowed[0] = False
+            replies.append({"content": "Background handoff finished."})
+            await front_def._on_backend_done("h-def", "Run task", {"ok": True, "summary": "Done."})
+            assert len(front_def._deferred_updates) == 1
+            speak_allowed[0] = True
+            flushed = await front_def.flush_deferred_updates()
+            assert len(flushed) == 1 and speech[-1][0] == "Background handoff finished."
+            await front_def.close()
+
             await front_ext.close()
         finally:
             server.shutdown()
