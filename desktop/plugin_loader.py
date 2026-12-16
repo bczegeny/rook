@@ -883,7 +883,7 @@ def check():
         herdr_off = ("herdr: off, its setup was not found on this computer. Herdr hand-offs: coding agents in Herdr's "
                      "terminal panes, here and on saved Herdr machines, and Pi's saved sessions.")
         makase_off = ("makase: off, its setup was not found on this computer. Fast local CPU Omarchy settings "
-                      "control via Makase with bound proposal confirmation and safe undo.")
+                      "control via Makase with direct apply and safe undo.")
         assert relay("plugin", "list") == (0, f"{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: off, a plugin you add stays off until you "
                                               "turn it on. A plugin written without editing Rook.\n")
         assert surface() == bare and relay("--help")[1] == bare_help

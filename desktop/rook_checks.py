@@ -8618,7 +8618,7 @@ def check_mailbox():
     owner = [(name, call.lineno) for name, _, call in calls if any(
         k.arg == "source" and ast.unparse(k.value) in ("'spoken'", "'typed'") for k in call.keywords)
         or any(k.arg == "client" for k in call.keywords)]
-    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 12, calls
+    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 15, calls
     # Two spoken turns at the desk, the typed turn from the answer card's box, and the device's turn in session.py.
     assert len(owner) == 4, owner
     trees = {path.name: ast.parse(path.read_text()) for path in product}

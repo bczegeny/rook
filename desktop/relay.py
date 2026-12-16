@@ -721,7 +721,8 @@ def settings_command(argv):
             else:
                 values["realtime_reasoning_budget"] = {"value": 512, "source": "default"}
         for rt_key, rt_default in (("realtime_front", "off"), ("realtime_front_url", None),
-                                   ("realtime_front_model", None), ("realtime_compact_tokens", 150000),
+                                   ("realtime_front_model", None), ("realtime_audio_input", "on"),
+                                   ("realtime_vision_url", None), ("realtime_compact_tokens", 150000),
                                    ("realtime_first_token_timeout", 8.0)):
             if rt_key not in values:
                 values[rt_key] = {"value": saved_file.get(rt_key, rt_default),
@@ -3166,6 +3167,81 @@ def show_command(argv):
     print(answer.get("said") or "Done.")
 
 
+def realtime_command(argv):
+    """relay.py realtime status|enable|disable|probe: opt-in experimental realtime front end setup and linking."""
+    import realtime_front
+    usage = ("Usage: relay.py realtime status | probe | disable | "
+             "enable --url URL [--model MODEL] [--audio on|off] [--vision-url URL] [--no-probe]")
+    if not argv or argv[0] not in ("status", "enable", "disable", "probe"):
+        sys.exit(usage)
+    sub, rest = argv[0], argv[1:]
+    saved, previous = read_settings()
+    if sub in ("status", "probe"):
+        if rest:
+            sys.exit(usage)
+        cfg = realtime_front.config_from_env_and_settings(saved=saved)
+        state = "on" if cfg["enabled"] else "off"
+        audio = "on" if cfg["audio_input"] else "off"
+        api_note = "set (env)" if cfg["api_key"] else "not set"
+        print(f"Experimental realtime mode: {state} (off by default).")
+        print(f"Endpoint: {cfg['url']}  Model: {cfg['model']}  Audio input: {audio}  API key: {api_note}.")
+        if cfg["vision_url"]:
+            print(f"Vision sidecar: {cfg['vision_url']}.")
+        if sub == "probe" or cfg["enabled"]:
+            res = realtime_front.probe_server_endpoint(cfg, timeout=3.0)
+            if res.get("ok"):
+                ctx = f", n_ctx={res['n_ctx']}" if res.get("n_ctx") else ""
+                print(f"Probe: ok ({res.get('kind', 'server')}, {res.get('ms', 0)} ms{ctx}).")
+            else:
+                print(f"Probe: unreachable ({res.get('error', 'unknown error')}).")
+                if sub == "probe":
+                    sys.exit(1)
+        return
+    if sub == "disable":
+        if rest:
+            sys.exit(usage)
+        write_settings({**saved, "realtime_front": "off"}, previous, updated={"realtime_front"})
+        print("Experimental realtime mode is now off. Restart Rook (relay.py restart) to apply.")
+        return
+    # sub == "enable"
+    opts = {"url": None, "model": None, "audio": None, "vision-url": None}
+    no_probe = False
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--no-probe":
+            no_probe = True
+        elif flag.startswith("--") and flag[2:] in opts and rest:
+            opts[flag[2:]] = rest.pop(0).strip()
+        else:
+            sys.exit(usage)
+    url = opts["url"] or saved.get("realtime_front_url") or realtime_front.DEFAULT_URL
+    if not realtime_front.valid_web_url(url):
+        sys.exit(f"Invalid realtime endpoint URL {url!r}. Give an http:// or https:// URL.")
+    if opts["audio"] is not None and opts["audio"].lower() not in ("on", "off"):
+        sys.exit("--audio takes on or off.")
+    if opts["vision-url"] and not realtime_front.valid_web_url(opts["vision-url"]):
+        sys.exit(f"Invalid vision URL {opts['vision-url']!r}. Give an http:// or https:// URL.")
+    updated = {"realtime_front": "on", "realtime_front_url": url.rstrip("/")}
+    if opts["model"]:
+        updated["realtime_front_model"] = opts["model"]
+    if opts["audio"] is not None:
+        updated["realtime_audio_input"] = opts["audio"].lower()
+    if opts["vision-url"] is not None:
+        updated["realtime_vision_url"] = opts["vision-url"].rstrip("/")
+    merged = {**saved, **updated}
+    if not no_probe:
+        cfg = realtime_front.config_from_env_and_settings(saved=merged)
+        res = realtime_front.probe_server_endpoint(cfg, timeout=3.0)
+        if not res.get("ok"):
+            sys.exit(f"Could not reach realtime endpoint {cfg['url']} ({res.get('error', 'unreachable')}). "
+                     "Start the server, set ROOK_REALTIME_API_KEY if required, or pass --no-probe to save anyway.")
+    write_settings(merged, previous, updated=set(updated))
+    print(f"Experimental realtime mode is linked to {updated['realtime_front_url']} and enabled.")
+    if merged.get("realtime_audio_input") == "off":
+        print("Audio input is off (text-only API mode using AirType transcripts).")
+    print("Restart Rook (relay.py restart) or start with --realtime to use it.")
+
+
 def plugin_command(argv):
     """relay.py plugin list|enable ID|disable ID|check. Its output is read aloud: plain words, short sentences."""
     import plugin_loader
@@ -5262,6 +5338,8 @@ def main():
         return mac_access_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "plugin":
         return plugin_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "realtime":
+        return realtime_command(sys.argv[2:])
     if len(sys.argv) >= 2 and (handler := _optional_command(sys.argv[1])) is not None:
         return handler(sys.argv[2:])
     if len(sys.argv) >= 2 and (handler := _plugin_command(sys.argv[1])) is not None:

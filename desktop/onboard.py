@@ -849,6 +849,21 @@ def starter_command(argv):
     print(" ".join(lines))
 
 
+MAKASE_PLUGIN_URL = "https://github.com/itsthecsguy/omarchy-makase"
+
+
+def detect_omarchy():
+    """Return (is_omarchy, has_makase, has_omarchy_cli) on Linux, else (False, False, False)."""
+    if not sys.platform.startswith("linux"):
+        return False, False, False
+    has_cli = bool(shutil.which("omarchy"))
+    is_omarchy = bool(
+        has_cli or shutil.which("omarchy-launch-browser") or Path("/usr/share/omarchy").is_dir()
+    )
+    has_makase = bool(shutil.which("makase"))
+    return is_omarchy, has_makase, has_cli
+
+
 def onboard_scan(as_tool=None):
     """Print what onboarding needs to know before it asks: the system, Rook's agent and memory, the coding tools that
     are installed or running, the machines, and where code lives. as_tool prints a rehearsal stand-in instead of the
@@ -942,6 +957,15 @@ def onboard_scan(as_tool=None):
         f"Settings. Choose Later if macOS asks to quit. I'll restart once after setup.{monthly}\"" if desk.IS_MAC else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
         "work from your words. I send nothing to the people who made me.\" Give --screenshots on."))
+    is_omarchy, has_makase, _ = detect_omarchy()
+    if is_omarchy and not has_makase:
+        print("Omarchy desktop: detected (Makase not installed). Say: \"I see you're running Omarchy. You can "
+              "optionally install the Omarchy Makase tool, which gives me fast local-LLM control to move windows "
+              "around, change themes, and adjust desktop settings for you. Want me to install it during setup, or "
+              "skip it?\" On yes, give --omarchy-tools yes. On no, give --omarchy-tools no.")
+    elif is_omarchy:
+        print("Omarchy desktop: detected (Makase installed). Optional Omarchy and Makase plugins are ready "
+              "(disable any time with relay.py plugin disable omarchy or makase).")
     if desk.IS_MAC:  # The play/pause key pauses a browser or video player while Rook speaks. It needs no restart.
         print("Play/pause key: " + (
             "Rook can pause a browser or video player while it speaks, and play it again after."
@@ -1045,6 +1069,7 @@ def onboard_command(argv):
     choices = {"name": None, "assistant-name": None, "pronouns": None, "key": None, "permissions": None, "voice": OFFERED[0],
                "model": None, "effort": None, "orchestrator": None, "projects-folder": None, "memory": None, "screenshots": None,
                "builder": "skip", "subagents": None, "as": None, "everystate": "no", "shared-agents": "no",
+               "omarchy-tools": None,
                "starters": None, "main-project": None, "first-project": None}
     dry = "--dry-run" in argv
     research = "--research-project" in argv
@@ -1056,7 +1081,7 @@ def onboard_command(argv):
             sys.exit("Usage: relay.py onboard [--name NAME] [--assistant-name NAME] [--pronouns he|she|they] [--key KEY[,KEY]] [--permissions MODE] "
                      "[--model MODEL] [--effort EFFORT] [--voice VOICE] [--orchestrator t3|herdr|pi|none] [--projects-folder PATH] [--memory shared|rook] "
                      "[--screenshots on|off] [--builder skip|THREAD|PROVIDER:MODEL:EFFORT] [--subagents MODEL] "
-                     "[--everystate yes|no] [--shared-agents yes|no] [--starters ID[,ID]] [--main-project FOLDER[,FOLDER]] "
+                     "[--everystate yes|no] [--shared-agents yes|no] [--omarchy-tools yes|no] [--starters ID[,ID]] [--main-project FOLDER[,FOLDER]] "
                      "[--general] [--first-project FOLDER] [--research-project] [--as t3|herdr|pi|none] [--dry-run]")
         choices[flag[2:]] = args.pop(0).strip()
     saved = read_settings()[0]
@@ -1156,10 +1181,16 @@ def onboard_command(argv):
     engine = "medium" if setting == "voice_medium" else "small"
     now = {"talk_keys": keys if keys is not None else key, "screenshots": shots, **({} if unchosen else {setting: voice, "voice_engine": engine}),
            **({"projects_folder": folder} if folder else {})}
+    omarchy_tools = choices["omarchy-tools"] and choices["omarchy-tools"].lower()
+    if omarchy_tools not in (None, "yes", "no"):
+        sys.exit("--omarchy-tools takes yes or no.")
     later = {"permission_mode": mode, "orchestrator": orchestrator, **({"owner_name": name.strip()} if name else {}),
              **({"owner_pronouns": pronouns} if pronouns else {}),
              **({"assistant_name": me.strip()} if me else {}),
              **({"agent_model": model} if model else {}), **({"agent_effort": effort} if effort else {})}
+    if omarchy_tools is not None:
+        later["plugins"] = {**(saved.get("plugins") or {}),
+                            "omarchy": omarchy_tools == "yes", "makase": omarchy_tools == "yes"}
     words = ", ".join(f"{k} {', '.join(v) if isinstance(v, list) else v}" for k, v in {**later, **now}.items())
     timing = ("The voice, the talk key and screenshots apply at once" if not unchosen else "The talk key and "
               "screenshots apply at once, and the voice stays as it is") + "; the name, the pronouns, the permission mode " \
@@ -1205,6 +1236,13 @@ def onboard_command(argv):
         steps.append(f"install the shared memory with {py} memory install-shared")
     if choices["shared-agents"] == "yes":
         steps.append("link the coding agents to one shared setup: " + " ".join(shared_agents(dry=True)[0]))
+    if omarchy_tools == "yes":
+        _, has_makase_now, has_omarchy_cli = detect_omarchy()
+        if not has_makase_now:
+            if has_omarchy_cli:
+                steps.append(f"install the Omarchy Makase tool with omarchy plugin add {MAKASE_PLUGIN_URL} --enable")
+            else:
+                steps.append("not install Makase automatically, because the omarchy CLI was not found on PATH")
     if choices["everystate"] == "yes":
         try:
             if not (t3_build or builder != "skip" or settings.build_thread_details(saved).get("builder")):
@@ -1389,6 +1427,22 @@ def onboard_command(argv):
             missed.extend(f"I could not finish the shared setup: {line}" for line in lines if "stopped" in line)
             return " ".join(line for line in lines if "stopped" not in line)
         step("link the shared setup", link_agents)
+    if omarchy_tools == "yes":
+        def install_makase():
+            _, has_makase_now, has_omarchy_cli = detect_omarchy()
+            if has_makase_now:
+                return "Makase is already installed here, and the Omarchy and Makase plugins are enabled."
+            if not has_omarchy_cli:
+                raise StepFailed("the omarchy CLI is not on PATH. Run omarchy plugin add "
+                                 f"{MAKASE_PLUGIN_URL} --enable once available")
+            done_proc = subprocess.run(
+                ["omarchy", "plugin", "add", MAKASE_PLUGIN_URL, "--enable"],
+                capture_output=True, text=True, timeout=120, **desk.subprocess_kwargs())
+            if done_proc.returncode != 0:
+                msg = (done_proc.stderr or done_proc.stdout or f"exit {done_proc.returncode}").strip().splitlines()[-1]
+                raise StepFailed(msg)
+            return "Installed the Omarchy Makase tool and enabled the Omarchy and Makase plugins."
+        step("install the Omarchy Makase tool", install_makase)
     if choices["everystate"] == "yes":
         def everystate():
             if not settings.build_thread_details(read_settings()[0]).get("builder"):

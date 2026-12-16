@@ -304,17 +304,25 @@ def config_from_env_and_settings(args=None, saved=None) -> dict:
     reasoning_budget = number("REASONING_BUDGET", DEFAULT_REASONING_BUDGET, "realtime_reasoning_budget")
     if reasoning_budget not in (-1, 0):
         reasoning_budget = min(4096, max(64, reasoning_budget))
+    audio_input = getattr(args, "realtime_audio_input", None)
+    if audio_input is None:
+        aflag = os.getenv("ROOK_REALTIME_AUDIO_INPUT")
+        if aflag is None:
+            audio_input = saved.get("realtime_audio_input", "on") != "off"
+        else:
+            audio_input = aflag.strip().lower() not in ("0", "false", "off")
     return {
         "enabled": enabled,
         "url": (getattr(args, "realtime_url", None) or os.getenv("ROOK_REALTIME_URL")
                 or saved.get("realtime_front_url") or DEFAULT_URL).rstrip("/"),
-        "model": os.getenv("ROOK_REALTIME_MODEL") or saved.get("realtime_front_model") or DEFAULT_MODEL,
+        "model": (getattr(args, "realtime_model", None) or os.getenv("ROOK_REALTIME_MODEL")
+                  or saved.get("realtime_front_model") or DEFAULT_MODEL),
         "api_key": os.getenv("ROOK_REALTIME_API_KEY", ""),
         "timeout": timeout if timeout > 0 else 30.0,
         "first_token_timeout": min(30.0, max(0.5, first_token)),
         "compact_tokens": min(240000, max(16000, compact)),
         "reasoning_budget": reasoning_budget,
-        "audio_input": True,
+        "audio_input": bool(audio_input),
         "warm_prefix": os.getenv("ROOK_REALTIME_WARM", "").strip().lower() in ("1", "true", "on"),
         "vision_url": (os.getenv("ROOK_VISION_URL") or saved.get("realtime_vision_url") or "").rstrip("/"),
         "max_tokens": max_tokens if max_tokens > 0 else 4096,
@@ -770,6 +778,41 @@ def probe_server_health(config, *, timeout: float = 0.3) -> dict:
             return {"ok": False, "status": resp.status, "error": raw.decode("utf-8", errors="replace").strip()}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def probe_server_endpoint(config, *, timeout: float = 3.0) -> dict:
+    """Probe a realtime endpoint: checks llama.cpp /health first, then OpenAI-compatible /models (e.g. OpenRouter)."""
+    began = time.monotonic()
+    health = probe_server_health(config, timeout=timeout)
+    if health.get("ok"):
+        props = probe_server_props(config, timeout=min(timeout, 1.5))
+        return {
+            "ok": True, "kind": "llama-server", "ms": round((time.monotonic() - began) * 1000),
+            **({"n_ctx": props["n_ctx"]} if props.get("ok") else {}),
+        }
+    base = (config.get("url") or DEFAULT_URL).rstrip("/")
+    target = urlsplit(base + "/models")
+    connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+    if connection is None:
+        return {"ok": False, "error": f"Unsupported scheme {target.scheme!r}."}
+    headers = {"User-Agent": "Rook/realtime-front", "Accept": "application/json", "Connection": "close"}
+    if key := config.get("api_key"):
+        headers["Authorization"] = "Bearer " + key
+    conn = connection(target.hostname, target.port, timeout=timeout)
+    try:
+        conn.request("GET", target.path, headers=headers)
+        with conn.getresponse() as resp:
+            raw = resp.read(8192)
+            if resp.status == 200:
+                return {"ok": True, "kind": "openai-api", "ms": round((time.monotonic() - began) * 1000)}
+            return {"ok": False, "status": resp.status, "error": f"HTTP {resp.status}: {raw.decode('utf-8', errors='replace').strip()[:160]}"}
+    except Exception as exc:
+        return {"ok": False, "error": health.get("error") or str(exc)}
     finally:
         try:
             conn.close()
@@ -1681,6 +1724,13 @@ class RealtimeFront:
                                 used.append("handoff_to_rook")
                                 result = await self._call("handoff_to_rook", {
                                     "instruction": args["verbatim_words"], "context": context}, handoffs, False)
+                            elif (isinstance(result, dict) and result.get("use_handoff") and not result.get("uncertain")
+                                  and name not in ("send_to_t3_thread", "launch_t3_thread", "read_clipboard", "look_at_screen")):
+                                context = (f"Realtime tool {name} handed off ({result.get('reason') or result.get('error') or 'unavailable'}). "
+                                           f"Tool args: {json.dumps(args, ensure_ascii=False)}").strip()
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": text or f"Complete {name}.", "context": context}, handoffs, False)
                             if isinstance(result, dict) and (result.get("error") or result.get("uncertain")):
                                 round_had_error = True
                         messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
@@ -1829,11 +1879,12 @@ async def _check_companion():
     c.dark_muted.return_value = c._away_routed_proactive.return_value = False
     c.can_speak_stream = lambda: env["can_speak_stream"](c)
     c.realtime_front.drain_backend_digest.return_value = "Recent voice context."
+    c.list_read = AsyncMock(return_value=[])
 
     c.no_images = Mock(return_value="")
     submitted_shots = []
 
-    async def submit(prompt, label="Images: none.", shots=(), *, source=None, turn=None):
+    async def submit(prompt, label="Images: none.", shots=(), *, source=None, turn=None, listed=None):
         assert prompt.startswith(backend_silent_prefix()) and source == "realtime_handoff"
         assert "Recent voice context." in prompt
         submitted_shots.append((label, tuple(shots)))
@@ -2188,6 +2239,10 @@ async def _check():
         assert config_from_env_and_settings(saved={"realtime_front": "on"})["enabled"]
         assert (config["max_tokens"], config["compact_tokens"], config["first_token_timeout"],
                 config["reasoning_budget"]) == (4096, DEFAULT_COMPACT_TOKENS, 8.0, 512)
+        assert config["enabled"] is False and config["audio_input"] is True
+        assert config_from_env_and_settings(saved={"realtime_audio_input": "off"})["audio_input"] is False
+        assert settings.valid({"realtime_audio_input": "off"}) == {"realtime_audio_input": "off"}
+        assert not settings.valid({"realtime_audio_input": "maybe"})
         saved = {"realtime_compact_tokens": 198000, "realtime_first_token_timeout": 1.5, "realtime_reasoning_budget": 384}
         assert settings.valid(saved) == saved and config_from_env_and_settings(saved=saved)["compact_tokens"] == 198000
         assert settings.valid({"realtime_reasoning_budget": -1}) == {"realtime_reasoning_budget": -1}

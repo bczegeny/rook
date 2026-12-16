@@ -216,6 +216,7 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "recogniser_model", "presence_mode", "quick_key", "media_key")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins",
                    "realtime_front", "realtime_front_url", "realtime_front_model", "realtime_vision_url",
+                   "realtime_audio_input",
                    "realtime_compact_tokens", "realtime_first_token_timeout", "realtime_reasoning_budget")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
@@ -391,7 +392,7 @@ def valid(data):
             url = valid_cloud_voice_url(value)
             if url is not None:
                 found[key] = url
-        elif key == "realtime_front" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
+        elif key in ("realtime_front", "realtime_audio_input") and isinstance(value, str) and value.strip().lower() in ("on", "off"):
             found[key] = value.strip().lower()
         elif key == "realtime_compact_tokens" and type(value) is int and 16000 <= value <= 240000:
             found[key] = value

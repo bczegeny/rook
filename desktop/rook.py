@@ -11502,15 +11502,16 @@ class Companion:
                     f"{OWNER_START} copied {len(extra_shots)} image{'s' * (len(extra_shots) > 1)} to the clipboard, "
                     f"dropped since {refused}.")
             else:
-                listed = " ".join(relay.settings.render(f"{n} is an image from {OWNER}'s clipboard.")
-                                  for n in range(len(shots) + 1, len(shots) + len(extra_shots) + 1))
-                label = f"{label} {listed}" if shots else label.replace("Images: none.", f"Images: {listed}", 1)
+                clip_listed = " ".join(relay.settings.render(f"{n} is an image from {OWNER}'s clipboard.")
+                                       for n in range(len(shots) + 1, len(shots) + len(extra_shots) + 1))
+                label = f"{label} {clip_listed}" if shots else label.replace("Images: none.", f"Images: {clip_listed}", 1)
                 shots = [*shots, *extra_shots]
         turn = str(uuid4())
         self.backend_silent_turns.add(turn)
         fut = self.waiters[turn] = self.loop.create_future()
         try:
-            await self.submit(prompt, label, shots, source="realtime_handoff", turn=turn)
+            listed = await self.list_read()
+            await self.submit(prompt, label, shots, source="realtime_handoff", turn=turn, listed=listed)
             result = await asyncio.wait_for(fut, timeout=180.0)
             answer = result.get("answer", "")
             error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
@@ -11676,9 +11677,10 @@ class Companion:
             if cut is not None and self.cut_note is None:
                 self.cut_note = cut
             self.log("realtime_front_fallback", error=result["error"])
+            listed = LIST_UNREAD if source in ("spoken", "typed") else await self.list_read()
             if shots_task is not None:
-                return await self.submit(text, *await take_shots(), source=source)
-            return await self.submit(text, shots=images, source=source)
+                return await self.submit(text, *await take_shots(), source=source, listed=listed)
+            return await self.submit(text, shots=images, source=source, listed=listed)
         if shots_task is not None and not shots_consumed:
             shots_task.cancel()
         if result.get("ok") and result.get("spoken"):
@@ -16276,9 +16278,16 @@ def main():
                              "Several, separated by commas, take turns.")
     parser.add_argument("--voice-pace", type=float, default=relay.settings.DEFAULT_VOICE_PACE,
                         help="Negative speaks faster, positive slower, from about -0.5 to 0.5.")
-    parser.add_argument("--realtime-front", action=argparse.BooleanOptionalAction, default=None,
-                        help="Use the experimental voice agent for desktop requests.")
-    parser.add_argument("--realtime-url", default=None, help="Base URL for the experimental voice agent.")
+    parser.add_argument("--realtime-front", "--realtime", dest="realtime_front",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="Enable the experimental realtime voice front end (off by default).")
+    parser.add_argument("--realtime-url", default=None,
+                        help="OpenAI-compatible base URL for the experimental realtime voice agent (GPU, server, or API).")
+    parser.add_argument("--realtime-model", default=None,
+                        help="Model name for the experimental realtime voice agent.")
+    parser.add_argument("--realtime-audio", dest="realtime_audio_input",
+                        action=argparse.BooleanOptionalAction, default=None,
+                        help="Send raw WAV audio to the realtime model (--no-realtime-audio for text-only APIs like OpenRouter).")
     parser.add_argument("--voice-model", help="Default: phonon-31m-en. Takes hf://owner/name or a local folder.")
     parser.add_argument("--voice", help="A Phonon catalog voice (default Miles).")
     parser.add_argument("--voice-volume", type=float, default=0.5, help="Speech volume for pw-play. 0 is silent.")

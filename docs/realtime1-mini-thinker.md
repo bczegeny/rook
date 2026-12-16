@@ -1,35 +1,52 @@
-# Rook's experimental voice agent
+# Rook's Experimental Realtime Mode
 
-**The experiment is off by default.** When enabled, `fishaudio/realtime1-mini-thinker` handles speech and typed requests without images. Rook still handles stop commands directly.
+**Realtime mode is experimental and off by default.** Standard Rook installs run without it. Users who want low-latency voice conversation can opt in by linking a GPU server on their machine or tailnet, a Rook server-client host, or an OpenAI-compatible API such as OpenRouter.
 
-**Start the server** from the model directory with the external launch script. The test used `llama.cpp` build `b13361` with `--jinja --reasoning-format deepseek`. Use `Realtime1-Mini-Thinker-Q4_K_M.gguf` and `mmproj-Realtime1-Mini-Thinker-Q8_0.gguf` from `ggml-org/Realtime1-Mini-Thinker-GGUF`.
+## Ways to Run It
+
+1. **Local or Tailscale GPU (`llama-server`):** Run `fishaudio/realtime1-mini-thinker` (`Realtime1-Mini-Thinker-Q4_K_M.gguf` plus `mmproj-Realtime1-Mini-Thinker-Q8_0.gguf`, optionally with Fish's Q4_0 MTP draft head) on a GPU host with `--jinja --reasoning-format deepseek`.
+2. **Rook server-client host:** Point `realtime_front_url` at the OpenAI-compatible `/v1` endpoint served by your Rook server host over Tailscale.
+3. **Cloud API (OpenRouter or any OpenAI-compatible endpoint):** Set `ROOK_REALTIME_API_KEY` in the environment and pass `--audio off` if the model does not accept raw `input_audio` WAV chunks (Rook sends the AirType transcript directly).
+
+## Quick Setup and CLI Flags
+
+Link and verify an endpoint with one command:
 
 ```sh
-./serve.sh --gpu --ctx 262144 -ctk q8_0 -ctv q8_0
+python desktop/relay.py realtime enable --url https://<gpu-or-server>:8089/v1 --model realtime1-mini-thinker
+python desktop/relay.py realtime status
+python desktop/relay.py realtime probe
 ```
 
-**The RTX 5090 test** used 24.8 GiB of VRAM for the server and 5.7 GiB for Qwen3-TTS. The Q8 key and value cache preserves more precision than Q4. Both processes fit in 32 GiB, so Q4's memory savings were unnecessary. At **198,000 prompt tokens**, the test measured **112 tokens per second** and a 1.60 second response.
-
-**Start one Rook instance** from the repository root in Rook's Python environment.
+For a text-only cloud API such as OpenRouter:
 
 ```sh
-python desktop/rook.py --realtime-front
+export ROOK_REALTIME_API_KEY="sk-or-..."
+python desktop/relay.py realtime enable --url https://openrouter.ai/api/v1 --model <model-slug> --audio off
 ```
 
-**One shared context** includes house style, personality, pronunciation, workspace instructions, model preferences, memory and skill summaries in full. The voice agent starts with up to 20 recent journal exchanges. Main Rook receives a digest of recent speech and actions with its next handoff or incoming update.
+Turn it off at any time without losing your saved URL:
 
-1. **The read tools** check time, work, status, settings, T3 threads, mail, timers and jobs. `recall_memory` searches past turns and notes or reads one Markdown note.
-2. **The desktop tools** control playback, timers, web links, presence, voice settings and dark mode. The agent can send your exact words to one known idle T3 thread. It says the thread title aloud.
-3. **Main Rook handles** images, coding, commands, MCP tools, web searches, edits and shipping approvals. It steers busy threads and answers pending question cards. It launches new threads across machines with `generateTitle: true`.
+```sh
+python desktop/relay.py realtime disable
+```
 
-**Speech starts sentence by sentence.** The model has 4,096 tokens for reasoning, tool calls and speech by default. If the server sends no response data within three seconds, main Rook receives the transcript or typed request. Rook avoids repeating actions or speech. The voice agent speaks main Rook's incoming updates verbatim without another model call.
+You can also start a single session directly with the experimental CLI flag:
 
-**The prompt cache** keeps the same system message and tool list. Rook appends each turn and adds changed instructions to the newest user message. After a spoken turn, Rook replaces only the latest WAV with its transcript. The server can reuse the earlier tokens.
+```sh
+python desktop/rook.py --realtime --realtime-url http://127.0.0.1:8089/v1
+```
 
-**Background compaction** starts at `realtime_compact_tokens`, normally 150000. Choose a value from 16000 to 240000. Rook summarizes older messages and rebuilds the system prompt. It keeps at least six recent messages and any turns that arrived during compaction.
+Optional CLI overrides: `--realtime` / `--no-realtime-front`, `--realtime-url`, `--realtime-model`, and `--realtime-audio` / `--no-realtime-audio`.
 
-**Saved settings** include `realtime_front` (on or off), `realtime_front_url`, `realtime_front_model` and `realtime_first_token_timeout` (0.5 to 30 seconds). The local defaults are `http://127.0.0.1:8089/v1` and `realtime1-mini-thinker`.
+## How Shared Tools, Plugins, and Logs Work
 
-**Environment variables** override saved settings. Use `ROOK_REALTIME_FRONT`, `ROOK_REALTIME_URL`, `ROOK_REALTIME_MODEL`, `ROOK_REALTIME_COMPACT_TOKENS` or `ROOK_REALTIME_FIRST_TOKEN_TIMEOUT`. Set `ROOK_REALTIME_MAX_TOKENS` for the output limit and `ROOK_REALTIME_TIMEOUT` for subsequent reads, normally 30 seconds. The flags `--realtime-url` and `--no-realtime-front` override the environment.
+1. **One shared context and plugin layer:** Realtime Rook loads House Style, `personality.md`, pronunciations, workspace notes, model preferences, the live T3 model table, `MEMORY.md`, and all active builtin, owner, and plugin skills. It also loads validated plugin `front_tools` (such as Omarchy window control and Makase desktop settings) plus full T3 Code MCP delegation (listing projects and live threads, launching threads with config model defaults, bulk `organize_t3_threads`, renaming, interrupting, and answering question cards).
+2. **Automatic fallback to main Rook:** Whenever a realtime tool cannot complete a request, needs raw shell/file/web work, requires shipping approval, or the realtime endpoint fails before taking an action, Rook hands off cleanly to main Rook so nothing is dropped.
+3. **Lazy SQLite turn log sync:** Realtime turns are stored in `front_turns` inside `journal.sqlite`, while main Rook turns stay in `requests`. Main Rook stays idle during normal voice turns (zero extra API or subscription calls) and reads only the unread realtime digest on its next handoff or background wake.
 
-**A hosted server** receives audio, workspace instructions, memory, conversation history and tool results. Only use a server you trust. Rook reads `ROOK_REALTIME_API_KEY` only from the environment.
+## Settings and Environment Overrides
+
+- **Saved settings:** `realtime_front` (`on` or `off`, default `off`), `realtime_front_url`, `realtime_front_model`, `realtime_audio_input` (`on` or `off`, default `on`), `realtime_vision_url`, `realtime_compact_tokens` (16000 to 240000, default 150000), `realtime_first_token_timeout` (0.5 to 30 seconds, default 8.0), and `realtime_reasoning_budget` (64 to 4096, 0 for off, -1 for unlimited, default 512).
+- **Environment variables:** `ROOK_REALTIME_FRONT`, `ROOK_REALTIME_URL`, `ROOK_REALTIME_MODEL`, `ROOK_REALTIME_AUDIO_INPUT`, `ROOK_REALTIME_API_KEY`, `ROOK_VISION_URL`, `ROOK_REALTIME_COMPACT_TOKENS`, `ROOK_REALTIME_FIRST_TOKEN_TIMEOUT`, `ROOK_REALTIME_REASONING_BUDGET`, `ROOK_REALTIME_MAX_TOKENS`, and `ROOK_REALTIME_TIMEOUT`.
+- **Privacy note:** Any configured realtime endpoint receives your conversation history, workspace instructions, memory, and tool results. Only use a server or API you trust. `ROOK_REALTIME_API_KEY` is read only from the environment and never written to `settings.json`.
