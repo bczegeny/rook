@@ -3663,8 +3663,11 @@ def sink_inputs(timeout=0.5):
     return PLATFORM.sink_inputs(timeout=timeout)
 
 
+_DEFAULT_SINK_INPUTS = sink_inputs
+
+
 def controllable_sink_inputs(timeout=0.5):
-    if isinstance(PLATFORM, _Mac):
+    if sink_inputs is _DEFAULT_SINK_INPUTS and isinstance(PLATFORM, _Mac):
         return PLATFORM.sink_inputs(timeout=timeout, include_fixed=False)
     return sink_inputs(timeout=timeout)
 
@@ -4512,6 +4515,8 @@ def _check():
                 heard = [s for s in mac.sink_inputs() if s["app"] == "com.spotify.client" or s["index"] < 0]
                 assert [(s["index"], s.get("fixed")) for s in heard] == [(79, True)], heard
                 assert mac.sink_inputs(include_fixed=False) == []
+                with patch.dict(globals(), PLATFORM=mac, sink_inputs=lambda timeout=0.5: [{"index": 99}]):
+                    assert controllable_sink_inputs() == [{"index": 99}]
                 os.environ["ROOK_DISABLE_MEDIA"] = "1"
                 osa(running={"com.spotify.client": {"state": "playing", "volume": 80}})
                 assert mac.mpris_list() == [] and mac.sink_inputs() is None and mac.mpris_call(spotify, "Pause")[0] is False
