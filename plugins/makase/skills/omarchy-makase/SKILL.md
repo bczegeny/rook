@@ -1,6 +1,6 @@
 ---
 name: omarchy-makase
-description: "Control Omarchy desktop settings, themes, fonts, bar, volume, brightness, toggles, menus, keybindings, autostart apps, and undo via Makase on Linux. Use when ⟦owner⟧ asks to change an Omarchy setting or preference, list themes or fonts, add a keybinding or autostart app, or undo a desktop setting change."
+description: "Control Omarchy desktop settings, themes, fonts, bar, volume, brightness, toggles, menus, keybindings, autostart apps, and undo via Makase on Linux. Use when ⟦owner⟧ says things like \"change the Omarchy theme\", \"set brightness to 70\", \"hide the top bar\", or \"undo that desktop change\"."
 ---
 
 # Omarchy Desktop Control via Makase
