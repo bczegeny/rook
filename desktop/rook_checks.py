@@ -4696,16 +4696,25 @@ def check_agent():
                       'service logs please. Carry on from there.')
             assert extract_sent_quotes("mcp__t3__t3_thread_send", {"message": fb_msg}) == [
                 "go ahead with staging and also check the other service logs please"]
-            # Starter personality upgrade replaces unmodified old defaults and preserves custom user edits.
-            for old_bullet in OLD_TRANSCRIPT_BULLETS:
+            # Starter personality upgrade strips promoted stock bullets, upgrades unmodified previous starters,
+            # and preserves custom user edits.
+            house_style = (ROOT / "prompts/house-style.md").read_text()
+            assert "spoken aloud through text-to-speech" in house_style
+            assert "Send exact verbatim words to agents, scoped to each project." in house_style
+            assert "Translate every agent update into plain English." in house_style
+            for old_bullet in PROMOTED_STARTER_BULLETS:
                 upgraded = upgrade_starter_personality("# Title\n\n" + old_bullet + "\n")
-                assert "scoped to each target" in upgraded and old_bullet not in upgraded, upgraded
+                assert old_bullet not in upgraded and upgraded.strip() == "# Title", upgraded
             custom = "- **Send their full words to agents.** Summarize first unless I say verbatim."
             assert upgrade_starter_personality(custom) == custom
             starter = (ROOT / "prompts/personality.md").read_text().strip()
-            previous = starter.split("- **Agent updates in plain words.**")[0].rstrip()
-            assert upgrade_starter_personality(previous) == upgrade_starter_personality(starter) == starter
-            assert upgrade_starter_personality(previous + "\nBe brief.") == previous + "\nBe brief."
+            assert "Send exact verbatim words" not in starter and "Translate every agent update" not in starter
+            previous_with_old = PREVIOUS_STARTER_PERSONALITY + "\n" + "\n".join(PROMOTED_STARTER_BULLETS[-2:])
+            assert upgrade_starter_personality(PREVIOUS_STARTER_PERSONALITY) == starter
+            assert upgrade_starter_personality(previous_with_old) == starter
+            assert upgrade_starter_personality(starter) == starter
+            assert upgrade_starter_personality(PREVIOUS_STARTER_PERSONALITY + "\nBe brief.") == (
+                PREVIOUS_STARTER_PERSONALITY + "\nBe brief.")
             rc.interrupt()
             assert rc.turn_sent_quotes == {} and rc.pending_quote_calls == {}
         finally:
