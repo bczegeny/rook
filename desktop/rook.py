@@ -3482,6 +3482,12 @@ class Companion:
         self.staged_item = None  # The speech id whose start reveals it: the first one queued after the staging.
         self.warming = False
         self.first_speech = None
+        self._rt_turn_seq = 0
+        self._rt_turn_began = None
+        self._rt_first_tts_submit_ms = None
+        self._rt_first_audio_play_ms = None
+        self._rt_turn_logged_seq = 0
+        self._rt_voice_items = {}
         self.stream_text = None
         self.stream_prefix = None
         self.stream_ended = None
@@ -3684,6 +3690,7 @@ class Companion:
                 open_url_cb=self.realtime_open_url, presence_cb=self.realtime_set_presence_mode,
                 voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
                 clipboard_cb=self.realtime_read_clipboard,
+                on_event=self.log,
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
@@ -7909,6 +7916,13 @@ class Companion:
                 if text is None:  # A late start of a piece a cut dropped: it never plays, and marks no turn as speaking.
                     continue
                 self.playing.add(message.get("id"))
+                if (rt_item := self._rt_voice_items.pop(message.get("id"), None)) is not None:
+                    rt_seq, rt_began = rt_item
+                    play_ms = round((time.monotonic() - rt_began) * 1000)
+                    if rt_seq == self._rt_turn_seq and self._rt_first_audio_play_ms is None:
+                        self._rt_first_audio_play_ms = play_ms
+                    if rt_seq <= self._rt_turn_logged_seq:
+                        self.log("realtime_audio_start", turn_seq=rt_seq, first_audio_play_ms=play_ms)
                 if self.stamp and message.get("id") in self.stamp.get("said", ()):
                     self.stamp.setdefault("began", True)  # The owner begins to hear it, unless a give-back came first.
                 self.speech_started = (message.get("id"), time.time(), time.monotonic())
@@ -10652,6 +10666,12 @@ class Companion:
         self.last_reply = {"spoken": spoken, "details": spoken}
         if self.voice and self.voice.returncode is None:
             self.say(sentence, loop=False, packed=not first, answer=answer)
+            rt_began = getattr(self, "_rt_turn_began", None)
+            if first and isinstance(rt_began, (int, float)) and getattr(self, "_rt_first_tts_submit_ms", None) is None:
+                self._rt_first_tts_submit_ms = round((time.monotonic() - rt_began) * 1000)
+                items = getattr(self, "_rt_voice_items", None)
+                if isinstance(items, dict) and self.voice_id is not None:
+                    items[self.voice_id] = (self._rt_turn_seq, rt_began)
             if first or self.overlay_last.get("state") != "speaking":
                 self.show("speaking", details=spoken, activity="")
             else:
@@ -10666,13 +10686,33 @@ class Companion:
         self.last_reply = {"spoken": spoken, "details": details}
         self.show(None, activity="")
         self.speak(answer=answer)
+        rt_began = getattr(self, "_rt_turn_began", None)
+        if isinstance(rt_began, (int, float)) and getattr(self, "_rt_first_tts_submit_ms", None) is None:
+            self._rt_first_tts_submit_ms = round((time.monotonic() - rt_began) * 1000)
+            items = getattr(self, "_rt_voice_items", None)
+            if isinstance(items, dict) and self.voice_id is not None:
+                items[self.voice_id] = (self._rt_turn_seq, rt_began)
+
+    async def check_realtime_props(self):
+        if self.realtime_front is None:
+            return
+        info = await asyncio.to_thread(realtime_front.probe_server_props, self.realtime_front.config)
+        if not info.get("ok"):
+            self.log("realtime_props", ok=False, error=info.get("error", ""))
+            return
+        self.log("realtime_props", ok=True, n_ctx=info["n_ctx"], compact_tokens=info["compact_tokens"],
+                 warn=info["warn"])
+        if info["warn"]:
+            self.log("realtime_props_warning", n_ctx=info["n_ctx"], compact_tokens=info["compact_tokens"],
+                     warn_limit=info["warn_limit"])
 
     def launch_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
-                              source="spoken", images=()):
+                              source="spoken", images=(), asr_ms=None):
         """Run a realtime front-end turn outside record() so talking() clears immediately for speech and barge-in."""
         self.show("thinking", quiet=False, activity="")
         task = asyncio.create_task(self.handle_realtime_front(
-            text, audio_wav=audio_wav, shots_task=shots_task, in_game=in_game, source=source, images=images))
+            text, audio_wav=audio_wav, shots_task=shots_task, in_game=in_game, source=source,
+            images=images, asr_ms=asr_ms))
         self.realtime_tasks = self.realtime_tasks | {task}
         task.add_done_callback(self._realtime_task_done)
         return task
@@ -10683,8 +10723,18 @@ class Companion:
             self.log("realtime_front_error", error=repr(exc))
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
-                                    source="spoken", images=()):
+                                    source="spoken", images=(), asr_ms=None):
         began = time.monotonic()
+        prev_seq = getattr(self, "_rt_turn_seq", 0)
+        turn_seq = (prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0) + 1
+        self._rt_turn_seq = turn_seq
+        self._rt_turn_began = began
+        self._rt_first_tts_submit_ms = None
+        self._rt_first_audio_play_ms = None
+        if not isinstance(getattr(self, "_rt_voice_items", None), dict):
+            self._rt_voice_items = {}
+        elif len(self._rt_voice_items) > 16:
+            self._rt_voice_items.clear()
         cut, self.cut_note = self.cut_note, None
         context_note = self.cut_lines(cut) if cut else ""
         shots_consumed = False
@@ -10706,11 +10756,23 @@ class Companion:
         result = await self.realtime_front.handle_turn(
             text=text, audio_wav=audio_wav, source=source, context_note=context_note,
             shots_cb=take_shots if shots_task is not None else None)
-        self.log("realtime_turn", source=source, seconds=round(time.monotonic() - began, 2),
+        telemetry = result.get("telemetry") or {}
+        extra_log = {k: v for k, v in telemetry.items() if v is not None}
+        if asr_ms is not None:
+            extra_log["asr_ms"] = asr_ms
+        if self._rt_first_tts_submit_ms is not None:
+            extra_log["first_tts_submit_ms"] = self._rt_first_tts_submit_ms
+        if self._rt_first_audio_play_ms is not None:
+            extra_log["first_audio_play_ms"] = self._rt_first_audio_play_ms
+        prev_logged = getattr(self, "_rt_turn_logged_seq", 0)
+        prev_logged = prev_logged if isinstance(prev_logged, int) and not isinstance(prev_logged, bool) else 0
+        self._rt_turn_logged_seq = max(prev_logged, turn_seq)
+        self.log("realtime_turn", turn_seq=turn_seq, source=source, seconds=round(time.monotonic() - began, 2),
                  tools=result.get("tools") or [], handoffs=len(result.get("handoffs") or ()),
                  spoken_chars=len(result.get("spoken") or ""), thought_chars=len(result.get("thought") or ""),
                  prompt_tokens=getattr(self.realtime_front, "last_prompt_tokens", 0),
                  interrupted=bool(result.get("interrupted")), fallback=bool(result.get("fallback")),
+                 **extra_log,
                  **({"error": result["error"]} if result.get("error") else {}))
         if result.get("interrupted"):
             if shots_task is not None and not shots_consumed:
@@ -11225,7 +11287,7 @@ class Companion:
             self.show_resting()
         elif result and result.text and self.realtime_front is not None and not stop_intent(result.text):
             self.launch_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
-                                       in_game=in_game, source="spoken")
+                                       in_game=in_game, source="spoken", asr_ms=transcribe_ms)
         elif result and result.text:
             await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
                 "record_ms": record_ms, "transcribe_ms": transcribe_ms,
@@ -14787,6 +14849,8 @@ class Companion:
             hint = "Send requests through relay.py ask or the phone app."
         self._ready_hint = hint
         look_up_input()  # In a thread: the silence line can name the input without waiting.
+        if self.realtime_front is not None:
+            asyncio.create_task(self.check_realtime_props())
         # A service without the session's variables finds them now, or later in the desktop start task. Set once, at
         # start only: when that session ends, the overlay stop below ends Rook, so the next start finds the next one.
         self.found_session = bool(_desk.find_session())

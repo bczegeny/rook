@@ -36,6 +36,7 @@ DEFAULT_URL = "http://127.0.0.1:8089/v1"
 DEFAULT_MODEL = "realtime1-mini-thinker"
 DEFAULT_REASONING_BUDGET = 512
 DEFAULT_COMPACT_TOKENS = 150000
+BUDGET_DONE_MARKER = "Enough thinking."
 MAX_TOOL_ROUNDS = 10
 FRONT_PROMPT_FILE = "prompts/realtime-front.md"
 HANDOFF_SECTION_MARKER = "## Silent Handoff Prefix"
@@ -614,7 +615,44 @@ def _recall_memory(query="", note=""):
     return {"error": "Rook needs a searchable word or a note."}
 
 
-def _stream_message(lines, on_sentence):
+def _server_root(url: str) -> str:
+    return re.sub(r"/v1/?$", "", (url or DEFAULT_URL).rstrip("/"))
+
+
+def probe_server_props(config, *, timeout: float = 1.0) -> dict:
+    """Read llama-server /props once to verify n_ctx against realtime_compact_tokens without changing settings."""
+    target = urlsplit(_server_root(config.get("url", DEFAULT_URL)) + "/props")
+    connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+    if connection is None:
+        return {"ok": False, "error": f"Unsupported scheme {target.scheme!r}."}
+    headers = {"User-Agent": "Rook/realtime-front", "Connection": "close"}
+    if key := config.get("api_key"):
+        headers["Authorization"] = "Bearer " + key
+    conn = connection(target.hostname, target.port, timeout=timeout)
+    try:
+        conn.request("GET", target.path, headers=headers)
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return {"ok": False, "error": f"HTTP {resp.status}"}
+            body = json.loads(resp.read())
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+    gen_settings = body.get("default_generation_settings") or {}
+    n_ctx = gen_settings.get("n_ctx") or body.get("n_ctx") or 0
+    if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx <= 0:
+        return {"ok": False, "error": "Server /props did not report n_ctx."}
+    compact_tokens = config.get("compact_tokens", DEFAULT_COMPACT_TOKENS)
+    warn_limit = int(n_ctx * 0.85)
+    return {"ok": True, "n_ctx": n_ctx, "compact_tokens": compact_tokens,
+            "warn": compact_tokens > warn_limit, "warn_limit": warn_limit}
+
+
+def _stream_message(lines, on_sentence, timings_out=None):
     content, reasoning, visible, calls, usage = "", "", "", {}, {}
     emitted = 0
     finished = False
@@ -627,6 +665,8 @@ def _stream_message(lines, on_sentence):
             break
         event = json.loads(data)
         usage = event.get("usage") or usage
+        if timings_out is not None and isinstance(event.get("timings"), dict):
+            timings_out.update(event["timings"])
         if not event.get("choices"):
             continue
         choice = event["choices"][0]
@@ -668,13 +708,14 @@ class RealtimeFront:
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None, timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
                  presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
-                 can_speak_cb=None, on_status=None):
+                 can_speak_cb=None, on_status=None, on_event=None):
         self.config = config
         self.dispatch_backend = dispatch_backend
         self.on_speak = on_speak
         self.on_speak_chunk = on_speak_chunk
         self.can_speak_cb = can_speak_cb
         self.on_status = on_status
+        self.on_event = on_event
         self.clipboard_cb = clipboard_cb
         self.actions = {"media_control": media_cb, "manage_timer": timer_manage_cb, "open_url": open_url_cb,
                         "set_presence_mode": presence_cb, "set_voice_setting": voice_setting_cb, "set_dark_mode": dark_cb}
@@ -688,6 +729,7 @@ class RealtimeFront:
         self._turn_gen = 0
         self.busy = False
         self.last_prompt_tokens = 0
+        self.last_compact_ms = None
         self.on_thought = on_thought
         self.status_cb = status_cb
         self.t3_list_cb = t3_list_cb
@@ -750,7 +792,7 @@ class RealtimeFront:
         self._prompt_key, self._sections = stamp, sections
         return "\n\n".join(notes)
 
-    def _request(self, messages, tools, *, stream=False, on_sentence=None, gen=None):
+    def _request(self, messages, tools, *, stream=False, on_sentence=None, gen=None, timings_out=None):
         url = urlsplit(self.config["url"] + "/chat/completions")
         connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}[url.scheme]
         timeout = self.config["timeout"]
@@ -801,7 +843,7 @@ class RealtimeFront:
                     got_response = True
                     sock.settimeout(timeout)
                     if response.headers.get_content_type() == "text/event-stream":
-                        result = _stream_message(chain([first_line], response), on_sentence)
+                        result = _stream_message(chain([first_line], response), on_sentence, timings_out=timings_out)
                         if not response.will_close:
                             try:
                                 sock.settimeout(0.05)
@@ -810,6 +852,8 @@ class RealtimeFront:
                                 pass
                     else:
                         body = json.loads(first_line + response.read())
+                        if timings_out is not None and isinstance(body.get("timings"), dict):
+                            timings_out.update(body["timings"])
                         result = body["choices"][0]["message"], body.get("usage") or {}
                     keep = (stream and not self._closed and (gen is None or gen == self._turn_gen)
                             and not response.will_close and response.isclosed() and conn.sock is not None)
@@ -831,8 +875,9 @@ class RealtimeFront:
                     except OSError:
                         pass
 
-    def _complete_stream(self, messages, tools, *, on_sentence=None, gen=None):
-        message, usage = self._request(messages, tools, stream=True, on_sentence=on_sentence, gen=gen)
+    def _complete_stream(self, messages, tools, *, on_sentence=None, gen=None, timings_out=None):
+        message, usage = self._request(messages, tools, stream=True, on_sentence=on_sentence, gen=gen,
+                                       timings_out=timings_out)
         self.last_prompt_tokens = usage.get("prompt_tokens") or sum(len(json.dumps(m)) for m in messages) // 4
         return message
 
@@ -847,8 +892,10 @@ class RealtimeFront:
             self._compact_task = asyncio.create_task(self._compact(self.history[:tail_start], tail_start))
 
     async def _compact(self, messages, tail_start):
+        began = time.monotonic()
         messages.append({"role": "user", "content": "Summarize the earlier conversation for your next turn. Keep "
                          "decisions, requests, actions, results and open questions. Use plain text and no tools."})
+        ok = False
         try:
             message, _ = await asyncio.to_thread(self._request, messages, TOOLS)
             summary = clean_spoken(message.get("content"))
@@ -864,9 +911,14 @@ class RealtimeFront:
                                 {"role": "assistant", "content": "Understood."}, *self.history[tail_start:]]
                 self._prompt_key, self._sections = stamp, sections
                 self.last_prompt_tokens = 0
+                ok = True
         except Exception:
             # A later turn can retry with the original history.
             return
+        finally:
+            self.last_compact_ms = round((time.monotonic() - began) * 1000)
+            if self.on_event:
+                self.on_event("realtime_compact", ms=self.last_compact_ms, ok=ok)
 
     async def _desktop_action(self, name, args):
         callback = self.actions[name]
@@ -1066,8 +1118,28 @@ class RealtimeFront:
             sent_title = ""
             acted = False
             interrupted = False
+            rounds = 0
+            round_ms = []
+            tool_ms_total = 0.0
+            budget_hits = 0
+            last_timings = {}
+            compacting = bool(self._compact_task and not self._compact_task.done())
             loop = asyncio.get_running_loop()
             turn = asyncio.current_task()
+
+            def build_telemetry():
+                info = {"rounds": rounds, "round_ms": round_ms, "tool_ms": round(tool_ms_total),
+                        "budget_hits": budget_hits, "compacting": compacting}
+                if last_timings:
+                    if "cache_n" in last_timings:
+                        info["cache_n"] = last_timings["cache_n"]
+                    if "prompt_n" in last_timings:
+                        info["prompt_n"] = last_timings["prompt_n"]
+                    if "prompt_ms" in last_timings:
+                        info["prompt_ms"] = round(float(last_timings["prompt_ms"]), 1)
+                    if "predicted_per_second" in last_timings:
+                        info["tok_per_s"] = round(float(last_timings["predicted_per_second"]), 1)
+                return info
 
             def enqueue(sentence):
                 loop.call_soon_threadsafe(speak, sentence)
@@ -1084,8 +1156,16 @@ class RealtimeFront:
                 for round_no in range(MAX_TOOL_ROUNDS + 1):
                     # Check the thread name before speaking a direct send receipt.
                     callback = enqueue if self.on_speak_chunk and not sent_title else None
+                    round_began = time.monotonic()
+                    round_timings = {}
+                    rounds += 1
                     message = await asyncio.to_thread(self._complete_stream, messages, TOOLS,
-                                                      on_sentence=callback, gen=gen)
+                                                      on_sentence=callback, gen=gen, timings_out=round_timings)
+                    round_ms.append(round((time.monotonic() - round_began) * 1000))
+                    if round_timings:
+                        last_timings = round_timings
+                    if BUDGET_DONE_MARKER in (message.get("reasoning_content") or ""):
+                        budget_hits += 1
                     if self._closed or gen != self._turn_gen:
                         interrupted = True
                         break
@@ -1130,7 +1210,9 @@ class RealtimeFront:
                             call_args = dict(args)
                             if name == "handoff_to_rook" and shots_cb is not None and call_args.get("include_screenshot"):
                                 call_args["_shots_cb"] = shots_cb
+                            tool_began = time.monotonic()
                             result = await self._call(name, call_args, handoffs, restricted)
+                            tool_ms_total += (time.monotonic() - tool_began) * 1000
                             if (name in self.actions or name == "send_to_t3_thread") and result.get("ok"):
                                 self._remember(name, f"{result.get('title', '')} {json.dumps(args, ensure_ascii=False)}")
                             if name == "read_clipboard" and result.get("kind") == "image" and result.get("use_handoff"):
@@ -1177,7 +1259,7 @@ class RealtimeFront:
                     messages = [*self.history, user, {"role": "assistant", "content": spoken}]
                 else:
                     self._prompt_key, self._sections = previous
-                    return {"ok": False, "fallback": not followup, "error": str(exc)}
+                    return {"ok": False, "fallback": not followup, "error": str(exc), "telemetry": build_telemetry()}
             finally:
                 self.busy = False
                 if self._active_turn_task is turn:
@@ -1188,7 +1270,7 @@ class RealtimeFront:
                 messages[len(self.history)] = user
                 self.history.extend(messages[len(self.history):])
                 return {"ok": False, "interrupted": True, "spoken": spoken, "thought": "\n".join(thoughts),
-                        "tools": used, "handoffs": handoffs}
+                        "tools": used, "handoffs": handoffs, "telemetry": build_telemetry()}
             messages[len(self.history)] = user
             self.history.extend(messages[len(self.history):])
             if spoken:
@@ -1196,7 +1278,8 @@ class RealtimeFront:
                 if not chunks and self._can_speak_now():
                     self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
             self._maybe_schedule_compaction()
-            return {"ok": True, "spoken": spoken, "thought": "\n".join(thoughts), "tools": used, "handoffs": handoffs}
+            return {"ok": True, "spoken": spoken, "thought": "\n".join(thoughts), "tools": used, "handoffs": handoffs,
+                    "telemetry": build_telemetry()}
 
     async def close(self):
         self._closed = True
@@ -1432,13 +1515,24 @@ async def _check():
     import recall
     from unittest.mock import AsyncMock, Mock, patch
 
-    requests, replies, speech, thoughts, dispatched = [], [], [], [], []
+    requests, replies, speech, thoughts, dispatched, events = [], [], [], [], [], []
+    props_ctx = [196608]
     ready = asyncio.Event()
     heard, hold, summarizing, resume = threading.Event(), threading.Event(), threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_GET(self):
+            if self.path == "/props":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"default_generation_settings": {"n_ctx": props_ctx[0]}}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
 
         def do_POST(self):
             assert self.path == "/v1/chat/completions" and self.headers.get("Authorization") == "Bearer test"
@@ -1462,7 +1556,10 @@ async def _check():
                         return
                     event = {"choices": [{"delta": delta}]}
                     self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
-                self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":198000}}\n\ndata: [DONE]\n\n')
+                self.wfile.write(
+                    b'data: {"choices":[],"usage":{"prompt_tokens":198000},'
+                    b'"timings":{"cache_n":195000,"prompt_n":3000,"prompt_ms":42.5,"predicted_per_second":315.4}}\n\n'
+                    b'data: [DONE]\n\n')
                 return
             if not requests[-1]["stream"]:
                 summarizing.set()
@@ -1548,6 +1645,7 @@ async def _check():
                               presence_cb=presence, voice_setting_cb=voice, dark_cb=dark,
                               timers_cb=lambda: [{"label": "Tea", "due_in_seconds": 4}],
                               personality_upgrade=lambda text: text + " Updated.",
+                              on_event=lambda name, **kw: events.append((name, kw)),
                               on_speak=lambda text, **kw: speech.append((text, kw)))
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
@@ -1794,6 +1892,20 @@ async def _check():
             await front.handle_turn("Check again.")
             assert front.active_handoffs and not replies
             assert all(request["tools"] == TOOLS for request in requests)
+            # Phase 0 telemetry & /props warning checks (additive only, zero setting mutation).
+            props_ok = probe_server_props(config)
+            assert props_ok["ok"] and props_ok["n_ctx"] == 196608 and not props_ok["warn"]
+            props_ctx[0] = 98304
+            props_warn = probe_server_props(config)
+            assert props_warn["ok"] and props_warn["n_ctx"] == 98304 and props_warn["warn"]
+            assert config["compact_tokens"] == 150000
+            replies.append([{"reasoning_content": "Hmm.\nEnough thinking. Call the tool or answer concisely now.\n",
+                             "content": "Measured."}])
+            r_tel = await front.handle_turn("Measure me.", source="typed")
+            tel = r_tel["telemetry"]
+            assert tel["rounds"] == 1 and tel["budget_hits"] == 1 and tel["cache_n"] == 195000
+            assert tel["prompt_n"] == 3000 and tel["prompt_ms"] == 42.5 and tel["tok_per_s"] == 315.4
+            assert any(name == "realtime_compact" and kw.get("ok") for name, kw in events)
         finally:
             server.shutdown()
             thread.join()
