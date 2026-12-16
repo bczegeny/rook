@@ -3231,6 +3231,7 @@ class Companion:
     phone = None  # The session for clients that attach, such as the owner's phone, from __init__.
     realtime_front = None
     backend_silent_turns = frozenset()
+    front_relay_turns = frozenset()
     phone_turns = frozenset()  # Turns a device sent, whose answers go to that device and are not spoken here.
     turn_clients = MappingProxyType({})  # turn: the device that sent it. __init__ gives each Companion its own.
     phone_task = None  # The phone server's start, which runs beside Rook's own.
@@ -3534,6 +3535,7 @@ class Companion:
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
         self.phone_turns = set()  # Turns a device sent, whose answers go to that device and are not spoken here.
         self.backend_silent_turns = set()
+        self.front_relay_turns = set()
         self.turn_clients = {}  # turn: the device that sent it, while it runs, for that device's surface.
         self.restarts = {"overlay": [], "voice": []}  # When each child last died on its own.
         self.failure = None  # Why Rook stops with an error, so systemd restarts it.
@@ -3670,6 +3672,9 @@ class Companion:
         if front["enabled"]:
             self.realtime_front = realtime_front.RealtimeFront(
                 front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
+                t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
+                t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
+                personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
         self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]
@@ -5406,6 +5411,9 @@ class Companion:
         prior_reply_said = dict(self.reply_said) if steer else None
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
+        if (self.realtime_front is not None and not client and not self.handsoff()
+                and source in ("batch", "back", "watch", "inbox", "timer", "job", "nudge", "status")):
+            self.front_relay_turns.add(turn)
         if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
             self.handsoff_turns, self.handsoff_night = self.handsoff_turns | {turn}, self.dark["night_id"]
             self.journal_write("handsoff_turn", self.handsoff_night, turn, time.time())
@@ -5801,6 +5809,7 @@ class Companion:
                         error = message.get("result") or "\n".join(message.get("errors") or [])
                         if (message.get("is_error") and SIGNIN_ERROR.search(error)
                                 and self.latest_turn not in self.backend_silent_turns
+                                and self.latest_turn not in self.front_relay_turns
                                 and self.latest_turn in self.pending_turns and self.capture_finished.is_set()):
                             failed = failure_line(getattr(self, "agent_name", None), self.harness.name, error)
                             self.log("response", turns=sorted(self.pending_turns), status=message.get("subtype"),
@@ -5870,13 +5879,17 @@ class Companion:
                 diagram, marked, answer = DIAGRAM_MARK.search(answer), undiagrammed(answer), unmarked(answer)
                 away_routed = self.latest_turn in completed and self._away_routed_proactive()
                 backend = self.latest_turn in completed and self.latest_turn in self.backend_silent_turns
+                front_relay = self.latest_turn in completed and self.latest_turn in self.front_relay_turns
+                if self.front_relay_turns:
+                    self.front_relay_turns.difference_update(completed)
                 muted = self.latest_turn in completed and (
-                    backend or self.dark_muted() or self.latest_turn in self.phone_turns or away_routed
+                    backend or front_relay or self.dark_muted() or self.latest_turn in self.phone_turns or away_routed
                 )
                 silent = backend or bool(self.handsoff_turns & set(completed))
                 self.handsoff_turns = self.handsoff_turns - set(completed)
                 if self.phone:
-                    if (not backend and self.latest_turn in completed and self.phone.wants_voice(self.latest_turn)
+                    if (not backend and not front_relay and self.latest_turn in completed
+                            and self.phone.wants_voice(self.latest_turn)
                             and not message.get("is_error") and answer and not passed(spoken_lead(answer))):
                         spoken = spoken_lead(marked)
                         if spoken not in self.turn_spoken:
@@ -5912,6 +5925,16 @@ class Companion:
                 if self.stamp and self.stamp["turn"] in completed:  # A steer merged into its turn: the answer is theirs.
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
+                if (front_relay and not quiet and answer.strip() and self.silenced_turn not in completed
+                        and not away_routed and not self.dark_muted()):
+                    self.show(None, activity="")
+                    # The front end owns this news now. An unheard stamp would queue it for a second telling.
+                    self.settle_stamp(completed, False, bool(self.stamp))
+                    self.settle_request(completed, answer, False, False)
+                    self.finish_turn_timing(completed)
+                    self.realtime_front.schedule_rook_update(
+                        spoken=spoken_lead(marked), details=answer, source=self.turn_source or "watch")
+                    continue
                 if backend:
                     self.show(None, activity="")
                     self.settle_stamp(completed, False, True)
@@ -7528,6 +7551,7 @@ class Companion:
                     or self.permission or not self.voice or self.voice.returncode is not None
                     or self.latest_turn == self.silenced_turn or self.dark_muted()
                     or self.latest_turn in self.backend_silent_turns
+                    or self.latest_turn in self.front_relay_turns
                     or self.latest_turn in self.phone_turns  # A device's answer belongs to it: never spoken here.
                     or self._away_routed_proactive())  # Owner is away with a paired phone connected: keep desk quiet.
 
@@ -7536,6 +7560,7 @@ class Companion:
         return bool(self.phone and self.latest_turn in self.pending_turns and not self.warming
                     and not self.permission and self.latest_turn != self.silenced_turn
                     and self.latest_turn not in self.backend_silent_turns
+                    and self.latest_turn not in self.front_relay_turns
                     and not self.dark_muted() and self.phone.wants_voice(self.latest_turn))
 
     def can_speak_thought(self):
@@ -10305,6 +10330,108 @@ class Companion:
         finally:
             os.close(folder)
         return images
+
+    def realtime_list_timers(self) -> list[dict]:
+        now = time.time()
+        return [{"label": t["label"], "due_in_seconds": max(0, round(t["due"] - now))} for t in self.timers]
+
+    def realtime_list_t3_threads(self, query="", machine="") -> list[dict]:
+        here = watch.local_machine()
+        directory = {(host, tid): (title, project)
+                     for (kind, host, tid), (title, project, _) in self.roster.directory().items() if kind == "t3"}
+        for key, entry in self.watcher.entries.items():
+            if not key[1].startswith("herdr:"):
+                directory.setdefault(key, (entry.get("title") or "", entry.get("project") or ""))
+        live = {row["thread"]: row for row in t3_state.read() or ()}
+        for tid, row in live.items():
+            directory.setdefault((here, tid), (row.get("title") or "", ""))
+        found = []
+        for (host, tid), (title, project) in directory.items():
+            if machine and host != machine:
+                continue
+            if query and query.casefold() not in f"{title} {project} {tid}".casefold():
+                continue
+            entry = self.watcher.entries.get((host, tid), {})
+            row = self.roster.rows.get(("t3", host, tid), {})
+            flight = live.get(tid, {}) if host == here else {}
+            waiting = bool(entry.get("pending") or entry.get("asked") or flight.get("questions") or flight.get("approvals"))
+            active = bool(flight or entry.get("busy") or watch.still_open(entry) or watch.classify(row) == "busy")
+            status = "waiting" if waiting else "running" if active else row.get("status") or "idle"
+            found.append({"thread_id": tid, "title": title, "project": project, "machine": host,
+                          "status": status, "in_flight": active, "waiting_on_owner": waiting})
+        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))[:20]
+
+    async def realtime_read_t3_thread(self, thread_id, machine="", limit=4) -> dict:
+        if not machine:
+            machine = next((host for kind, host, tid in self.roster.rows if kind == "t3" and tid == thread_id), None)
+        if not machine:
+            machine = next((host for host, tid in self.watcher.entries if tid == thread_id), None) or watch.local_machine()
+        detail, err = await self.watcher.show({"machine": machine, "thread": thread_id}, messages=str(limit))
+        if err or not detail:
+            return {"ok": False, "error": err or "T3 returned no thread."}
+        thread = detail.get("thread") or {}
+        messages = [{"role": m.get("role"), "text": (m.get("text") or "")[:600]}
+                    for m in (detail.get("messages") or [])[-limit:]]
+        return {"ok": True, "thread_id": thread_id, "machine": machine, "title": thread.get("title"),
+                "status": thread.get("status"), "pending_requests": thread.get("pendingRequestCount") or 0,
+                "messages": messages}
+
+    async def realtime_direct_t3_send(self, thread_id, machine, verbatim_words, brief_summary="", new_work_name="") -> dict:
+        def handoff(reason):
+            return {"ok": False, "use_handoff": True, "reason": reason}
+
+        if re.search(r"\b(?:ship|merge|deploy|release|promote|force[-\s]+push|push\s+--force|"
+                     r"delete\s+(?:(?:the|a)\s+)?branch|close\s+(?:(?:the|a)\s+)?(?:pr|pull\s+request)|"
+                     r"destructive\s+migration|reset\s+--hard|rm\s+-(?:rf|fr))\b",
+                     f"{verbatim_words}\n{brief_summary}\n{new_work_name}", re.I):
+            return handoff("Shipping or destructive actions must go through main Rook.")
+        row = self.roster.rows.get(("t3", machine, thread_id))
+        entry = self.watcher.entries.get((machine, thread_id))
+        if thread_id.startswith("herdr:") or (row is None and entry is None):
+            return handoff("Target thread is not a known T3 thread. Hand this to main Rook.")
+        busy = "Thread is busy or waiting on a question card. Main Rook must steer or respond via T3 MCP."
+        live = None
+        if machine == watch.local_machine():
+            live = await asyncio.to_thread(t3_state.read)
+            if any(t["thread"] == thread_id for t in live or ()):
+                return handoff(busy)
+        if entry and any(entry.get(k) for k in ("pending", "pendingRequestCount", "questions", "approvals")):
+            return handoff(busy)
+        if (live is None or watch.still_open(entry) or (entry and (entry.get("busy") or entry.get("asked")))
+                or watch.classify(row or {}) in ("busy", "needs")):
+            detail, err = await self.watcher.show({"machine": machine, "thread": thread_id}, messages="1", seconds=4)
+            thread = (detail or {}).get("thread") or {}
+            if (err or not thread.get("status") or watch.classify(thread) in ("busy", "needs")
+                    or (thread.get("pendingRequestCount") or 0) > 0
+                    or thread.get("questions") or thread.get("approvals")):
+                return handoff(busy)
+
+        title = (row or {}).get("title") or (entry or {}).get("title") or "A thread"
+        brief = f"New work on Rook's list: {new_work_name.strip().rstrip('.')}.\n\n" if new_work_name.strip() else ""
+        brief += relay.settings.render(f"{OWNER_START}'s verbatim words:\n\"{verbatim_words.strip()}\"\n")
+        if brief_summary.strip():
+            brief += f"\nContext: {brief_summary.strip()}\n"
+        if machine == watch.local_machine():
+            brief += (f'\nReport back with: {_desk.python_exe()} {ROOT}/desktop/relay.py tell '
+                      '"<one-sentence headline and short summary>"')
+        else:
+            brief += "\nEnd your reply with a short 'For Rook:' summary in plain English for Rook's thread watcher."
+        payload, err = await self.watcher.send_thread(machine, thread_id, brief)
+        if err or not payload:
+            return handoff(f"Direct T3 send failed ({err or 'no receipt'}). Hand this to main Rook.")
+        run_id = payload.get("runId") or payload.get("run_id")
+        delivery = payload.get("delivery") or "started"
+        self.watcher.add(thread_id, machine, title, since=watch.ordinal(run_id), delivery=delivery, mark_work=False)
+
+        def record(data, now):
+            item = work.for_send(data, "t3_thread_send", machine, thread_id, title, brief, uuid4().hex,
+                                 "rook", now, (row or {}).get("project"))
+            work.thread_sent(data, machine, thread_id, title, delivery, now, item["id"])
+            work.supersede(data, item, now)
+
+        self.watcher.keep_work(record)
+        return {"ok": True, "thread_id": thread_id, "machine": machine, "title": title,
+                "delivery": delivery, "run_id": run_id}
 
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="") -> dict:
         prompt = realtime_front.BACKEND_SILENT_PREFIX + ("Urgent. " if urgent else "") + instruction

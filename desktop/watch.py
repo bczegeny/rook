@@ -746,6 +746,34 @@ class Watcher:
         except ValueError:
             return None, "unreadable answer"
 
+    async def send_thread(self, machine, thread_id, brief, seconds=SHOW_SECONDS):
+        """Send the brief on standard input and return the T3 receipt or an error."""
+        command = t3_on(machine, "thread", "send", thread_id, "-", "--json")
+        self._check_machines_error()
+        if not command:
+            err = machines_error()
+            return None, f"No machine named {machine}." + (f" ({err})" if err else "")
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command, start_new_session=True,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as exc:
+            return None, str(exc)
+        try:
+            output, error = await asyncio.wait_for(process.communicate(brief.encode()), seconds)
+        except asyncio.CancelledError:  # Rook stops its tasks at shutdown. A cancel never waits.
+            let_go(process)
+            raise
+        except TimeoutError:
+            await end_group(process)
+            return None, "timed out"
+        if process.returncode:
+            return None, (error.decode(errors="replace").strip().splitlines() or [f"exit {process.returncode}"])[-1]
+        try:
+            return json.loads(output), None
+        except ValueError:
+            return None, "unreadable answer"
+
     async def show_many(self, machine, entries):
         """{thread: (its JSON, None)} for one machine's threads, read with one command, so a machine over SSH pays one
         connection. A thread whose read failed is left out, for its own read to name the error. A command that failed

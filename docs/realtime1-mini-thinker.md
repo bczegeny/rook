@@ -2,13 +2,17 @@
 
 **The experiment is off by default.** When enabled, `fishaudio/realtime1-mini-thinker` handles desktop speech and typed requests. It answers questions directly and can read the time, open work, Rook status and public preferences.
 
-**The main Rook thread** handles complex decisions, edits, commands, MCP tools and delegation through T3 or Herdr. The voice agent acknowledges each handoff while the main thread works silently. The main thread returns a short summary. The voice agent relays the outcome or returns `PASS` to stay quiet.
+**The voice agent** can check progress with `list_active_work`, `list_t3_threads` and `read_t3_thread`. It uses `list_mailbox` for open requests and `list_timers` for timers and jobs.
+
+**A direct send** uses `send_to_t3_thread` to pass your exact words to one clearly identified, idle T3 thread. The voice agent automatically hands busy threads, new threads and pending question cards to main Rook. Main Rook also handles shipping, destructive actions, edits, commands and other delegation.
+
+**Main Rook** translates engineering reports, watcher notices, mailbox updates and timer alerts into plain English. The voice agent remembers each update and relays it once or returns `PASS` to stay quiet. If the model is offline, Rook speaks the original summary and keeps it in the conversation.
 
 ```text
 Microphone -> AirType -> WAV + transcript ----+
 Typed request without images ----------------+-> Realtime1 Mini Thinker
                                                     |       |
-                                      local reads <-+       +-> text -> Rook speech
+                          reads and idle T3 sends <-+       +-> text -> Rook speech
                                                     |
                                              handoff_to_rook
                                                     |
