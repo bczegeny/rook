@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 import wave
@@ -28,7 +29,9 @@ import work
 ROOT = Path(__file__).resolve().parent.parent
 PERSONALITY = desk.LazyPath(lambda: desk.config_dir() / "rook/personality.md")
 OWNER_SKILLS = desk.LazyPath(lambda: desk.config_dir() / "rook/skills")
+REALTIME_TURNS = desk.LazyPath(lambda: desk.state_dir() / "rook/realtime-turns.jsonl")
 PERSONALITY_LIMIT = 12000
+SEED_TURNS_LIMIT = 25
 DEFAULT_URL = "http://127.0.0.1:8089/v1"
 DEFAULT_MODEL = "realtime1-mini-thinker"
 DEFAULT_REASONING_BUDGET = 512
@@ -341,6 +344,126 @@ def is_pass(text):
     return (text or "").strip().strip(" .!?").casefold() == "pass"
 
 
+def record_realtime_turn(user_text: str, assistant_text: str, *, source: str = "spoken",
+                         tools: tuple | list = (), at: float | None = None, path=None) -> None:
+    """Append one completed voice front-end turn so restarts keep a combined chronological timeline."""
+    user_clean = " ".join((user_text or "").split()).strip()
+    asst_clean = " ".join((assistant_text or "").split()).strip()
+    if not user_clean or not asst_clean:
+        return
+    target = Path(REALTIME_TURNS) if path is None else Path(path)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        row = {"at": float(time.time() if at is None else at), "source": source,
+               "user": user_clean, "assistant": asst_clean, "tools": list(tools or ())}
+        with target.open("a", encoding="utf-8") as dst:
+            dst.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        return
+
+
+def load_realtime_turns(limit: int = SEED_TURNS_LIMIT, path=None) -> list[dict]:
+    target = Path(REALTIME_TURNS) if path is None else Path(path)
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines[-(limit * 4):]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict) and row.get("user") and row.get("assistant"):
+            rows.append({
+                "at": float(row.get("at") or 0.0),
+                "origin": "voice",
+                "user": str(row["user"]).strip(),
+                "assistant": str(row["assistant"]).strip(),
+                "tools": list(row.get("tools") or ()),
+            })
+    return rows[-limit:]
+
+
+def _format_seed_time(ts: float, now: float | None = None) -> str:
+    if not ts or ts <= 0:
+        return "earlier"
+    lt = time.localtime(ts)
+    nt = time.localtime(time.time() if now is None else now)
+    hour = lt.tm_hour % 12 or 12
+    ampm = "am" if lt.tm_hour < 12 else "pm"
+    clock = f"{hour}:{lt.tm_min:02d} {ampm}"
+    if (lt.tm_year, lt.tm_mon, lt.tm_mday) == (nt.tm_year, nt.tm_mon, nt.tm_mday):
+        return clock
+    month = time.strftime("%b", lt)
+    return f"{month} {lt.tm_mday}, {clock}"
+
+
+def _clean_seed_reply(text: str) -> str:
+    """Strip main-Rook markdown receipt blocks so restart seeds never teach fake tool-less sends."""
+    text = re.sub(r"\*\*Sent\b.*?(?:\n\n|$)", " ", text or "", flags=re.S | re.I)
+    text = re.sub(r"\(\s*delivery\s*:\s*[^)]+\)", "", text, flags=re.I)
+    return clean_spoken(text)
+
+
+def build_seed_history(entries: list[dict], *, limit: int = SEED_TURNS_LIMIT, now: float | None = None) -> list[dict]:
+    """Merge chronological turns from voice and main Rook into one read-only background context pair."""
+    ordered = sorted((e for e in entries if (e.get("user") or "").strip() and (e.get("assistant") or "").strip()),
+                     key=lambda e: float(e.get("at") or 0.0))
+    deduped = []
+    for item in ordered:
+        key = (int(float(item.get("at") or 0.0) // 3), " ".join(item["user"].split()).casefold())
+        if deduped and deduped[-1][0] == key:
+            if item.get("origin") == "voice":
+                deduped[-1] = (key, item)
+            continue
+        deduped.append((key, item))
+    picked = [item for _, item in deduped[-limit:]]
+    if not picked:
+        return []
+    lines = [
+        f"[Recent conversation timeline before this restart (last {len(picked)} turns from both voice and main Rook, "
+        "chronological). Background context only. Never mimic send receipts or claim a send without calling "
+        "send_to_t3_thread or handoff_to_rook in the current turn.]"
+    ]
+    for item in picked:
+        stamp = _format_seed_time(float(item.get("at") or 0.0), now=now)
+        origin = item.get("origin") or "main"
+        user = " ".join(item["user"].split())
+        reply = _clean_seed_reply(item["assistant"])
+        if not reply:
+            continue
+        tools = [t for t in (item.get("tools") or ()) if t]
+        tool_tag = f" [tools: {', '.join(tools)}]" if tools else ""
+        lines.append(f"- [{stamp}, {origin}] Owner: {user}\n  Rook{tool_tag}: {reply}")
+    if len(lines) == 1:
+        return []
+    return [
+        {"role": "user", "content": "\n".join(lines)},
+        {"role": "assistant", "content": "Understood. I have the recent conversation timeline."},
+    ]
+
+
+_FAKE_RECEIPT_RE = re.compile(
+    r"\(\s*delivery\s*:\s*(?:started|steered|queued)\s*\)|\bdelivery\s*:\s*(?:started|steered|queued)\b", re.I)
+_FAKE_SEND_CLAIM_RE = re.compile(
+    r"(?:\b(?:sent|steered|handed(?:\s+(?:that|it|this))?\s+off|forwarded|relayed|"
+    r"passed(?:\s+(?:that|it|this))?\s+(?:to|over|along))\b.{0,80}\b(?:to|into)\s+"
+    r"(?:architect|designer|tech|fable|neon|opus|main\s+rook|main\s+thread|"
+    r"the\s+(?:architect|designer|builder|thread|main\s+thread))|"
+    r"\b(?:architect|designer|tech|fable|neon|opus)\s+(?:on\s+\S+\s+)?"
+    r"(?:has\s+(?:it|that|your|both)|got\s+it|is\s+on\s+it|received\s+it))",
+    re.I,
+)
+
+
+def looks_like_fake_send(text: str) -> bool:
+    return bool(text and (_FAKE_RECEIPT_RE.search(text) or _FAKE_SEND_CLAIM_RE.search(text)))
+
+
 def clean_spoken(text) -> str:
     _, text = split_think(text)
     text = re.sub(r"<(tool_call|function|parameter)(?:=[^>]*)?>.*?(?:</\1>|$)", " ", text, flags=re.S | re.I)
@@ -364,6 +487,7 @@ TOOL_ACTIVITY = {
     "list_active_work": "t3_queue",
     "get_rook_status": "service",
     "get_setting": "Read",
+    "read_clipboard": "Read",
     "list_t3_threads": "t3_thread_list",
     "read_t3_thread": "t3_thread_read",
     "list_mailbox": "t3_queue",
@@ -404,6 +528,7 @@ TOOLS = [
     _tool("list_timers", "List timers and scheduled jobs."),
     _tool("recall_memory", "Search past turns and notes or read one Markdown note by filename.",
           {"query": {"type": "string"}, "note": {"type": "string"}}),
+    _tool("read_clipboard", "Read the desktop clipboard. Returns text directly, or detects an image and hands it off for visual inspection."),
     _tool("media_control", "Check playback or control a media player.",
           {"action": {"type": "string", "enum": list(MEDIA_ACTIONS)}, "target": {"type": "string"}}, ("action",)),
     _tool("manage_timer", "Set a timer in seconds or cancel by label or ID.",
@@ -421,8 +546,10 @@ TOOLS = [
     _tool("send_to_t3_thread", "Send the owner's exact words to one known idle thread.",
           {k: {"type": "string"} for k in ("thread_id", "machine", "verbatim_words", "brief_summary", "new_work_name")},
           ("thread_id", "machine", "verbatim_words")),
-    _tool("handoff_to_rook", "Ask the main Rook thread to act silently and report the outcome later.",
-          {"instruction": {"type": "string"}, "context": {"type": "string"}, "urgent": {"type": "boolean"}},
+    _tool("handoff_to_rook",
+          "Run background desktop actions, screenshots, images, shell/coding work, thread launches, or deeper thinking.",
+          {"instruction": {"type": "string"}, "context": {"type": "string"}, "urgent": {"type": "boolean"},
+           "include_screenshot": {"type": "boolean"}},
           ("instruction",)),
 ]
 
@@ -558,13 +685,15 @@ class RealtimeFront:
     def __init__(self, config, *, dispatch_backend, on_speak, on_thought=None, status_cb=None, root=ROOT,
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None, timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
-                 presence_cb=None, voice_setting_cb=None, dark_cb=None, can_speak_cb=None, on_status=None):
+                 presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
+                 can_speak_cb=None, on_status=None):
         self.config = config
         self.dispatch_backend = dispatch_backend
         self.on_speak = on_speak
         self.on_speak_chunk = on_speak_chunk
         self.can_speak_cb = can_speak_cb
         self.on_status = on_status
+        self.clipboard_cb = clipboard_cb
         self.actions = {"media_control": media_cb, "manage_timer": timer_manage_cb, "open_url": open_url_cb,
                         "set_presence_mode": presence_cb, "set_voice_setting": voice_setting_cb, "set_dark_mode": dark_cb}
         self._backend_digest = []
@@ -820,6 +949,11 @@ class RealtimeFront:
                                                 for j in scheduled]}
         if name == "recall_memory":
             return await asyncio.to_thread(_recall_memory, args.get("query", ""), args.get("note", ""))
+        if name == "read_clipboard":
+            if not self.clipboard_cb:
+                return {"error": "Clipboard access is unavailable."}
+            result = self.clipboard_cb()
+            return await result if inspect.isawaitable(result) else result
         if followup or handoffs:
             return {"error": "Action tools are disabled during completion follow-ups."}
         if self._closed:
@@ -841,16 +975,24 @@ class RealtimeFront:
         if not isinstance(instruction, str) or not instruction.strip():
             return {"error": "Supply an instruction."}
         handoff_id = uuid4().hex
-        task = asyncio.create_task(self._dispatch(handoff_id, instruction, args.get("context", ""),
-                                                  args.get("urgent") is True))
+        extra_kwargs = {}
+        if args.get("include_screenshot"):
+            extra_kwargs["include_screenshot"] = True
+        if args.get("_extra_shots"):
+            extra_kwargs["extra_shots"] = args["_extra_shots"]
+        if args.get("_shots_cb"):
+            extra_kwargs["shots_cb"] = args["_shots_cb"]
+        task = asyncio.create_task(self._dispatch(
+            handoff_id, instruction, args.get("context", ""), args.get("urgent") is True, **extra_kwargs))
         self.active_handoffs.add(task)
         task.add_done_callback(self.active_handoffs.discard)
         handoffs.append(handoff_id)
         return {"accepted": True, "handoff_id": handoff_id, "status": "running_silently"}
 
-    async def _dispatch(self, handoff_id, instruction, context, urgent):
+    async def _dispatch(self, handoff_id, instruction, context, urgent, **extra_kwargs):
         try:
-            result = await self.dispatch_backend(instruction, context=context, urgent=urgent, handoff_id=handoff_id)
+            result = await self.dispatch_backend(
+                instruction, context=context, urgent=urgent, handoff_id=handoff_id, **extra_kwargs)
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
         await self._on_backend_done(handoff_id, instruction, result)
@@ -860,8 +1002,9 @@ class RealtimeFront:
         update = {"handoff_id": handoff_id, "instruction": instruction, "ok": result["ok"], "summary": summary}
         await self._turn("Completion update: " + json.dumps(update), details=summary)
 
-    async def handle_turn(self, text="", *, audio_wav=None, source="spoken", context_note="") -> dict:
-        return await self._turn(text, audio_wav=audio_wav if source == "spoken" else None, context_note=context_note)
+    async def handle_turn(self, text="", *, audio_wav=None, source="spoken", context_note="", shots_cb=None) -> dict:
+        return await self._turn(text, audio_wav=audio_wav if source == "spoken" else None,
+                                context_note=context_note, shots_cb=shots_cb)
 
     def schedule_rook_update(self, *, spoken, details="", source="watch"):
         if self._closed:
@@ -909,7 +1052,7 @@ class RealtimeFront:
         task.add_done_callback(self.active_handoffs.discard)
         return task
 
-    async def _turn(self, text, *, audio_wav=None, details=None, context_note=""):
+    async def _turn(self, text, *, audio_wav=None, details=None, context_note="", shots_cb=None):
         expected_gen = self._turn_gen
         async with self._lock:
             if self._closed:
@@ -941,6 +1084,7 @@ class RealtimeFront:
             sent_title = ""
             acted = False
             interrupted = False
+            retried_send_claim = False
             loop = asyncio.get_running_loop()
             turn = asyncio.current_task()
 
@@ -948,6 +1092,9 @@ class RealtimeFront:
                 loop.call_soon_threadsafe(speak, sentence)
 
             def speak(sentence):
+                if (not followup and "send_to_t3_thread" not in used and "handoff_to_rook" not in used
+                        and looks_like_fake_send(sentence)):
+                    return
                 if (gen == self._turn_gen and self._can_speak_now()
                         and not turn.cancelling() and not turn.done()):
                     chunks.append(sentence)
@@ -975,6 +1122,18 @@ class RealtimeFront:
                     calls = message.get("tool_calls") or xml_calls
                     spoken = clean_spoken(content)
                     if not calls:
+                        if (not followup and "send_to_t3_thread" not in used and "handoff_to_rook" not in used
+                                and (looks_like_fake_send(content) or looks_like_fake_send(spoken))):
+                            if not retried_send_claim and round_no < MAX_TOOL_ROUNDS:
+                                retried_send_claim = True
+                                messages.append({"role": "assistant", "content": content or spoken})
+                                messages.append({"role": "user", "content": (
+                                    "[System check: You claimed you sent, steered, or handed off work without calling "
+                                    "send_to_t3_thread or handoff_to_rook. Nothing was sent. Call the right tool now "
+                                    "before answering.]"
+                                )})
+                                continue
+                            raise ValueError("Voice model claimed a send without calling a tool.")
                         if sent_title and sent_title.casefold() not in spoken.casefold():
                             spoken = f"I sent that to {sent_title}."
                         if not spoken and not is_pass(content):
@@ -1002,10 +1161,21 @@ class RealtimeFront:
                             restricted = followup or bool(sent_title) or bool(handoffs)
                             if not restricted and (name in self.actions or name == "send_to_t3_thread"):
                                 acted = True
-                            result = await self._call(name, args, handoffs, restricted)
+                            call_args = dict(args)
+                            if name == "handoff_to_rook" and shots_cb is not None and call_args.get("include_screenshot"):
+                                call_args["_shots_cb"] = shots_cb
+                            result = await self._call(name, call_args, handoffs, restricted)
                             if (name in self.actions or name == "send_to_t3_thread") and result.get("ok"):
                                 self._remember(name, f"{result.get('title', '')} {json.dumps(args, ensure_ascii=False)}")
-                            if name == "send_to_t3_thread" and result.get("use_handoff"):
+                            if name == "read_clipboard" and result.get("kind") == "image" and result.get("use_handoff"):
+                                img_bytes = result.pop("image_bytes", None)
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": text or "Inspect the image copied to the clipboard.",
+                                    "context": result.get("reason", "Owner copied an image to the clipboard."),
+                                    "_extra_shots": (img_bytes,) if img_bytes else (),
+                                }, handoffs, False)
+                            elif name == "send_to_t3_thread" and result.get("use_handoff"):
                                 work_note = f" Work item name: {args['new_work_name']}." if args.get("new_work_name") else ""
                                 context = (f"Use rook:delegate for T3 thread {args['thread_id']} on {args['machine']}. "
                                            f"{result.get('reason', '')}{work_note} {args.get('brief_summary', '')}").strip()
@@ -1097,7 +1267,8 @@ async def _check_companion():
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
     env = dict(asyncio=asyncio, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
                re=re, watch=Mock(), t3_state=Mock(), work=work, ROOT=ROOT, _desk=desk,
-               settings=settings, relay=Mock(settings=settings), OWNER_START=settings.OWNER_START_TOKEN,
+               settings=settings, relay=Mock(settings=settings), OWNER=settings.OWNER_TOKEN,
+               OWNER_START=settings.OWNER_START_TOKEN,
                messages=Mock(), DIAGRAM_MARK=re.compile("never"), undiagrammed=str, unmarked=str, spoken_lead=str,
                passed=is_pass, speech=Mock(shown=str), lead_sentences=list, SPOKEN_SENTENCES=1,
                failure_line=Mock(return_value="Failed."), SIGNIN_ERROR=re.compile("never"))
@@ -1113,9 +1284,13 @@ async def _check_companion():
     c.can_speak_stream = lambda: env["can_speak_stream"](c)
     c.realtime_front.drain_backend_digest.return_value = "Recent voice context."
 
-    async def submit(prompt, source, turn):
+    c.no_images = Mock(return_value="")
+    submitted_shots = []
+
+    async def submit(prompt, label="Images: none.", shots=(), *, source=None, turn=None):
         assert prompt.startswith(backend_silent_prefix()) and source == "realtime_handoff"
         assert "Recent voice context." in prompt
+        submitted_shots.append((label, tuple(shots)))
         c.latest_turn = turn
         c.pending_turns.add(turn)
         assert not c.can_speak_stream() and not env["can_speak_thought"](c) and not env["can_phone_voice"](c)
@@ -1135,6 +1310,21 @@ async def _check_companion():
         c.phone.queue_speech.assert_not_called()
         c.note_unplayed.assert_not_called()
         assert not any(call.args[0] == "speaking" for call in c.show.call_args_list)
+
+    # Verify screenshot pass-through and clipboard image attachment on submit_backend_handoff.
+    failed = False
+    submitted_shots.clear()
+    shot_calls = []
+
+    async def fake_shots():
+        shot_calls.append(1)
+        return ("Images: 1 is a screenshot.", [b"PNG_SCREEN"])
+
+    res_shot = await env["submit_backend_handoff"](
+        c, "Look at my screen and clipboard.", include_screenshot=True, shots_cb=fake_shots, extra_shots=(b"PNG_CLIP",))
+    assert res_shot["ok"] and len(shot_calls) == 1
+    assert submitted_shots[-1][1] == (b"PNG_SCREEN", b"PNG_CLIP")
+    assert "clipboard" in submitted_shots[-1][0]
 
     c.turn_source, failed = "watch", False
     schedule = c.realtime_front.schedule_rook_update = Mock()
@@ -1362,6 +1552,24 @@ async def _check():
     assert clean_spoken("Got it — keep it 270–340.") == "Got it, keep it 270 to 340."
     assert all(f"Sample {name}." in prompt for name in _context_files())
     assert "Sample memory." not in build_system_prompt(saved={"memory": "off"})
+    # Verify combined 25-turn timestamped restart seed (voice + main Rook, no fake receipt poisoning).
+    now = 1797446400.0
+    for i in range(15):
+        record_realtime_turn(f"Voice Q {i}", f"Voice A {i}", at=now - 3000 + i * 60, tools=["list_t3_threads"])
+    voice_rows = load_realtime_turns(limit=25)
+    assert len(voice_rows) == 15 and voice_rows[-1]["user"] == "Voice Q 14"
+    main_rows = [{"at": now - 2970 + i * 60, "origin": "main", "user": f"Main Q {i}",
+                  "assistant": f"Architect has it.\n\n**Sent to [Architect: rook](x) (delivery: started).**",
+                  "tools": ["mcp__t3__t3_thread_send"]} for i in range(15)]
+    seed_history = build_seed_history(voice_rows + main_rows, limit=25, now=now)
+    assert len(seed_history) == 2 and seed_history[0]["role"] == "user" and seed_history[1]["role"] == "assistant"
+    assert "last 25 turns" in seed_history[0]["content"]
+    assert "Voice Q 14" in seed_history[0]["content"] and "Main Q 14" in seed_history[0]["content"]
+    assert "delivery: started" not in seed_history[0]["content"] and "**Sent" not in seed_history[0]["content"]
+    assert looks_like_fake_send("Sent to Architect: rook on nobara-pc (delivery: started).")
+    assert looks_like_fake_send("Steered to main thread Rook on oma (delivery: started).")
+    assert not looks_like_fake_send("It is 10:45 am right now.")
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         config.update(url=f"http://127.0.0.1:{server.server_port}/v1", api_key="test", timeout=1)
         target = {"thread_id": "test", "machine": "local"}
@@ -1591,6 +1799,49 @@ async def _check():
                                           {"role": "assistant", "content": "Understood."}]
             assert front.history[3:-2] == tail and front.history[-1]["content"] == "Another update."
             assert len([m for m in front.history if m["role"] == "system"]) == 1
+
+            # Verify read_clipboard text direct + image auto-escalation, and fake-send guard (retry + fallback).
+            clip_state = [{"ok": True, "kind": "text", "text": "hello clipboard"}]
+            front.clipboard_cb = lambda: clip_state[0]
+            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "Your clipboard says hello clipboard."}])
+            r_clip = await front.handle_turn("What is on my clipboard?", source="typed")
+            assert r_clip["ok"] and r_clip["tools"] == ["read_clipboard"]
+            clip_state[0] = {"ok": True, "kind": "image", "use_handoff": True, "image_bytes": b"PNGDATA",
+                             "reason": "Clipboard holds an image."}
+            dispatched_extra = []
+            orig_dispatch = front.dispatch_backend
+
+            async def track_dispatch(instruction, **kw):
+                dispatched_extra.append((instruction, kw))
+                return await orig_dispatch(instruction, **kw)
+
+            front.dispatch_backend = track_dispatch
+            ready.set()
+            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "Working on that now."},
+                            {"content": "PASS"}])
+            r_img = await front.handle_turn("Look at what I copied.", source="typed")
+            await asyncio.gather(*list(front.active_handoffs), return_exceptions=True)
+            assert r_img["ok"] and "handoff_to_rook" in r_img["tools"]
+            assert dispatched_extra and dispatched_extra[-1][1].get("extra_shots") == (b"PNGDATA",)
+            front.dispatch_backend = orig_dispatch
+
+            # Fake-send guard: first round hallucinates a send with no tool; retry invokes send_to_t3_thread cleanly!
+            replies.extend([
+                [{"content": "Sent to Architect: rook on nobara-pc (delivery: started)."}],
+                {"tool_calls": [call("send_to_t3_thread", thread_id="test", machine="local", verbatim_words="Fix it.")]},
+                {"content": "Sent that to Build."},
+            ])
+            r_guard = await front.handle_turn("Tell Build to fix it.", source="typed")
+            assert r_guard["ok"] and "send_to_t3_thread" in r_guard["tools"]
+            assert not any("delivery: started" in c[0] for c in chunks)
+
+            # Fake-send guard: repeated hallucination falls back cleanly to main Rook instead of silently dropping!
+            replies.extend([
+                [{"content": "Steered to Architect: rook (delivery: started)."}],
+                [{"content": "Architect on nobara-pc has it now."}],
+            ])
+            r_fb = await front.handle_turn("Tell Architect to check it.", source="typed")
+            assert not r_fb["ok"] and r_fb["fallback"]
 
             ready.clear()
             replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Check again.")]},

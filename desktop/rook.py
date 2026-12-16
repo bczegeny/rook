@@ -3683,6 +3683,7 @@ class Companion:
                 media_cb=self.realtime_media_control, timer_manage_cb=self.realtime_manage_timer,
                 open_url_cb=self.realtime_open_url, presence_cb=self.realtime_set_presence_mode,
                 voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
+                clipboard_cb=self.realtime_read_clipboard,
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
@@ -10360,23 +10361,71 @@ class Companion:
         return images
 
     def realtime_initial_turns(self):
-        if not self.journal or self.journal.conn is None:
-            return ()
+        limit = realtime_front.SEED_TURNS_LIMIT
+        entries = list(realtime_front.load_realtime_turns(limit=limit))
+        if self.journal and self.journal.conn is not None:
+            try:
+                with self.journal.lock:
+                    rows = self.journal.conn.execute(
+                        "SELECT at, text, answer, tools FROM requests WHERE coalesce(brain, client) = ? "
+                        "AND source IN ('spoken', 'typed') AND state IN ('answered', 'closed') "
+                        "AND draft = 0 AND text != '' AND answer != '' ORDER BY seq DESC LIMIT ?",
+                        (self.journal.client, limit)).fetchall()
+            except sqlite3.Error:
+                rows = ()
+            for at, text, answer, tools_csv in rows:
+                cleaned = unmarked(answer).strip()
+                if text.strip() and cleaned and not passed(cleaned):
+                    entries.append({
+                        "at": float(at or 0.0),
+                        "origin": "main",
+                        "user": text.strip(),
+                        "assistant": cleaned,
+                        "tools": [t.strip() for t in (tools_csv or "").split(",") if t.strip()],
+                    })
+        return realtime_front.build_seed_history(entries, limit=limit)
+
+    async def realtime_read_clipboard(self):
+        """Read desktop clipboard text directly, or capture a clipboard image for visual handoff."""
+        max_image = 20 * 1024 * 1024
+
+        def _read():
+            if _desk.IS_LINUX:
+                types_proc = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2)
+                if types_proc.returncode == 0:
+                    types = [t.strip() for t in types_proc.stdout.splitlines() if t.strip()]
+                    has_text = any(t.startswith("text/plain") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types)
+                    img_mime = next((t for t in ("image/png", "image/jpeg", "image/webp") if t in types), None)
+                    if img_mime and not has_text:
+                        img_proc = subprocess.run(["wl-paste", "--no-newline", "--type", img_mime],
+                                                  capture_output=True, timeout=3)
+                        if img_proc.returncode == 0 and img_proc.stdout and len(img_proc.stdout) <= max_image:
+                            return {"ok": True, "kind": "image", "mime": img_mime, "use_handoff": True,
+                                    "image_bytes": img_proc.stdout,
+                                    "reason": "Clipboard holds an image. Handing off for visual inspection."}
+                    txt_proc = subprocess.run(["wl-paste", "--no-newline", "--type", "text/plain;charset=utf-8"],
+                                              capture_output=True, text=True, timeout=2)
+                    if txt_proc.returncode != 0:
+                        txt_proc = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2)
+                    if txt_proc.returncode == 0:
+                        text = txt_proc.stdout
+                        return {"ok": True, "kind": "text" if text else "empty", "text": text}
+                return {"ok": False, "error": "Clipboard is empty or unreadable."}
+            if _desk.IS_MAC:
+                txt_proc = subprocess.run(["pbpaste"], capture_output=True, text=True, timeout=2)
+                if txt_proc.returncode == 0 and txt_proc.stdout:
+                    return {"ok": True, "kind": "text", "text": txt_proc.stdout}
+                check = subprocess.run(["osascript", "-e", "clipboard info"], capture_output=True, text=True, timeout=2)
+                if check.returncode == 0 and any(k in check.stdout for k in ("PNGf", "JPEG", "TIFF")):
+                    return {"ok": True, "kind": "image", "use_handoff": True,
+                            "reason": "Clipboard holds an image. Handing off for visual inspection."}
+                return {"ok": True, "kind": "empty", "text": ""}
+            return {"ok": False, "error": "Clipboard access is unavailable on this platform."}
+
         try:
-            with self.journal.lock:
-                rows = self.journal.conn.execute(
-                    "SELECT text, answer FROM requests WHERE coalesce(brain, client) = ? "
-                    "AND source IN ('spoken', 'typed') AND state IN ('answered', 'closed') "
-                    "AND draft = 0 AND text != '' AND answer != '' ORDER BY seq DESC LIMIT 20",
-                    (self.journal.client,)).fetchall()
-        except sqlite3.Error:
-            return ()
-        turns = []
-        for text, answer in reversed(rows):
-            answer = unmarked(answer).strip()
-            if text.strip() and answer and not passed(answer):
-                turns.extend([{"role": "user", "content": text.strip()}, {"role": "assistant", "content": answer}])
-        return turns
+            return await asyncio.to_thread(_read)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": str(exc)}
 
     async def realtime_media_control(self, action, target=""):
         try:
@@ -10550,18 +10599,32 @@ class Companion:
         return {"ok": True, "thread_id": thread_id, "machine": machine, "title": title,
                 "delivery": delivery, "run_id": run_id}
 
-    async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="") -> dict:
+    async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="",
+                                     include_screenshot=False, shots_cb=None, extra_shots=()) -> dict:
         prompt = realtime_front.backend_silent_prefix()
         if self.realtime_front is not None and (digest := self.realtime_front.drain_backend_digest()):
             prompt += f"{digest}\n\n"
         prompt += ("Urgent. " if urgent else "") + instruction
         if context:
             prompt += f"\n\nContext: {context}"
+        label, shots = "Images: none.", ()
+        if include_screenshot and shots_cb is not None:
+            label, shots = await shots_cb()
+        if extra_shots:
+            if refused := self.no_images():
+                label += " " + relay.settings.render(
+                    f"{OWNER_START} copied {len(extra_shots)} image{'s' * (len(extra_shots) > 1)} to the clipboard, "
+                    f"dropped since {refused}.")
+            else:
+                listed = " ".join(relay.settings.render(f"{n} is an image from {OWNER}'s clipboard.")
+                                  for n in range(len(shots) + 1, len(shots) + len(extra_shots) + 1))
+                label = f"{label} {listed}" if shots else label.replace("Images: none.", f"Images: {listed}", 1)
+                shots = [*shots, *extra_shots]
         turn = str(uuid4())
         self.backend_silent_turns.add(turn)
         fut = self.waiters[turn] = self.loop.create_future()
         try:
-            await self.submit(prompt, source="realtime_handoff", turn=turn)
+            await self.submit(prompt, label, shots, source="realtime_handoff", turn=turn)
             result = await asyncio.wait_for(fut, timeout=180.0)
             answer = result.get("answer", "")
             error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
@@ -10624,10 +10687,25 @@ class Companion:
         began = time.monotonic()
         cut, self.cut_note = self.cut_note, None
         context_note = self.cut_lines(cut) if cut else ""
+        shots_consumed = False
+        shots_cache = None
+
+        async def take_shots():
+            nonlocal shots_consumed, shots_cache
+            if shots_cache is not None:
+                return shots_cache
+            shots_consumed = True
+            if shots_task is not None:
+                shots_cache = await self.bounded_shots(shots_task, in_game)
+            else:
+                shots_cache = ("Images: none.", ())
+            return shots_cache
+
         if not self.is_listening():
             self.show("thinking", quiet=False, activity="")
         result = await self.realtime_front.handle_turn(
-            text=text, audio_wav=audio_wav, source=source, context_note=context_note)
+            text=text, audio_wav=audio_wav, source=source, context_note=context_note,
+            shots_cb=take_shots if shots_task is not None else None)
         self.log("realtime_turn", source=source, seconds=round(time.monotonic() - began, 2),
                  tools=result.get("tools") or [], handoffs=len(result.get("handoffs") or ()),
                  spoken_chars=len(result.get("spoken") or ""), thought_chars=len(result.get("thought") or ""),
@@ -10635,7 +10713,7 @@ class Companion:
                  interrupted=bool(result.get("interrupted")), fallback=bool(result.get("fallback")),
                  **({"error": result["error"]} if result.get("error") else {}))
         if result.get("interrupted"):
-            if shots_task is not None:
+            if shots_task is not None and not shots_consumed:
                 shots_task.cancel()
             return
         if result.get("fallback"):
@@ -10643,10 +10721,13 @@ class Companion:
                 self.cut_note = cut
             self.log("realtime_front_fallback", error=result["error"])
             if shots_task is not None:
-                return await self.submit(text, *await self.bounded_shots(shots_task, in_game), source=source)
+                return await self.submit(text, *await take_shots(), source=source)
             return await self.submit(text, shots=images, source=source)
-        if shots_task is not None:
+        if shots_task is not None and not shots_consumed:
             shots_task.cancel()
+        if result.get("ok") and result.get("spoken"):
+            realtime_front.record_realtime_turn(
+                text, result["spoken"], source=source, tools=result.get("tools") or ())
         if not result.get("spoken") and not self.is_listening():
             self.show(None, activity="")
             self.show_resting()
@@ -10668,7 +10749,9 @@ class Companion:
                     if self.stopping():
                         self.give_back(text)
                         return
-                    return await self.handle_realtime_front(text, audio_wav=None, shots_task=None, source="typed")
+                    shots = self.desk_shots(window, in_game)
+                    return await self.handle_realtime_front(text, audio_wav=None, shots_task=shots,
+                                                            in_game=in_game, source="typed")
                 shots = self.desk_shots(window, in_game)
                 label, shots = await self.bounded_shots(shots, in_game)
                 # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
