@@ -64,11 +64,11 @@ def _run_makase(argv: list[str], *, runner=None, timeout: float = 3.5) -> tuple[
 def handle_tool(tool_name: str, args: dict, *, runner=None, pending_path: Path | None = None) -> dict:
     """Execute desktop_setting, desktop_confirm, or desktop_undo with full main.rs protocol safeguards."""
     if tool_name == "desktop_undo":
-        rc, parsed, err = _run_makase(["undo", "--json"], runner=runner)
+        rc, parsed, err = _run_makase(["undo"], runner=runner)
         if rc != 0:
-            return {"ok": False, "status": "error", "error": err or parsed.get("error") or "Makase undo failed."}
+            return {"ok": False, "status": "error", "error": err or parsed.get("message") or parsed.get("error") or "Makase undo failed."}
         _save_pending(None, pending_path)
-        return {"ok": True, "status": "undone", "summary": parsed.get("summary") or parsed.get("raw") or "Undid the last change."}
+        return {"ok": True, "status": "undone", "summary": parsed.get("summary") or parsed.get("message") or parsed.get("raw") or "Undid the last change."}
 
     if tool_name == "desktop_setting":
         req = str(args.get("request") or "").strip()
@@ -79,30 +79,33 @@ def handle_tool(tool_name: str, args: dict, *, runner=None, pending_path: Path |
         if UNDO_PHRASE.search(req):
             return {"ok": False, "status": "route_undo", "route_to": "desktop_undo",
                     "error": "Use desktop_undo for undo requests instead of desktop_setting."}
-        rc, parsed, err = _run_makase(["ask", "--json", req], runner=runner)
+        rc, parsed, err = _run_makase(["ask", req], runner=runner)
         if rc != 0:
-            return {"ok": False, "status": "error", "error": err or parsed.get("error") or "Makase could not plan that."}
-        kind = str(parsed.get("kind") or parsed.get("status") or "proposal").lower()
+            return {"ok": False, "status": "error", "error": err or parsed.get("message") or parsed.get("error") or "Makase could not plan that."}
+        kind = str(parsed.get("event") or parsed.get("kind") or parsed.get("status") or "proposal").lower()
+        if kind == "error":
+            return {"ok": False, "status": "error", "error": parsed.get("message") or parsed.get("error") or "Makase error."}
         if kind == "question":
             return {"ok": True, "status": "question", "question": parsed.get("question") or parsed.get("message") or ""}
         if kind == "handoff":
             return {"ok": False, "status": "handoff", "use_handoff": True,
-                    "reason": parsed.get("reason") or "Request is outside Makase's allowlist."}
+                    "reason": parsed.get("reason") or parsed.get("message") or "Request is outside Makase's allowlist."}
         if kind == "undone":
             _save_pending(None, pending_path)
             return {"ok": True, "status": "undone", "summary": parsed.get("summary") or "Undid the previous change."}
         pid = str(parsed.get("id") or parsed.get("proposal_id") or "").strip()
-        diff = parsed.get("diff") or parsed.get("changes") or parsed.get("summary") or ""
+        diff = parsed.get("summary") or parsed.get("detail") or parsed.get("diff") or parsed.get("changes") or ""
+        detail = parsed.get("detail") or ""
         tier = str(parsed.get("tier") or parsed.get("risk") or "confirm").lower()
-        undoable = bool(parsed.get("undoable"))
+        undoable = bool(parsed.get("undoable", True if tier == "apply" else False))
         if not pid:
             return {"ok": False, "status": "error", "error": "Makase returned a proposal with no id."}
-        record = {"proposal_id": pid, "diff": diff, "turn_id": turn_id, "undoable": undoable, "at": time.time()}
+        record = {"proposal_id": pid, "diff": diff, "detail": detail, "turn_id": turn_id, "undoable": undoable, "at": time.time()}
         _save_pending(record, pending_path)
-        # Enforce Omarchy desktop confirmation independently of model wording unless explicitly auto-safe.
-        if tier != "safe" or parsed.get("confirm", True):
+        # Apply ordinary tier ("apply" / "safe") immediately unless confirm is requested; hold "confirm" tier for owner yes.
+        if tier not in ("apply", "safe") or parsed.get("confirm") is True:
             return {"ok": True, "status": "proposal", "needs_confirmation": True, "proposal_id": pid,
-                    "diff": diff, "undoable": undoable}
+                    "diff": diff, "detail": detail, "undoable": undoable}
         return _apply_bound(pid, record, runner=runner, pending_path=pending_path)
 
     if tool_name == "desktop_confirm":
@@ -117,20 +120,25 @@ def handle_tool(tool_name: str, args: dict, *, runner=None, pending_path: Path |
 
 
 def _apply_bound(pid: str, record: dict, *, runner=None, pending_path: Path | None = None) -> dict:
-    rc, parsed, err = _run_makase(["apply", "--json", pid], runner=runner)
+    rc, parsed, err = _run_makase(["apply", pid], runner=runner)
     if rc != 0:
-        return {"ok": False, "status": "error", "error": err or parsed.get("error") or "Makase apply failed."}
-    kind = str(parsed.get("kind") or parsed.get("status") or "applied").lower()
+        return {"ok": False, "status": "error", "error": err or parsed.get("message") or parsed.get("error") or "Makase apply failed."}
+    kind = str(parsed.get("event") or parsed.get("kind") or parsed.get("status") or "applied").lower()
+    if kind == "error":
+        return {"ok": False, "status": "error", "error": parsed.get("message") or parsed.get("error") or "Makase apply failed."}
     # Upstream main.rs:632-653 can exit 0 while returning a CHANGED proposal instead of applying.
     new_pid = str(parsed.get("id") or parsed.get("proposal_id") or "").strip()
     new_diff = parsed.get("diff") or parsed.get("changes") or ""
-    if kind == "proposal" or (new_pid and new_pid != pid) or (new_diff and record.get("diff") and new_diff != record["diff"]):
+    if (kind == "proposal" or parsed.get("changed") is True
+            or (new_pid and new_pid != pid)
+            or (new_diff and record.get("diff") and new_diff != record["diff"])):
         updated = {"proposal_id": new_pid or pid, "diff": new_diff or parsed.get("summary") or "",
+                   "detail": parsed.get("detail") or record.get("detail") or "",
                    "turn_id": record.get("turn_id", ""),
-                   "undoable": bool(parsed.get("undoable")), "at": time.time()}
+                   "undoable": bool(parsed.get("undoable", False)), "at": time.time()}
         _save_pending(updated, pending_path)
         return {"ok": False, "status": "changed_proposal", "needs_confirmation": True,
-                "proposal_id": updated["proposal_id"], "diff": new_diff, "undoable": updated["undoable"]}
+                "proposal_id": updated["proposal_id"], "diff": updated["diff"], "undoable": updated["undoable"]}
     _save_pending(None, pending_path)
     undoable = bool(parsed.get("undoable", record.get("undoable")))
     return {"ok": True, "status": "applied", "proposal_id": pid,
@@ -166,19 +174,19 @@ def _check():
             seen.append(cmd)
             if cmd[1] == "ask":
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-                    "kind": "proposal", "id": "p1", "diff": "Set theme to Tokyo Night",
-                    "tier": "confirm", "undoable": True}))
-            if cmd[1] == "apply" and cmd[3] == "p1":
+                    "event": "proposal", "id": "p1", "summary": "Set theme to Tokyo Night",
+                    "detail": "omarchy theme set tokyo-night", "tier": "confirm", "undoable": True, "changed": False}))
+            if cmd[1] == "apply" and cmd[2] == "p1":
                 # Simulate upstream changed proposal on exit 0.
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-                    "kind": "proposal", "id": "p2", "diff": "Set theme to Catppuccin",
-                    "undoable": False}))
-            if cmd[1] == "apply" and cmd[3] == "p2":
+                    "event": "proposal", "id": "p2", "summary": "Set theme to Catppuccin",
+                    "undoable": False, "changed": True}))
+            if cmd[1] == "apply" and cmd[2] == "p2":
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-                    "kind": "applied", "id": "p2", "summary": "Theme updated.", "undoable": False}))
+                    "event": "applied", "id": "p2", "summary": "Theme updated.", "undoable": False}))
             if cmd[1] == "undo":
                 return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({
-                    "kind": "undone", "summary": "Restored previous theme."}))
+                    "event": "undone", "summary": "Restored previous theme."}))
             return SimpleNamespace(returncode=1, stderr="bad", stdout="")
 
         # 1) Undo phrase rejected BEFORE calling makase ask.

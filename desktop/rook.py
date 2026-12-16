@@ -10621,10 +10621,31 @@ class Companion:
         cred = t3_bridge.load_mcp_credential()
         if not cred:
             return None
-        url = cred.get("url") or relay.t3_mcp_url()
+        url = cred.get("url") or (t3_server() or {}).get("url")
         if not url:
             return None
         return t3_bridge.T3McpBridge(url, cred["token"])
+
+    def _t3_environment_id(self, bridge, machine: str) -> str | None:
+        """Resolve a remote machine label (e.g. nobara-pc) to its T3 environmentId via t3_environment_links."""
+        if not machine or machine == watch.local_machine():
+            return None
+        cache = getattr(self, "_t3_env_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._t3_env_cache = cache
+        if machine in cache:
+            return cache[machine]
+        try:
+            res = bridge.call_tool("t3_environment_links", {})
+            for link in res.get("links") or ():
+                label = str(link.get("label") or "").strip()
+                eid = str(link.get("environmentId") or "").strip()
+                if label and eid:
+                    cache[label] = eid
+        except Exception:
+            return None
+        return cache.get(machine)
 
     def realtime_front_digest_for_main(self) -> str:
         """Read unconsumed real-time front turns from the durable journal cursor (plus in-memory digest)."""
@@ -10674,16 +10695,18 @@ class Companion:
         if not machine:
             machine = next((host for host, tid in self.watcher.entries if tid == thread_id), None) or watch.local_machine()
         bridge = self._t3_mcp_bridge()
-        if bridge is not None and machine == watch.local_machine():
-            try:
-                res = await asyncio.to_thread(bridge.read_thread, thread_id, limit=limit,
-                                              before_position=before_position)
-                if res.get("ok"):
-                    res["machine"] = machine
-                    return res
-            except t3_bridge.McpHttpError as exc:
-                if not exc.fallback_cli:
-                    self.log("t3_bridge_read_error", thread=thread_id, error=str(exc))
+        if bridge is not None:
+            env_id = await asyncio.to_thread(self._t3_environment_id, bridge, machine) if machine != watch.local_machine() else None
+            if machine == watch.local_machine() or env_id:
+                try:
+                    res = await asyncio.to_thread(bridge.read_thread, thread_id, limit=limit,
+                                                  before_position=before_position, environment_id=env_id)
+                    if res.get("ok"):
+                        res["machine"] = machine
+                        return res
+                except t3_bridge.McpHttpError as exc:
+                    if not exc.fallback_cli:
+                        self.log("t3_bridge_read_error", thread=thread_id, error=str(exc))
         detail, err = await self.watcher.show({"machine": machine, "thread": thread_id}, messages=str(limit))
         if err or not detail:
             return {"ok": False, "error": err or "T3 returned no thread."}
@@ -10710,8 +10733,14 @@ class Companion:
         if thread_id.startswith("herdr:") or (row is None and entry is None):
             return handoff("Target thread is not a known T3 thread. Hand this to main Rook.")
         busy = "Thread is busy or waiting on a question card. Main Rook must steer or respond via T3 MCP."
-        bridge = self._t3_mcp_bridge() if machine == watch.local_machine() else None
-        allow_busy_steer = bridge is not None and os.getenv("ROOK_REALTIME_BUSY_STEER", "").strip().lower() in ("1", "true", "on")
+        bridge = self._t3_mcp_bridge()
+        env_id = None
+        if bridge is not None and machine != watch.local_machine():
+            env_id = await asyncio.to_thread(self._t3_environment_id, bridge, machine)
+            if not env_id:
+                bridge = None
+        busy_flag = os.getenv("ROOK_REALTIME_BUSY_STEER")
+        allow_busy_steer = bridge is not None and (busy_flag is None or busy_flag.strip().lower() not in ("0", "false", "off"))
         live = None
         if machine == watch.local_machine():
             live = await asyncio.to_thread(t3_state.read)
@@ -10724,7 +10753,8 @@ class Companion:
         fresh_thread = None
         if bridge is not None:
             try:
-                checked = await asyncio.to_thread(bridge.read_thread, thread_id, limit=1, follow_full_text=False)
+                checked = await asyncio.to_thread(bridge.read_thread, thread_id, limit=1,
+                                                  follow_full_text=False, environment_id=env_id)
                 if checked.get("ok"):
                     fresh_thread = {"status": checked.get("status"),
                                     "pendingRequestCount": checked.get("pending_requests") or 0}
@@ -10767,7 +10797,7 @@ class Companion:
         if bridge is not None:
             try:
                 sent = await asyncio.to_thread(bridge.send_thread, thread_id, brief,
-                                               client_request_id=req_key, mode="auto")
+                                               client_request_id=req_key, mode="auto", environment_id=env_id)
                 if sent.get("ok"):
                     payload = {"runId": sent.get("run_id"), "delivery": sent.get("delivery") or "started"}
                 else:

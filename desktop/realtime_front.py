@@ -528,7 +528,7 @@ TOOLS = [
           ("key", "value")),
     _tool("set_dark_mode", "Enable or disable dark mode. Zero minutes means until disabled.",
           {"enabled": {"type": "boolean"}, "duration_minutes": {"type": "integer", "minimum": 0}}, ("enabled",)),
-    _tool("send_to_t3_thread", "Send the owner's exact words to one known idle thread.",
+    _tool("send_to_t3_thread", "Send or steer the owner's exact words into one known T3 thread (idle or busy, never pending questions or shipping approvals).",
           {k: {"type": "string"} for k in ("thread_id", "machine", "verbatim_words", "brief_summary", "new_work_name")},
           ("thread_id", "machine", "verbatim_words")),
     _tool("handoff_to_rook",

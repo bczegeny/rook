@@ -161,7 +161,8 @@ class VisionSidecar:
         payload = {
             "model": self.model,
             "stream": False,
-            "temperature": 0.1,
+            "temperature": 0.2,
+            "presence_penalty": 0.5,
             "messages": [{
                 "role": "user",
                 "content": [
@@ -221,8 +222,8 @@ class VisionSidecar:
         if not capture.get("ok"):
             return capture
         lbl = capture.get("label") or "screen"
-        prompt = (f"Target: {lbl}. Answer the user's question accurately in plain English from the screenshot. "
-                  f"Read exact text, errors, or numbers when asked.\nQuestion: {question.strip()}")
+        prompt = (f"Target: {lbl}. Answer the user's question accurately in plain English prose (no HTML or code blocks) "
+                  f"from the screenshot. Read exact text, errors, or numbers when asked.\nQuestion: {question.strip()}")
         res = self._ask_vlm(capture["image_bytes"], prompt, mime=capture.get("mime", "image/jpeg"),
                             max_tokens=None, timeout=timeout)
         if not res.get("ok"):
