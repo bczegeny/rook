@@ -798,18 +798,31 @@ body.at-rest:not(.peek, .companion) #answer-panel.quick-mode {
   margin-block-start: 3px;
 }
 
+/* Auto columns share a narrow card equally, each up to its natural width, as _table_widths does on Linux. */
 #answer-body > .table {
-  white-space: pre;
-  inline-size: max-content;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), auto);
+  justify-content: start;
+  column-gap: 3ch;
 }
 
-#answer-body > .table .thead {
+#answer-body > .table .th {
   color: var(--pale-gold);
   font-weight: 700;
 }
 
+/* The rule fills its column and adds nothing to the column's width. */
 #answer-body > .table .table-rule {
+  contain: inline-size;
+  overflow: clip;
+  white-space: nowrap;
   color: rgb(var(--amber) / 0.45);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#answer-body > .table .row-start {
+  margin-block-start: 5px;
 }
 
 /* A code block: its tint edge to edge, a header line with its own copy control and the language, then the code. */

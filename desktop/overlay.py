@@ -758,6 +758,7 @@ TERM_PX = 13
 TERM_HEAD_H = 34
 TERM_PAD_X, TERM_PAD_TOP, TERM_PAD_BOTTOM = 18, 12, 16
 TERM_GAP, TERM_HEADING_GAP, TERM_CODE_INSET = 10, 18, 12
+TABLE_ROW_GAP = 5  # Space above each table body row after the first, so wrapped rows stay apart.
 TERM_BG = (0.043, 0.047, 0.059)
 TERM_FG = (0.86, 0.84, 0.78)
 TERM_DIM = (0.52, 0.52, 0.55)
@@ -2492,17 +2493,77 @@ def _plain(markup):
         return markup
 
 
-def _table_lines(rows):
-    """A table as monospace lines of Pango markup, its columns padded to line up, with a rule under the header."""
+def _wrap_markup(markup, width):
+    """Pango markup wrapped to lines of at most width characters: at spaces where it can, inside a word where it
+    must. Each line closes the tags open at its end and opens them again on the next line, so every line parses."""
+    units, stack = [], []  # Each visible character or entity, with the tags open around it.
+    for token in re.findall(r"<[^>]*>|&[^;\s]*;|[^<&]", markup):
+        if token.startswith("</"):
+            stack = stack[:-1]
+        elif token.startswith("<"):
+            stack = stack + [token]
+        else:
+            units.append((token, stack))
+    text = "".join(" " if unit == " " else "x" for unit, _ in units)
+    lines, start = [], 0
+    while start < len(units):
+        while start < len(units) and text[start] == " ":
+            start += 1
+        end = len(units) if len(units) - start <= width else text.rfind(" ", start, start + width + 1)
+        end = end if end > start else min(len(units), start + width)
+        lines.append(units[start:end])
+        start = end
+    out = []
+    for line in lines or [[]]:
+        markup, open_ = "", []
+        for unit, tags in line:
+            keep = 0
+            while keep < min(len(open_), len(tags)) and open_[keep] == tags[keep]:
+                keep += 1
+            markup += "".join(f"</{t[1:].split()[0].rstrip('>')}>" for t in reversed(open_[keep:])) + "".join(tags[keep:])
+            open_ = tags
+            markup += unit
+        out.append(markup.rstrip() + "".join(f"</{t[1:].split()[0].rstrip('>')}>" for t in reversed(open_)))
+    return out
+
+
+def _table_widths(natural, room):
+    """Column widths for a table that must fit room characters, gaps included. Each column keeps its natural width
+    while that fits. Otherwise the columns share the room equally, and a column that needs less than its share
+    gives the rest to the others. This is how a CSS grid of auto columns shares a width, so the Mac page matches."""
+    space = room - 3 * (len(natural) - 1)
+    if room <= 0 or sum(natural) <= space:
+        return natural
+    space = max(space, 4 * len(natural))
+    widths, left = [0] * len(natural), space
+    open_ = [c for c in range(len(natural)) if natural[c]]
+    while open_ and left > 0:
+        share = max(1, left // len(open_))
+        for c in list(open_):
+            take = min(share, natural[c] - widths[c], left)
+            widths[c] += take
+            left -= take
+            if widths[c] >= natural[c]:
+                open_.remove(c)
+    return widths
+
+
+def _table_lines(rows, room=0):
+    """A table as (style, monospace markup, space above) lines, its columns padded to line up, with a rule under the
+    header. A table wider than room characters wraps its cells, so it grows taller and never runs off the card."""
     columns = max(len(row) for row in rows)
     rows = [row + [""] * (columns - len(row)) for row in rows]
-    widths = [max(len(_plain(row[c])) for row in rows) for c in range(columns)]
+    widths = _table_widths([max(len(_plain(row[c])) for row in rows) for c in range(columns)], room)
+    wrapped = [[_wrap_markup(cell, max(1, widths[c])) for c, cell in enumerate(row)] for row in rows]
     lines = []
-    for r, row in enumerate(rows):
-        lines.append("   ".join(cell + " " * (widths[c] - len(_plain(cell))) for c, cell in enumerate(row)).rstrip())
+    for r, row in enumerate(wrapped):
+        for n in range(max(len(cell) for cell in row)):
+            parts = [cell[n] if n < len(cell) else "" for cell in row]
+            line = "   ".join(part + " " * (widths[c] - len(_plain(part))) for c, part in enumerate(parts)).rstrip()
+            lines.append(("thead" if r == 0 else "table", line, TABLE_ROW_GAP if r > 1 and n == 0 else 0))
         if r == 0:
-            lines.append(f'<span foreground="{_hex(AMBER)}" alpha="45%">'
-                         + "   ".join("─" * w for w in widths) + "</span>")
+            lines.append(("table", f'<span foreground="{_hex(AMBER)}" alpha="45%">'
+                          + "   ".join("─" * w for w in widths) + "</span>", 0))
     return lines
 
 
@@ -2536,8 +2597,8 @@ def _terminal_paragraphs(blocks, ch, rule_chars):
         elif kind == "rule":
             add("rule", rule, gap, nowrap=True)
         elif kind == "table":
-            for r, line in enumerate(_table_lines(block[1])):
-                add("thead" if r == 0 else "table", line, gap if r == 0 else 0, nowrap=True)
+            for r, (style, line, above) in enumerate(_table_lines(block[1], rule_chars)):
+                add(style, line, gap if r == 0 else above, nowrap=True)
         elif kind == "code":
             _, lang, raw = block
             lines = raw.split("\n")

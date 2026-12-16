@@ -605,26 +605,20 @@
     container.replaceChildren(...out);
   }
 
-  // A table as monospace lines, its columns padded to line up, with a rule under the header, as _table_lines.
+  // A table as a grid of auto columns, a rule under the header, as _table_lines: each column keeps its natural width
+  // while the table fits, and a wider table shares the width and wraps its cells, so it grows taller, never sideways.
   function table(rows) {
-    const cells = rows.map((row) => row.map((cell) => {
-      const span = document.createElement("span");
-      inline(span, cell);
-      return span;
-    }));
-    const columns = Math.max(...cells.map((row) => row.length));
-    const widths = [...Array(columns)].map((_, c) => Math.max(...cells.map((row) => row[c]?.textContent.length ?? 0)));
+    const columns = Math.max(...rows.map((row) => row.length));
     const el = node("div", "table");
-    cells.forEach((row, r) => {
-      const line = node("span", r ? "" : "thead");
-      widths.forEach((w, c) => {
-        const cell = row[c] ?? document.createElement("span");
-        line.append(...(c ? ["   "] : []), cell, " ".repeat(c < columns - 1 ? w - cell.textContent.length : 0));
-      });
-      el.append(line, "\n");
-      if (!r) el.append(node("span", "table-rule", widths.map((w) => "─".repeat(w)).join("   ")), "\n");
+    el.style.setProperty("--columns", columns);
+    rows.forEach((row, r) => {
+      for (let c = 0; c < columns; c++) {
+        const cell = node("span", r ? (r > 1 ? "td row-start" : "td") : "th");
+        inline(cell, row[c] ?? "");
+        el.append(cell);
+      }
+      if (!r) for (let c = 0; c < columns; c++) el.append(node("span", "table-rule", "─".repeat(240)));
     });
-    el.lastChild.remove();
     return el;
   }
 
