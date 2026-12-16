@@ -175,8 +175,7 @@ RESPELL = ((re.compile(r"\bBiS\b", re.IGNORECASE), "biss"),
            (re.compile(r"\bW[oO]W:\s*Forever\b"), "Wow Forever"),
            (re.compile(r"\bW[oO]W\b"), "Wow"))
 # Words the medium voice alone reads wrong, as built-in entries under the owner's own: {WORD: SPELLING}.
-# Written as "rook", it can say the vowel of "Luke"; "rookk" keeps the vowel of "book".
-MEDIUM_WORDS = {"rook": "rookk"}
+MEDIUM_WORDS = {}
 # Words a voice says wrong in one sense only, per engine: {WORD: (SPELLING, SENSE)}. Code cannot tell the sense, so
 # Rook writes SPELLING itself, in what it says aloud, from the prompt's phonetic corrections (sense_section).
 # Both voices read "live" as the verb in most adjective uses.
@@ -1264,10 +1263,26 @@ def check_words():
     for broken in (b"{not json", b"[1, 2]", b'{"words": "nginx"}', b"\xff\xfe"):
         PRONUNCIATIONS.write_bytes(broken)
         assert respell("SQL us lighve") == "SQL us lyve", broken
-    # The medium voice alone says "rook" as "rookk", built in. An owner's entry for the word, in any case, wins.
-    assert respell("Rook and rook's.", "medium") == "Rookk and rookk's." and respell("Rook.") == "Rook."
+    # "Rook" stays as written on both voices by default; an owner's entry still overrides for its voice.
+    assert respell("Rook and rook's.", "medium") == "Rook and rook's." and respell("Rook.") == "Rook."
     PRONUNCIATIONS.write_text(json.dumps({"medium": {"Rook": "ruk"}}))
     assert respell("Rook and rook.", "medium") == "Ruk and rook."
+    # Built-in MEDIUM_WORDS apply to the medium voice only; an owner's entry (in any case) or medium_fixes: False wins.
+    saved_medium = dict(MEDIUM_WORDS)
+    try:
+        MEDIUM_WORDS["sample"] = "sahmple"
+        _pronounced[:] = [(), {}]
+        assert respell("Sample and sample's.", "medium") == "Sahmple and sahmple's." and respell("Sample.") == "Sample."
+        PRONUNCIATIONS.write_text(json.dumps({"medium": {"Sample": "samp"}}))
+        _pronounced[:] = [(), {}]
+        assert respell("Sample and sample.", "medium") == "Samp and sample."
+        PRONUNCIATIONS.write_text(json.dumps({"medium_fixes": False}))
+        _pronounced[:] = [(), {}]
+        assert respell("Sample", "medium") == "Sample"
+    finally:
+        MEDIUM_WORDS.clear()
+        MEDIUM_WORDS.update(saved_medium)
+        _pronounced[:] = [(), {}]
     # A word joined to another by an apostrophe is not whole, so no part of "lie've" or "I've" is respelled.
     PRONUNCIATIONS.write_text(json.dumps({"words": {"lie": "lye", "ve": "vee"}, "medium": {"Tear": "teer’d"}}))
     assert read_pronunciations()["medium"]["Tear"] == "teer'd"
@@ -1331,8 +1346,7 @@ def check_words():
     assert shown("Ledd melts. Eyefone runs. Esskyoo runs.") == "Lead melts. iPhone runs. SQL runs."
     assert respell("Ledd melts. Eyefone runs. Esskyoo runs.", "medium") == "Lead melts. eye phone runs. Sequel runs."
     PRONUNCIATIONS.unlink()
-    assert respell("SQL us") == "SQL us" and not pronunciations("small")
-    assert [s for _, s in pronunciations("medium")] == ["rookk"]  # The built-in medium words only.
+    assert respell("SQL us") == "SQL us" and not pronunciations("small") and not pronunciations("medium")
     PRONUNCIATIONS = saved
     print("Speech respelling: all checks passed.")
 
