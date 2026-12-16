@@ -5063,6 +5063,47 @@ def memory_command(argv):
     sys.exit("Usage: relay.py memory install-shared | remove-shared")
 
 
+def t3_auth_command(args):
+    """Run T3 Code's sanctioned MCP OAuth 2.1 browser approval flow so Rook's voice front end can steer threads."""
+    import t3_bridge
+
+    no_browser = False
+    timeout = 300.0
+    explicit_url = ""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--no-browser":
+            no_browser = True
+        elif arg == "--timeout" and i + 1 < len(args):
+            i += 1
+            timeout = max(10.0, float(args[i]))
+        elif arg == "--url" and i + 1 < len(args):
+            i += 1
+            explicit_url = args[i].strip()
+        else:
+            sys.exit("Usage: relay.py t3-auth [--no-browser] [--timeout SECONDS] [--url MCP_URL]")
+        i += 1
+
+    url = explicit_url
+    if not url:
+        runtime_file = Path.home() / ".t3/userdata/server-runtime.json"
+        try:
+            url = t3_mcp_url(json.loads(runtime_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            sys.exit(f"Could not find T3 Code's MCP URL from {runtime_file}: {exc}")
+
+    def show_url(auth_url):
+        print(f"Approval URL: {auth_url}", flush=True)
+
+    result = t3_bridge.oauth_pair(url, open_browser=False if no_browser else None,
+                                  timeout=timeout, on_url=show_url)
+    if not result.get("ok"):
+        sys.exit(result.get("error") or "T3 OAuth approval did not complete.")
+    print(f"Approved Rook Voice Front End on {result['url']} (verified={result['verified']}). Saved 0600 to {result['path']}.",
+          flush=True)
+
+
 def main():
     if sys.argv[1:2] and sys.argv[1].startswith("--check"):
         desk.refuse_real_state()
@@ -5094,6 +5135,8 @@ def main():
         return restart_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "deploy":
         return deploy_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "t3-auth":
+        return t3_auth_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] in ("snapshot", "restore"):
         import snapshot  # Loads only for its own command.
         return snapshot.command(sys.argv[1], sys.argv[2:])

@@ -1,13 +1,21 @@
 """Shared T3 MCP Streamable HTTP bridge with unrestricted pagination, idempotency, and CLI fallback."""
 
+import base64
+import hashlib
 import http.client
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import socket
+import subprocess
 import sys
-from urllib.parse import urlsplit
+import threading
+import time
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import desk
 
@@ -44,11 +52,16 @@ def load_mcp_credential(path=None) -> dict | None:
     return {"token": token, "url": str(data.get("url") or "").strip()}
 
 
-def save_mcp_credential(token: str, url: str = "", path=None) -> Path:
+def save_mcp_credential(token: str, url: str = "", path=None, *, extra: dict | None = None) -> Path:
     """Persist a dedicated mcp-client bearer credential with 0600 permissions."""
     target = Path(AUTH_FILE) if path is None else Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps({"token": token.strip(), "url": url.strip()}, indent=2) + "\n"
+    record = {"token": token.strip(), "url": url.strip()}
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if v is not None and k not in ("token", "url"):
+                record[k] = v
+    payload = json.dumps(record, indent=2) + "\n"
     tmp = target.with_suffix(target.suffix + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -61,6 +74,229 @@ def save_mcp_credential(token: str, url: str = "", path=None) -> Path:
     except OSError:
         pass
     return target
+
+
+def _http_json(method: str, url: str, *, body: bytes | None = None, content_type: str = "application/json",
+               timeout: float = 8.0) -> tuple[int, dict]:
+    parsed = urlsplit(url)
+    conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(parsed.scheme)
+    if conn_cls is None:
+        raise McpHttpError(f"Unsupported URL scheme {parsed.scheme!r}.")
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    headers = {"Accept": "application/json", "User-Agent": "Rook/t3-bridge", "Connection": "close"}
+    if body is not None:
+        headers["Content-Type"] = content_type
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        with conn.getresponse() as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed_body = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                parsed_body = {"raw": raw}
+            return resp.status, parsed_body if isinstance(parsed_body, dict) else {"data": parsed_body}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def pkce_pair() -> tuple[str, str]:
+    """Generate a standard RFC 7636 PKCE verifier and S256 challenge."""
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).decode("ascii").rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def discover_oauth(mcp_url: str, *, timeout: float = 5.0) -> dict:
+    """Discover T3 Code's MCP OAuth 2.1 endpoints via RFC 9728 and RFC 8414 well-known metadata."""
+    parsed = urlsplit(mcp_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    st1, res_meta = _http_json("GET", origin + "/.well-known/oauth-protected-resource", timeout=timeout)
+    if st1 != 200:
+        raise McpHttpError(f"OAuth resource discovery failed (HTTP {st1}).", status=st1)
+    auth_servers = res_meta.get("authorization_servers") or [origin]
+    issuer = str(auth_servers[0]).rstrip("/")
+    st2, auth_meta = _http_json("GET", issuer + "/.well-known/oauth-authorization-server", timeout=timeout)
+    if st2 != 200:
+        raise McpHttpError(f"OAuth server metadata failed (HTTP {st2}).", status=st2)
+    return {
+        "resource": str(res_meta.get("resource") or mcp_url),
+        "issuer": str(auth_meta.get("issuer") or issuer),
+        "authorization_endpoint": str(auth_meta.get("authorization_endpoint") or ""),
+        "token_endpoint": str(auth_meta.get("token_endpoint") or ""),
+        "registration_endpoint": str(auth_meta.get("registration_endpoint") or ""),
+        "scopes": list(auth_meta.get("scopes_supported") or res_meta.get("scopes_supported")
+                       or ["orchestration:read", "orchestration:operate"]),
+    }
+
+
+def register_oauth_client(registration_endpoint: str, redirect_uri: str, *,
+                          client_name: str = "Rook Voice Front End", timeout: float = 5.0) -> str:
+    """Register an ephemeral public PKCE client via RFC 7591 dynamic client registration."""
+    payload = json.dumps({
+        "client_name": client_name,
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    }).encode("utf-8")
+    status, data = _http_json("POST", registration_endpoint, body=payload, timeout=timeout)
+    client_id = str(data.get("client_id") or "").strip()
+    if status not in (200, 201) or not client_id:
+        raise McpHttpError(f"OAuth client registration failed (HTTP {status}): {data.get('error_description') or data.get('error') or ''}",
+                           status=status)
+    return client_id
+
+
+def exchange_oauth_code(token_endpoint: str, *, code: str, redirect_uri: str, client_id: str,
+                        code_verifier: str, resource: str, timeout: float = 8.0) -> dict:
+    """Exchange an OAuth authorization code and PKCE verifier for a bearer access token."""
+    form = urlencode({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "code_verifier": code_verifier,
+        "resource": resource,
+    }).encode("utf-8")
+    status, data = _http_json("POST", token_endpoint, body=form,
+                              content_type="application/x-www-form-urlencoded", timeout=timeout)
+    token = str(data.get("access_token") or "").strip()
+    if status != 200 or not token:
+        raise McpHttpError(f"OAuth token exchange failed (HTTP {status}): {data.get('error_description') or data.get('error') or ''}",
+                           status=status)
+    return data
+
+
+def _launch_browser_url(url: str) -> bool:
+    """Open an approval URL in the user's browser (preferring omarchy-launch-browser on Omarchy Linux)."""
+    candidates = []
+    if desk.IS_LINUX:
+        if exe := shutil.which("omarchy-launch-browser"):
+            candidates.append([exe, url])
+        if exe := shutil.which("xdg-open"):
+            candidates.append([exe, url])
+    elif desk.IS_MAC:
+        candidates.append(["open", url])
+    for cmd in candidates:
+        try:
+            subprocess.Popen(cmd, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def oauth_pair(mcp_url: str, *, client_name: str = "Rook Voice Front End", open_browser=None,
+               timeout: float = 300.0, auth_path=None, on_url=None) -> dict:
+    """Run the sanctioned MCP OAuth 2.1 + PKCE browser approval flow and save the approved bearer token (0600)."""
+    meta = discover_oauth(mcp_url)
+    for req_key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
+        if not meta.get(req_key):
+            raise McpHttpError(f"T3 OAuth metadata missing {req_key}.")
+    done = threading.Event()
+    outcome = {}
+
+    class CallbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            parts = urlsplit(self.path)
+            if parts.path != "/callback":
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = parse_qs(parts.query)
+            outcome["code"] = (qs.get("code") or [""])[0]
+            outcome["state"] = (qs.get("state") or [""])[0]
+            outcome["error"] = (qs.get("error") or [""])[0]
+            outcome["error_description"] = (qs.get("error_description") or [""])[0]
+            ok = bool(outcome["code"]) and not outcome["error"]
+            html = (
+                "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;'>"
+                "<h2>Rook Voice Front End approved</h2>"
+                "<p>You can close this tab and talk to Rook right away.</p></body></html>"
+                if ok else
+                "<!doctype html><html><body style='font-family:sans-serif;padding:2rem;'>"
+                "<h2>Rook approval did not complete</h2>"
+                f"<p>{outcome['error_description'] or outcome['error'] or 'Missing authorization code.'}</p></body></html>"
+            )
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(html.encode("utf-8"))
+            done.set()
+
+    server = HTTPServer(("127.0.0.1", 0), CallbackHandler)
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    client_id = register_oauth_client(meta["registration_endpoint"], redirect_uri, client_name=client_name)
+    verifier, challenge = pkce_pair()
+    state = secrets.token_urlsafe(24)
+    auth_url = meta["authorization_endpoint"] + "?" + urlencode({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "scope": " ".join(meta["scopes"]),
+        "resource": meta["resource"],
+    })
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+    thread.start()
+    try:
+        if on_url:
+            on_url(auth_url)
+        opened = False
+        if open_browser is not False:
+            launcher = open_browser if callable(open_browser) else _launch_browser_url
+            opened = bool(launcher(auth_url))
+        if not done.wait(timeout):
+            return {"ok": False, "error": f"Timed out after {int(timeout)} seconds waiting for browser approval.",
+                    "auth_url": auth_url, "opened": opened}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    if outcome.get("error"):
+        return {"ok": False, "error": outcome.get("error_description") or outcome["error"], "auth_url": auth_url}
+    if not outcome.get("code") or outcome.get("state") != state:
+        return {"ok": False, "error": "OAuth callback state mismatch or missing code."}
+
+    tok_data = exchange_oauth_code(
+        meta["token_endpoint"], code=outcome["code"], redirect_uri=redirect_uri,
+        client_id=client_id, code_verifier=verifier, resource=meta["resource"],
+    )
+    access_token = str(tok_data["access_token"]).strip()
+    expires_in = tok_data.get("expires_in")
+    expires_at = round(time.time() + float(expires_in), 1) if isinstance(expires_in, (int, float)) else None
+    saved = save_mcp_credential(access_token, meta["resource"], path=auth_path, extra={
+        "method": "oauth",
+        "client_id": client_id,
+        "token_endpoint": meta["token_endpoint"],
+        "refresh_token": tok_data.get("refresh_token"),
+        "expires_at": expires_at,
+        "scope": tok_data.get("scope") or " ".join(meta["scopes"]),
+    })
+    # Verify the approved token works immediately on /mcp.
+    verified = False
+    try:
+        bridge = T3McpBridge(meta["resource"], access_token, timeout=5.0)
+        bridge.initialize()
+        verified = True
+    except Exception:
+        verified = False
+    return {"ok": True, "path": str(saved), "url": meta["resource"], "verified": verified,
+            "scope": tok_data.get("scope") or " ".join(meta["scopes"])}
 
 
 def needs_shipping_approval(verbatim_words: str, brief_summary: str = "", new_work_name: str = "",
@@ -352,7 +588,49 @@ def _check():
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if self.path == "/.well-known/oauth-protected-resource":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"resource": origin + "/mcp", "authorization_servers": [origin],
+                                             "scopes_supported": ["orchestration:read", "orchestration:operate"]}).encode())
+                return
+            if self.path == "/.well-known/oauth-authorization-server":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "issuer": origin,
+                    "authorization_endpoint": origin + "/oauth/mcp/authorize",
+                    "token_endpoint": origin + "/oauth/mcp/token",
+                    "registration_endpoint": origin + "/oauth/mcp/register",
+                    "scopes_supported": ["orchestration:read", "orchestration:operate"],
+                }).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
         def do_POST(self):
+            if self.path == "/oauth/mcp/register":
+                reg = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert reg["token_endpoint_auth_method"] == "none" and reg["redirect_uris"]
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"client_id": "cid-rook-1"}).encode())
+                return
+            if self.path == "/oauth/mcp/token":
+                form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                assert form["grant_type"] == ["authorization_code"] and form["client_id"] == ["cid-rook-1"]
+                assert form["code"] == ["auth-code-9"] and form["code_verifier"][0]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"access_token": "good-token", "token_type": "Bearer",
+                                             "expires_in": 3600, "scope": "orchestration:read orchestration:operate"}).encode())
+                return
             assert self.path == "/mcp"
             auth = self.headers.get("Authorization")
             if auth != "Bearer good-token":
@@ -451,6 +729,26 @@ def _check():
             assert (os.stat(saved_path).st_mode & 0o777) == 0o600
             loaded = load_mcp_credential(saved_path)
             assert loaded == {"token": "secret-tok", "url": url}
+
+            # 7) Full OAuth 2.1 + PKCE discovery, registration, callback, exchange, and /mcp verify.
+            def sim_browser(auth_url):
+                qs = parse_qs(urlsplit(auth_url).query)
+                assert qs["code_challenge_method"] == ["S256"] and qs["client_id"] == ["cid-rook-1"]
+                cb = qs["redirect_uri"][0] + "?" + urlencode({"code": "auth-code-9", "state": qs["state"][0]})
+                def hit():
+                    cb_u = urlsplit(cb)
+                    c = http.client.HTTPConnection(cb_u.hostname, cb_u.port, timeout=2)
+                    c.request("GET", cb_u.path + "?" + cb_u.query)
+                    r = c.getresponse()
+                    assert r.status == 200
+                    r.read()
+                    c.close()
+                threading.Thread(target=hit, daemon=True).start()
+                return True
+
+            oauth_res = oauth_pair(url, open_browser=sim_browser, timeout=5.0, auth_path=saved_path)
+            assert oauth_res["ok"] and oauth_res["verified"]
+            assert load_mcp_credential(saved_path)["token"] == "good-token"
         finally:
             srv.shutdown()
             t.join()
