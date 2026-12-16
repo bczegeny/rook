@@ -241,6 +241,9 @@ run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run reflect "$SYS_PY" desktop/reflect.py
 run_pure realtime-front "$SYS_PY" desktop/realtime_front.py --check
 run_pure t3-bridge "$SYS_PY" desktop/t3_bridge.py --check
+run_pure vision-glance "$SYS_PY" desktop/vision_glance.py --check
+run_pure makase-plugin "$SYS_PY" plugins/makase/commands.py --check
+run_pure omarchy-window "$SYS_PY" plugins/omarchy/commands.py --check
 run_pure peek "$SYS_PY" desktop/peek.py --check
 run_pure boundaries "$SYS_PY" scripts/check_boundaries.py
 run lint "$SYS_PY" scripts/check_lint.py

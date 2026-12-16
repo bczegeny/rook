@@ -537,6 +537,12 @@ TOOLS = [
            "include_screenshot": {"type": "boolean"}},
           ("instruction",)),
 ]
+LOOK_AT_SCREEN_TOOL = _tool(
+    "look_at_screen",
+    "Inspect what is currently on screen using the local vision sidecar. Supports focused window, current monitor, full desktop, or any named window.",
+    {"question": {"type": "string"}, "target": {"type": "string", "description": "focused, monitor, full_desktop, or a window name"}},
+    ("question",),
+)
 
 
 def _active_work():
@@ -737,7 +743,8 @@ class RealtimeFront:
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
                  presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
                  can_speak_cb=None, on_status=None, on_event=None,
-                 drain_main_delta_cb=None, commit_main_delta_cb=None):
+                 drain_main_delta_cb=None, commit_main_delta_cb=None,
+                 vision_cb=None, plugin_tools=(), plugin_tool_cb=None):
         self.config = config
         self.dispatch_backend = dispatch_backend
         self.on_speak = on_speak
@@ -747,7 +754,23 @@ class RealtimeFront:
         self.on_event = on_event
         self.drain_main_delta_cb = drain_main_delta_cb
         self.commit_main_delta_cb = commit_main_delta_cb
+        self.vision_cb = vision_cb
+        self.plugin_tool_cb = plugin_tool_cb
         self.clipboard_cb = clipboard_cb
+        self.tools = list(TOOLS)
+        reserved = {t["function"]["name"] for t in self.tools}
+        if vision_cb is not None:
+            self.tools.append(LOOK_AT_SCREEN_TOOL)
+            reserved.add("look_at_screen")
+        self._plugin_tools = {}
+        for spec in plugin_tools or ():
+            name = spec.get("name")
+            if not name or name in reserved:
+                continue
+            reserved.add(name)
+            self._plugin_tools[name] = spec
+            self.tools.append({"type": "function", "function": {
+                "name": name, "description": spec["description"], "parameters": spec["parameters"]}})
         self.actions = {"media_control": media_cb, "manage_timer": timer_manage_cb, "open_url": open_url_cb,
                         "set_presence_mode": presence_cb, "set_voice_setting": voice_setting_cb, "set_dark_mode": dark_cb}
         self._backend_digest = []
@@ -827,7 +850,7 @@ class RealtimeFront:
         conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(url.scheme)
         if conn_cls is None:
             return
-        payload = {"model": self.config["model"], "messages": warm_messages, "tools": TOOLS, "stream": False,
+        payload = {"model": self.config["model"], "messages": warm_messages, "tools": self.tools, "stream": False,
                    "max_tokens": 1, "temperature": 0.0}
         headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front-warm", "Connection": "close"}
         if key := self.config.get("api_key"):
@@ -1025,7 +1048,7 @@ class RealtimeFront:
                          "decisions, requests, actions, results and open questions. Use plain text and no tools."})
         ok = False
         try:
-            message, _ = await asyncio.to_thread(self._request, messages, TOOLS)
+            message, _ = await asyncio.to_thread(self._request, messages, self.tools)
             summary = clean_spoken(message.get("content"))
             if not summary or message.get("tool_calls") or "<tool_call>" in message["content"]:
                 return
@@ -1116,10 +1139,25 @@ class RealtimeFront:
                 return {"error": "Clipboard access is unavailable."}
             result = self.clipboard_cb()
             return await result if inspect.isawaitable(result) else result
+        if name == "look_at_screen":
+            if not self.vision_cb:
+                return {"ok": False, "use_handoff": True, "reason": "Local vision sidecar is unavailable."}
+            question = str(args.get("question") or "").strip()
+            if not question:
+                return {"error": "Supply a question about the screen."}
+            target = str(args.get("target") or "focused").strip()
+            result = self.vision_cb(question=question, target=target)
+            return await result if inspect.isawaitable(result) else result
         if followup or handoffs:
             return {"error": "Action tools are disabled during completion follow-ups."}
         if self._closed:
             return {"error": "This tool is unavailable."}
+        if name in self._plugin_tools:
+            if not self.plugin_tool_cb:
+                return {"error": "Plugin tool runner is unavailable."}
+            spec = self._plugin_tools[name]
+            result = self.plugin_tool_cb(spec["plugin"], spec["relay_command"], name, args, spec.get("timeout_s", 3.0))
+            return await result if inspect.isawaitable(result) else result
         if name in self.actions:
             return await self._desktop_action(name, args)
         if name == "send_to_t3_thread":
@@ -1164,9 +1202,11 @@ class RealtimeFront:
         update = {"handoff_id": handoff_id, "instruction": instruction, "ok": result["ok"], "summary": summary}
         await self._turn("Completion update: " + json.dumps(update), details=summary)
 
-    async def handle_turn(self, text="", *, audio_wav=None, source="spoken", context_note="", shots_cb=None) -> dict:
+    async def handle_turn(self, text="", *, audio_wav=None, source="spoken", context_note="",
+                          glance_note="", shots_cb=None) -> dict:
+        combined_ctx = "\n\n".join(filter(None, (context_note, glance_note)))
         return await self._turn(text, audio_wav=audio_wav if source == "spoken" else None,
-                                context_note=context_note, shots_cb=shots_cb)
+                                context_note=combined_ctx, shots_cb=shots_cb)
 
     def schedule_rook_update(self, *, spoken, details="", source="watch"):
         if self._closed:
@@ -1296,7 +1336,7 @@ class RealtimeFront:
                     round_began = time.monotonic()
                     round_timings = {}
                     rounds += 1
-                    message = await asyncio.to_thread(self._complete_stream, messages, TOOLS,
+                    message = await asyncio.to_thread(self._complete_stream, messages, self.tools,
                                                       on_sentence=callback, gen=gen, timings_out=round_timings)
                     round_ms.append(round((time.monotonic() - round_began) * 1000))
                     if round_timings:
@@ -1366,6 +1406,16 @@ class RealtimeFront:
                                     "_extra_shots": (img_bytes,) if img_bytes else (),
                                 }, handoffs, False)
                             elif name == "read_clipboard":
+                                round_terminal_only = False
+                            elif name == "look_at_screen" and result.get("use_handoff"):
+                                used.append("handoff_to_rook")
+                                result = await self._call("handoff_to_rook", {
+                                    "instruction": args.get("question") or text or "Inspect what is on screen.",
+                                    "context": result.get("reason", "Local vision sidecar escalated screenshot."),
+                                    "include_screenshot": True,
+                                    **({"_shots_cb": shots_cb} if shots_cb is not None else {}),
+                                }, handoffs, False)
+                            elif name == "look_at_screen":
                                 round_terminal_only = False
                             elif name == "send_to_t3_thread" and result.get("uncertain"):
                                 round_had_error = True
@@ -2126,6 +2176,32 @@ async def _check():
             await warm_task
             assert any(name == "realtime_warm" and kw.get("ok") and kw.get("cache_n") == 21500 for name, kw in events)
             config["warm_prefix"] = False
+            # Phase 2 glue check: look_at_screen (direct + escalation) and active plugin front_tools dispatch.
+            plugin_calls = []
+            vision_calls = []
+            front_ext = RealtimeFront(
+                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                vision_cb=lambda question, target="focused": (
+                    vision_calls.append((question, target))
+                    or ({"ok": True, "answer": "Green check on DP-1."} if target != "offline"
+                        else {"ok": False, "use_handoff": True, "reason": "Sidecar down."})),
+                plugin_tools=[{"plugin": "omarchy", "name": "window", "description": "Window control",
+                               "parameters": {"type": "object", "properties": {"action": {"type": "string"}}},
+                               "relay_command": "omarchy-window", "timeout_s": 3.0}],
+                plugin_tool_cb=lambda pid, rcmd, tname, a, t: (
+                    plugin_calls.append((pid, rcmd, tname, a)) or {"ok": True, "window": "Shell"}))
+            assert any(t["function"]["name"] == "look_at_screen" for t in front_ext.tools)
+            assert any(t["function"]["name"] == "window" for t in front_ext.tools)
+            replies.extend([{"tool_calls": [call("look_at_screen", question="Status?", target="monitor"),
+                                            call("window", action="center", target="Shell")]},
+                            {"content": "It is green and centered."}])
+            r_ext = await front_ext.handle_turn("Check monitor and center Shell.", source="typed",
+                                                glance_note="[Screen glance (DP-1)]\nTerminal visible.")
+            assert r_ext["ok"] and r_ext["tools"] == ["look_at_screen", "window"]
+            assert vision_calls == [("Status?", "monitor")]
+            assert plugin_calls == [("omarchy", "omarchy-window", "window", {"action": "center", "target": "Shell"})]
+            assert "[Screen glance (DP-1)]" in requests[-2]["messages"][-1]["content"]
+            await front_ext.close()
         finally:
             server.shutdown()
             thread.join()

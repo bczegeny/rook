@@ -139,8 +139,10 @@ import media  # Desktop media attention, MPRIS playback control, and music ducki
 import memory  # Rook's own self-contained memory when the owner's shared hook is absent.
 import models  # Live T3 model table reconciliation and role/family selection.
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
+import plugin_loader
 import realtime_front
 import t3_bridge
+import vision_glance
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
 import session_record  # B2b: the record a planned stop leaves, so the next start can resume the agent's session.
@@ -3676,8 +3678,14 @@ class Companion:
         self.exit_code = 0
         # The main agent, chosen once per start by the agent settings. With none, it is Claude Code as always.
         saved_settings = relay.read_settings()[0]
+        self.vision_sidecar = None
+        self._rt_glance_task = None
         front = realtime_front.config_from_env_and_settings(args, saved_settings)
         if front["enabled"]:
+            if front.get("vision_url"):
+                self.vision_sidecar = vision_glance.VisionSidecar(front["vision_url"], api_key=front.get("api_key", ""))
+            reserved_tools = {t["function"]["name"] for t in realtime_front.TOOLS} | {"look_at_screen"}
+            active_plugin_tools = plugin_loader.front_tools(reserved_names=reserved_tools)
             self.realtime_front = realtime_front.RealtimeFront(
                 front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
                 t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
@@ -3694,6 +3702,9 @@ class Companion:
                 on_event=self.log,
                 drain_main_delta_cb=self.realtime_drain_main_delta,
                 commit_main_delta_cb=self.realtime_commit_main_delta,
+                vision_cb=self.realtime_look_at_screen if self.vision_sidecar is not None else None,
+                plugin_tools=active_plugin_tools,
+                plugin_tool_cb=self.realtime_run_plugin_tool,
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
@@ -10093,6 +10104,10 @@ class Companion:
         self.recording_task = self.loop.create_task(self.record(released))
         if self.realtime_front is not None:
             self.realtime_front.schedule_health_probe()
+            if self.vision_sidecar is not None and not self.gone_dark():
+                if self._rt_glance_task and not self._rt_glance_task.done():
+                    self._rt_glance_task.cancel()
+                self._rt_glance_task = self.loop.create_task(self.realtime_press_glance())
         threading.Thread(target=self.talk_cue, daemon=True).start()  # A press never waits on the cue.
         return self.recording_task
 
@@ -10545,6 +10560,63 @@ class Companion:
                           "status": status, "in_flight": active, "waiting_on_owner": waiting})
         return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
+    async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0) -> dict:
+        """Execute an active plugin's validated front_tools command in a relay subprocess (zero shell, zero direct import)."""
+        if plugin_loader.active_command(plugin_id, relay_command) is None:
+            return {"ok": False, "error": f"Plugin {plugin_id!r} is not active or does not own {relay_command!r}."}
+        argv = [_desk.python_exe(), str(ROOT / "desktop/relay.py"), relay_command, tool_name]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            raw_in = json.dumps(args or {}).encode("utf-8")
+            stdout, stderr = await asyncio.wait_for(proc.communicate(raw_in), timeout=float(timeout_s))
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            return {"ok": False, "error": f"Plugin tool {tool_name} timed out."}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        text = (stdout or b"").decode("utf-8", errors="replace").strip()
+        if text:
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, dict):
+                    return parsed
+            except ValueError:
+                pass
+        if proc.returncode != 0:
+            err = (stderr or b"").decode("utf-8", errors="replace").strip()
+            return {"ok": False, "error": err or f"Plugin tool {tool_name} failed."}
+        return {"ok": True, "output": text}
+
+    async def realtime_press_glance(self) -> str:
+        """Capture focused screen strictly in memory on talk-key press and summarize via the stateless VLM sidecar."""
+        if self.vision_sidecar is None or self.gone_dark():
+            return ""
+        allowed = relay.settings.screenshots_in_force(relay.read_settings()[0])[0] == "on"
+        cap = await asyncio.to_thread(vision_glance.capture_in_memory, "focused",
+                                      screenshots_allowed=allowed, dark_mode=self.gone_dark())
+        if not cap.get("ok"):
+            return ""
+        res = await asyncio.to_thread(self.vision_sidecar.glance, cap)
+        if not res.get("ok") or res.get("unchanged") or not res.get("card"):
+            return ""
+        lbl = res.get("label") or "screen"
+        return f"[Screen glance ({lbl})]\n{res['card']}"
+
+    async def realtime_look_at_screen(self, question: str, target: str = "focused") -> dict:
+        """On-demand full-res in-memory screen inspection across focused window, monitor, full desktop, or named window."""
+        if self.vision_sidecar is None:
+            return {"ok": False, "use_handoff": True, "reason": "No local vision sidecar configured."}
+        allowed = relay.settings.screenshots_in_force(relay.read_settings()[0])[0] == "on"
+        cap = await asyncio.to_thread(vision_glance.capture_in_memory, target,
+                                      screenshots_allowed=allowed, dark_mode=self.gone_dark())
+        if not cap.get("ok"):
+            return cap
+        return await asyncio.to_thread(self.vision_sidecar.inspect_screen, cap, question)
+
     def _t3_mcp_bridge(self):
         cred = t3_bridge.load_mcp_credential()
         if not cred:
@@ -10882,8 +10954,20 @@ class Companion:
 
         if not self.is_listening():
             self.show("thinking", quiet=False, activity="")
+        glance_note = ""
+        gtask = getattr(self, "_rt_glance_task", None)
+        if gtask is not None:
+            self._rt_glance_task = None
+            if gtask.done() and not gtask.cancelled():
+                try:
+                    glance_note = gtask.result() or ""
+                except Exception:
+                    glance_note = ""
+            else:
+                gtask.cancel()
         result = await self.realtime_front.handle_turn(
             text=text, audio_wav=audio_wav, source=source, context_note=context_note,
+            glance_note=glance_note,
             shots_cb=take_shots if shots_task is not None else None)
         telemetry = result.get("telemetry") or {}
         extra_log = {k: v for k, v in telemetry.items() if v is not None}

@@ -1,0 +1,56 @@
+{
+  "name": "Makase",
+  "version": "0.1.0",
+  "description": "Fast local CPU Omarchy settings control via Makase with bound proposal confirmation and safe undo.",
+  "activation": "auto",
+  "detect": {
+    "platform": "linux",
+    "commands_on_path": ["makase"]
+  },
+  "commands": {
+    "module": "commands.py",
+    "names": ["makase-front"]
+  },
+  "hook_policy": {
+    "relay_commands": ["makase-front"]
+  },
+  "front_tools": [
+    {
+      "name": "desktop_setting",
+      "description": "Ask Makase (local CPU) to plan or apply an Omarchy desktop setting, theme, font, bar, volume, brightness, Wi-Fi, Bluetooth, power, or menu action. Never use for undo.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "request": {"type": "string", "description": "Plain-English setting change request."},
+          "turn_id": {"type": "string", "description": "Optional current turn identifier."}
+        },
+        "required": ["request"]
+      },
+      "relay_command": "makase-front",
+      "timeout_s": 4.0
+    },
+    {
+      "name": "desktop_confirm",
+      "description": "Apply a previously proposed Makase setting change after the owner explicitly confirmed it.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "proposal_id": {"type": "string", "description": "Exact proposal ID from desktop_setting."}
+        },
+        "required": ["proposal_id"]
+      },
+      "relay_command": "makase-front",
+      "timeout_s": 4.0
+    },
+    {
+      "name": "desktop_undo",
+      "description": "Undo the last undoable Makase desktop setting change.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "relay_command": "makase-front",
+      "timeout_s": 4.0
+    }
+  ]
+}
