@@ -820,6 +820,7 @@ class SpatialDrag:
         h.hold = self.pending_gen = None
         self.request = request
         token = self.token = str(uuid.uuid4()).upper()
+        h.update_mouse_timer(True)
         self.generation += 1
         self.seq = 0
         self.finishing = self.settling = False
@@ -1062,7 +1063,9 @@ class Host:
         self.hits_version = 0
         self.loaded = self.peek = self.docked = self.panel_open = self.quick_open = False
         self.at_rest = True
-        self.dock, self.hits, self.monitors, self.timers = {}, [], [], []
+        self.dock, self.hits, self.monitors = {}, [], []
+        self.follow_timer = self.mouse_timer = None
+        self.mouse_interval = 0.05
         self.drag = SpatialDrag(self)
         self.smoke = args.smoke_seconds is not None
 
@@ -1374,6 +1377,15 @@ class Host:
         self.mouse_cache = self.hover_pos = None
         self.update_mouse(event=event, from_global=from_global)
 
+    def update_mouse_timer(self, interactive):
+        idle = (not interactive and not self.drag.token and not (self.dust and self.dust.planet_hit)
+                and len(self.monitors) == 2 and all(self.monitors))
+        interval = 0.25 if idle else 0.05
+        if self.mouse_timer and interval != self.mouse_interval:
+            self.mouse_timer.invalidate()
+            self.mouse_interval = interval
+            self.mouse_timer = timer(interval, self.update_mouse)
+
     def update_mouse(self, clock=None, event=None, from_global=False):
         take = False
         interactive = not self.panel.ignoresMouseEvents()
@@ -1384,6 +1396,7 @@ class Host:
             pos = (round(at.x, 1), round(at.y, 1))
             key = (*pos, pressed, frame, self.hits_version, interactive)
             if not self.drag.token and key == self.mouse_cache and not (from_global and interactive and pos != self.hover_pos):
+                self.update_mouse_timer(interactive)
                 return
             self.mouse_cache = key
             page = (at.x - frame.origin.x, A.NSMaxY(frame) - at.y)
@@ -1410,6 +1423,7 @@ class Host:
             self.hover_pos = pos
             point = self.panel.convertPointFromScreen_(at)
             self.mouse_move(point, event.modifierFlags(), event.timestamp(), "move")
+        self.update_mouse_timer(take)
 
     def hand_back(self):
         self.panel.orderOut_(None)
@@ -1719,7 +1733,8 @@ class Host:
         if token := os.environ.get("ROOK_PRESENCE_TOKEN"):
             request.setValue_forHTTPHeaderField_(token, "X-Rook-Presence-Token")
         web.loadRequest_(request)
-        self.timers = [timer(1, self.follow_active), timer(0.05, self.update_mouse)]
+        self.follow_timer = timer(1, self.follow_active)
+        self.mouse_timer = timer(self.mouse_interval, self.update_mouse)
 
         def global_mouse(event):
             self.update_planet(event, from_global=True)
@@ -1741,8 +1756,10 @@ class Host:
 
     def stop(self):
         import WebKit as W
-        for clock in self.timers:
-            clock.invalidate()
+        for clock in (self.follow_timer, self.mouse_timer):
+            if clock:
+                clock.invalidate()
+        self.follow_timer = self.mouse_timer = None
         for monitor in self.monitors:
             if monitor:
                 A.NSEvent.removeMonitor_(monitor)
@@ -2164,6 +2181,31 @@ def self_check():
         host.update_mouse()
         assert ignored[0] and sent_moves[-1][3] == "exit"
         js_mock.assert_called_with("window.rookPresenceHost?.clearHover()")
+    with patch.dict(globals(), A=fake_a, NS=Mock(), timer=lambda seconds, _: Mock(interval=seconds)), \
+            patch.dict(sys.modules, WebKit=Mock()):
+        host.monitors = [Mock(), Mock()]
+        host.follow_timer, host.mouse_timer = Mock(), Mock()
+        follow, first = host.follow_timer, host.mouse_timer
+        host.update_mouse()
+        first.invalidate.assert_called_once()
+        assert host.mouse_timer.interval == 0.25
+        for interactive, dragging, planet, monitors in (
+                (True, False, False, [1, 1]), (False, True, False, [1, 1]), (False, False, True, [1, 1]),
+                (False, False, False, [None, 1]), (False, False, False, [1, None])):
+            slow = host.mouse_timer
+            host.drag.token, host.dust, host.monitors = dragging, Mock(planet_hit=planet), monitors
+            host.update_mouse_timer(interactive)
+            assert host.mouse_timer.interval == 0.05
+            slow.invalidate.assert_called_once()
+            host.drag.token, host.dust, host.monitors = None, None, [1, 1]
+            host.update_mouse_timer(False)
+            assert host.mouse_timer.interval == 0.25
+        last = host.mouse_timer
+        host.quick = host.workspace = host.controller = Mock()
+        host.delegate = host.activation = host.activity = Mock()
+        host.stop()
+        last.invalidate.assert_called_once()
+        follow.invalidate.assert_called_once()
     host.drag.origin = {"mode": "companion", "revision": 3}
     leave_comp = {"session": host.session, "gen": 0, "revision": 3, "mode": "peek", "origin": "companion",
                   "side": "left", "event": "mode_commit", "monitor": "5", "rx": 0.2, "ry": 0.8}
