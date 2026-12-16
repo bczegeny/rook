@@ -268,15 +268,31 @@ def check_settings():
         assert json.loads((base / "state/rook/peek.json").read_text())["spots"][""] == [0.5, 0.14]
         assert "Saved presence_mode = overlay." in run_cli("peek", "close").stdout
         assert "Start Rook" in run_cli("quick-type").stderr
-        defaults = run_cli("get", "speed", "voice_muted", "call_hold", "pair_on_loopback").stdout
+        switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"),
+                    ("pair_on_loopback", "off", "on"), ("media_key", "on", "off"))
+        defaults = run_cli("get", "speed", *(key for key, _, _ in switches)).stdout
         assert "speed: 70 of 100 (higher is faster, default) [-0.2]" in defaults, defaults
-        switches = (("call_hold", "on", "off"), ("voice_muted", "off", "on"), ("pair_on_loopback", "off", "on"))
         for key, old, new in switches:
             assert f"{key}: {old} (default)" in defaults
             assert "must be on or off" in run_cli("set", key, "sometimes").stderr
             assert f"Saved {key} = {new}." in run_cli("set", key, new).stdout
             assert f"{key}: {new} (settings file)" in run_cli("get", key).stdout
             assert f"Saved {key} = {old}." in run_cli("set", key, "previous").stdout
+        # Local status and a command that cannot reach Rook both honour the saved play/pause setting.
+        import media
+
+        def local_control(action, target):
+            assert not desk.PLATFORM.media_key_enabled
+            return True, ""
+
+        with patch.object(desk, "IS_MAC", True), patch.object(desk, "mac_install", return_value=("python", "Rook")), \
+                patch.object(desk.PLATFORM, "media_key_enabled", True), patch("builtins.print"), \
+                patch.dict(globals(), read_settings=lambda: ({"media_key": "off"}, {}), ask_rook=lambda *a, **kw: None), \
+                patch.object(media, "control", side_effect=local_control) as control:
+            for action in ("status", "pause"):
+                desk.PLATFORM.media_key_enabled = True
+                media_command([action])
+                control.assert_called_with(action, None)
         settings_path.write_text(json.dumps(initial, indent=2) + "\n")
         got = run_cli("get")
         assert got.returncode == 0, got.stderr
@@ -779,8 +795,10 @@ def check_settings():
             assert "DP-1" in run_cli("set", "presence_mode", "peek").stdout
             assert asked[-1] == ("peek", json.dumps({"action": "open"}))
             for key, old, new in switches:
-                assert f"{key} is now {new}." in run_cli("set", key, new).stdout
+                assert f"{key}: {old} (live)" in run_cli("get", key).stdout
+                assert f"{key} is now {new}." in run_cli("set", key, new.capitalize()).stdout
                 assert f"{key}: {new} (live)" in run_cli("get", key).stdout
+                assert "must be on or off" in run_cli("set", key, "maybe").stderr
                 assert f"{key} is now {old}." in run_cli("set", key, "previous").stdout
             live = run_cli("set", "speed", "70")
             assert live.returncode == 0, (live.stdout, live.stderr)
@@ -1411,12 +1429,6 @@ esac
             assert "must be on or off" in run_cli("set", "side_chat", "maybe").stderr
             assert "Saved side_chat = off. A side question is an ordinary request again." in run_cli(
                 "set", "side_chat", "previous").stdout
-            # pair_on_loopback: live toggle on/off/previous through running Rook, rejects invalid values.
-            assert "pair_on_loopback: off (live)" in run_cli("get", "pair_on_loopback").stdout
-            assert "pair_on_loopback is now on." in run_cli("set", "pair_on_loopback", "On").stdout
-            assert "pair_on_loopback: on (live)" in run_cli("get", "pair_on_loopback").stdout
-            assert "must be on or off" in run_cli("set", "pair_on_loopback", "maybe").stderr
-            assert "pair_on_loopback is now off." in run_cli("set", "pair_on_loopback", "previous").stdout
             # relay.py ask --side passes the flag to Rook's ask request, with the words as they are.
             import contextlib
             import io

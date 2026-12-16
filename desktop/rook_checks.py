@@ -7749,6 +7749,27 @@ def check_speech():
         assert await reading == [] and not (await releasing)["released"] and c.media_ducker.call_hold
         assert await c.microphone_busy() == [caller]
 
+        # Turning the Mac play/pause key off mid-speech forgets only players that need the key to resume.
+        c.args.hold_key = relay.settings.HOLD_KEYS
+        c.agent_name, c.agent_choice, c.fallback = "claude", {}, None
+        c.harness.model, c.harness.effort, c.harness.permission_mode = None, None, "full"
+        c.medium_problems, c.assistant_name, c.recogniser_model = (0, None), "Rook", None
+        spotify = {"bus": "org.mpris.MediaPlayer2.spotify"}
+        c.hush_paused = [{"bus": _desk.MAC_KEY_BUS + "Chrome"}, spotify]
+        try:
+            with patch.object(c, "start_voice", return_value=None) as start:
+                for mode in ("off", "on"):
+                    with patch.object(relay, "read_settings", return_value=({"media_key": mode}, {})):
+                        applied = await c.request("apply", "")
+                        assert applied["ok"] and applied["settings"]["media_key"] == c.media_key == mode
+                        assert _desk.PLATFORM.media_key_enabled == (mode == "on") and c.hush_paused == [spotify]
+                        live = (await c.request("get", ""))["settings"]
+                        assert live["media_key"] == {"value": mode, "source": "settings file"}
+                    c.voice = None  # A live control must not start a missing worker either.
+                start.assert_not_called()
+        finally:
+            _desk.PLATFORM.media_key_enabled = True
+
         # 17. WoW Friend respelling: captions keep the written text while both voice engines receive "wow friend".
         import speech
         for written, spoken_want in (

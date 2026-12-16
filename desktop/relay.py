@@ -54,7 +54,8 @@ relay.py forge <new|bake|list> ...
 relay.py set KEY VALUE [--say TEXT]
                             Change one setting and apply it in the running Rook. VALUE may be "previous".
                             call_hold on holds messages during calls. voice_muted on silences Rook's voice.
-                            Both take on, off or previous.
+                            media_key off stops Rook pressing play/pause for browsers and video players on macOS.
+                            All three take on, off or previous.
                             presence_mode takes overlay or peek. quick_key takes a chord such as Alt+Space or off.
                             With --say, Rook speaks TEXT as part of the change: a new voice says it, and a
                             new font shows it as a caption. agent, agent_model, and agent_effort only save:
@@ -655,7 +656,7 @@ def settings_command(argv):
             for key, default in (("voice_engine", VOICE_ENGINES[0]), ("voice_medium", MEDIUM_VOICES[0]),
                                  ("voice_pace", settings.DEFAULT_VOICE_PACE), ("call_hold", settings.CALL_HOLD),
                                  ("voice_muted", settings.VOICE_MUTED),
-                                 ("pair_on_loopback", settings.PAIR_ON_LOOPBACK)):
+                                 ("pair_on_loopback", settings.PAIR_ON_LOOPBACK), ("media_key", settings.MEDIA_KEY)):
                 if key not in saved_file:
                     values[key] = {"value": default, "source": "default"}
         values["medium_voice_url"] = (
@@ -1118,7 +1119,8 @@ def settings_command(argv):
     in_force = ({k: v["value"] for k, v in running["settings"].items()} if running and running.get("ok")
                 else {"voice_engine": VOICE_ENGINES[0], "voice_medium": MEDIUM_VOICES[0],
                       "voice_pace": settings.DEFAULT_VOICE_PACE, "call_hold": settings.CALL_HOLD,
-                      "voice_muted": settings.VOICE_MUTED, "pair_on_loopback": settings.PAIR_ON_LOOPBACK, **saved,
+                      "voice_muted": settings.VOICE_MUTED, "pair_on_loopback": settings.PAIR_ON_LOOPBACK,
+                      "media_key": settings.MEDIA_KEY, **saved,
                       "listen_after": listen_after_in_force(saved)[0],
                       "smart_turn": smart_turn_in_force(saved)[0],
                       "smart_turn_threshold": smart_turn_threshold_in_force(saved)[0],
@@ -1245,7 +1247,7 @@ def settings_command(argv):
             leave(f"smart_turn must be {' or '.join(SMART_TURNS)}. {value} is not one of them.")
         if value != "off":
             fetch_smart_turn_model()
-    elif key in ("call_hold", "voice_muted", "pair_on_loopback"):
+    elif key in ("call_hold", "voice_muted", "pair_on_loopback", "media_key"):
         value = value.lower()
         if key not in valid({key: value}):
             leave(f"{key} must be on or off. {value} is not one of them.")
@@ -1382,7 +1384,7 @@ def settings_command(argv):
     if key == "smart_turn":
         utter(f"Smart turn detection is now {applied.get('smart_turn')}, starting from the next listen window.{left_note}")
         return
-    if key in ("call_hold", "voice_muted", "pair_on_loopback"):
+    if key in ("call_hold", "voice_muted", "pair_on_loopback", "media_key"):
         utter(f"{key} is now {applied[key]}.{left_note}")
         return
     if key == "speak_thoughts":
@@ -3069,6 +3071,7 @@ def media_command(argv):
                 sys.exit(answer.get("error") or "Rook could not confirm the media command.")
             print(answer["output"])
             return
+    desk.PLATFORM.media_key_enabled = settings.media_key_in_force(read_settings()[0])[0] == "on"
     ok, output = media.control(action, target)
     if not ok:
         sys.exit(output)

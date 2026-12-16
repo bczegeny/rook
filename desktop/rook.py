@@ -3282,6 +3282,7 @@ class Companion:
     call_changed = None
     voice_muted = relay.settings.VOICE_MUTED
     pair_on_loopback = relay.settings.PAIR_ON_LOOPBACK
+    media_key = relay.settings.MEDIA_KEY
     speech_rate = SECONDS_PER_CHAR
     media_ducker = None  # Media music ducker with crash-safe restore guard; initialized in __init__.
     duck_task = None  # Serialized duck/restore task on the event loop.
@@ -3640,6 +3641,8 @@ class Companion:
         self.media_ducker.call_hold = self.call_hold == "on"
         self.voice_muted = relay.settings.voice_muted_in_force(saved_settings)[0]
         self.pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved_settings)[0]
+        self.media_key = relay.settings.media_key_in_force(saved_settings)[0]
+        _desk.PLATFORM.media_key_enabled = self.media_key == "on"
         self.agent_choice = {key: value for key, value in saved_settings.items() if key in relay.AGENT_SETTINGS}
         self.harness, problem = harness.pick(self.agent_choice)
         self.speak_thoughts = relay.speak_thoughts_in_force(saved_settings)[0]
@@ -8159,6 +8162,7 @@ class Companion:
                                              "call_hold": dict(zip(("value", "source"), relay.settings.call_hold_in_force(saved))),
                                              "voice_muted": dict(zip(("value", "source"), relay.settings.voice_muted_in_force(saved))),
                                              "pair_on_loopback": dict(zip(("value", "source"), relay.settings.pair_on_loopback_in_force(saved))),
+                                             "media_key": dict(zip(("value", "source"), relay.settings.media_key_in_force(saved))),
                                              "listen_after": {"value": listen, "source": listen_source},
                                              "smart_turn": {"value": st_mode, "source": st_source},
                                              "smart_turn_threshold": {"value": st_thresh, "source": st_thresh_source},
@@ -8216,13 +8220,14 @@ class Companion:
                 eng = settings.get("voice_engine")
                 vkey = "voice_medium" if eng == "medium" else "cloud_voice" if eng == "cloud" else "voice"
                 return (eng, settings.get(vkey), settings.get("voice_pace"))
-            # Call hold and mute are live controls, independent of the worker's voice and model.
+            # These live controls are independent of the worker's voice and model.
             saved = relay.read_settings()[0]
             call_hold = relay.settings.call_hold_in_force(saved)[0]
             voice_muted = relay.settings.voice_muted_in_force(saved)[0]
             pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved)[0]
-            controls_changed = (call_hold, voice_muted, pair_on_loopback) != (
-                self.call_hold, self.voice_muted, self.pair_on_loopback)
+            media_key = relay.settings.media_key_in_force(saved)[0]
+            controls_changed = (call_hold, voice_muted, pair_on_loopback, media_key) != (
+                self.call_hold, self.voice_muted, self.pair_on_loopback, self.media_key)
             if worker(values) != worker(self.voice_settings) or (
                     not controls_changed and (not self.voice or self.voice.returncode is not None)):
                 # The new worker loads beside the old one, which keeps speaking, so Rook stays responsive.
@@ -8262,6 +8267,10 @@ class Companion:
                 if was == "medium" and engine != "medium":
                     self.loop.run_in_executor(None, relay.medium_voice, "/unload")  # Frees nimbus-pc's graphics card.
             self.set_call_hold(call_hold)
+            self.media_key = media_key
+            _desk.PLATFORM.media_key_enabled = media_key == "on"
+            if media_key == "off" and self.hush_paused:
+                self.hush_paused = [p for p in self.hush_paused if not str(p.get("bus", "")).startswith(_desk.MAC_KEY_BUS)]
             if self.voice_muted != voice_muted:
                 self.voice_muted = voice_muted
                 if self.voice and self.voice.returncode is None:
@@ -8293,6 +8302,7 @@ class Companion:
                                              "companion_home": relay.companion_home_in_force(saved)[0],
                                              "call_hold": self.call_hold, "voice_muted": self.voice_muted,
                                              "pair_on_loopback": self.pair_on_loopback,
+                                             "media_key": self.media_key,
                                              "listen_after": relay.listen_after_in_force(saved)[0],
                                              "smart_turn": relay.smart_turn_in_force(saved)[0],
                                              "smart_turn_threshold": relay.smart_turn_threshold_in_force(saved)[0],

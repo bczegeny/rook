@@ -111,6 +111,11 @@ CALL_HOLD_MODES = ("on", "off")
 CALL_HOLD = "on"
 VOICE_MUTED_MODES = ("on", "off")
 VOICE_MUTED = "off"
+# On macOS Rook simulates the play/pause key for browsers and video players. Turn it off to keep macOS from
+# opening Apple Music when a browser holds an audio stream without being the Now Playing app. Rook still ducks
+# and pauses Spotify and Music directly.
+MEDIA_KEY_MODES = ("on", "off")
+MEDIA_KEY = "on"
 # Whether a local browser on this computer may pair with the phone app at http://127.0.0.1:<port>/. Off by default so
 # only Tailscale or LAN pairs unless the owner opts in.
 PAIR_ON_LOOPBACK_MODES = ("off", "on")
@@ -208,7 +213,7 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "thread_milestones", "talk_sound", "talk_start_sound", "talk_end_sound", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
-            "recogniser_model", "presence_mode", "quick_key")
+            "recogniser_model", "presence_mode", "quick_key", "media_key")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins")
 # The text fields a build thread entry may hold when it is an object: its id, and what started it.
 BUILD_THREAD_FIELDS = ("thread", "machine", "provider", "model", "effort", "subagents")
@@ -319,6 +324,8 @@ def valid(data):
         elif key == "call_hold" and isinstance(value, str) and value.strip().lower() in CALL_HOLD_MODES:
             found[key] = value.strip().lower()
         elif key == "voice_muted" and isinstance(value, str) and value.strip().lower() in VOICE_MUTED_MODES:
+            found[key] = value.strip().lower()
+        elif key == "media_key" and isinstance(value, str) and value.strip().lower() in MEDIA_KEY_MODES:
             found[key] = value.strip().lower()
         elif key == "pair_on_loopback" and isinstance(value, str) and value.strip().lower() in PAIR_ON_LOOPBACK_MODES:
             found[key] = value.strip().lower()
@@ -810,6 +817,12 @@ def voice_muted_in_force(saved) -> tuple[str, str]:
     if saved.get("voice_muted") in VOICE_MUTED_MODES:
         return saved["voice_muted"], "settings file"
     return VOICE_MUTED, "default"
+
+
+def media_key_in_force(saved) -> tuple[str, str]:
+    if saved.get("media_key") in MEDIA_KEY_MODES:
+        return saved["media_key"], "settings file"
+    return MEDIA_KEY, "default"
 
 
 def debug_replay_in_force(saved):

@@ -14,6 +14,7 @@ You may change only the settings in this table yourself. Everything else about y
 | `speed` | How fast the voice speaks. Higher is faster | 1 to 100. Default is 70 |
 | `voice_muted` | Mute desk speech and keep captions. Phone audio and the volume setting stay the same | `off` (the default) or `on` |
 | `call_hold` | Hold updates while another app uses the microphone | `on` (the default) or `off` |
+| `media_key` | On macOS only, let Rook simulate the play/pause key for browsers and video players. Turn it off to keep macOS from opening Apple Music when a browser holds an audio stream without being the Now Playing app. The change applies at once. Rook still ducks and pauses Spotify and Music directly | `on` (the default) or `off` |
 | `pair_on_loopback` | Allow a local browser on this computer to pair with the phone app at `http://127.0.0.1:<port>/` without Tailscale. It applies at once | `off` (the default) or `on` |
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
@@ -74,6 +75,7 @@ The relay script is `${CLAUDE_SKILL_DIR}/../../desktop/relay.py`. Run it with `�
 - `relay.py get` prints each setting, its value, and where the value comes from.
 - "Mute yourself" or "stop talking out loud" means `relay.py set voice_muted on`. "Unmute" means `relay.py set voice_muted off`.
 - "Keep talking during calls" means `relay.py set call_hold off`. "Hold updates during calls" means `relay.py set call_hold on`.
+- "Stop opening Apple Music when you speak" means `relay.py set media_key off`. "Pause browser videos again" means `relay.py set media_key on`.
 - `relay.py voices` lists every voice with a short description. The current one is marked.
 - `relay.py set voice "<name>"` switches the voice. Add `--say "<one short line>"` only when ⟦owner⟧ asks to hear a demo, and the new voice says the line.
 - `relay.py set voice previous` goes back to the voice before the last change.

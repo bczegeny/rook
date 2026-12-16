@@ -173,6 +173,7 @@ class _Linux:
     supports_overlay = True
     supports_capture = True
     supports_hyprland = True
+    media_key_enabled = True
 
     def runtime_dir(self):
         return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -1731,6 +1732,8 @@ class _Mac(_HelperDesktop):
         deadline = time.monotonic() + timeout
         if os.environ.get("ROOK_DISABLE_MEDIA") == "1":
             return False, "Media control is off."
+        if not self.media_key_enabled:
+            return False, "The play/pause media key is off."
         if not (os.environ.get("ROOK_MAC_HELPER") or os.environ.get("ROOK_HELPER")
                 or os.environ.get("ROOK_MAC_HOST") == "python"):
             return False, "The play/pause key needs Rook.app's helper."
@@ -1770,7 +1773,7 @@ class _Mac(_HelperDesktop):
         listed = [{"bus": bus, "pid": None, "process": name} for bus, name, bundle, _ in self._players
                   if bundle in rows]
         left = deadline - time.monotonic()
-        if os.environ.get("ROOK_DISABLE_MEDIA") == "1" or left <= 0:
+        if not self.media_key_enabled or os.environ.get("ROOK_DISABLE_MEDIA") == "1" or left <= 0:
             return listed
         heard = self._mac_other_output(left)
         # A browser or video player is a player only while it alone makes sound, decided once here, before anything
@@ -1784,6 +1787,8 @@ class _Mac(_HelperDesktop):
 
     def mpris_properties(self, bus_name, interface, timeout=0.5):
         if bus_name.startswith(MAC_KEY_BUS):
+            if not self.media_key_enabled:
+                return {}
             name = bus_name[len(MAC_KEY_BUS):]
             if name not in MAC_KEY_APPS.values():
                 return {}
@@ -4525,10 +4530,20 @@ def _check():
                 assert [_Mac._key_name(b) for b in ("com.microsoft.edgemac.helper", "org.videolan.vlc",
                                                     "org.example.zen", "com.apple.WebKit.GPU",
                                                     "com.google.Chromecast")] == ["Edge", "VLC", None, None, None]
-                osa(running={})
                 os.environ["ROOK_MAC_HELPER"] = str(fake_helper)
-                # One browser plays: it is a player. One key pauses it before speech, and one plays it after.
                 heard[:] = [chrome, voice]
+                # With the key off, a browser stream never makes it a player. Spotify still answers directly.
+                osa(running={"com.spotify.client": {"state": "paused", "volume": 80}})
+                mac.media_key_enabled = False
+                assert [p["bus"] for p in mac.mpris_list()] == [spotify] and mac._player_pass.heard is None
+                assert mac.mpris_properties(key_bus, "org.mpris.MediaPlayer2") == {}
+                assert mac.mpris_properties(key_bus, player) == {}
+                for method in ("Pause", "Play", "PlayPause"):
+                    assert mac.mpris_call(key_bus, method) == (False, "The play/pause media key is off.")
+                assert keys() == []
+                # With the key back on, one key pauses the browser before speech, and one plays it after.
+                mac.media_key_enabled = True
+                osa(running={})
                 assert mac.mpris_list() == [{"bus": key_bus, "pid": 601, "process": "Chrome"}]
                 assert mac.mpris_properties(key_bus, "org.mpris.MediaPlayer2") == {"Identity": "Chrome"}
                 assert mac.mpris_properties(key_bus, player) == {"PlaybackStatus": "Playing"}
