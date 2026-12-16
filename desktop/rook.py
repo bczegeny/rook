@@ -3674,6 +3674,10 @@ class Companion:
                 front, dispatch_backend=self.submit_backend_handoff, on_speak=self.realtime_speak,
                 t3_list_cb=self.realtime_list_t3_threads, t3_read_cb=self.realtime_read_t3_thread,
                 t3_send_cb=self.realtime_direct_t3_send, timers_cb=self.realtime_list_timers,
+                on_speak_chunk=self.realtime_speak_chunk, initial_turns=self.realtime_initial_turns(),
+                media_cb=self.realtime_media_control, timer_manage_cb=self.realtime_manage_timer,
+                open_url_cb=self.realtime_open_url, presence_cb=self.realtime_set_presence_mode,
+                voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
@@ -5411,9 +5415,12 @@ class Companion:
         prior_reply_said = dict(self.reply_said) if steer else None
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
-        if (self.realtime_front is not None and not client and not self.handsoff()
+        if (self.realtime_front is not None
                 and source in ("batch", "back", "watch", "inbox", "timer", "job", "nudge", "status")):
-            self.front_relay_turns.add(turn)
+            if digest := self.realtime_front.drain_backend_digest():
+                note = f"{digest}\n{note}" if note else digest
+            if not client and not self.handsoff():
+                self.front_relay_turns.add(turn)
         if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
             self.handsoff_turns, self.handsoff_night = self.handsoff_turns | {turn}, self.dark["night_id"]
             self.journal_write("handsoff_turn", self.handsoff_night, turn, time.time())
@@ -10331,6 +10338,90 @@ class Companion:
             os.close(folder)
         return images
 
+    def realtime_initial_turns(self):
+        if not self.journal or self.journal.conn is None:
+            return ()
+        try:
+            with self.journal.lock:
+                rows = self.journal.conn.execute(
+                    "SELECT text, answer FROM requests WHERE coalesce(brain, client) = ? "
+                    "AND source IN ('spoken', 'typed') AND state IN ('answered', 'closed') "
+                    "AND draft = 0 AND text != '' AND answer != '' ORDER BY seq DESC LIMIT 20",
+                    (self.journal.client,)).fetchall()
+        except sqlite3.Error:
+            return ()
+        turns = []
+        for text, answer in reversed(rows):
+            answer = unmarked(answer).strip()
+            if text.strip() and answer and not passed(answer):
+                turns.extend([{"role": "user", "content": text.strip()}, {"role": "assistant", "content": answer}])
+        return turns
+
+    async def realtime_media_control(self, action, target=""):
+        try:
+            if action in ("status", "play", "pause", "toggle"):
+                ok, output = await asyncio.to_thread(media.control, action, target or None)
+                return {"ok": ok, "output": output}
+            command = "next" if action == "next" else "previous"
+            if _desk.IS_LINUX:
+                args = ["playerctl", *([f"--player={target}"] if target else []), command]
+            elif _desk.IS_MAC:
+                apps = [app for app in ("Music", "Spotify") if not target or target.casefold() == app.casefold()]
+                script = "".join(f'if application "{app}" is running then\n'
+                                 f'  tell application "{app}" to {command} track\n  return\nend if\n' for app in apps)
+                args = ["osascript", "-e", script + 'error "No matching player is running."']
+            else:
+                return {"ok": False, "output": "Track changes are unavailable."}
+            result = await asyncio.to_thread(subprocess.run, args, capture_output=True, text=True, timeout=3)
+            return {"ok": result.returncode == 0, "output": (result.stdout or result.stderr).strip()}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "output": str(exc)}
+
+    def realtime_manage_timer(self, action, seconds=0, label="", target=""):
+        if action == "cancel":
+            return self.timer_request("cancel", target or label)
+        return self.timer_request("set", json.dumps({"seconds": seconds, "label": label}))
+
+    def realtime_open_url(self, url):
+        if not realtime_front.valid_web_url(url) or not (_desk.IS_MAC or _desk.IS_LINUX):
+            return {"ok": False, "error": "Rook cannot open that link."}
+        try:
+            subprocess.Popen(["open" if _desk.IS_MAC else "xdg-open", url], start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True}
+
+    async def realtime_set_presence_mode(self, mode):
+        if mode == "panel":
+            return await self.panel_request({"action": "open"})
+        if self.panel_open:
+            closed = await self.panel_request({"action": "close"})
+            if not closed.get("ok"):
+                return closed
+        return await self.peek_request("open" if mode == "peek" else "close")
+
+    async def realtime_set_voice_setting(self, key, value):
+        if key == "voice_muted" and isinstance(value, bool):
+            value = "on" if value else "off"
+        if key not in realtime_front.VOICE_KEYS or not (update := settings.valid({key: value})):
+            return {"ok": False, "error": "Invalid voice setting."}
+        try:
+            saved, previous = relay.read_settings(strict=True)
+            if key in saved:
+                previous[key] = saved[key]
+            relay.write_settings({**saved, **update}, previous, updated={key})
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+        applied = await self.settings_request("apply", "")
+        return {"ok": True, **update} if applied.get("ok") else applied
+
+    async def realtime_set_dark_mode(self, enabled, duration_minutes=0):
+        if not enabled:
+            return await self.dark_off()
+        body = {"until": time.time() + duration_minutes * 60} if duration_minutes else {}
+        return self.dark_request("on", json.dumps(body))
+
     def realtime_list_timers(self) -> list[dict]:
         now = time.time()
         return [{"label": t["label"], "due_in_seconds": max(0, round(t["due"] - now))} for t in self.timers]
@@ -10359,7 +10450,7 @@ class Companion:
             status = "waiting" if waiting else "running" if active else row.get("status") or "idle"
             found.append({"thread_id": tid, "title": title, "project": project, "machine": host,
                           "status": status, "in_flight": active, "waiting_on_owner": waiting})
-        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))[:20]
+        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
     async def realtime_read_t3_thread(self, thread_id, machine="", limit=4) -> dict:
         if not machine:
@@ -10370,7 +10461,7 @@ class Companion:
         if err or not detail:
             return {"ok": False, "error": err or "T3 returned no thread."}
         thread = detail.get("thread") or {}
-        messages = [{"role": m.get("role"), "text": (m.get("text") or "")[:600]}
+        messages = [{"role": m.get("role"), "text": m.get("text") or ""}
                     for m in (detail.get("messages") or [])[-limit:]]
         return {"ok": True, "thread_id": thread_id, "machine": machine, "title": thread.get("title"),
                 "status": thread.get("status"), "pending_requests": thread.get("pendingRequestCount") or 0,
@@ -10434,7 +10525,10 @@ class Companion:
                 "delivery": delivery, "run_id": run_id}
 
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="") -> dict:
-        prompt = realtime_front.BACKEND_SILENT_PREFIX + ("Urgent. " if urgent else "") + instruction
+        prompt = realtime_front.BACKEND_SILENT_PREFIX
+        if self.realtime_front is not None and (digest := self.realtime_front.drain_backend_digest()):
+            prompt += f"{digest}\n\n"
+        prompt += ("Urgent. " if urgent else "") + instruction
         if context:
             prompt += f"\n\nContext: {context}"
         turn = str(uuid4())
@@ -10456,6 +10550,16 @@ class Companion:
                     self.silenced_turn = turn  # A late result after a timeout must stay quiet.
             else:
                 self.backend_silent_turns.discard(turn)
+
+    def realtime_speak_chunk(self, sentence, *, first=False, answer=True):
+        spoken = sentence if first else self.last_reply["spoken"] + " " + sentence
+        self.last_reply = {"spoken": spoken, "details": spoken}
+        if self.voice and self.voice.returncode is None:
+            self.say(sentence, loop=False, packed=not first, answer=answer)
+            if first:
+                self.show("speaking", details=sentence)
+        else:
+            self.show("result", details=spoken)
 
     def realtime_speak(self, spoken, *, details, answer=True):
         self.last_reply = {"spoken": spoken, "details": details}
