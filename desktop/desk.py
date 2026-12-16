@@ -501,7 +501,7 @@ class _Linux:
 
     def mpris_call(self, bus_name, method, timeout=1.0):
         import subprocess
-        if method not in ("Pause", "Play", "PlayPause"):
+        if method not in ("Pause", "Play", "PlayPause", "Next", "Previous"):
             return False, f"Unsupported media method {method!r}."
         if not self._has_user_bus():
             return False, "No user D-Bus session is available."

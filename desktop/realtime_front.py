@@ -276,6 +276,8 @@ def config_from_env_and_settings(args=None, saved=None) -> dict:
         "compact_tokens": min(240000, max(16000, compact)),
         "reasoning_budget": reasoning_budget,
         "audio_input": True,
+        "warm_prefix": os.getenv("ROOK_REALTIME_WARM", "").strip().lower() in ("1", "true", "on"),
+        "vision_url": (os.getenv("ROOK_VISION_URL") or saved.get("realtime_vision_url") or "").rstrip("/"),
         "max_tokens": max_tokens if max_tokens > 0 else 4096,
     }
 
@@ -619,6 +621,32 @@ def _server_root(url: str) -> str:
     return re.sub(r"/v1/?$", "", (url or DEFAULT_URL).rstrip("/"))
 
 
+def probe_server_health(config, *, timeout: float = 0.3) -> dict:
+    """Fast non-blocking /health check (300 ms default) for async server availability detection."""
+    target = urlsplit(_server_root(config.get("url", DEFAULT_URL)) + "/health")
+    connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(target.scheme)
+    if connection is None:
+        return {"ok": False, "error": f"Unsupported scheme {target.scheme!r}."}
+    headers = {"User-Agent": "Rook/realtime-front", "Connection": "close"}
+    if key := config.get("api_key"):
+        headers["Authorization"] = "Bearer " + key
+    conn = connection(target.hostname, target.port, timeout=timeout)
+    try:
+        conn.request("GET", target.path, headers=headers)
+        with conn.getresponse() as resp:
+            raw = resp.read(2048)
+            if resp.status == 200:
+                return {"ok": True, "status": 200}
+            return {"ok": False, "status": resp.status, "error": raw.decode("utf-8", errors="replace").strip()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def probe_server_props(config, *, timeout: float = 1.0) -> dict:
     """Read llama-server /props once to verify n_ctx against realtime_compact_tokens without changing settings."""
     target = urlsplit(_server_root(config.get("url", DEFAULT_URL)) + "/props")
@@ -708,7 +736,8 @@ class RealtimeFront:
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None, timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
                  presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
-                 can_speak_cb=None, on_status=None, on_event=None):
+                 can_speak_cb=None, on_status=None, on_event=None,
+                 drain_main_delta_cb=None, commit_main_delta_cb=None):
         self.config = config
         self.dispatch_backend = dispatch_backend
         self.on_speak = on_speak
@@ -716,6 +745,8 @@ class RealtimeFront:
         self.can_speak_cb = can_speak_cb
         self.on_status = on_status
         self.on_event = on_event
+        self.drain_main_delta_cb = drain_main_delta_cb
+        self.commit_main_delta_cb = commit_main_delta_cb
         self.clipboard_cb = clipboard_cb
         self.actions = {"media_control": media_cb, "manage_timer": timer_manage_cb, "open_url": open_url_cb,
                         "set_presence_mode": presence_cb, "set_voice_setting": voice_setting_cb, "set_dark_mode": dark_cb}
@@ -723,6 +754,12 @@ class RealtimeFront:
         self._deferred_updates = []
         self._compact_task = None
         self._compact_socket = None
+        self._warm_task = None
+        self._warm_socket = None
+        self._warm_gen = 0
+        self._health_task = None
+        self.server_healthy = None
+        self.server_health_at = 0.0
         self._stream_conn = None
         self._active_socket = None
         self._active_turn_task = None
@@ -760,8 +797,99 @@ class RealtimeFront:
             except OSError:
                 pass
 
+    def cancel_warm(self):
+        """Cancel any isolated background prefix warm-up without touching active turn or compaction sockets."""
+        self._warm_gen += 1
+        if sock := self._warm_socket:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if (task := self._warm_task) and not task.done():
+            task.cancel()
+
+    def schedule_warm(self):
+        """Schedule an isolated background warm-up ping (max_tokens=1) if warm_prefix is enabled."""
+        if self._closed or not self.config.get("warm_prefix") or self.busy:
+            return None
+        if self._compact_task and not self._compact_task.done():
+            return None
+        self.cancel_warm()
+        gen = self._warm_gen
+        snapshot = list(self.history)
+        self._warm_task = asyncio.create_task(self._warm(snapshot, gen))
+        return self._warm_task
+
+    async def _warm(self, snapshot, gen):
+        began = time.monotonic()
+        warm_messages = [*snapshot, {"role": "user", "content": "."}]
+        url = urlsplit(self.config["url"] + "/chat/completions")
+        conn_cls = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(url.scheme)
+        if conn_cls is None:
+            return
+        payload = {"model": self.config["model"], "messages": warm_messages, "tools": TOOLS, "stream": False,
+                   "max_tokens": 1, "temperature": 0.0}
+        headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front-warm", "Connection": "close"}
+        if key := self.config.get("api_key"):
+            headers["Authorization"] = "Bearer " + key
+        body = json.dumps(payload).encode("utf-8")
+        ok, cancelled, timings = False, False, {}
+
+        def run_warm():
+            nonlocal ok, cancelled, timings
+            if self._closed or gen != self._warm_gen:
+                cancelled = True
+                return
+            conn = conn_cls(url.hostname, url.port, timeout=self.config.get("timeout", 30.0))
+            try:
+                conn.request("POST", url.path, body, headers)
+                self._warm_socket = conn.sock
+                if self._closed or gen != self._warm_gen:
+                    cancelled = True
+                    return
+                with conn.getresponse() as resp:
+                    if resp.status == 200:
+                        data = json.loads(resp.read())
+                        if isinstance(data.get("timings"), dict):
+                            timings = data["timings"]
+                        ok = True
+            except OSError:
+                if self._closed or gen != self._warm_gen:
+                    cancelled = True
+            finally:
+                self._warm_socket = None
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        try:
+            await asyncio.to_thread(run_warm)
+        except asyncio.CancelledError:
+            cancelled = True
+        finally:
+            if self.on_event:
+                extra = {k: timings[k] for k in ("cache_n", "prompt_n") if k in timings}
+                self.on_event("realtime_warm", ms=round((time.monotonic() - began) * 1000),
+                              ok=ok, cancelled=cancelled, **extra)
+
+    def schedule_health_probe(self, timeout: float = 0.3):
+        """Run an asynchronous 300 ms /health check without blocking recording start."""
+        if self._closed or (self._health_task and not self._health_task.done()):
+            return self._health_task
+
+        async def _probe():
+            res = await asyncio.to_thread(probe_server_health, self.config, timeout=timeout)
+            self.server_healthy = bool(res.get("ok"))
+            self.server_health_at = time.monotonic()
+            return res
+
+        self._health_task = asyncio.create_task(_probe())
+        return self._health_task
+
     def interrupt(self):
         """Immediately abort any in-flight front-end stream and invalidate queued sentence callbacks."""
+        self.cancel_warm()
         self._turn_gen += 1
         if sock := self._active_socket:
             try:
@@ -1088,6 +1216,7 @@ class RealtimeFront:
 
     async def _turn(self, text, *, audio_wav=None, details=None, context_note="", shots_cb=None):
         expected_gen = self._turn_gen
+        self.cancel_warm()
         async with self._lock:
             if self._closed:
                 return {"ok": False, "error": "The voice agent has stopped."}
@@ -1099,21 +1228,29 @@ class RealtimeFront:
             self._active_turn_task = asyncio.current_task()
             previous = self._prompt_key, self._sections
             delta = await asyncio.to_thread(self._check_prompt_updates)
+            main_delta_note, main_delta_seq = "", 0
+            if not followup and self.drain_main_delta_cb:
+                try:
+                    main_delta_note, main_delta_seq = self.drain_main_delta_cb()
+                except Exception:
+                    main_delta_note, main_delta_seq = "", 0
             deferred_note = ""
             if not followup and self._deferred_updates:
                 held, self._deferred_updates = self._deferred_updates, []
                 deferred_note = "\n".join(
                     f"[Unplayed update from main Rook ({u['source']}) that arrived while the owner was speaking; "
                     f"mention briefly if still relevant]\n{u['details']}" for u in held)
-            combined_note = "\n\n".join(filter(None, (context_note, deferred_note, delta)))
+            combined_note = "\n\n".join(filter(None, (context_note, main_delta_note, deferred_note, delta)))
             content = "\n".join(filter(None, (combined_note, text or "[spoken audio turn]")))
             user = {"role": "user", "content": content}
             messages = [*self.history, user]
             if audio_wav and self.config.get("audio_input", True):
                 audio = {"data": base64.b64encode(audio_wav).decode("ascii"), "format": "wav"}
-                messages[-1] = {"role": "user", "content": [{"type": "input_audio", "input_audio": audio}]}
+                parts = []
                 if combined_note:
-                    messages[-1]["content"].append({"type": "text", "text": combined_note})
+                    parts.append({"type": "text", "text": combined_note})
+                parts.append({"type": "input_audio", "input_audio": audio})
+                messages[-1] = {"role": "user", "content": parts}
             used, handoffs, thoughts, chunks = [], [], [], []
             sent_title = ""
             acted = False
@@ -1189,12 +1326,16 @@ class RealtimeFront:
                     if round_no == MAX_TOOL_ROUNDS:
                         raise ValueError("The voice agent reached its tool limit.")
                     messages.append({"role": "assistant", "content": spoken, "tool_calls": calls})
+                    round_terminal_only = bool(calls) and not followup
+                    round_had_error = False
                     for call in calls:
                         if self._closed or gen != self._turn_gen:
                             interrupted = True
                             break
                         function = call["function"]
                         name = function["name"]
+                        if name not in ("send_to_t3_thread", "handoff_to_rook", "read_clipboard"):
+                            round_terminal_only = False
                         self._emit_status("thinking", TOOL_ACTIVITY.get(name, ""))
                         try:
                             args = json.loads(function.get("arguments") or "{}")
@@ -1202,6 +1343,7 @@ class RealtimeFront:
                                 raise ValueError("Arguments must be a JSON object.")
                         except (TypeError, ValueError) as exc:
                             result = {"error": f"Invalid tool arguments: {exc}"}
+                            round_had_error = True
                         else:
                             used.append(name)
                             restricted = followup or bool(sent_title) or bool(handoffs)
@@ -1223,6 +1365,11 @@ class RealtimeFront:
                                     "context": result.get("reason", "Owner copied an image to the clipboard."),
                                     "_extra_shots": (img_bytes,) if img_bytes else (),
                                 }, handoffs, False)
+                            elif name == "read_clipboard":
+                                round_terminal_only = False
+                            elif name == "send_to_t3_thread" and result.get("uncertain"):
+                                round_had_error = True
+                                round_terminal_only = False
                             elif name == "send_to_t3_thread" and result.get("use_handoff"):
                                 work_note = f" Work item name: {args['new_work_name']}." if args.get("new_work_name") else ""
                                 context = (f"Use rook:delegate for T3 thread {args['thread_id']} on {args['machine']}. "
@@ -1232,8 +1379,15 @@ class RealtimeFront:
                                     "instruction": args["verbatim_words"], "context": context}, handoffs, False)
                             elif name == "send_to_t3_thread" and result.get("ok"):
                                 sent_title = result["title"]
+                            if isinstance(result, dict) and (result.get("error") or result.get("uncertain")):
+                                round_had_error = True
                         messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
                     if interrupted:
+                        break
+                    # Verified deterministic local receipt on confirmed terminal actions (saves a full LLM round).
+                    if round_terminal_only and not round_had_error and (sent_title or handoffs):
+                        spoken = f"I sent that to {sent_title}." if sent_title else "Working on that now."
+                        messages.append({"role": "assistant", "content": spoken})
                         break
             except asyncio.CancelledError:
                 interrupted = True
@@ -1273,11 +1427,18 @@ class RealtimeFront:
                         "tools": used, "handoffs": handoffs, "telemetry": build_telemetry()}
             messages[len(self.history)] = user
             self.history.extend(messages[len(self.history):])
+            if main_delta_seq and self.commit_main_delta_cb:
+                try:
+                    self.commit_main_delta_cb(main_delta_seq)
+                except Exception:
+                    pass
             if spoken:
                 self._remember("Rook", spoken)
                 if not chunks and self._can_speak_now():
                     self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
             self._maybe_schedule_compaction()
+            if audio_wav and self.config.get("warm_prefix"):
+                self.schedule_warm()
             return {"ok": True, "spoken": spoken, "thought": "\n".join(thoughts), "tools": used, "handoffs": handoffs,
                     "telemetry": build_telemetry()}
 
@@ -1285,6 +1446,10 @@ class RealtimeFront:
         self._closed = True
         self.interrupt()
         tasks = list(self.active_handoffs)
+        if self._warm_task:
+            tasks.append(self._warm_task)
+        if self._health_task:
+            tasks.append(self._health_task)
         if self._compact_task:
             tasks.append(self._compact_task)
             if sock := self._compact_socket:
@@ -1304,6 +1469,8 @@ async def _check_companion():
     from pathlib import Path
     import time
     from unittest.mock import AsyncMock, Mock
+    import journal
+    import t3_bridge
 
     path = Path(__file__).with_name("rook.py")
     tree = ast.parse(path.read_bytes())
@@ -1314,8 +1481,9 @@ async def _check_companion():
                     "realtime_speak", "realtime_speak_chunk",
                     "launch_realtime_front", "_realtime_task_done", "handle_realtime_front"})
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
-    env = dict(asyncio=asyncio, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
-               re=re, watch=Mock(), t3_state=Mock(), work=work, ROOT=ROOT, _desk=desk,
+    env = dict(asyncio=asyncio, os=os, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
+               re=re, watch=Mock(), t3_state=Mock(), t3_bridge=t3_bridge, journal=journal, work=work,
+               ROOT=ROOT, _desk=desk,
                settings=settings, relay=Mock(settings=settings), OWNER=settings.OWNER_TOKEN,
                OWNER_START=settings.OWNER_START_TOKEN,
                messages=Mock(), DIAGRAM_MARK=re.compile("never"), undiagrammed=str, unmarked=str, spoken_lead=str,
@@ -1323,11 +1491,12 @@ async def _check_companion():
                failure_line=Mock(return_value="Failed."), SIGNIN_ERROR=re.compile("never"))
     exec(compile(tree, str(path), "exec"), env)
     c = Mock(loop=asyncio.get_running_loop(), waiters={}, backend_silent_turns=set(), handsoff_turns=set(),
-             front_relay_turns=set(), replay_rec=None, viewer=None, pending_video=None,
+             front_relay_turns=set(), replay_rec=None, viewer=None, pending_video=None, journal=None,
              pending_turns=set(), phone_turns=set(), turn_clients={}, permission=None, silenced_turn=None,
              warming=False, handoff=None, cut_waiting=False, turn_reply=None, turn_spoken=[], spoken_from=0,
              turn_started=0, stamp=None, stream_text=None, turn_answer_started=False, speak_thoughts="both",
              turn_source="typed", turn_sent_quotes={}, pending_quote_calls={}, strip_pass=str)
+    c._t3_mcp_bridge.return_value = None
     c.voice.returncode = None
     c.dark_muted.return_value = c._away_routed_proactive.return_value = False
     c.can_speak_stream = lambda: env["can_speak_stream"](c)
@@ -1517,6 +1686,7 @@ async def _check():
 
     requests, replies, speech, thoughts, dispatched, events = [], [], [], [], [], []
     props_ctx = [196608]
+    health_ok = [True]
     ready = asyncio.Event()
     heard, hold, summarizing, resume = threading.Event(), threading.Event(), threading.Event(), threading.Event()
 
@@ -1531,12 +1701,27 @@ async def _check():
                 self.end_headers()
                 self.wfile.write(json.dumps({"default_generation_settings": {"n_ctx": props_ctx[0]}}).encode())
                 return
+            if self.path == "/health":
+                self.send_response(200 if health_ok[0] else 503)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}' if health_ok[0] else b'{"status":"loading"}')
+                return
             self.send_response(404)
             self.end_headers()
 
         def do_POST(self):
             assert self.path == "/v1/chat/completions" and self.headers.get("Authorization") == "Bearer test"
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if not requests[-1].get("stream") and requests[-1].get("max_tokens") == 1:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "choices": [{"message": {"content": "."}}],
+                    "timings": {"cache_n": 21500, "prompt_n": 1},
+                }).encode())
+                return
             reply = replies.pop(0)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream" if isinstance(reply, list) else "application/json")
@@ -1745,14 +1930,23 @@ async def _check():
 
             words = "Check the build exactly once."
             direct = call("send_to_t3_thread", **target, verbatim_words=words)
-            replies.extend([{"tool_calls": [direct]}, {"content": "Sent."}])
+            # Verified deterministic local receipt: 1 LLM round, zero wasted second round.
+            replies.append({"tool_calls": [direct]})
             result = await front.handle_turn(words)
             send.assert_awaited_once_with(**target, verbatim_words=words, brief_summary="", new_work_name="")
-            assert not dispatched and result["tools"] == ["send_to_t3_thread"] and "Build" in speech[-1][0]
+            assert not dispatched and result["tools"] == ["send_to_t3_thread"]
+            assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "I sent that to Build."
+            # Uncertain send timeout must NOT escalate to handoff_to_rook (zero auto-resend).
+            send.return_value = {"ok": False, "uncertain": True, "title": "Build", "error": "Timed out."}
+            replies.extend([{"tool_calls": [direct]}, {"content": "I could not confirm delivery to Build yet."}])
+            r_uncertain = await front.handle_turn(words)
+            assert not dispatched and r_uncertain["tools"] == ["send_to_t3_thread"]
+            assert "confirm delivery" in speech[-1][0]
             send.return_value = {"ok": False, "use_handoff": True, "reason": "Busy."}
-            replies.extend([{"tool_calls": [direct]}, {"content": "I'll ask Rook."}, {"content": "PASS"}])
+            replies.extend([{"tool_calls": [direct]}, {"content": "PASS"}])
             result = await front.handle_turn(words)
             assert result["tools"] == ["send_to_t3_thread", "handoff_to_rook"]
+            assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "Working on that now."
             ready.set()
             await asyncio.gather(*front.active_handoffs)
             assert dispatched == [(words, result["handoffs"][0])]
@@ -1760,10 +1954,12 @@ async def _check():
             for update in ("<think>Done</think>Checks passed.", " PASS. "):
                 ready.clear()
                 replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Run checks.")]},
-                                {"content": "I'll check."}, {"content": update}])
+                                {"content": update}])
                 result = await asyncio.wait_for(front.handle_turn("Check it."), 1)
-                assert speech[-1][0] == "I'll check." and dispatched[-1] == ("Run checks.", result["handoffs"][0])
-                receipt = json.loads(requests[-1]["messages"][-1]["content"])
+                await asyncio.sleep(0)
+                assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "Working on that now."
+                assert dispatched[-1] == ("Run checks.", result["handoffs"][0])
+                receipt = json.loads(front.history[-2]["content"])
                 assert receipt == {"accepted": True, "handoff_id": result["handoffs"][0], "status": "running_silently"}
                 count = len(speech)
                 ready.set()
@@ -1878,34 +2074,58 @@ async def _check():
 
             front.dispatch_backend = track_dispatch
             ready.set()
-            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "Working on that now."},
-                            {"content": "PASS"}])
+            replies.extend([{"tool_calls": [call("read_clipboard")]}, {"content": "PASS"}])
             r_img = await front.handle_turn("Look at what I copied.", source="typed")
             await asyncio.gather(*list(front.active_handoffs), return_exceptions=True)
-            assert r_img["ok"] and "handoff_to_rook" in r_img["tools"]
+            assert r_img["ok"] and r_img["telemetry"]["rounds"] == 1 and "handoff_to_rook" in r_img["tools"]
             assert dispatched_extra and dispatched_extra[-1][1].get("extra_shots") == (b"PNGDATA",)
             front.dispatch_backend = orig_dispatch
 
             ready.clear()
-            replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Check again.")]},
-                            {"content": "I'll check."}])
+            replies.append({"tool_calls": [call("handoff_to_rook", instruction="Check again.")]})
             await front.handle_turn("Check again.")
             assert front.active_handoffs and not replies
             assert all(request["tools"] == TOOLS for request in requests)
-            # Phase 0 telemetry & /props warning checks (additive only, zero setting mutation).
+            # Phase 0 & 1 checks: /props, /health probe, context_note-before-audio order, warm_prefix, journal delta.
             props_ok = probe_server_props(config)
             assert props_ok["ok"] and props_ok["n_ctx"] == 196608 and not props_ok["warn"]
             props_ctx[0] = 98304
             props_warn = probe_server_props(config)
             assert props_warn["ok"] and props_warn["n_ctx"] == 98304 and props_warn["warn"]
             assert config["compact_tokens"] == 150000
+            h_res = await front.schedule_health_probe(timeout=0.3)
+            assert h_res["ok"] and front.server_healthy is True
+            health_ok[0] = False
+            h_down = await front.schedule_health_probe(timeout=0.3)
+            assert not h_down["ok"] and front.server_healthy is False
+            health_ok[0] = True
+            committed_seqs = []
+            front.drain_main_delta_cb = lambda: ("[Main delta] Build green.", 42)
+            front.commit_main_delta_cb = committed_seqs.append
             replies.append([{"reasoning_content": "Hmm.\nEnough thinking. Call the tool or answer concisely now.\n",
                              "content": "Measured."}])
-            r_tel = await front.handle_turn("Measure me.", source="typed")
+            r_tel = await front.handle_turn("Measure me.", audio_wav=wav, context_note="Time: noon.")
+            # Verify context_note text precedes input_audio for prefix alignment.
+            audio_parts = requests[-1]["messages"][-1]["content"]
+            assert isinstance(audio_parts, list) and audio_parts[0]["type"] == "text" and audio_parts[1]["type"] == "input_audio"
+            assert "[Main delta] Build green." in audio_parts[0]["text"] and committed_seqs == [42]
+            front.drain_main_delta_cb = None
+            front.commit_main_delta_cb = None
             tel = r_tel["telemetry"]
             assert tel["rounds"] == 1 and tel["budget_hits"] == 1 and tel["cache_n"] == 195000
             assert tel["prompt_n"] == 3000 and tel["prompt_ms"] == 42.5 and tel["tok_per_s"] == 315.4
             assert any(name == "realtime_compact" and kw.get("ok") for name, kw in events)
+            if front._compact_task and not front._compact_task.done():
+                config["warm_prefix"] = True
+                assert front.schedule_warm() is None  # Never competes with active compaction.
+                resume.set()
+                await front._compact_task
+            config["warm_prefix"] = True
+            warm_task = front.schedule_warm()
+            assert warm_task is not None
+            await warm_task
+            assert any(name == "realtime_warm" and kw.get("ok") and kw.get("cache_n") == 21500 for name, kw in events)
+            config["warm_prefix"] = False
         finally:
             server.shutdown()
             thread.join()

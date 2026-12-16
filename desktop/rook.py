@@ -140,6 +140,7 @@ import memory  # Rook's own self-contained memory when the owner's shared hook i
 import models  # Live T3 model table reconciliation and role/family selection.
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
 import realtime_front
+import t3_bridge
 import session  # The session for clients that attach over HTTP, such as the owner's phone.
 import relay  # The settings Rook may change itself, and their rules, shared with relay.py set.
 import session_record  # B2b: the record a planned stop leaves, so the next start can resume the agent's session.
@@ -3691,6 +3692,8 @@ class Companion:
                 voice_setting_cb=self.realtime_set_voice_setting, dark_cb=self.realtime_set_dark_mode,
                 clipboard_cb=self.realtime_read_clipboard,
                 on_event=self.log,
+                drain_main_delta_cb=self.realtime_drain_main_delta,
+                commit_main_delta_cb=self.realtime_commit_main_delta,
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {"agent": self.agent_name, "model": self.harness.model,
                                    "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted})
@@ -5429,11 +5432,12 @@ class Companion:
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
         if (self.realtime_front is not None
-                and source in ("batch", "back", "watch", "inbox", "timer", "job", "nudge", "status")):
-            if digest := self.realtime_front.drain_backend_digest():
+                and source in ("spoken", "typed", "batch", "back", "watch", "inbox", "timer", "job", "nudge", "status")):
+            if digest := self.realtime_front_digest_for_main():
                 note = f"{digest}\n{note}" if note else digest
-            if not client and not self.handsoff():
-                self.front_relay_turns.add(turn)
+            if source in ("batch", "back", "watch", "inbox", "timer", "job", "nudge", "status"):
+                if not client and not self.handsoff():
+                    self.front_relay_turns.add(turn)
         if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
             self.handsoff_turns, self.handsoff_night = self.handsoff_turns | {turn}, self.dark["night_id"]
             self.journal_write("handsoff_turn", self.handsoff_night, turn, time.time())
@@ -10087,6 +10091,8 @@ class Companion:
             self.log("talk_refused")
             return None
         self.recording_task = self.loop.create_task(self.record(released))
+        if self.realtime_front is not None:
+            self.realtime_front.schedule_health_probe()
         threading.Thread(target=self.talk_cue, daemon=True).start()  # A press never waits on the cue.
         return self.recording_task
 
@@ -10443,13 +10449,11 @@ class Companion:
 
     async def realtime_media_control(self, action, target=""):
         try:
-            if action in ("status", "play", "pause", "toggle"):
+            if action in ("status", "play", "pause", "toggle") or (_desk.IS_LINUX and action in ("next", "previous")):
                 ok, output = await asyncio.to_thread(media.control, action, target or None)
                 return {"ok": ok, "output": output}
             command = "next" if action == "next" else "previous"
-            if _desk.IS_LINUX:
-                args = ["playerctl", *([f"--player={target}"] if target else []), command]
-            elif _desk.IS_MAC:
+            if _desk.IS_MAC:
                 apps = [app for app in ("Music", "Spotify") if not target or target.casefold() == app.casefold()]
                 script = "".join(f'if application "{app}" is running then\n'
                                  f'  tell application "{app}" to {command} track\n  return\nend if\n' for app in apps)
@@ -10541,11 +10545,73 @@ class Companion:
                           "status": status, "in_flight": active, "waiting_on_owner": waiting})
         return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
-    async def realtime_read_t3_thread(self, thread_id, machine="", limit=4) -> dict:
+    def _t3_mcp_bridge(self):
+        cred = t3_bridge.load_mcp_credential()
+        if not cred:
+            return None
+        url = cred.get("url") or relay.t3_mcp_url()
+        if not url:
+            return None
+        return t3_bridge.T3McpBridge(url, cred["token"])
+
+    def realtime_front_digest_for_main(self) -> str:
+        """Read unconsumed real-time front turns from the durable journal cursor (plus in-memory digest)."""
+        parts = []
+        if self.journal:
+            try:
+                rows, max_seq = self.journal.read_front_turns_since_cursor()
+                if rows:
+                    lines = []
+                    for r in rows:
+                        tools = f" [tools: {r['tools']}]" if r.get("tools") else ""
+                        lines.append(f"Owner: {' '.join((r.get('user_text') or '').split())}\n"
+                                     f"Rook: {' '.join((r.get('assistant_text') or '').split())}{tools}")
+                    self.journal.advance_main_cursor(max_seq)
+                    parts.append("[Recent voice front-end context since your last turn]\n" + "\n".join(lines))
+            except Exception:
+                pass
+        if self.realtime_front is not None and (mem_digest := self.realtime_front.drain_backend_digest()):
+            if not parts:
+                parts.append(mem_digest)
+        return "\n\n".join(parts)
+
+    def realtime_drain_main_delta(self) -> tuple[str, int]:
+        """Read completed Main Rook turns since the front end's committed cursor without advancing yet."""
+        if not self.journal:
+            return "", 0
+        rows, max_seq = self.journal.read_main_turns_since_cursor()
+        if not rows:
+            return "", 0
+        lines = []
+        for r in rows:
+            user_t = " ".join((r.get("text") or "").split())
+            ans_t = " ".join((r.get("answer") or "").split())
+            if user_t or ans_t:
+                lines.append(f"- ({r.get('source', 'main')}) Owner: {user_t} | Rook: {ans_t}")
+        if not lines:
+            return "", max_seq
+        return "[Completed main Rook updates since your last turn]\n" + "\n".join(lines), max_seq
+
+    def realtime_commit_main_delta(self, seq: int):
+        if self.journal and seq:
+            self.journal.advance_front_cursor(seq)
+
+    async def realtime_read_t3_thread(self, thread_id, machine="", limit=4, before_position=None) -> dict:
         if not machine:
             machine = next((host for kind, host, tid in self.roster.rows if kind == "t3" and tid == thread_id), None)
         if not machine:
             machine = next((host for host, tid in self.watcher.entries if tid == thread_id), None) or watch.local_machine()
+        bridge = self._t3_mcp_bridge()
+        if bridge is not None and machine == watch.local_machine():
+            try:
+                res = await asyncio.to_thread(bridge.read_thread, thread_id, limit=limit,
+                                              before_position=before_position)
+                if res.get("ok"):
+                    res["machine"] = machine
+                    return res
+            except t3_bridge.McpHttpError as exc:
+                if not exc.fallback_cli:
+                    self.log("t3_bridge_read_error", thread=thread_id, error=str(exc))
         detail, err = await self.watcher.show({"machine": machine, "thread": thread_id}, messages=str(limit))
         if err or not detail:
             return {"ok": False, "error": err or "T3 returned no thread."}
@@ -10560,30 +10626,51 @@ class Companion:
         def handoff(reason):
             return {"ok": False, "use_handoff": True, "reason": reason}
 
-        if re.search(r"\b(?:ship|merge|deploy|release|promote|force[-\s]+push|push\s+--force|"
-                     r"delete\s+(?:(?:the|a)\s+)?branch|close\s+(?:(?:the|a)\s+)?(?:pr|pull\s+request)|"
-                     r"destructive\s+migration|reset\s+--hard|rm\s+-(?:rf|fr))\b",
-                     f"{verbatim_words}\n{brief_summary}\n{new_work_name}", re.I):
-            return handoff("Shipping or destructive actions must go through main Rook.")
         row = self.roster.rows.get(("t3", machine, thread_id))
         entry = self.watcher.entries.get((machine, thread_id))
+        awaiting_decision = bool(
+            (entry and any(entry.get(k) for k in ("pending", "pendingRequestCount", "questions", "approvals", "asked")))
+            or watch.classify(row or {}) == "needs"
+        )
+        if reason := t3_bridge.needs_shipping_approval(verbatim_words, brief_summary, new_work_name,
+                                                       awaiting_decision=awaiting_decision):
+            return handoff(reason)
         if thread_id.startswith("herdr:") or (row is None and entry is None):
             return handoff("Target thread is not a known T3 thread. Hand this to main Rook.")
         busy = "Thread is busy or waiting on a question card. Main Rook must steer or respond via T3 MCP."
+        bridge = self._t3_mcp_bridge() if machine == watch.local_machine() else None
+        allow_busy_steer = bridge is not None and os.getenv("ROOK_REALTIME_BUSY_STEER", "").strip().lower() in ("1", "true", "on")
         live = None
         if machine == watch.local_machine():
             live = await asyncio.to_thread(t3_state.read)
-            if any(t["thread"] == thread_id for t in live or ()):
+            live_row = next((t for t in (live or ()) if t["thread"] == thread_id), None)
+            if live_row and (live_row.get("questions") or live_row.get("approvals") or not allow_busy_steer):
                 return handoff(busy)
         if entry and any(entry.get(k) for k in ("pending", "pendingRequestCount", "questions", "approvals")):
             return handoff(busy)
-        if (live is None or watch.still_open(entry) or (entry and (entry.get("busy") or entry.get("asked")))
+        # Always perform a fresh pending-question check before sending.
+        fresh_thread = None
+        if bridge is not None:
+            try:
+                checked = await asyncio.to_thread(bridge.read_thread, thread_id, limit=1, follow_full_text=False)
+                if checked.get("ok"):
+                    fresh_thread = {"status": checked.get("status"),
+                                    "pendingRequestCount": checked.get("pending_requests") or 0}
+            except t3_bridge.McpHttpError:
+                bridge = None
+        if fresh_thread is None and (
+                live is None or watch.still_open(entry) or (entry and (entry.get("busy") or entry.get("asked")))
                 or watch.classify(row or {}) in ("busy", "needs")):
             detail, err = await self.watcher.show({"machine": machine, "thread": thread_id}, messages="1", seconds=4)
-            thread = (detail or {}).get("thread") or {}
-            if (err or not thread.get("status") or watch.classify(thread) in ("busy", "needs")
-                    or (thread.get("pendingRequestCount") or 0) > 0
-                    or thread.get("questions") or thread.get("approvals")):
+            if err:
+                return handoff(busy)
+            fresh_thread = (detail or {}).get("thread") or {}
+        if fresh_thread is not None:
+            if ((fresh_thread.get("pendingRequestCount") or 0) > 0
+                    or fresh_thread.get("questions") or fresh_thread.get("approvals")
+                    or watch.classify(fresh_thread) == "needs"):
+                return handoff(busy)
+            if not allow_busy_steer and (not fresh_thread.get("status") or watch.classify(fresh_thread) == "busy"):
                 return handoff(busy)
 
         title = (row or {}).get("title") or (entry or {}).get("title") or "A thread"
@@ -10596,15 +10683,51 @@ class Companion:
                       '"<one-sentence headline and short summary>"')
         else:
             brief += "\nEnd your reply with a short 'For Rook:' summary in plain English alongside your full details and Tested/Not tested lines."
-        payload, err = await self.watcher.send_thread(machine, thread_id, brief)
+        req_key = journal.handoff_key() if hasattr(journal, "handoff_key") else uuid4().hex
+        if self.journal:
+            try:
+                self.journal.send_intent(req_key, "realtime_t3_send", machine, thread_id, self.session,
+                                         getattr(self, "_rt_current_turn_id", "") or uuid4().hex,
+                                         description=title, text=brief, project=(row or {}).get("project"))
+            except Exception:
+                pass
+        payload, err = None, None
+        if bridge is not None:
+            try:
+                sent = await asyncio.to_thread(bridge.send_thread, thread_id, brief,
+                                               client_request_id=req_key, mode="auto")
+                if sent.get("ok"):
+                    payload = {"runId": sent.get("run_id"), "delivery": sent.get("delivery") or "started"}
+                else:
+                    err = sent.get("error") or "MCP send rejected"
+            except t3_bridge.McpHttpError as exc:
+                if exc.uncertain:
+                    # Leave send_intent open for reconciliation. Never auto-resend via CLI or main Rook.
+                    self.log("realtime_t3_send_uncertain", thread=thread_id, key=req_key, error=str(exc))
+                    return {"ok": False, "uncertain": True, "title": title,
+                            "error": f"Send to {title} timed out after transmission; outcome is unconfirmed."}
+                if not exc.fallback_cli:
+                    err = str(exc)
+        if payload is None and err is None:
+            payload, err = await self.watcher.send_thread(machine, thread_id, brief)
         if err or not payload:
+            if self.journal:
+                try:
+                    self.journal.send_settle(req_key, "failed", err or "no receipt")
+                except Exception:
+                    pass
             return handoff(f"Direct T3 send failed ({err or 'no receipt'}). Hand this to main Rook.")
         run_id = payload.get("runId") or payload.get("run_id")
         delivery = payload.get("delivery") or "started"
+        if self.journal:
+            try:
+                self.journal.send_settle(req_key, "landed", f"{delivery} {run_id or ''}".strip())
+            except Exception:
+                pass
         self.watcher.add(thread_id, machine, title, since=watch.ordinal(run_id), delivery=delivery, mark_work=False)
 
         def record(data, now):
-            item = work.for_send(data, "t3_thread_send", machine, thread_id, title, brief, uuid4().hex,
+            item = work.for_send(data, "t3_thread_send", machine, thread_id, title, brief, req_key,
                                  "rook", now, (row or {}).get("project"))
             work.thread_sent(data, machine, thread_id, title, delivery, now, item["id"])
             work.supersede(data, item, now)
@@ -10616,8 +10739,12 @@ class Companion:
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="",
                                      include_screenshot=False, shots_cb=None, extra_shots=()) -> dict:
         prompt = realtime_front.backend_silent_prefix()
-        if self.realtime_front is not None and (digest := self.realtime_front.drain_backend_digest()):
-            prompt += f"{digest}\n\n"
+        if self.realtime_front is not None:
+            digest = (self.realtime_front_digest_for_main()
+                      if callable(getattr(type(self), "realtime_front_digest_for_main", None))
+                      else self.realtime_front.drain_backend_digest())
+            if isinstance(digest, str) and digest:
+                prompt += f"{digest}\n\n"
         prompt += ("Urgent. " if urgent else "") + instruction
         if context:
             prompt += f"\n\nContext: {context}"
@@ -10725,6 +10852,8 @@ class Companion:
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=(), asr_ms=None):
         began = time.monotonic()
+        rt_turn_id = str(uuid4())
+        self._rt_current_turn_id = rt_turn_id
         prev_seq = getattr(self, "_rt_turn_seq", 0)
         turn_seq = (prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0) + 1
         self._rt_turn_seq = turn_seq
@@ -10790,6 +10919,12 @@ class Companion:
         if result.get("ok") and result.get("spoken"):
             realtime_front.record_realtime_turn(
                 text, result["spoken"], source=source, tools=result.get("tools") or ())
+            if getattr(self, "journal", None) and hasattr(self.journal, "record_front_turn"):
+                try:
+                    self.journal.record_front_turn(
+                        rt_turn_id, text, result["spoken"], source=source, tools=result.get("tools") or ())
+                except Exception:
+                    pass
         if not result.get("spoken") and not self.is_listening():
             self.show(None, activity="")
             self.show_resting()

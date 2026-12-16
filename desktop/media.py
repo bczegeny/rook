@@ -512,11 +512,11 @@ def _match_named_players(players, target):
 
 
 def control(action, target=None, timeout=1.0):
-    """Run one relay.py media action (status, pause, play, toggle). Return (ok, output_text)."""
+    """Run one relay.py media action (status, pause, play, toggle, next, previous). Return (ok, output_text)."""
     if not _desk.has_media():
         return False, _desk.NOT_YET
-    if action not in ("status", "pause", "play", "toggle"):
-        return False, f"Unknown media action {action!r}. Use status, pause, play, or toggle."
+    if action not in ("status", "pause", "play", "toggle", "next", "previous"):
+        return False, f"Unknown media action {action!r}. Use status, pause, play, toggle, next, or previous."
     players = list_players(timeout=min(timeout, 0.5))
     if action == "status":
         if not players:
@@ -556,20 +556,23 @@ def control(action, target=None, timeout=1.0):
             if not paused:
                 return True, f"{candidates[0]['name']} is already playing."
             chosen = [paused[0]]
-        else:  # toggle
+        else:  # toggle, next, previous
             playing = [p for p in candidates if p["status"] == "Playing"]
             chosen = [playing[0]] if playing else [candidates[0]]
 
-    method = {"pause": "Pause", "play": "Play", "toggle": "PlayPause"}[action]
+    method = {"pause": "Pause", "play": "Play", "toggle": "PlayPause", "next": "Next", "previous": "Previous"}[action]
     lines = []
     for player in chosen:
         was = player["status"]
         ok, err = _desk.mpris_call(player["bus"], method, timeout=timeout)
         if not ok:
             return False, f"Could not {action} {player['name']}: {err}"
+        name = safe_text(player["name"], 40)
+        if action in ("next", "previous"):
+            lines.append(f"Skipped to next track on {name}." if action == "next" else f"Went to previous track on {name}.")
+            continue
         verb = ("Paused" if action == "pause" or (action == "toggle" and was == "Playing")
                 else "Resumed" if was == "Paused" else "Playing")
-        name = safe_text(player["name"], 40)
         title = safe_text(player.get("title") or "", TITLE_LIMIT)
         suffix = f', title: "{title}"' if title else ""
         lines.append(f"{verb} {name}{suffix}.")

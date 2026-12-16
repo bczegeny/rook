@@ -62,6 +62,20 @@ TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS front_turns (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        client TEXT NOT NULL,
+        brain TEXT NOT NULL,
+        turn_id TEXT NOT NULL UNIQUE,
+        at REAL NOT NULL,
+        source TEXT NOT NULL DEFAULT 'spoken',
+        user_text TEXT NOT NULL DEFAULT '',
+        assistant_text TEXT NOT NULL DEFAULT '',
+        tools TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_front_turns_scope ON front_turns (client, brain, seq)",
+    """
     CREATE TABLE IF NOT EXISTS timers (
         id TEXT PRIMARY KEY,
         label TEXT NOT NULL DEFAULT '',
@@ -1234,6 +1248,76 @@ class Journal:
             if gone_events < EVENT_PRUNE_BATCH and gone_commands < EVENT_PRUNE_BATCH:
                 return
 
+    def record_front_turn(self, turn_id, user_text, assistant_text, *, source="spoken", tools=(),
+                          at=None, client=None):
+        """Record a completed real-time front-end turn cleanly so Main Rook digests survive restarts."""
+        now = time.time() if at is None else at
+        sender = client or self.client
+        tool_list = ",".join(str(t) for t in (tools or ()) if t)
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR IGNORE INTO front_turns (client, brain, turn_id, at, source, user_text, "
+                "assistant_text, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (sender, self.client, str(turn_id), now, source or "spoken", user_text or "",
+                 assistant_text or "", tool_list),
+            )
+
+    def _cursor_key(self, kind, client=None):
+        return f"{kind}:{client or self.client}:{self.client}"
+
+    def _get_cursor(self, key):
+        row = self.conn.execute("SELECT value FROM journal_meta WHERE key = ?", (key,)).fetchone()
+        try:
+            return int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def _set_cursor(self, key, value):
+        self.conn.execute("INSERT OR REPLACE INTO journal_meta (key, value) VALUES (?, ?)", (key, str(int(value))))
+
+    def read_front_turns_since_cursor(self, *, client=None, limit=25):
+        """Return (rows, max_seq) of front-end turns completed since Main Rook's committed cursor."""
+        sender = client or self.client
+        key = self._cursor_key("main_cursor", sender)
+        with self.lock:
+            cur = self._get_cursor(key)
+            rows = self.conn.execute(
+                "SELECT seq, turn_id, at, source, user_text, assistant_text, tools FROM front_turns "
+                "WHERE client = ? AND brain = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                (sender, self.client, cur, limit),
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            max_seq = items[-1]["seq"] if items else cur
+            return items, max_seq
+
+    def advance_main_cursor(self, seq, *, client=None):
+        key = self._cursor_key("main_cursor", client)
+        with self.lock:
+            if int(seq) > self._get_cursor(key):
+                self._set_cursor(key, int(seq))
+
+    def read_main_turns_since_cursor(self, *, client=None, limit=15):
+        """Return (rows, max_rowid) of completed Main Rook requests since the front end's committed cursor."""
+        sender = client or self.client
+        key = self._cursor_key("front_cursor", sender)
+        with self.lock:
+            cur = self._get_cursor(key)
+            rows = self.conn.execute(
+                "SELECT rowid AS seq, turn, at, source, text, answer, tools FROM requests "
+                "WHERE client = ? AND brain = ? AND rowid > ? AND state IN ('closed', 'answered') "
+                "AND source != 'realtime_handoff' ORDER BY rowid ASC LIMIT ?",
+                (sender, self.client, cur, limit),
+            ).fetchall()
+            items = [dict(r) for r in rows]
+            max_seq = items[-1]["seq"] if items else cur
+            return items, max_seq
+
+    def advance_front_cursor(self, seq, *, client=None):
+        key = self._cursor_key("front_cursor", client)
+        with self.lock:
+            if int(seq) > self._get_cursor(key):
+                self._set_cursor(key, int(seq))
+
     def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None,
                     work=None):
         """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
@@ -1811,6 +1895,17 @@ def check():
         record.settle_start("s12", [], lambda row: None)
         assert [row["stop_id"] for row in record.read("SELECT stop_id FROM handoffs ORDER BY stop_id")] == [
             "stop-1", "stop-3"]
+        # Real-time front_turns and committed client/brain cursors survive restarts.
+        record.record_front_turn("ft-1", "What time is it?", "It is noon.", tools=("get_local_time",))
+        record.record_front_turn("ft-1", "Duplicate ignored", "Ignored.")
+        frows, fmax = record.read_front_turns_since_cursor()
+        assert len(frows) == 1 and frows[0]["turn_id"] == "ft-1" and fmax == frows[0]["seq"]
+        record.advance_main_cursor(fmax)
+        assert record.read_front_turns_since_cursor()[0] == []
+        mrows, mmax = record.read_main_turns_since_cursor()
+        assert any(r["turn"] == "e1" for r in mrows) and mmax > 0
+        record.advance_front_cursor(mmax)
+        assert record.read_main_turns_since_cursor()[0] == []
     print("Request journal: all checks passed.")
 
 
