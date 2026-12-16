@@ -1011,7 +1011,7 @@ async def _check_companion():
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
                     "realtime_list_timers", "is_listening", "realtime_speak", "realtime_speak_chunk",
-                    "handle_realtime_front"})
+                    "launch_realtime_front", "_realtime_task_done", "handle_realtime_front"})
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
     env = dict(asyncio=asyncio, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
                re=re, watch=Mock(), t3_state=Mock(), work=work, ROOT=ROOT, _desk=desk,
@@ -1129,6 +1129,38 @@ async def _check_companion():
     assert c.cut_note is None
     assert any(call.args == ("thinking",) for call in c.show.call_args_list)
     assert "Tester did not hear" in c.realtime_front.handle_turn.await_args.kwargs["context_note"]
+
+    # Verify launch_realtime_front decouples from recording_task so talking() clears and speech is NOT suppressed!
+    c.realtime_tasks = frozenset()
+    c.voice = Mock(returncode=None)
+    c.last_reply = {}
+    c.handle_realtime_front = lambda *a, **kw: env["handle_realtime_front"](c, *a, **kw)
+    c._realtime_task_done = lambda task: env["_realtime_task_done"](c, task)
+    spoken_during_turn = []
+
+    async def fake_turn(**kw):
+        assert not c.is_listening(), "is_listening() must be False after record() returns"
+        env["realtime_speak_chunk"](c, "Hello Matt.", first=True)
+        spoken_during_turn.append("Hello Matt.")
+        return {"ok": True, "spoken": "Hello Matt."}
+
+    c.realtime_front.handle_turn = AsyncMock(side_effect=fake_turn)
+    c.say.reset_mock()
+    c.show.reset_mock()
+    launched = []
+
+    async def fake_record():
+        launched.append(env["launch_realtime_front"](c, "Can you hear me?", source="spoken"))
+
+    rec_task = asyncio.create_task(fake_record())
+    c.talking = lambda: bool(rec_task and not rec_task.done())
+    await rec_task
+    assert len(launched) == 1
+    await launched[0]
+    await asyncio.sleep(0)
+    assert spoken_during_turn == ["Hello Matt."]
+    c.say.assert_called_once()
+    assert not c.realtime_tasks
 
 
 async def _check():

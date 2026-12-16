@@ -3373,6 +3373,7 @@ class Companion:
     repeats = ()  # The active recurring timers, as journal rows; a list once the record opens.
     handsoff_turns = frozenset()  # Turns that started in hands-off mode: each is silent to its end.
     typed_tasks = frozenset()  # The owner's typed requests from the answer card, kept until each ends.
+    realtime_tasks = frozenset()  # Detached realtime front-end turns, so record() finishes and talking() clears immediately.
     talk_cut = None  # The stamp of the ended turn a talk-key recording cut, until the recording ends.
 
     @functools.cached_property
@@ -10227,7 +10228,7 @@ class Companion:
     def busy_with(self, quiet=False):
         """The names of what keeps Rook from being idle, for idle() and for the log row of a long wait."""
         flags = {"turn": self.pending_turns or self.cut_waiting or self.replay_task or self.typed_tasks, "warm-up": self.warming or self.warm_waits, "speech": quiet and self.voice_id,
-                 "realtime": bool(self.realtime_front and self.realtime_front.busy),
+                 "realtime": bool(self.realtime_tasks) or bool(self.realtime_front and self.realtime_front.busy),
                  "recording": self.talking() or self.recording or not self.capture_finished.is_set(),
                  "restart": self.stopping(), "switch": self.switching,
                  "side": self.side_task is not None and not self.side_task.done()}
@@ -10580,6 +10581,20 @@ class Companion:
         self.last_reply = {"spoken": spoken, "details": details}
         self.show(None, activity="")
         self.speak(answer=answer)
+
+    def launch_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
+                              source="spoken", images=()):
+        """Run a realtime front-end turn outside record() so talking() clears immediately for speech and barge-in."""
+        task = asyncio.create_task(self.handle_realtime_front(
+            text, audio_wav=audio_wav, shots_task=shots_task, in_game=in_game, source=source, images=images))
+        self.realtime_tasks = self.realtime_tasks | {task}
+        task.add_done_callback(self._realtime_task_done)
+        return task
+
+    def _realtime_task_done(self, task):
+        self.realtime_tasks = self.realtime_tasks - {task}
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            self.log("realtime_front_error", error=repr(exc))
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=()):
@@ -11094,8 +11109,8 @@ class Companion:
             self.start_side(result.text)
             self.show_resting()
         elif result and result.text and self.realtime_front is not None and not stop_intent(result.text):
-            await self.handle_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
-                                             in_game=in_game, source="spoken")
+            self.launch_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
+                                       in_game=in_game, source="spoken")
         elif result and result.text:
             await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
                 "record_ms": record_ms, "transcribe_ms": transcribe_ms,
@@ -11122,7 +11137,8 @@ class Companion:
     def show_resting(self):
         """After a talk that sends nothing, show what Rook showed before it: the turn in progress, the last reply,
         or nothing."""
-        if self.latest_turn in self.pending_turns or (self.realtime_front is not None and self.realtime_front.busy):
+        if self.latest_turn in self.pending_turns or self.realtime_tasks or (
+                self.realtime_front is not None and self.realtime_front.busy):
             self.show("thinking")
         elif self.last_reply:
             self.show("result", details=self.last_reply["details"])
