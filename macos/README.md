@@ -16,7 +16,7 @@
 bash install/install.sh --service yes
 ```
 
-**Tier 1 (default)** runs Rook's virtual environment with private Python 3.12.14 under `~/.local/share/rook/python`. The permission entry is `python3.12`. Add `--mac-tier 2` to copy the interpreter into `Rook.app` and use the name `Rook`. Both tiers use PyObjC and skip the helper build and signing steps.
+**Tier 1 (default)** runs Rook's virtual environment with private Python 3.12.14 under `~/.local/share/rook/python`. The permission entry is `python3.12`. When you run `relay.py mac-access setup`, Rook opens Finder with `python3.12` highlighted right next to System Settings so you can drag it into Input Monitoring, Screen Recording, and Accessibility and switch each one on. Add `--mac-tier 2` to copy the interpreter into `Rook.app` and use the name `Rook`. Both tiers use PyObjC and skip the helper build and signing steps.
 
 **Check the permission name** with `relay.py mac-access check`. The command asks the running login service for its permissions. When Rook is stopped, launchd runs a temporary check. Use the setup command above to request missing permissions.
 

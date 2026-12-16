@@ -88,9 +88,10 @@ CALL_APPS = frozenset({
     "webrtc", "webrtc voiceengine",
 })
 NON_CALL_APPS = frozenset({
-    # Screen, clip, and audio recorders.
+    # Screen, clip, remote-desktop, and audio recorders.
     "gpu-screen-recorder", "gsr", "obs", "obs-studio", "wf-recorder", "wl-screenrec",
     "kooha", "simplescreenrecorder", "vokoscreenng", "kazam", "peek", "ffmpeg",
+    "sunshine", "apollo", "parsec", "parsecd", "rustdesk",
     "pw-record", "pw-cat", "parec", "parecord", "arecord", "sox", "rec",
     # Audio workstations and editors.
     "audacity", "tenacity", "ardour", "reaper", "bitwig", "bitwig-studio",
@@ -959,6 +960,8 @@ def _mac_filter_mic_apps(entries, ignore_raw="", own_pid=None):
             continue
         exe = (cmd.split()[0] if cmd else "")
         label = Path(exe).name if exe else (f"pid:{pid}" if pid is not None else "microphone")
+        if label.lower() in NON_CALL_APPS:
+            continue
         callers.append({"name": label, "pid": str(pid) if pid is not None else None, "binary": label})
     return callers
 
@@ -4664,7 +4667,9 @@ def _check():
                 globals()["_mac_mic_apps"] = orig_mic
                 globals()["_mac_camera_active"] = orig_cam
             assert _mac_filter_mic_apps([(os.getpid(), "/usr/bin/python3"), (4242, "/Applications/Zoom.app/zoom.us"),
-                                         (4243, "/Users/me/dictation-helper/python3")],
+                                         (4243, "/Users/me/dictation-helper/python3"),
+                                         (4244, "/opt/homebrew/bin/sunshine"),
+                                         (4245, "/Applications/OBS.app/Contents/MacOS/obs")],
                                         ignore_raw="dictation-helper") == [
                 {"name": "zoom.us", "pid": "4242", "binary": "zoom.us"},
             ]

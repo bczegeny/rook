@@ -3895,6 +3895,21 @@ MAC_GRANTS = {"microphone": "Privacy_Microphone", "input": "Privacy_ListenEvent"
 
 MAC_WAIT_SECONDS = 100  # One wait fits inside a two-minute tool call.
 MAC_ACCESS_GRANTS = ("microphone", "input", "screen", "accessibility")
+MAC_FINDER_GRANTS = ("input", "screen", "accessibility")
+
+
+def mac_tcc_target():
+    """Return (host, identity, target_path) for macOS Privacy & Security lists, resolving Tier 1 python3.12."""
+    host, identity = desk.mac_install()
+    if host == "python" and identity != "Rook":
+        venv_python = desk.data_dir() / "rook/venv/bin/python"
+        raw = venv_python if venv_python.exists() else Path(sys.executable)
+        try:
+            target = raw.resolve()
+        except OSError:
+            target = raw
+        return host, identity, target
+    return host, identity, desk.mac_app()
 
 
 def mac_access(ask=None, *, fresh=False):
@@ -4031,14 +4046,30 @@ def mac_access_command(argv):
             sys.exit(f"Could not open System Settings: {error}")
         if done.returncode:
             sys.exit(f"Could not open System Settings: {(done.stderr or done.stdout).strip()}")
+        host, identity, target = mac_tcc_target()
+        if grant in MAC_FINDER_GRANTS and host == "python" and identity != "Rook":
+            revealed = False
+            if target.exists():
+                try:
+                    found = subprocess.run(["/usr/bin/open", "-R", str(target)], capture_output=True, text=True)
+                    revealed = found.returncode == 0
+                except OSError:
+                    revealed = False
+            if revealed:
+                print(f"System Settings shows the {grant} list. Finder opened with {identity} highlighted ({target}). "
+                      f"Drag {identity} from Finder into the System Settings list (or click +) and turn it on.")
+            else:
+                print(f"System Settings shows the {grant} list. Add {identity} ({target}) to the list with + and turn it on.")
+            return
         print(f"System Settings shows the {grant} list.")
         return
 
     def restart(grant):
         desk.ensure_dir(saved.parent)
         saved.write_text(json.dumps({"step": grant, "at": round(time.time())}))
-        write_note(f"Onboarding restarted Rook for the {grant} permission. Run relay.py mac-access to check it took, "
-                   "then go on with onboarding from that step.")
+        write_note(f"Onboarding restarted Rook for the {grant} permission. Load the onboarding skill, run "
+                   "relay.py mac-access check to confirm it took, and immediately continue onboarding from the next "
+                   "step whether the person was speaking or typing.")
         subprocess.Popen([desk.python_exe(), str(SCRIPT), "mac-access", "kick", grant], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("Rook restarts through launchd once this turn ends, and onboarding goes on from this step.")
@@ -4068,8 +4099,14 @@ def mac_access_command(argv):
     state = mac_access(grant if verb == "ask" else None)
     if verb == "setup":
         if not all(mac_allowed(state, name) for name in ("input", "screen")):
-            print(f"Enable Input Monitoring and Screen Recording for {identity}. Choose Later if macOS asks to quit. "
-                  "Rook will restart once after setup.", flush=True)
+            if host == "python" and identity != "Rook":
+                target = mac_tcc_target()[2]
+                print(f"Enable Input Monitoring and Screen Recording for {identity}. Finder will highlight {identity} "
+                      f"({target}) next to System Settings so you can drag it into each list (or click +) and turn it on. "
+                      "Choose Later if macOS asks to quit. Rook will restart once after setup.", flush=True)
+            else:
+                print(f"Enable Input Monitoring and Screen Recording for {identity}. Choose Later if macOS asks to quit. "
+                      "Rook will restart once after setup.", flush=True)
         # A person can grant the last permission after a timeout. Resume the pending restart in that case.
         try:
             changed = json.loads(saved.read_text()).get("pending")

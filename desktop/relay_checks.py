@@ -1723,6 +1723,39 @@ esac
         with patch.dict(os.environ, ROOK_MAC_HOST="python", ROOK_MAC_TIER="1"):
             mac_access_command([])
             assert "python3.12's permissions" in out.getvalue() and run.call_count == 2
+        # Tier 1 open reveals the resolved python3.12 binary in Finder alongside System Settings for list panes.
+        real_py = data / "python/cpython-3.12.14/bin/python3.12"
+        venv_py = data / "venv/bin/python"
+        real_py.parent.mkdir(parents=True)
+        venv_py.parent.mkdir(parents=True)
+        real_py.write_text("#!/bin/sh\n")
+        real_py.chmod(0o755)
+        venv_py.symlink_to(real_py)
+        opened = []
+
+        def open_run(args, **kwargs):
+            opened.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        run.reset_mock()
+        run.side_effect = open_run
+        with patch.dict(os.environ, ROOK_MAC_HOST="python", ROOK_MAC_TIER="1"):
+            with contextlib.redirect_stdout(io.StringIO()) as open_out:
+                mac_access_command(["open", "input"])
+                mac_access_command(["open", "screen"])
+                mac_access_command(["open", "accessibility"])
+                mac_access_command(["open", "microphone"])
+        assert opened == [
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"],
+            ["/usr/bin/open", "-R", str(real_py.resolve())],
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"],
+            ["/usr/bin/open", "-R", str(real_py.resolve())],
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+            ["/usr/bin/open", "-R", str(real_py.resolve())],
+            ["/usr/bin/open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"],
+        ], opened
+        text = open_out.getvalue()
+        assert "Finder opened with python3.12 highlighted" in text and "Drag python3.12 from Finder" in text, text
         # Tier 2 offline/fresh checks must bootstrap a temporary launchd plist carrying PYTHONHOME and ROOK_SITE_PACKAGES.
         import plistlib
         app = Path(directory) / "Rook.app"

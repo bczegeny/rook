@@ -912,7 +912,7 @@ def onboard_scan(as_tool=None):
     # session's variables reached Rook, so the scan looks for the session itself.
     desk.find_session()
     # On a Mac, the grant belongs to the login service. Terminal may have different permissions.
-    access, identity = None, "Rook"
+    access, host, identity = None, None, "Rook"
     if desk.IS_MAC:
         host, identity = desk.mac_install()
         if host == "python":
@@ -929,11 +929,15 @@ def onboard_scan(as_tool=None):
             "Screenshots aren't saved to disk")
     monthly = (" From macOS 15 on, macOS asks about once a month whether I may keep seeing your screen. Allow it to "
                "keep screenshots." if desk.IS_MAC else "")
+    tier1_mac = desk.IS_MAC and host == "python" and identity != "Rook"
     print("Screenshots: " + (
         "Rook can take one of the focused window here. Say: \"When you talk to me, I see a screenshot of your focused "
         f"window. It gives me the context I need. {kept}, and I forget them when I restart.{monthly}\"" if capture else
         "Rook cannot read its Screen Recording permission from here, so this scan cannot tell whether screenshots "
         "work. Run relay.py mac-access to read it." if desk.IS_MAC and access is None else
+        f"Run relay.py mac-access setup. Say: \"I'll open System Settings and a Finder window highlighting {identity}. "
+        f"Drag {identity} from Finder into the Input Monitoring and Screen Recording lists (or click +), turn both on, "
+        f"and choose Later if macOS asks to quit. I'll restart once after setup.{monthly}\"" if tier1_mac else
         f"Run relay.py mac-access setup. Say: \"Enable Input Monitoring and Screen Recording for {identity} in System "
         f"Settings. Choose Later if macOS asks to quit. I'll restart once after setup.{monthly}\"" if desk.IS_MAC else
         "Rook cannot take screenshots on this system yet. Say: \"On this computer I can't see your screen yet, so I "
@@ -944,6 +948,10 @@ def onboard_scan(as_tool=None):
             if access is not None and access.get("accessibility") is True else
             "Rook cannot read its Accessibility permission from here. Run relay.py mac-access to read it."
             if access is None else
+            "Rook needs macOS's Accessibility permission to pause a browser or video player while it speaks, and it is "
+            f"not on. Run relay.py mac-access open accessibility, and tell the person: \"Drag the highlighted {identity} "
+            "file from Finder into the Accessibility list in System Settings (or click +) and turn it on.\" Then run "
+            "relay.py mac-access wait accessibility." if tier1_mac else
             "Rook needs macOS's Accessibility permission to pause a browser or video player while it speaks, and it is "
             "not on. Run relay.py mac-access ask accessibility, and tell the person: \"Click Open System Settings, and "
             "turn on Rook in Accessibility.\" Then run relay.py mac-access wait accessibility."))
@@ -1813,6 +1821,11 @@ def row_keys_mac(ctx):
     if not access:
         host, identity = desk.mac_install()
         if host == "python":
+            if identity != "Rook":
+                return False, f"Input Monitoring is off for {identity}.", (
+                    f"Run relay.py mac-access setup. It opens System Settings and highlights {identity} in Finder so the "
+                    f"person can drag {identity} into Input Monitoring and Screen Recording (or click +) and turn both on. "
+                    "Choose Later if macOS asks to quit. Rook restarts once after setup.")
             return False, f"Input Monitoring is off for {identity}.", (
                 f"Run relay.py mac-access setup. Enable Input Monitoring and Screen Recording for {identity}. "
                 "Choose Later if macOS asks to quit. Rook restarts once after setup.")
