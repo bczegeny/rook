@@ -1831,7 +1831,7 @@ class _Mac(_HelperDesktop):
     def hyprland_json(self, command, timeout=0.5):
         return None
 
-    def sink_inputs(self, timeout=0.5):
+    def sink_inputs(self, timeout=0.5, include_fixed=True):
         """Spotify and Music with their own volume, then every other app that plays sound now, from CoreAudio. macOS
         has no volume per app, so another app is marked fixed: media.py counts it as audible but never ducks it. None
         when the player read fails, so a restore keeps its note and tries again."""
@@ -1842,6 +1842,8 @@ class _Mac(_HelperDesktop):
                     "volumes": [round(row["volume"] * 65536 / 100)], "app": name, "binary": "", "pid": None, "media": "",
                     "title": row["title"], "node": "", "passive": False, "virtual": False}
                    for _, name, bundle, index in self._players if (row := rows.get(bundle))]
+        if not include_fixed:
+            return streams
         # A player read above is a stream already. One that could not be read (refused Automation, a failed event)
         # stays here as a fixed stream: audible, never ducked. None or below 14.2: other sound is unknown.
         for obj, pid, bundle in self._mac_other_output(timeout) or ():
@@ -3658,6 +3660,12 @@ def sink_inputs(timeout=0.5):
     return PLATFORM.sink_inputs(timeout=timeout)
 
 
+def controllable_sink_inputs(timeout=0.5):
+    if isinstance(PLATFORM, _Mac):
+        return PLATFORM.sink_inputs(timeout=timeout, include_fixed=False)
+    return sink_inputs(timeout=timeout)
+
+
 def microphone_busy(timeout=0.4):
     return PLATFORM.microphone_busy(timeout=timeout)
 
@@ -4500,6 +4508,7 @@ def _check():
                 osa(running={})
                 heard = [s for s in mac.sink_inputs() if s["app"] == "com.spotify.client" or s["index"] < 0]
                 assert [(s["index"], s.get("fixed")) for s in heard] == [(79, True)], heard
+                assert mac.sink_inputs(include_fixed=False) == []
                 os.environ["ROOK_DISABLE_MEDIA"] = "1"
                 osa(running={"com.spotify.client": {"state": "playing", "volume": 80}})
                 assert mac.mpris_list() == [] and mac.sink_inputs() is None and mac.mpris_call(spotify, "Pause")[0] is False

@@ -645,8 +645,8 @@ def audible_streams(timeout=0.4):
     raw = _desk.sink_inputs(timeout=timeout) or []
     own_pid = os.getpid()
     loud = [s for s in raw if _stream_is_duckable(s, own_pid, fixed_ok=True) and max(s["volumes"]) > AUDIBLE_FLOOR]
-    if not loud:
-        return []
+    if all(s.get("fixed") for s in loud):
+        return [s.get("app") or s.get("binary") or str(s["index"]) for s in loud]
     players = list_players(timeout=timeout)
     still = [p for p in players if p["status"] != "Playing"]
     playing = [p for p in players if p["status"] == "Playing"]
@@ -758,7 +758,7 @@ class Ducker:
         if not _desk.has_media():
             return []
         own_pid = os.getpid()
-        raw = _desk.sink_inputs(timeout=timeout)
+        raw = _desk.controllable_sink_inputs(timeout=timeout)
         if not raw:
             return []
         streams = [s for s in raw if _stream_is_duckable(s, own_pid)]
@@ -1016,7 +1016,7 @@ class Ducker:
             self._persist_state([], [])
             return result
 
-        raw = _desk.sink_inputs(timeout=timeout)
+        raw = _desk.controllable_sink_inputs(timeout=timeout)
         if raw is None:
             # Stream list failed or timed out: keep every record and duck.json for retry.
             self._records = records
@@ -1157,7 +1157,7 @@ class Ducker:
                 if step < steps and self.step_seconds > 0:
                     time.sleep(self.step_seconds)
 
-            verify_raw = _desk.sink_inputs(timeout=timeout)
+            verify_raw = _desk.controllable_sink_inputs(timeout=timeout)
             verify_map = {s["index"]: s for s in verify_raw} if verify_raw is not None else None
             vanished_active = []
             for rec, stream_idx, _, label, kind in to_restore:

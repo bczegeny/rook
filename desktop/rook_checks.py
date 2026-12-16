@@ -17579,6 +17579,7 @@ def check_media():
     and crash-safe restore guard on a private dbus-run-session and fake pactl/Hyprland socket.
     Never touches {OWNER}'s real playback, D-Bus session, or audio streams."""
     from types import SimpleNamespace
+    from unittest.mock import patch
     import threading
 
     # Re-exec inside a private dbus-run-session so busctl --user talks only to our private test bus.
@@ -18953,7 +18954,9 @@ def check_media():
                 real_sink_inputs = media._desk.sink_inputs
                 media._desk.sink_inputs = lambda timeout=0.5: [fixed]
                 try:
-                    assert media.audible_streams() == ["com.apple.WebKit.GPU"]
+                    with patch.object(media, "list_players") as players:
+                        assert media.audible_streams() == ["com.apple.WebKit.GPU"]
+                        players.assert_not_called()
                     fixed_ducker = media.Ducker(scratch / "fixed-duck.json")
                     assert not fixed_ducker.duck(state={"players": [fixed_player], "music": [fixed_player], "videos": []})
                     assert not fixed_ducker.has_note()
@@ -18969,6 +18972,23 @@ def check_media():
                         media.list_players = real_list_players
                 finally:
                     media._desk.sink_inputs = real_sink_inputs
+                spotify_row = {"status": "Playing", "title": "", "volume": 80}
+
+                def spotify_volume(index, values, timeout=0.5):
+                    assert index == -1
+                    spotify_row["volume"] = round(values[0] * 100 / 65536)
+                    return True, None
+
+                with patch.object(media._desk, "PLATFORM", mac), patch.object(mac, "microphone_busy", return_value=[]), \
+                        patch.object(mac, "_mac_players", return_value={"com.spotify.client": spotify_row}), \
+                        patch.object(mac, "_mac_other_output", return_value=[chrome_row]) as other, \
+                        patch.object(mac, "set_sink_input_volume", spotify_volume), patch.object(media, "list_players", return_value=[]):
+                    assert media.audible_streams() == ["Spotify", chrome_row[2]]
+                    other.reset_mock()
+                    ducker = media.Ducker(scratch / "mac-duck.json", steps=1, ratio=0.25)
+                    assert ducker.duck(state={"players": [], "music": []}) and spotify_row["volume"] == 20
+                    assert ducker.restore()["restored"] == ["Spotify"] and spotify_row["volume"] == 80
+                    other.assert_not_called()
                 # A ramp whose last step fails leaves the stream part way. The next restore still brings it back,
                 # in both directions, and never reads the half-way volume as the owner's own change.
                 ramp_vols, ramp_sets, fail_set, owner_vol = {902: [40000]}, [], [None], [None]
