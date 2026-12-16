@@ -8287,6 +8287,13 @@ class Companion:
                                                                saved, self.args.hold_key)[1]},
                                              "side_keys": {"value": list(self.side_key_names),
                                                            "source": relay.settings.side_keys_in_force(saved)[1]},
+                                             "realtime_reasoning_budget": {
+                                                 "value": (self.realtime_front.config.get("reasoning_budget", realtime_front.DEFAULT_REASONING_BUDGET)
+                                                           if self.realtime_front is not None
+                                                           else realtime_front.config_from_env_and_settings(self.args, saved)["reasoning_budget"]),
+                                                 "source": ("environment" if "ROOK_REALTIME_REASONING_BUDGET" in os.environ
+                                                            else "settings file" if "realtime_reasoning_budget" in saved
+                                                            else "default")},
                                              **agent}}
         if command != "apply":
             return {"ok": False, "error": f"Unknown settings request {command!r}."}
@@ -8319,7 +8326,11 @@ class Companion:
             voice_muted = relay.settings.voice_muted_in_force(saved)[0]
             pair_on_loopback = relay.settings.pair_on_loopback_in_force(saved)[0]
             media_key = relay.settings.media_key_in_force(saved)[0]
-            controls_changed = (call_hold, voice_muted, pair_on_loopback, media_key) != (
+            rt_budget = (realtime_front.config_from_env_and_settings(self.args, saved)["reasoning_budget"]
+                         if self.realtime_front is not None else None)
+            rt_changed = (self.realtime_front is not None
+                          and rt_budget != self.realtime_front.config.get("reasoning_budget"))
+            controls_changed = rt_changed or (call_hold, voice_muted, pair_on_loopback, media_key) != (
                 self.call_hold, self.voice_muted, self.pair_on_loopback, self.media_key)
             if worker(values) != worker(self.voice_settings) or (
                     not controls_changed and (not self.voice or self.voice.returncode is not None)):
@@ -8383,6 +8394,8 @@ class Companion:
                 self.send_speech(self.speech(say))
             self.arm_talk_keys(saved)  # A talk key change applies at once: the key reader reads these sets.
             self.speak_thoughts = relay.speak_thoughts_in_force(saved)[0]
+            if self.realtime_front is not None and rt_budget is not None:
+                self.realtime_front.config["reasoning_budget"] = rt_budget
             if self.harness is not None:
                 self.harness.narrate_thoughts = self.speak_thoughts in ("thoughts", "both")
             if self.speak_thoughts not in ("thoughts", "both"):
@@ -10412,6 +10425,11 @@ class Companion:
     async def realtime_set_voice_setting(self, key, value):
         if key == "voice_muted" and isinstance(value, bool):
             value = "on" if value else "off"
+        elif key == "realtime_reasoning_budget":
+            parsed = realtime_front.parse_reasoning_budget(value)
+            if parsed is None:
+                return {"ok": False, "error": "Thinking budget must be 64 to 4096, 0 (off), -1 (unlimited), or default (512)."}
+            value = parsed
         if key not in realtime_front.VOICE_KEYS or not (update := settings.valid({key: value})):
             return {"ok": False, "error": "Invalid voice setting."}
         try:

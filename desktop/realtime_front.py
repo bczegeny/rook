@@ -31,6 +31,7 @@ OWNER_SKILLS = desk.LazyPath(lambda: desk.config_dir() / "rook/skills")
 PERSONALITY_LIMIT = 12000
 DEFAULT_URL = "http://127.0.0.1:8089/v1"
 DEFAULT_MODEL = "realtime1-mini-thinker"
+DEFAULT_REASONING_BUDGET = 512
 MAX_TOOL_ROUNDS = 10
 BACKEND_SILENT_PREFIX = (
     "Silent action-only handoff from Rook's voice agent. Execute the requested actions, tool calls or agent "
@@ -222,6 +223,25 @@ def build_system_prompt(root=ROOT, saved=None, personality_upgrade=None) -> str:
     return _system_prompt(_prompt_sections(root, saved, personality_upgrade))
 
 
+def parse_reasoning_budget(value) -> int | None:
+    """Parse a thinking token budget: 64..4096, 0/off, -1/unlimited, or default (512)."""
+    if type(value) is bool:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        aliases = {"default": DEFAULT_REASONING_BUDGET, "off": 0, "none": 0,
+                   "unlimited": -1, "unrestricted": -1, "max": -1}
+        if text in aliases:
+            return aliases[text]
+        try:
+            value = int(text)
+        except ValueError:
+            return None
+    if type(value) is int and (value in (-1, 0) or 64 <= value <= 4096):
+        return value
+    return None
+
+
 def config_from_env_and_settings(args=None, saved=None) -> dict:
     if saved is None:
         saved = settings.read_settings()[0]
@@ -242,7 +262,7 @@ def config_from_env_and_settings(args=None, saved=None) -> dict:
     max_tokens = number("MAX_TOKENS", 4096)
     first_token = number("FIRST_TOKEN_TIMEOUT", 8.0, "realtime_first_token_timeout")
     compact = number("COMPACT_TOKENS", 150000, "realtime_compact_tokens")
-    reasoning_budget = number("REASONING_BUDGET", 512, "realtime_reasoning_budget")
+    reasoning_budget = number("REASONING_BUDGET", DEFAULT_REASONING_BUDGET, "realtime_reasoning_budget")
     if reasoning_budget not in (-1, 0):
         reasoning_budget = min(4096, max(64, reasoning_budget))
     return {
@@ -372,7 +392,7 @@ def _tool(name, description, properties=None, required=()):
 
 MEDIA_ACTIONS = ("status", "play", "pause", "toggle", "next", "prev")
 PRESENCE_MODES = ("overlay", "peek", "panel")
-VOICE_KEYS = ("voice_volume", "voice_pace", "voice_muted")
+VOICE_KEYS = ("voice_volume", "voice_pace", "voice_muted", "realtime_reasoning_budget")
 TOOLS = [
     _tool("get_local_time", "Read the local date, time and time zone."),
     _tool("list_active_work", "List open work and what it waits for."),
@@ -395,7 +415,8 @@ TOOLS = [
     _tool("open_url", "Open an HTTP or HTTPS link.", {"url": {"type": "string"}}, ("url",)),
     _tool("set_presence_mode", "Choose a desktop view.",
           {"mode": {"type": "string", "enum": list(PRESENCE_MODES)}}, ("mode",)),
-    _tool("set_voice_setting", "Use volume 0 to 1.5, pace -0.5 to 0.5 or muted on or off.",
+    _tool("set_voice_setting",
+          "Use volume 0 to 1.5, pace -0.5 to 0.5, muted on or off, or realtime_reasoning_budget (512 default, 64 to 4096, 0/off, -1/unlimited).",
           {"key": {"type": "string", "enum": list(VOICE_KEYS)}, "value": {"type": ["number", "string", "boolean"]}},
           ("key", "value")),
     _tool("set_dark_mode", "Enable or disable dark mode. Zero minutes means until disabled.",
@@ -1073,12 +1094,13 @@ async def _check_companion():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
-                    "realtime_list_timers", "is_listening", "realtime_speak", "realtime_speak_chunk",
+                    "realtime_list_timers", "realtime_set_voice_setting", "is_listening",
+                    "realtime_speak", "realtime_speak_chunk",
                     "launch_realtime_front", "_realtime_task_done", "handle_realtime_front"})
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
     env = dict(asyncio=asyncio, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time,
                re=re, watch=Mock(), t3_state=Mock(), work=work, ROOT=ROOT, _desk=desk,
-               relay=Mock(settings=settings), OWNER_START=settings.OWNER_START_TOKEN,
+               settings=settings, relay=Mock(settings=settings), OWNER_START=settings.OWNER_START_TOKEN,
                messages=Mock(), DIAGRAM_MARK=re.compile("never"), undiagrammed=str, unmarked=str, spoken_lead=str,
                passed=is_pass, speech=Mock(shown=str), lead_sentences=list, SPOKEN_SENTENCES=1,
                failure_line=Mock(return_value="Failed."), SIGNIN_ERROR=re.compile("never"))
@@ -1230,6 +1252,23 @@ async def _check_companion():
     assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Matt. All systems green."
                for call in c.show.call_args_list)
     assert not c.realtime_tasks
+
+    # Verify realtime_reasoning_budget parsing and live voice setting updates (default 512, off=0, unlimited=-1).
+    assert parse_reasoning_budget(512) == 512
+    assert parse_reasoning_budget("1024") == 1024
+    assert parse_reasoning_budget("off") == 0
+    assert parse_reasoning_budget("unlimited") == -1
+    assert parse_reasoning_budget("default") == 512
+    assert parse_reasoning_budget(32) is None and parse_reasoning_budget(True) is None
+    env["relay"].read_settings = Mock(return_value=({"realtime_reasoning_budget": 512}, {}))
+    env["relay"].write_settings = Mock()
+    c.settings_request = AsyncMock(return_value={"ok": True})
+    res = await env["realtime_set_voice_setting"](c, "realtime_reasoning_budget", "1024")
+    assert res == {"ok": True, "realtime_reasoning_budget": 1024}
+    env["relay"].write_settings.assert_called_once()
+    c.settings_request.assert_awaited_once_with("apply", "")
+    bad = await env["realtime_set_voice_setting"](c, "realtime_reasoning_budget", 12)
+    assert not bad["ok"]
 
 
 async def _check():

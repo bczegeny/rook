@@ -708,6 +708,24 @@ def settings_command(argv):
         values["update_check"] = {"value": check, "source": f"{source}; off here, since {why}" if why else source}
         values["plugins"] = {"value": saved_file.get("plugins") or {},
                              "source": "settings file" if saved_file.get("plugins") else "not set"}
+        if "realtime_reasoning_budget" not in values:
+            env_rt = os.environ.get("ROOK_REALTIME_REASONING_BUDGET")
+            if env_rt is not None:
+                try:
+                    rt_val = int(env_rt)
+                except ValueError:
+                    rt_val = 512
+                values["realtime_reasoning_budget"] = {"value": rt_val, "source": "environment"}
+            elif "realtime_reasoning_budget" in saved_file:
+                values["realtime_reasoning_budget"] = {"value": saved_file["realtime_reasoning_budget"], "source": "settings file"}
+            else:
+                values["realtime_reasoning_budget"] = {"value": 512, "source": "default"}
+        for rt_key, rt_default in (("realtime_front", "off"), ("realtime_front_url", None),
+                                   ("realtime_front_model", None), ("realtime_compact_tokens", 150000),
+                                   ("realtime_first_token_timeout", 8.0)):
+            if rt_key not in values:
+                values[rt_key] = {"value": saved_file.get(rt_key, rt_default),
+                                  "source": "settings file" if rt_key in saved_file else "default"}
         for key in keys:
             if key.startswith("build_threads."):
                 name = key[len("build_threads."):].strip().lower()
@@ -739,9 +757,9 @@ def settings_command(argv):
     key = POINT_ALIASES.get(raw_key, raw_key)
     is_build_thread_key = key.startswith("build_threads.")
     cloud_config_keys = ("cloud_voice_url", "cloud_voice_model", "cloud_voice")
-    if key not in SETTINGS and key not in ("medium_voice_url", *cloud_config_keys, "github_user") and not is_build_thread_key:
+    if key not in SETTINGS and key not in ("medium_voice_url", *cloud_config_keys, "github_user", "realtime_reasoning_budget") and not is_build_thread_key:
         leave(f"{raw_key} is not a setting Rook can change itself. Such changes go through the build thread "
-                 f"with relay.py handoff. Settings: {', '.join((*DISPLAY_SETTINGS, 'medium_voice_url', *cloud_config_keys, 'github_user', 'build_threads.<name>'))}.")
+                 f"with relay.py handoff. Settings: {', '.join((*DISPLAY_SETTINGS, 'medium_voice_url', *cloud_config_keys, 'github_user', 'realtime_reasoning_budget', 'build_threads.<name>'))}.")
     label = POINT_SETTINGS[key][0] if key in POINT_SETTINGS else key
     try:
         saved, previous = read_settings(strict=True)
@@ -777,6 +795,37 @@ def settings_command(argv):
             leave(answer["error"])
         else:
             utter(f"Saved quick_key = {settings.chord_words(chord)}. Armed: {settings.chord_words(answer.get('armed') or 'off')}.")
+        return
+
+    if key == "realtime_reasoning_budget":
+        lower = value.lower()
+        if lower == "previous":
+            if key not in previous:
+                leave("There is no previous realtime_reasoning_budget to go back to.")
+            parsed = previous[key]
+        elif lower in ("clear", "default"):
+            parsed = 512
+        elif lower in ("off", "none"):
+            parsed = 0
+        elif lower in ("unlimited", "unrestricted", "max"):
+            parsed = -1
+        else:
+            try:
+                parsed = int(value)
+            except ValueError:
+                parsed = None
+        if not settings.valid({key: parsed}):
+            leave("realtime_reasoning_budget must be 64 to 4096, 0 (off), -1 (unlimited), default (512), or previous.")
+        if key in saved and saved[key] != parsed:
+            previous[key] = saved[key]
+        left = save_checked({**saved, key: parsed}, previous, updated={key})
+        note = f" (left alone: {', '.join(left)})" if left else ""
+        desc = "off (0)" if parsed == 0 else "unlimited (-1)" if parsed == -1 else f"{parsed} tokens"
+        answer = ask_rook("apply", "")
+        if answer and answer.get("ok"):
+            utter(f"Saved realtime_reasoning_budget = {desc}. Rook uses it now.{note}")
+        else:
+            utter(f"Saved realtime_reasoning_budget = {desc}. It takes effect at Rook's next start.{note}")
         return
 
     if key in ("medium_voice_url", *cloud_config_keys, "github_user") or is_build_thread_key:
