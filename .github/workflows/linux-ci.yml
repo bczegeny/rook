@@ -417,7 +417,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           for track in release-checks parity rust-particles install-options; do
-            read -r rc secs < "$log_dir/${track}.res"
+            read -r rc secs _ < "$log_dir/${track}.res"
             if [ "$rc" = "SKIP" ]; then
               status="SKIPPED"
               echo "=== [$track] SKIPPED ==="

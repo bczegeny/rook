@@ -21,7 +21,7 @@ struct LabelVertex {
     var pixel = q.uv * size;
     var alpha = q.fade.x;
     if q.fade.z > 0.0 {
-        alpha *= smoothstep(1.0, 1.0 - q.fade.z, q.uv.x);
+        alpha *= 1.0 - smoothstep(1.0 - q.fade.z, 1.0, q.uv.x);
     }
     // Filament grains settle from the centre toward both ends of the name.
     if q.fade.y < 1.0 && viewport.reduced_motion == 0u {
