@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -177,6 +178,14 @@ def entry_points():
 
 def check_guard(py, sys_py, only=()):
     """Run each check entry point started the wrong way, and see it refuse at once and write nothing."""
+    # Check the runner's PATH before trying either command, so a missing guard never runs the real tool.
+    if scratch_root := next((p for p in Path.cwd().parents if (p / MARK).is_file()), None):
+        for tool in ("launchctl", "systemctl"):
+            found = shutil.which(tool)
+            guard = scratch_root / "guard" / tool
+            assert found and Path(found).resolve() == guard.resolve(), (tool, found)
+            done = subprocess.run([guard], capture_output=True, text=True)
+            assert done.returncode == 97 and done.stderr.strip() == f"guard: a check called the real {tool}", done
     entries = [e for e in entry_points() if not only or f"{e[1]} {' '.join(e[2])}".strip() in only]
     assert entries, "no check entry point was found"
     unguarded = sorted({file for _, file, _ in entries

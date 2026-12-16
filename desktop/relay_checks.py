@@ -2919,6 +2919,35 @@ def check_herdr():
     print("Relay herdr and pi: all checks passed.")
 
 
+def stub_service_managers(bin_dir):
+    """Log service calls and return the expected restart and daily-restart commands for this platform."""
+    import os
+    import desk
+    bin_dir.mkdir()
+    for tool in ("systemctl", "launchctl"):
+        path = bin_dir / tool
+        path.write_text("""#!/bin/sh
+cd "${0%/*}" || exit 1
+call="${0##*/} $*"
+echo "$call" >> calls
+case "$call" in
+    "systemctl --user show -p Job --value rook.service") if [ -f job ]; then echo 7; fi ;;
+    "systemctl --user show -p ActiveState --value rook.service") if [ -f state ]; then cat state; else echo active; fi ;;
+    "systemctl --user show -p ActiveState --value agent-dream.service") echo inactive ;;
+    "launchctl print "*) if [ ! -f state ] || [ "$(cat state)" = active ]; then echo "state = running"; fi ;;
+    "systemctl --user restart rook.service"|"systemctl --user try-restart rook.service"|"launchctl kickstart -k "*)
+        if [ -f fail ]; then cat fail >&2; exit 1; fi
+        if [ -f slow ]; then exec sleep 5; fi ;;
+    *) exit 1 ;;
+esac
+""")
+        path.chmod(0o755)
+    if desk.IS_MAC:
+        kick = f"launchctl kickstart -k gui/{os.getuid()}/{desk.LAUNCHD_LABEL}"
+        return kick, kick
+    return "systemctl --user restart rook.service", "systemctl --user try-restart rook.service"
+
+
 def check():
     """Self-check light_dusts() mtime cache and handoff --work against the two-call form."""
     import shutil
@@ -3330,18 +3359,8 @@ def check():
             # Restart, reload overlay, and daily-restart: guards, older-companion fallback, timeout, and failure cleanup.
             import threading
             fake_sys_bin = Path(folder) / "sys-bin"
-            fake_sys_bin.mkdir()
-            sys_calls = Path(folder) / "sys-calls"
-            sys_fail = Path(folder) / "sys-fail"
-            (fake_sys_bin / "systemctl").write_text(
-                "#!/bin/sh\n"
-                f"echo \"$*\" >> {sys_calls}\n"
-                'if [ "$2" = "show" ] && [ "$6" = "rook.service" ]; then echo active; exit 0; fi\n'
-                'if [ "$2" = "show" ] && [ "$6" = "agent-dream.service" ]; then echo inactive; exit 0; fi\n'
-                f'if [ -f "{sys_fail}" ]; then echo "boom" >&2; exit 1; fi\n'
-                "exit 0\n"
-            )
-            (fake_sys_bin / "systemctl").chmod(0o755)
+            restart, daily = stub_service_managers(fake_sys_bin)
+            sys_calls, sys_fail = fake_sys_bin / "calls", fake_sys_bin / "fail"
             rt_dir = Path(folder) / "rt"
             rt_dir.mkdir(mode=0o700)
             sock_path = rt_dir / "rook.sock"
@@ -3406,13 +3425,16 @@ def check():
             thread = threading.Thread(target=serve, daemon=True)
             thread.start()
 
+            ctl_env = {k: v for k, v in os.environ.items()
+                       if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
+            ctl_env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(plain_state),
+                           PATH=f"{fake_sys_bin}:{ctl_env.get('PATH', '')}")
+
             def run_ctl(args, *, rook_agent=False, state=None, agent=None, config=None):
-                env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
+                env = ctl_env.copy()
                 if config:
                     env["XDG_CONFIG_HOME"] = str(config)
-                env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(state or plain_state),
-                           XDG_DATA_HOME=str(Path(folder) / "data"),
-                           PATH=f"{fake_sys_bin}:{env.get('PATH', '')}",
+                env.update(XDG_STATE_HOME=str(state or plain_state), XDG_DATA_HOME=str(Path(folder) / "data"),
                            # daily-restart's reflection runs this stand-in, never a real agent.
                            ROOK_DREAM_COMMAND=agent or f"{sys.executable} -c 'import sys; sys.stdin.read()'")
                 assert env["ROOK_DREAM_COMMAND"].startswith(sys.executable), env["ROOK_DREAM_COMMAND"]
@@ -3424,7 +3446,7 @@ def check():
                 # Older companion without the restart verb: restart, reload overlay, and daily-restart fall back to idle.
                 old_r = run_ctl(["restart"])
                 assert old_r.returncode == 0 and "Restarted Rook." in old_r.stdout, (old_r.stdout, old_r.stderr)
-                assert sys_calls.read_text().splitlines() == ["--user restart rook.service"]
+                assert sys_calls.read_text().splitlines() == [restart]
                 sys_calls.unlink()
                 mode["polls"] = 0
                 old_ov = run_ctl(["reload", "overlay"])
@@ -3432,7 +3454,7 @@ def check():
                 mode["polls"], mode["busy"] = 1, []
                 old_day = run_ctl(["daily-restart"])
                 assert old_day.returncode == 0 and "Restarted Rook for the day." in old_day.stdout, (old_day.stdout, old_day.stderr)
-                assert any(line == "--user try-restart rook.service" for line in sys_calls.read_text().splitlines())
+                assert daily in sys_calls.read_text().splitlines()
                 sys_calls.unlink()
                 old_st = run_ctl(["restart", "--status"], rook_agent=True)
                 assert old_st.returncode == 0 and "does not report restart status" in old_st.stdout, old_st.stdout
@@ -3457,7 +3479,7 @@ def check():
                 assert ov_to.returncode != 0 and "without reloading the overlay" in ov_to.stderr and "turn" in ov_to.stderr
                 assert mode["reloads"] == 0 and len(mode["cancels"]) == 1
                 mode.update(busy=[], cancels=[])
-                sys_fail.write_text("1")
+                sys_fail.write_text("boom")
                 day_fail = run_ctl(["daily-restart"])
                 assert day_fail.returncode != 0 and "boom" in day_fail.stderr and len(mode["cancels"]) == 1, (day_fail.stderr, mode["cancels"])
                 sys_fail.unlink()
@@ -3558,12 +3580,9 @@ def check():
                         srv.settimeout(0.05)
                         thread = threading.Thread(target=serve, daemon=True)
                         thread.start()
-                    env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
-                    env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(plain_state),
-                               PATH=f"{fake_sys_bin}:{env.get('PATH', '')}")
                     script = checkout / "desktop/relay.py" if subcmd[0] == "restart" else SCRIPT
                     proc = subprocess.Popen([sys.executable, str(script), *subcmd],
-                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ctl_env)
                     deadline = time.monotonic() + 5
                     while mode["polls"] < 1 and time.monotonic() < deadline:
                         time.sleep(0.02)
@@ -3580,14 +3599,7 @@ def check():
 
                 # Default limit is 9 minutes; SIGTERM cancels both while waiting and after the grant.
                 assert RESTART_WAIT_SECONDS == 9 * 60
-                sys_slow = Path(folder) / "sys-slow"
-                (fake_sys_bin / "systemctl").write_text(
-                    "#!/bin/sh\n"
-                    f"echo \"$*\" >> {sys_calls}\n"
-                    f'if [ -f "{sys_slow}" ]; then sleep 5; fi\n'
-                    "exit 0\n"
-                )
-                (fake_sys_bin / "systemctl").chmod(0o755)
+                sys_slow = fake_sys_bin / "slow"
                 stop_srv.clear()
                 srv = socket.socket(socket.AF_UNIX)
                 srv.bind(str(sock_path))
@@ -3596,32 +3608,30 @@ def check():
                 srv.settimeout(0.05)
                 thread = threading.Thread(target=serve, daemon=True)
                 thread.start()
-                sig_env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
-                sig_env.update(XDG_RUNTIME_DIR=str(rt_dir), XDG_STATE_HOME=str(plain_state),
-                               PATH=f"{fake_sys_bin}:{sig_env.get('PATH', '')}")
                 # SIGTERM while waiting.
                 mode.update(legacy=False, busy=["recording"], polls=0, cancels=[])
                 p_wait = subprocess.Popen([sys.executable, str(SCRIPT), "restart"],
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=sig_env)
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ctl_env)
                 deadline = time.monotonic() + 5
                 while mode["polls"] < 1 and time.monotonic() < deadline:
                     time.sleep(0.02)
                 p_wait.terminate()
                 out, err = p_wait.communicate(timeout=5)
                 assert p_wait.returncode != 0 and "SIGTERM" in err and len(mode["cancels"]) == 1, (p_wait.returncode, out, err, mode["cancels"])
-                # SIGTERM after grant (while systemctl runs).
+                # SIGTERM after grant, while the service manager runs.
                 sys_slow.write_text("1")
                 if sys_calls.exists():
                     sys_calls.unlink()
                 mode.update(legacy=False, busy=[], polls=0, cancels=[])
                 p_after = subprocess.Popen([sys.executable, str(SCRIPT), "restart"],
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=sig_env)
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ctl_env)
                 deadline = time.monotonic() + 5
-                while not sys_calls.exists() and time.monotonic() < deadline:
+                while not (sys_calls.exists() and sys_calls.read_text().strip()) and time.monotonic() < deadline:
                     time.sleep(0.02)
-                assert sys_calls.exists()
+                assert sys_calls.exists() and sys_calls.read_text().strip()
                 p_after.terminate()
                 out, err = p_after.communicate(timeout=5)
+                assert sys_calls.read_text().splitlines() == [restart]
                 assert p_after.returncode != 0 and "SIGTERM" in err and len(mode["cancels"]) == 1, (p_after.returncode, out, err, mode["cancels"])
                 sys_slow.unlink()
             finally:
@@ -4244,12 +4254,21 @@ def check_memory():
                 "agent_effort": "max",
             }) + "\n")
             assert run_cli("remember", "Antigravity dream test note.").returncode == 0
-            empty_bin = base / "empty-bin"
-            empty_bin.mkdir(mode=0o700, exist_ok=True)
-            agy_skip = run_cli("dream", env_extra={"PATH": str(empty_bin)})
-            assert agy_skip.returncode == 0 and "Skipped dream: agy is not installed." in agy_skip.stdout, (
-                agy_skip.returncode, agy_skip.stdout, agy_skip.stderr
-            )
+
+            def missing_agent(name):
+                # An empty PATH still lets a Mac find a real agent in Homebrew.
+                from unittest.mock import patch
+                message = f"Skipped dream: {name} is not installed."
+                if desk.IS_MAC:
+                    with patch.object(desk, "find_tool", return_value=None), patch.dict(os.environ, ROOK_DREAM_COMMAND=""):
+                        assert memory.run_dream() == (True, message)
+                else:
+                    empty_bin = base / "empty-bin"
+                    empty_bin.mkdir(mode=0o700, exist_ok=True)
+                    skipped = run_cli("dream", env_extra={"PATH": str(empty_bin)})
+                    assert skipped.returncode == 0 and message in skipped.stdout, (skipped.stdout, skipped.stderr)
+
+            missing_agent("agy")
             assert inc_file.is_file()
 
             # 5a. Exact generated `python3 -I desktop/memory.py dream-guard <mem_dir>` invoked from /tmp.
@@ -4551,10 +4570,7 @@ def check_memory():
                 "agent_effort": "high",
             }) + "\n")
             assert run_cli("remember", "Codex dream test note.").returncode == 0
-            codex_skip = run_cli("dream", env_extra={"PATH": str(empty_bin)})
-            assert codex_skip.returncode == 0 and "Skipped dream: codex is not installed." in codex_skip.stdout, (
-                codex_skip.returncode, codex_skip.stdout, codex_skip.stderr
-            )
+            missing_agent("codex")
             assert inc_file.is_file()
 
             fake_user_codex = fake_home / ".codex"
@@ -4771,8 +4787,7 @@ def check_memory():
             (xdg_config / "rook/settings.json").write_text(json.dumps({
                 "agent": "pi", "agent_model": "llamacpp", "agent_effort": "low"}) + "\n")
             assert run_cli("remember", "Pi dream test note.").returncode == 0
-            pi_skip = run_cli("dream", env_extra={"PATH": str(empty_bin)})
-            assert pi_skip.returncode == 0 and "Skipped dream: pi is not installed." in pi_skip.stdout, pi_skip.stdout
+            missing_agent("pi")
             pi_bin, pi_trace = base / "pi-bin", base / "pi-trace.json"
             pi_bin.mkdir()
             (pi_bin / "pi").write_text(f"#!{sys.executable}\nimport json, os, sys\n"

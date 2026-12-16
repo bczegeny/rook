@@ -100,7 +100,7 @@ else
 fi
 
 # A check that reaches a real desktop tool, the agent or the sound gets a refusal, never the real program.
-for tool in claude grim hyprctl notify-send paplay pw-play pw-cat pw-record arecord parecord pactl; do
+for tool in claude grim hyprctl launchctl systemctl notify-send paplay pw-play pw-cat pw-record arecord parecord pactl; do
     printf '#!/bin/sh\necho "guard: a check called the real %s" >&2\nexit 97\n' "$tool" > "$X/guard/$tool"
     chmod +x "$X/guard/$tool"
 done
@@ -130,6 +130,7 @@ export GST_PLUGIN_PATH_1_0="$X/gst" GST_PLUGIN_SYSTEM_PATH_1_0="$X/gst" GST_PLUG
 export GST_PLUGIN_SYSTEM_PATH="$X/gst" GST_REGISTRY_1_0="$X/gst/registry.bin"
 unset ROOK_AGENT T3CODE_THREAD_ID WAYLAND_DISPLAY DISPLAY HYPRLAND_INSTANCE_SIGNATURE PULSE_SERVER PIPEWIRE_REMOTE
 unset CODEX_HOME PI_CODING_AGENT_DIR PI_CODING_AGENT_SESSION_DIR CLAUDE_PROJECT_DIR
+unset SYSTEMCTL  # An absolute command would bypass both the stand-ins and the guard.
 unset DBUS_SESSION_BUS_ADDRESS  # The owner's user bus. A check that needs a bus starts a private one.
 # shellcheck disable=SC2046  # Each GIT_ variable name is one word.
 unset $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p')  # A project-locating variable can lead a check to a real repo.

@@ -2116,7 +2116,9 @@ def check_verify():
               "the recogniser model.")
     saved_env = dict(os.environ)
     saved_paths = (relay.INBOX, settings.DATA, settings.CONFIG)
-    with tempfile.TemporaryDirectory(prefix="rv-", dir="/tmp") as scratch:
+    # These rows exercise systemd, PipeWire and Hyprland. Keep them on the Linux stand-ins even on a Mac.
+    with tempfile.TemporaryDirectory(prefix="rv-", dir="/tmp") as scratch, \
+            patch.multiple(desk, IS_MAC=False, IS_LINUX=True, PLATFORM=desk._Linux()):
         base = Path(scratch)
         bin_dir, data, run_dir = base / "bin", base / "data/rook", base / "run"  # data: Rook's own folder.
         for folder in (bin_dir, data / "venv/bin", data / "voice-phonon/bin", data / "native", run_dir,
@@ -2314,12 +2316,14 @@ def check_verify():
             with open(log, "a") as out:  # This start's own no_keyboard row, before its service_started row.
                 out.write(json.dumps({"session": "s3", "event": "no_keyboard"}) + "\n"
                           + json.dumps({"session": "s3", "event": "service_started"}) + "\n")
-            got = by_id(verify(["keys"], say=said.append, settle=0))
-            assert got["keys"]["ok"] is False and "opened no keyboard" in got["keys"]["detail"], got
-            global INPUT_DIR
-            real_input, INPUT_DIR = INPUT_DIR, base / "no-input"  # A machine with no input devices at all.
-            got = by_id(verify(["keys"], say=said.append, settle=0))
-            INPUT_DIR = real_input
+            with patch.dict(globals(), INPUT_DIR=base / "input"):
+                INPUT_DIR.mkdir()
+                event = INPUT_DIR / "event0"
+                event.touch()
+                got = by_id(verify(["keys"], say=said.append, settle=0))
+                assert got["keys"]["ok"] is False and "opened no keyboard" in got["keys"]["detail"], got
+                event.unlink()  # A machine with no input devices at all.
+                got = by_id(verify(["keys"], say=said.append, settle=0))
             assert got["keys"]["ok"] is False and "no device under /dev/input" in got["keys"]["detail"] \
                 and "go on with the other steps" in got["keys"]["fix"], got
 

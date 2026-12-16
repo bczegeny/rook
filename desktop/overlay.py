@@ -160,6 +160,11 @@ from collections import OrderedDict
 from functools import lru_cache
 from ctypes import CDLL
 
+import desk  # The companion_screen monitor match, shared with relay.py.
+
+if __name__ == "__main__" and any(arg.startswith("--check") for arg in sys.argv[1:]):
+    desk.refuse_real_state()  # Before loading the desktop libraries, even on a host without GTK.
+
 # gtk4-layer-shell must load before libwayland-client, or layer-shell setup fails.
 for _soname in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
     try:
@@ -184,7 +189,6 @@ import panel_feed
 import panel_prs  # The Panel's pull requests and their checks, polled only while it is open.
 import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
-import desk  # The companion_screen monitor match, shared with relay.py.
 import peek
 import settings
 import familiars  # The flights' bodies: each live thread a small body of Rook's own dust (FlightsState).
@@ -25010,8 +25014,6 @@ def _check_card():
 
 def main():
     args = sys.argv[1:]
-    if any(arg.startswith("--check") for arg in args):
-        desk.refuse_real_state()
     if "--listen" in args:
         at = args.index("--listen") + 1
         styles = (args[at] if at < len(args) else "").split(",")

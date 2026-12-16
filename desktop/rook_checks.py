@@ -1036,6 +1036,7 @@ def check_restart():
 
     # Hermetic checks for the restart grant protocol, talk-key race, expiry, cancel, reload overlay, and daily restart.
     from types import SimpleNamespace
+    from relay_checks import stub_service_managers
 
     async def run_grant_checks():
         global STATE, AirtypePipeline, RESTART_GRANT_SECONDS
@@ -1047,23 +1048,9 @@ def check_restart():
             run_dir.mkdir(mode=0o700, parents=True)
             sock_path = run_dir / "rook.sock"
             fake_bin = base / "bin"
-            fake_bin.mkdir()
-            sys_log = base / "systemctl.log"
-            sys_fail = base / "systemctl.fail"
-            sys_state = base / "systemctl.state"  # While it exists, the stand-in reports its words as Rook's state.
-            sys_job = base / "systemctl.job"  # While it exists, the stand-in says a job for Rook is queued.
-            fake_systemctl = fake_bin / "systemctl"
-            fake_systemctl.write_text(
-                "#!/bin/sh\n"
-                f"echo \"$*\" >> {sys_log}\n"
-                f'if [ "$2" = "show" ] && [ "$4" = "Job" ]; then if [ -f "{sys_job}" ]; then echo 7; fi; exit 0; fi\n'
-                f'if [ "$2" = "show" ] && [ "$6" = "rook.service" ] && [ -f "{sys_state}" ]; then cat "{sys_state}"; exit 0; fi\n'
-                'if [ "$2" = "show" ] && [ "$6" = "rook.service" ]; then echo active; exit 0; fi\n'
-                'if [ "$2" = "show" ] && [ "$6" = "agent-dream.service" ]; then echo inactive; exit 0; fi\n'
-                f'if [ -f "{sys_fail}" ]; then echo "unit failed" >&2; exit 1; fi\n'
-                "exit 0\n"
-            )
-            fake_systemctl.chmod(0o755)
+            restart, daily = stub_service_managers(fake_bin)
+            sys_log, sys_fail = fake_bin / "calls", fake_bin / "fail"
+            sys_state, sys_job = fake_bin / "state", fake_bin / "job"
             AirtypePipeline = lambda **kw: None
             c = Companion(SimpleNamespace(wow=False, workspace=base))
             sent_turns, rows = [], []
@@ -1090,7 +1077,8 @@ def check_restart():
                 return json.loads(raw.decode())
 
             def cli_env(rook_agent=False):
-                env = {k: v for k, v in os.environ.items() if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("T3CODE_THREAD_ID", "ROOK_AGENT", "SYSTEMCTL")}
                 env.update(XDG_RUNTIME_DIR=str(run_dir), XDG_STATE_HOME=str(base / "state"),
                            XDG_CONFIG_HOME=str(base / "config"), PATH=f"{fake_bin}:{env.get('PATH', '')}",
                            # daily-restart's reflection runs this stand-in, never a real agent.
@@ -1112,11 +1100,11 @@ def check_restart():
                 return proc.returncode, out.decode(), err.decode()
 
             try:
-                # 1. Idle restart is granted at once and systemctl runs once; planned stop fields match.
+                # 1. Idle restart is granted at once and the service manager runs once; planned stop fields match.
                 code, out, err = await run_relay("restart", "--reason", "idle deploy")
                 assert code == 0 and "Rook was idle." in out and "Restarted Rook." in out, (code, out, err)
                 calls = sys_log.read_text().splitlines()
-                assert calls == ["--user restart rook.service"], calls
+                assert calls == [restart], calls
                 assert c.stopping() and c.restart_grant["who"] == "terminal" and c.restart_grant["reason"] == "idle deploy"
                 c.release_restart()
                 sys_log.unlink()
@@ -1147,7 +1135,7 @@ def check_restart():
                 out, err = await asyncio.wait_for(waiter.communicate(), 5)
                 assert waiter.returncode == 0, (waiter.returncode, out.decode(), err.decode())
                 assert "Waiting for a recording to end." in out.decode() and "Restarted Rook." in out.decode(), out.decode()
-                assert sys_log.read_text().splitlines() == ["--user restart rook.service"]
+                assert sys_log.read_text().splitlines() == [restart]
                 c.release_restart()
                 sys_log.unlink()
 
@@ -1219,8 +1207,8 @@ def check_restart():
                 await task_after
                 RESTART_GRANT_SECONDS = real_grant
 
-                # 5. systemctl fails: caller exits non-zero with reason and releases the grant immediately.
-                sys_fail.write_text("1")
+                # 5. The service manager fails: caller exits non-zero with reason and releases the grant immediately.
+                sys_fail.write_text("unit failed")
                 code, out, err = await run_relay("restart", "--reason", "fail test")
                 assert code != 0 and "unit failed" in err and not c.stopping(), (code, out, err)
                 sys_fail.unlink()
@@ -1323,10 +1311,17 @@ def check_restart():
                 finally:
                     c.harness.turn = real_turn
                 assert dc == 0 and "Restarted Rook for the day." in dout, (dc, dout, derr)
-                assert any(line == "--user try-restart rook.service" for line in sys_log.read_text().splitlines())
+                assert daily in sys_log.read_text().splitlines()
                 assert c.stopping() and c.start_talk(asyncio.Event()) is None
                 assert c.journal.take_handoff(c.restart_grant["id"]) == "Daily handoff."
                 c.release_restart()
+
+                # A stopped Rook stays stopped.
+                sys_log.unlink()
+                sys_state.write_text("inactive\n")
+                dc, dout, derr = await run_relay("daily-restart")
+                assert dc == 0 and "leaves it alone" in dout and daily not in sys_log.read_text().splitlines(), (dc, dout, derr)
+                sys_state.unlink()
 
                 # 9b. A turn whose agent sent nothing past the first-output bound is no work: a restart does not wait
                 # for it. One that sent anything, a thought counted by the harness included, is never cut.
@@ -1448,7 +1443,8 @@ def check_restart():
                     raise AssertionError(what)
 
                 def restarts():
-                    return sys_log.read_text().splitlines().count("--user restart rook.service") if sys_log.exists() else 0
+                    calls = sys_log.read_text().splitlines() if sys_log.exists() else []
+                    return sum(line in (restart, "systemctl --user restart rook.service") for line in calls)
 
                 async def stop_rook():
                     nonlocal server
@@ -1483,9 +1479,14 @@ def check_restart():
                     server = await asyncio.start_unix_server(c.receive, str(sock_path))
                     sock_path.chmod(0o600)
 
-                def caller(reason, tree=checkout):
+                def caller(reason, tree=checkout, *, systemd=False):
+                    command = [str(tree / "desktop/relay.py")]
+                    if systemd and _desk.IS_MAC:  # Only systemd reports activating, deactivating and queued jobs.
+                        command = ["-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); import relay; "
+                                   "relay.desk.IS_MAC = False; relay.desk.PLATFORM = relay.desk._Linux(); relay.main()",
+                                   str(tree / "desktop")]
                     return asyncio.create_subprocess_exec(
-                        _desk.python_exe(), str(tree / "desktop/relay.py"), "restart", "--reason", reason,
+                        _desk.python_exe(), *command, "restart", "--reason", reason,
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=cli_env())
 
                 note_file = relay.RESTART_NOTE  # Rook's own note, which the next start reads.
@@ -1545,7 +1546,7 @@ def check_restart():
                 await server.wait_closed()
                 sock_path.unlink(missing_ok=True)
                 sys_state.write_text("deactivating\n")
-                fourth = await caller("deploy four")
+                fourth = await caller("deploy four", systemd=True)
                 await until(lambda: cli_note.exists() and "deploy four" in cli_note.read_text(), "the late request left no note")
                 sys_state.write_text("activating\n")  # Between the stop and the new Rook's socket: still the same restart.
                 await asyncio.sleep(1)
@@ -1566,7 +1567,7 @@ def check_restart():
                     sock_path.unlink(missing_ok=True)
                     record_rook(older)  # The starting Rook recorded its commit before the request came.
                     sys_state.write_text("activating\n")
-                    fifth = await caller("deploy five")
+                    fifth = await caller("deploy five", systemd=True)
                     await asyncio.sleep(1)
                     sys_state.unlink()
                     await start_rook(record=False)
@@ -1608,7 +1609,7 @@ def check_restart():
                 await server.wait_closed()
                 sock_path.unlink(missing_ok=True)
                 sys_state.write_text("deactivating\n")
-                lone = await caller("deploy alone", tree=plain)
+                lone = await caller("deploy alone", tree=plain, systemd=True)
                 await asyncio.sleep(1.5)
                 assert not cli_note.exists(), cli_note.read_text()
                 sys_state.unlink()
@@ -1624,7 +1625,7 @@ def check_restart():
                 await server.wait_closed()
                 sock_path.unlink(missing_ok=True)
                 sys_state.write_text("deactivating\n")
-                sixth = await caller("deploy six")
+                sixth = await caller("deploy six", systemd=True)
                 await until(lambda: cli_note.exists() and "deploy six" in cli_note.read_text(), "the stopped request left no note")
                 sys_job.touch()
                 sys_state.write_text("inactive\n")  # Inactive with a start queued: the restart goes on, so it waits.
@@ -15029,8 +15030,8 @@ def check_journal():
 
 def check_phone():
     """Self-check of the phone's session through the real companion: Companion.__init__, a stand-in agent, and the real
-    server on a free loopback port, with scratch state and fake t3, systemctl and tailscale first on PATH. It runs the
-    design's three early tests, a phone request beside each kind of desk work, and phone/check.py's browser flow
+    server on a free loopback port, with scratch state and fake t3, systemctl, launchctl and tailscale first on PATH.
+    It runs the design's three early tests, a phone request beside each kind of desk work, and phone/check.py's browser flow
     against it, in a headless browser on a scratch profile. Run it with Rook's Python:
     ~/.local/share/rook/venv/bin/python desktop/rook.py --check-phone"""
     from types import SimpleNamespace
@@ -15042,11 +15043,12 @@ def check_phone():
     scratch = Path(os.environ["XDG_STATE_HOME"]).parent
     fake = scratch / "fake-bin"
     fake.mkdir(exist_ok=True)
-    for tool in ("t3", "systemctl", "tailscale", "claude"):
+    tools = ("t3", "systemctl", "launchctl", "tailscale", "claude")
+    for tool in tools:
         (fake / tool).write_text(f"#!/bin/sh\necho \"{tool} $*\" >> {fake}/calls.log\nexit 1\n")
         (fake / tool).chmod(0o755)
     os.environ["PATH"] = f"{fake}:{os.environ['PATH']}"
-    assert all(shutil.which(tool) == str(fake / tool) for tool in ("t3", "systemctl", "tailscale"))
+    assert all(shutil.which(tool) == str(fake / tool) for tool in tools)
 
     said = []  # Every line the companion sent its voice.
     logged = []  # Every row the companion logged.
@@ -22001,7 +22003,7 @@ for line in sys.stdin:
 '''
 
 
-START_STUBS = ("t3", "ssh", "tailscale", "systemctl", "gh", "herdr", "codex", "agy", "pi", "grim", "hyprctl",
+START_STUBS = ("t3", "ssh", "tailscale", "systemctl", "launchctl", "gh", "herdr", "codex", "agy", "pi", "grim", "hyprctl",
                "notify-send", "paplay", "pw-play", "pw-cat", "pw-record", "arecord", "parecord", "pactl", "wpctl",
                "playerctl")
 

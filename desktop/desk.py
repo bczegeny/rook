@@ -4084,6 +4084,7 @@ def _check():
     import tempfile
     import threading
     import wave
+    from unittest.mock import patch
     assert runtime_dir() and config_dir() and state_dir() and data_dir() and cache_dir()
     assert uptime_seconds() > 0
     assert Path(python_exe()).exists()
@@ -4713,7 +4714,6 @@ def _check():
 
             from ctypes import c_double, c_uint32, cast, POINTER
             from types import SimpleNamespace
-            from unittest.mock import patch
 
             def input_property(obj, addr, _unused_size, _unused_data, size, out):
                 if addr._obj.mSelector == _mac_fourcc("dIn "):
@@ -4818,7 +4818,7 @@ def _check():
     import socket
     import tempfile
     saved = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY")}
-    with tempfile.TemporaryDirectory(prefix="dk-", dir="/tmp") as run:
+    with tempfile.TemporaryDirectory(prefix="dk-", dir="/tmp") as run, patch.dict(globals(), PLATFORM=_Linux()):
         servers = []
         for path in (f"{run}/hypr/old/.socket.sock", f"{run}/hypr/live/.socket.sock", f"{run}/wayland-1"):
             os.makedirs(os.path.dirname(path), exist_ok=True)
