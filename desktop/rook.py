@@ -3686,6 +3686,7 @@ class Companion:
                 self.vision_sidecar = vision_glance.VisionSidecar(front["vision_url"], api_key=front.get("api_key", ""))
             reserved_tools = {t["function"]["name"] for t in realtime_front.TOOLS} | {"look_at_screen"}
             active_plugin_tools = plugin_loader.front_tools(reserved_names=reserved_tools)
+            self._rt_build_meta = self._read_realtime_build_meta()
             initial_seed = self.realtime_initial_turns()
             if self.journal and hasattr(self.journal, "sync_front_cursor_to_latest"):
                 try:
@@ -3715,6 +3716,9 @@ class Companion:
                 status_cb=lambda: {
                     "agent": self.agent_name, "model": self.harness.model,
                     "pending_handoffs": len(self.backend_silent_turns), "voice_muted": self.voice_muted,
+                    "started_at": relay.time_of_day(self.started, seconds=True),
+                    "uptime_seconds": round(max(0.0, time.time() - self.started)),
+                    **self._rt_build_meta,
                     "t3_mcp_auth": (lambda c: {"paired": True, "method": c.get("method", "token"),
                                                "url": c.get("url", ""), "scope": c.get("scope", "")}
                                     if c else {"paired": False})(t3_bridge.load_mcp_credential()),
@@ -10422,6 +10426,43 @@ class Companion:
         finally:
             os.close(folder)
         return images
+
+    def _read_realtime_build_meta(self) -> dict:
+        """Read current git commit metadata and the latest restart reason from turns.jsonl once at startup."""
+        meta = {"git_head": "", "git_branch": "", "git_commit_subject": "", "last_restart_reason": ""}
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(ROOT), "log", "-1", "--format=%h%x00%s"],
+                capture_output=True, text=True, timeout=2)
+            if proc.returncode == 0 and "\x00" in proc.stdout:
+                head, subj = proc.stdout.strip().split("\x00", 1)
+                meta["git_head"], meta["git_commit_subject"] = head.strip(), subj.strip()
+            br = subprocess.run(
+                ["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"],
+                capture_output=True, text=True, timeout=2)
+            if br.returncode == 0:
+                meta["git_branch"] = br.stdout.strip()
+        except Exception:
+            pass
+        try:
+            turns_path = STATE / "turns.jsonl"
+            if turns_path.is_file():
+                with open(turns_path, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    size = f.tell()
+                    f.seek(max(0, size - 65536))
+                    tail = f.read().decode("utf-8", errors="replace").splitlines()
+                for line in reversed(tail):
+                    if '"service_stopped"' not in line and '"restart_granted"' not in line:
+                        continue
+                    row = json.loads(line)
+                    reason = row.get("planned_reason") or row.get("reason") or ""
+                    if reason:
+                        meta["last_restart_reason"] = str(reason)
+                        break
+        except Exception:
+            pass
+        return meta
 
     def realtime_initial_turns(self):
         limit = realtime_front.SEED_TURNS_LIMIT
