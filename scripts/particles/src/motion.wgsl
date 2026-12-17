@@ -308,7 +308,8 @@ fn world(s: Seed, b: Body) -> Particle {
 fn comet(i: u32, slot: u32) -> Particle {
     let j = slot % 72u;
     let send = bodies[THROWS + slot/72u].place;
-    let b = bodies[u32(send.x)].place;
+    let dest = u32(send.x);
+    let b = bodies[dest].place;
     let side = select(-1.0,1.0,b.x >= 0.0);
     let start = vec2f(side*9.0*icon.loop_scale,select(icon.rest_y,icon.form_y,icon.mode.y > 0.0));
     let d = b.xy-start;
@@ -342,7 +343,9 @@ fn comet(i: u32, slot: u32) -> Particle {
         rad *= 1.2-0.3*k;
     }
     if ((i-640u)*2654435761u)%100u < 12u { light *= 0.5; }
-    return Particle(vec4f(xy,light,0.3),vec4f(dir*select(14.0,9.0,tail),rad,0.6),vec4f(1,2,1,0));
+    let hue = select(0.0, bodies[SYSTEMS + dest].label.y, lane.family > 0.5);
+    let tone = select(2.0, 4.0 * hue + select(2.999, 1.999, tail), hue > 0.0);
+    return Particle(vec4f(xy,light,0.3),vec4f(dir*select(14.0,9.0,tail),rad,0.6),vec4f(1,tone,1,0));
 }
 
 @compute @workgroup_size(64)

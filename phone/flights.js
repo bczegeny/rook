@@ -974,7 +974,7 @@ const RookFlights = (() => {
         const k = j / THROW_ORB, r = 5.5 * swell * ((j * 0.618034) % 1) ** 1.6 * (1 - 0.5 * o[4]);
         const a = TAU * ((j * 0.381966) % 1) + 9 * t, q = 14 / (hypot(o[2], o[3]) || 1);
         const v = t >= 0 && t < THROW_TIME ? THROW_HEAD * swell * gone * (1 - 0.45 * k) : 0;
-        put(o[0] + r * cos(a), o[1] + 0.8 * r * sin(a), v, 0.3, o[2] * q, o[3] * q);
+        put(o[0] + r * cos(a), o[1] + 0.8 * r * sin(a), v, 0.3, o[2] * q, o[3] * q, 0, 2);
       }
       for (let j = 0; j < THROW_TRAIL; j++) {
         const u = t - THROW_TAIL * (j + 1) / THROW_TRAIL;
@@ -983,7 +983,7 @@ const RookFlights = (() => {
         const f = 1 - (j + 1) / THROW_TRAIL, sway = (((j * 0.754878 + 0.31) % 1) - 0.5) * 2.2 * (1 - f);
         const d = hypot(o[2], o[3]) || 1, q = 9 / d;
         const v = 0.8 * THROW_HEAD * f ** 1.4 * smooth(u / 0.08) * gone * (1 - smooth((o[4] - 0.85) / 0.15));
-        put(o[0] - o[3] / d * sway, o[1] + o[2] / d * sway, v, 0.3, o[2] * q, o[3] * q);
+        put(o[0] - o[3] / d * sway, o[1] + o[2] / d * sway, v, 0.3, o[2] * q, o[3] * q, 0, 1);
       }
     }
 
@@ -1164,7 +1164,9 @@ const RookFlights = (() => {
         const dx = x - sx, dy = y - sy, d = hypot(dx, dy) || 1;
         const mx = sx + side * max(THROW_SWING, 0.5 * d) + 0.25 * dx, my = sy + 0.25 * dy;
         const md = hypot(x - mx, y - my) || 1;
+        tint(fl.planetColors ? b.hue : 0);
         throwRows(sx, sy, mx, my, x - (x - mx) / md * size, y - (y - my) / md * size, t);
+        tint(0);
       }
       for (const [id, t0, a, flight] of fl.beams) {
         const b = bodies.get(id), t = now - t0;

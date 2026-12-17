@@ -2349,6 +2349,57 @@ fn planet_trails_match_family_colors() {
         (0..4).map(|i| bodies[SYSTEMS + i][9] as u32).collect::<Vec<_>>(),
         vec![1, 2, 3, 0]
     );
+
+    // Send comets and their 48-grain tails match each target planet's family hue in color mode and stay gold when off.
+    for i in 0..4 {
+        h.command(format!(r#"{{"cmd":"throw","index":{i}}}"#).as_bytes())
+            .unwrap();
+        assert!(h.tick(1.0 / 60.0, None, 1., 0., 0.));
+    }
+    assert!(h.tick(0.30, None, 1., 0., 0.));
+    h.command(br#"{"cmd":"colors","value":"gold"}"#).unwrap();
+    let gold_comet_pixels = draw(&mut h);
+    let base = h.gpu.time.orbit.bodies()[SYSTEMS + 3][1] as usize;
+    let gold_comet_rows = read(&h.gpu, &h.gpu.rows);
+    let gold_comets = &bytemuck::cast_slice::<_, [f32; 12]>(&gold_comet_rows)[base..base + 4 * 72];
+    for (slot, p) in gold_comets.iter().enumerate() {
+        if p[2] > 0.0 {
+            assert_eq!(p[9], 2.0, "gold comet slot {slot} must stay tone 2.0");
+        }
+    }
+    h.command(br#"{"cmd":"colors","value":"family"}"#).unwrap();
+    let _ = draw(&mut h);
+    let family_comet_rows = read(&h.gpu, &h.gpu.rows);
+    let family_comets = &bytemuck::cast_slice::<_, [f32; 12]>(&family_comet_rows)[base..base + 4 * 72];
+    for family in 0..4 {
+        let mut lit_head = 0;
+        let mut lit_tail = 0;
+        for j in 0..72 {
+            let p = family_comets[family * 72 + j];
+            if p[2] <= 0.0 {
+                continue;
+            }
+            let tail = j >= 24;
+            let expected = if family == 0 {
+                2.0
+            } else {
+                4.0 * family as f32 + if tail { 1.999 } else { 2.999 }
+            };
+            assert!(
+                (p[9] - expected).abs() < 1e-4,
+                "comet family {family} j={j}: expected {expected}, got {}",
+                p[9]
+            );
+            if tail {
+                lit_tail += 1;
+            } else {
+                lit_head += 1;
+            }
+        }
+        assert!(lit_head > 0 && lit_tail > 0, "expected lit comet head and tail for family {family}");
+    }
+    h.command(br#"{"cmd":"colors","value":"gold"}"#).unwrap();
+    assert_eq!(draw(&mut h), gold_comet_pixels, "comet gold mode must stay exact");
 }
 
 const NEURAL: &[u8] = include_bytes!("../../../themes/neural-synapse/manifest.json");

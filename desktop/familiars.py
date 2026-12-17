@@ -3429,7 +3429,7 @@ def _comet(out, x0, y0, mx, my, x1, y1, t, flight, rad, head, hue=0.0):
         out.extend((gx, gy, v, 0.3, tx * q, ty * q, rad * (1.1 if j == 0 else 1.0), 0.6, 1.0, tone, 1.0))
 
 
-def _throw_rows(out, x0, y0, mx, my, x1, y1, t, rad):
+def _throw_rows(out, x0, y0, mx, my, x1, y1, t, rad, hue=0.0):
     """A send thrown into a planet in flight, t s after it left the loop at (x0, y0), as THROW_ORB + THROW_TRAIL rows
     into out: a small turning orb of energy that flies the curve through (mx, my) to the planet's limb (x1, y1),
     leaving fast and slowing into the planet, and an unbroken tail of light, each grain streaked along the way. It
@@ -3444,6 +3444,8 @@ def _throw_rows(out, x0, y0, mx, my, x1, y1, t, rad):
 
     gone = 1.0 - smooth((t / THROW_TIME - 0.82) / 0.18)  # The planet takes the orb in.
     swell = smooth(t / 0.1)
+    head_tone = hue + 2.999 if hue else 2.0
+    tail_tone = hue + 1.999 if hue else 2.0
     for j in range(THROW_ORB):  # The orb: grains on a small turning sphere about its centre, brightest at the core.
         gx, gy, tx, ty, p = at(t)
         k = j / THROW_ORB
@@ -3452,12 +3454,12 @@ def _throw_rows(out, x0, y0, mx, my, x1, y1, t, rad):
         q = 14.0 / (math.hypot(tx, ty) or 1.0)
         v = THROW_HEAD * LOOP_REST * swell * gone * (1.0 - 0.45 * k) if 0.0 <= t < THROW_TIME else 0.0
         out.extend((gx + r * cos(a), gy + 0.8 * r * sin(a), v, 0.3, tx * q, ty * q, rad * (1.2 - 0.3 * k), 0.6, 1.0,
-                    2.0, 1.0))
+                    head_tone, 1.0))
     for j in range(THROW_TRAIL):  # The tail: the orb's own recent way, fading behind it.
         lag = THROW_TAIL * (j + 1) / THROW_TRAIL
         u = t - lag
         if u <= 0.0 or u >= THROW_TIME:
-            out.extend((x1, y1, 0.0, 0.3, 0.0, 0.0, rad, 0.6, 1.0, 2.0, 1.0))
+            out.extend((x1, y1, 0.0, 0.3, 0.0, 0.0, rad, 0.6, 1.0, tail_tone, 1.0))
             continue
         gx, gy, tx, ty, p = at(u)
         f = 1.0 - (j + 1) / THROW_TRAIL
@@ -3465,7 +3467,7 @@ def _throw_rows(out, x0, y0, mx, my, x1, y1, t, rad):
         n = math.hypot(tx, ty) or 1.0
         q = 9.0 / n
         v = 0.8 * THROW_HEAD * LOOP_REST * f ** 1.4 * smooth(u / 0.08) * gone * (1.0 - smooth((p - 0.85) / 0.15))
-        out.extend((gx - ty / n * sway, gy + tx / n * sway, v, 0.3, tx * q, ty * q, rad, 0.6, 1.0, 2.0, 1.0))
+        out.extend((gx - ty / n * sway, gy + tx / n * sway, v, 0.3, tx * q, ty * q, rad, 0.6, 1.0, tail_tone, 1.0))
 
 
 def wave_rows(flock, now, out):
@@ -3545,7 +3547,7 @@ def pulse_rows(flock, pulses, now, seconds=None, start=POOL):
         mx, my = sx + side * max(THROW_SWING, 0.5 * d) + 0.25 * dx, sy + 0.25 * dy  # and swings round into the planet.
         ex, ey = x - (x - mx) / (math.hypot(x - mx, y - my) or 1.0) * size, y - (y - my) / (
             math.hypot(x - mx, y - my) or 1.0) * size  # Its limb, where the curve comes in.
-        _throw_rows(out, sx, sy, mx, my, ex, ey, t, rad)
+        _throw_rows(out, sx, sy, mx, my, ex, ey, t, rad, flock.hue(b.family))
     wave_rows(flock, now, out)
     for i in range(2, len(out), 11):
         gid = flock.gid0 + start + i // 11
