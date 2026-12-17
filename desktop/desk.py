@@ -170,6 +170,11 @@ class _PlaybackStop(threading.Event):
         return super().is_set()
 
 
+# Trailing silence written to pw-play before EOF so downstream PipeWire filter chains and ALSA buffers finish playing
+# voices that end right after the final phoneme (such as Qwen3-TTS) without clipping the last syllable.
+LINUX_TAIL_PAD_SECONDS = 0.30
+
+
 class _Linux:
     supports_overlay = True
     supports_capture = True
@@ -776,8 +781,15 @@ class _Linux:
                     if finished.is_set() and not told:
                         told = True
                         on_length(round(made[2] / sample_rate, 2))
+                if finished.is_set() and not told and not stop.is_set():
+                    told = True
+                    on_length(round(made[2] / sample_rate, 2))
                 if levels is not None:
                     levels.finish()
+                if played[0] and not stop.is_set():
+                    tail = b"\x00\x00" * max(1, int(sample_rate * LINUX_TAIL_PAD_SECONDS))
+                    player.stdin.write(tail)
+                    player.stdin.flush()
                 player.stdin.close()
                 if player.wait() and not stop.is_set():
                     error = "PipeWire could not play the reply."
@@ -4022,6 +4034,38 @@ elif args not in (["audio", "set-volume", "9", "32768"], ["media", "pause", "org
             stream.stop.assert_not_called()
             stream.close.assert_called_once()
             assert stop.is_set() == (muted is None) and played[0] == 1200
+
+    # Linux play_pcm appends a trailing silence drain pad to pw-play before EOF (and skips it when stopped).
+    written_lin = []
+
+    class FakePwPlayer:
+        def __init__(self, *_a, **_k):
+            self.stdin = Mock()
+            self.stdin.write.side_effect = written_lin.append
+            self._rc = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def poll(self):
+            return self._rc
+
+        def wait(self):
+            self._rc = 0
+            return 0
+
+        def terminate(self):
+            self._rc = -15
+
+    with patch("subprocess.Popen", FakePwPlayer):
+        l_stop, l_played, l_started, l_lengths = threading.Event(), [0, 0, 0], [], []
+        assert _Linux().play_pcm(24000, 0.5, lambda *_: [pcm], "Hi", l_stop, voiced,
+                                 lambda: l_started.append(1), l_lengths.append, l_played) is None
+        expected_pad = b"\x00\x00" * int(24000 * LINUX_TAIL_PAD_SECONDS)
+        assert written_lin == [pcm, expected_pad] and l_played[0] == 1200 and l_lengths == [0.05], (written_lin, l_played, l_lengths)
 
     async def inbox_check(path):
         received = []

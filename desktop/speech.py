@@ -481,6 +481,10 @@ def voiced(span, audio):
     span[0] += len(wave)
 
 
+# Trailing silence fed into ffmpeg atempo before EOF so its WSOLA overlap-add window flushes every final phoneme.
+ATEMPO_TAIL_SECONDS = 0.15
+
+
 def medium_tempo(pace):
     """Map voice_pace (-0.5 to 0.5, negative is faster) to a pitch-preserving tempo (0.8 to 1.2)."""
     return round(max(0.8, min(1.2, 1.0 - 0.4 * (pace or 0.0))), 6)
@@ -879,6 +883,13 @@ def medium(url, voice, sample_rate, small, pace=0.0, temperature=0.5, ffmpeg=FFM
                                 proc.stdin.flush()
                             except OSError:
                                 return  # ffmpeg closed stdin; the reader checks its exit status.
+                        if got_audio and not stop.is_set() and not abort.is_set():
+                            pad = b"\x00\x00" * max(1, int(sample_rate * ATEMPO_TAIL_SECONDS))
+                            try:
+                                proc.stdin.write(pad)
+                                proc.stdin.flush()
+                            except OSError:
+                                return
                     except Exception as error:
                         if not (stop.is_set() or abort.is_set()):
                             feed_error = error
