@@ -562,10 +562,10 @@ TOOLS = [
     _tool("list_t3_projects", "List available T3 Code projects on the local machine or a linked remote machine.",
           {"machine": {"type": "string"}}),
     _tool("list_t3_threads",
-          "Query live T3 Code threads across local and linked machines (returns up to limit newest/active threads, default 30). Defaults to unsettled threads (including completed/done threads not yet settled). Filter by project name, query, machine, limit, or set settled/include_settled.",
+          "Query live top-level T3 Code threads across local and linked machines. Excludes settled threads and subagent child threads by default. Pass settled or include_settled only when the owner asks to dig into settled threads, or include_subagents when inspecting child subagents.",
           {"query": {"type": "string"}, "project": {"type": "string"}, "machine": {"type": "string"},
            "settled": {"type": "boolean"}, "include_settled": {"type": "boolean"},
-           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
+           "include_subagents": {"type": "boolean"}}),
     _tool("read_t3_thread", "Read the status, pending request count and recent messages.",
           {"thread_id": {"type": "string"}, "machine": {"type": "string"},
            "limit": {"type": "integer", "minimum": 1}}, ("thread_id",)),
@@ -1303,8 +1303,8 @@ class RealtimeFront:
                 kw["settled"] = args["settled"]
             if args.get("include_settled") is True:
                 kw["include_settled"] = True
-            if isinstance(args.get("limit"), int) and not isinstance(args.get("limit"), bool):
-                kw["limit"] = max(1, min(args["limit"], 100))
+            if args.get("include_subagents") is True:
+                kw["include_subagents"] = True
             res = self.t3_list_cb(**kw)
             return await res if inspect.isawaitable(res) else res
         if name == "answer_t3_question" and args.get("action") in ("list", "read"):
@@ -2130,19 +2130,35 @@ async def _check_companion():
     assert real_watch.Roster([row_done]).directory()
     live_rr_q = await env["realtime_list_t3_threads"](c, query="rook research", machine="nobara-pc")
     assert len(live_rr_q) == 2
-    # Verify compound spoken query matching ("Data Ripple orchestrator" -> "DataRipple Orchestrator (6.3)") + search matches + cap.
+    # Verify compound spoken query matching ("Data Ripple orchestrator" -> "DataRipple Orchestrator (6.3)"),
+    # default exclusion of subagents and settled threads, and no arbitrary 30-thread cap on top-level threads.
     bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "dataripple", "workspaceRoot": "/tmp/dataripple", "deletedAt": None}]}
     bridge.list_threads.return_value = {
-        "threads": [{"threadId": f"t-dr-{i}", "projectId": "p-dr", "title": f"PR task {i}", "status": "completed", "settled": False} for i in range(60)],
+        "threads": [
+            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False},
+            {"threadId": "t-sub-1", "projectId": "p-dr", "title": "Child subagent review", "status": "running", "settled": False,
+             "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
+            {"threadId": "t-old-1", "projectId": "p-dr", "title": "Settled PR thread", "status": "completed", "settled": True},
+        ],
         "nextCursor": None,
     }
     bridge.search_threads.return_value = {
-        "matches": [{"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "idle", "settled": False}],
+        "matches": [
+            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False},
+            {"threadId": "t-sub-2", "projectId": "p-dr", "title": "DataRipple Orchestrator subagent", "status": "running", "settled": False,
+             "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
+        ],
     }
-    capped = await env["realtime_list_t3_threads"](c, machine="nobara-pc")
-    assert len(capped) == 30
+    top_only = await env["realtime_list_t3_threads"](c, machine="nobara-pc")
+    assert [t["thread_id"] for t in top_only] == ["t-orch"]
+    assert bridge.list_threads.call_args.kwargs.get("include_subagents") is False
+    assert bridge.list_threads.call_args.kwargs.get("settled") is False
     orch = await env["realtime_list_t3_threads"](c, query="Data Ripple orchestrator", machine="nobara-pc")
-    assert len(orch) == 1 and orch[0]["thread_id"] == "t-orch"
+    assert [t["thread_id"] for t in orch] == ["t-orch"]
+    with_subs = await env["realtime_list_t3_threads"](c, machine="nobara-pc", include_subagents=True)
+    assert {t["thread_id"] for t in with_subs} == {"t-orch", "t-sub-1"}
+    with_settled = await env["realtime_list_t3_threads"](c, machine="nobara-pc", include_settled=True)
+    assert {t["thread_id"] for t in with_settled} == {"t-orch", "t-old-1"}
     # Restore rook-research mock for launch/organize assertions below.
     bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
     bridge.list_threads.return_value = {

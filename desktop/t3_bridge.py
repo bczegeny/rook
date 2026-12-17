@@ -600,10 +600,11 @@ class T3McpBridge:
 
     def list_threads(self, *, all_projects: bool = True, project_id: str | None = None,
                      statuses: list[str] | None = None, title_contains: str | None = None,
-                     settled: bool | None = None, limit: int = 100, cursor: int | None = None,
+                     settled: bool | None = None, include_subagents: bool = False,
+                     limit: int = 100, cursor: int | None = None,
                      environment_id: str | None = None) -> dict:
-        """List threads over T3 MCP (local or remote linked environment via environmentId)."""
-        args = {"limit": max(1, min(int(limit), 100))}
+        """List threads over T3 MCP (top-level only by default; pass include_subagents=True for child threads)."""
+        args = {"limit": max(1, min(int(limit), 100)), "includeSubagents": bool(include_subagents)}
         if project_id:
             args["projectId"] = project_id
         elif all_projects:

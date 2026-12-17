@@ -10717,17 +10717,17 @@ class Companion:
         return dict(fresh)
 
     async def realtime_list_t3_threads(self, query="", machine="", project="", settled=None,
-                                       include_settled=False, limit=30) -> list[dict]:
-        """Query live T3 Code threads over MCP across local and linked machines (roster fallback when unpaired)."""
+                                       include_settled=False, include_subagents=False) -> list[dict]:
+        """Query live top-level unsettled T3 threads over MCP across local and linked machines (no arbitrary cap)."""
         here = watch.local_machine()
         norm = self._norm_t3_name
         q_norm = norm(query)
         p_norm = norm(project)
         m_want = (machine or "").strip()
         m_norm = norm(m_want)
-        cap = max(1, min(int(limit or 30), 500))
-        # Default to unsettled threads (running, waiting, idle, completed/done) unless caller asks for settled/all.
+        # Default to unsettled top-level threads only; dig into settled or subagents only when explicitly requested.
         settled_filter = None if include_settled else (bool(settled) if settled is not None else False)
+        inc_sub = bool(include_subagents)
 
         bridge = self._t3_mcp_bridge()
         if bridge is not None:
@@ -10779,6 +10779,7 @@ class Companion:
                     for _ in range(max_pages):
                         res = env_bridge.list_threads(
                             project_id=pid, all_projects=all_projects, settled=sf,
+                            include_subagents=inc_sub,
                             title_contains=title_contains, limit=page_size, cursor=cursor, environment_id=env_id)
                         batch = [t for t in (res.get("threads") or ()) if isinstance(t, dict)]
                         collected.extend(batch)
@@ -10800,19 +10801,16 @@ class Companion:
                             seen_ids.add(tid)
                             raw_threads.append(t)
 
-                pages_for_scope = 5 if (p_norm or cap > 100) else 1
-                page_size = 100 if (p_norm or cap > 50) else 50
                 if p_norm:
                     for pid in matched_pids:
-                        add_raw(paginate(pid=pid, all_projects=False, max_pages=pages_for_scope, page_size=page_size))
+                        add_raw(paginate(pid=pid, all_projects=False))
                 else:
                     for pid in query_matched_pids:
-                        add_raw(paginate(pid=pid, all_projects=False, max_pages=2, page_size=100))
+                        add_raw(paginate(pid=pid, all_projects=False, max_pages=2))
                     if q_norm:
-                        # Server-side title search finds threads cleanly across large workspaces (e.g. "Data Ripple orchestrator").
                         longest = max(q_norm.split(), key=len)
                         if len(longest) >= 3:
-                            add_raw(paginate(all_projects=True, sf=settled_filter, max_pages=1, page_size=50,
+                            add_raw(paginate(all_projects=True, sf=settled_filter, max_pages=1, page_size=100,
                                              title_contains=longest))
                         try:
                             sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
@@ -10822,12 +10820,14 @@ class Companion:
                                 add_raw(sr2.get("matches") or sr2.get("threads") or sr2.get("results") or ())
                         except Exception:
                             pass
-                    add_raw(paginate(all_projects=True, max_pages=pages_for_scope, page_size=page_size))
+                    add_raw(paginate(all_projects=True))
 
                 out = []
                 for t in raw_threads:
                     tid = str(t.get("threadId") or t.get("id") or "")
                     if not tid:
+                        continue
+                    if not inc_sub and (t.get("parentThreadId") or str(t.get("relationshipToParent") or "").lower() == "subagent"):
                         continue
                     title = str(t.get("title") or "")
                     pid = str(t.get("projectId") or "")
@@ -10853,7 +10853,7 @@ class Companion:
                 ordered = sorted(live_found, key=lambda t: (
                     not (t["in_flight"] or t["waiting_on_owner"]),
                     bool(t["settled"]),
-                ))[:cap]
+                ))
                 # Sync roster rows safely with full ROSTER_ROW schema so follow-up calls and main Rook never hit KeyError.
                 for item in ordered:
                     self._upsert_roster_row(
@@ -10891,7 +10891,7 @@ class Companion:
             found.append({"thread_id": tid, "title": title, "project": proj_name, "machine": host,
                           "status": status, "settled": is_settled,
                           "in_flight": active, "waiting_on_owner": waiting})
-        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))[:cap]
+        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
     async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0) -> dict:
         """Execute an active plugin's validated front_tools command in a relay subprocess (zero shell, zero direct import)."""
@@ -11404,7 +11404,7 @@ class Companion:
             want_settled = True if act == "unsettle" else (False if act == "settle" else None)
             listed = await self.realtime_list_t3_threads(
                 query=query, machine=machine, project=project,
-                settled=want_settled, include_settled=(want_settled is None), limit=500)
+                settled=want_settled, include_settled=(want_settled is None), include_subagents=False)
             want_statuses = {str(s).strip().lower() for s in (statuses or ()) if isinstance(s, str) and s.strip()}
             for item in listed:
                 if want_statuses and str(item.get("status") or "").lower() not in want_statuses:
