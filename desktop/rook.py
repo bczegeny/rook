@@ -10812,14 +10812,16 @@ class Companion:
                         if len(longest) >= 3:
                             add_raw(paginate(all_projects=True, sf=settled_filter, max_pages=1, page_size=100,
                                              title_contains=longest))
-                        try:
-                            sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
-                            add_raw(sr.get("matches") or sr.get("threads") or sr.get("results") or ())
-                            if longest != q_norm and len(longest) >= 3:
-                                sr2 = env_bridge.search_threads(longest, limit=25, environment_id=env_id)
-                                add_raw(sr2.get("matches") or sr2.get("threads") or sr2.get("results") or ())
-                        except Exception:
-                            pass
+                        # Only call t3_thread_search when digging into settled threads (its matches omit the settled flag).
+                        if settled_filter is not False:
+                            try:
+                                sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
+                                add_raw(sr.get("matches") or sr.get("threads") or sr.get("results") or ())
+                                if longest != q_norm and len(longest) >= 3:
+                                    sr2 = env_bridge.search_threads(longest, limit=25, environment_id=env_id)
+                                    add_raw(sr2.get("matches") or sr2.get("threads") or sr2.get("results") or ())
+                            except Exception:
+                                pass
                     add_raw(paginate(all_projects=True))
 
                 out = []
