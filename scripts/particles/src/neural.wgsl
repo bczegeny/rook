@@ -43,35 +43,51 @@ fn turbulence(p: vec3f, time: f32) -> vec3f {
     return eddy(2.1*p + drift) + 0.38*eddy(4.7*p - drift.yzx);
 }
 
-fn axon(i: u32, t: f32) -> vec3f {
+// All five bundles and the impulse use this moving spine.
+fn axon(i: u32, u: f32) -> vec3f {
     let base = bud_base(i);
     let end = center3(i);
-    let k = bodies[base].motion.w;
-    let seed = bodies[base+1u].motion.z;
-    let normal = vec3f(-end.y,end.x,0.0)/max(1.0,length(end.xy));
-    let start = vec3f(0,0,6.0*k);
     let drag = bodies[base+3u].motion.xyz;
-    let bow = k*(normal*(20.0+12.0*sin(TAU*seed))*lane.sign + vec3f(0,0,18.0*cos(TAU*seed)));
-    let a = start + 0.29*(end-start) + bow - 0.22*drag;
-    let b = 0.73*end + 0.76*bow - drag;
-    let v = 1.0-t;
-    return v*v*v*start + 3.0*v*t*(v*a+t*b) + t*t*t*end;
+    let q = TAU*bodies[base+1u].motion.z;
+    let t = select(viewport.elapsed,0.0,viewport.reduced_motion!=0u);
+    let bow = vec3f(6.0*sin(t+q),9.0*cos(1.4*t+q)+8.0*sin(TAU*u+q+t),
+                    16.0*sin(q+t)+7.0*cos(TAU*u+t));
+    return end*u + (bow*bodies[base].motion.w - 0.86*drag)*sin(0.5*TAU*u);
 }
 
-fn heartbeat(q: vec4f, seed: f32, u: f32) -> f32 {
-    if q.x<0.0 || q.y>=0.15 { return 0.0; }
-    let elapsed = q.x-0.15*seed;
-    let answered = elapsed-max(0.0,q.y);
-    let t = elapsed-2.4*floor(answered/2.4);
-    let d = select(u*0.32,0.0,viewport.reduced_motion!=0u);
-    let width = select(0.10,0.42,viewport.reduced_motion!=0u);
+fn bundle(i: u32, strand: u32, u: f32, now: f32) -> vec3f {
+    let delta = axon(i,u+0.003)-axon(i,u-0.003);
+    let tangent = delta/max(length(delta),0.0001);
+    let axis = vec3f(-tangent.y,tangent.x,0.0)/max(length(tangent.xy),0.0001);
+    let phase = TAU*f32(strand)/5.0 + now*1.72 + 10.0*u;
+    let dir = axis*cos(phase) + cross(axis,tangent)*sin(phase);
+    let width = 3.8 + 7.0*pow(abs(2.0*u-1.0),5.0) + 1.56*sin(u*13.0+now*2.0);
+    return axon(i,u) + dir*width*bodies[bud_base(i)].motion.w;
+}
+
+fn heartbeat(q: vec4f, distance_home: f32) -> f32 {
+    if q.x<0.0 || q.y>=0.0 { return 0.0; }
+    let t = q.x%2.4;
+    let still = viewport.reduced_motion!=0u;
+    let d = select((1.0-distance_home)*0.48,0.0,still);
+    let width = select(0.16,0.42,still);
     let a = (t-d)/width;
     let b = (t-d-0.24)/width;
-    let beat = sin(0.5*TAU*saturate(a))+0.6*sin(0.5*TAU*saturate(b));
-    return max(0.0,beat)*(1.0-smoothstep(0.0,0.15,q.y));
+    return max(0.0,sin(0.5*TAU*saturate(a))+0.6*sin(0.5*TAU*saturate(b)));
 }
-fn impact(t: f32) -> f32 {
-    return smoothstep(0.0,0.09,t)*exp(-max(t,0.0)/0.46);
+
+fn turn_node(p: vec3f, phase: f32, now: f32) -> vec3f {
+    let yz = rotate(p.yz,phase+now*0.58);
+    let xz = rotate(vec2f(p.x,yz.y),-now*0.89);
+    return vec3f(rotate(vec2f(xz.x,yz.x),phase+now*0.42),xz.y);
+}
+
+fn lobe(u: f32, v: f32, angle: f32, now: f32, beat: f32) -> vec3f {
+    let theta = angle+1.87*u+0.29*sin(now*2.0+angle);
+    let r = sin(u*0.5*TAU);
+    let stretch = 13.0+3.0*sin(now*2.0+angle)+3.0*beat;
+    return vec3f(rotate(vec2f(5.0+u*stretch,5.0*cos(v)*r),theta),
+                 6.0*sin(v)*r+6.0*sin(3.0*angle+4.0*u+now));
 }
 
 fn nerve(s: Seed) -> Particle {
@@ -93,108 +109,112 @@ fn nerve(s: Seed) -> Particle {
     let tint = select(0.0,4.0*rec.label.y+0.35,lane.family>0.0 && rec.label.y>0.0);
     let center = center3(i);
     let radius = k*node.z/perspective(center.z);
-    let arrival = rec.label.z;
-    let phase = TAU*seed+now*0.53;
+    let hit = min(birth,rec.label.z);
+    let phase = TAU*seed;
     let rand = fract(f32(j)*0.754877666+seed);
-
-    if j>=192u && j<272u {
-        let t = f32(j-192u)/79.0;
-        let unclip = select(bang_smoother(end/2.0),0.0,still);
-        let u = t*(1.0-unclip);
-        let pos = axon(i,u);
-        let pulse = select(heartbeat(q,seed,u),0.0,end>=0.0);
-        let glint = fract(now/(3.2+seed)+seed);
-        var glow = select(0.34,0.22,lane.planet_count>8u);
-        if !asking && !still {
-            glow += 0.68*(1.0-smoothstep(0.0,0.05,abs(t-glint)));
-        }
-        let fade = smoothstep(0.0,0.06,birth+0.04*t)*(1.0-smoothstep(0.0,1.7,end));
-        let light = energy*fade*(glow+1.6*pulse)*smoothstep(0.0,0.12,u);
-        var grain = mote(pos,light,1.18+0.24*pulse,0.0,pulse);
-        let tangent = project(axon(i,min(1.0,u+0.006)))-project(axon(i,max(0.0,u-0.006)));
-        grain.a1 = vec4f(tangent*54.0,grain.a1.zw);
+    let beat = select(0.0,heartbeat(q,1.0),asking);
+    if j>=256u && j<416u {
+        let t = (f32(j-256u)+0.5)/160.0;
+        let cut = 1.0-smoothstep(0.0,0.8,end);
+        let u = t*select(cut,1.0,still);
+        let strand = (j-256u)%5u;
+        let pos = bundle(i,strand,u,now);
+        let pulse = select(0.0,heartbeat(q,u),asking);
+        let glow = (0.51+0.21*cos(23.0*u-4.0*now))*select(1.0,0.62,lane.planet_count>8u);
+        let fade = smoothstep(0.0,0.16,birth)*cut*smoothstep(0.0,0.13,u);
+        var grain = mote(pos,energy*fade*(glow+2.6*pulse),1.26+0.3*pulse,0.0,pulse);
+        let tangent = project(bundle(i,strand,u+0.006,now))-project(pos);
+        grain.a1 = vec4f(tangent*87.0,grain.a1.zw);
         grain.a2.x = 0.0;
         return grain;
     }
 
-    if j>=272u {
-        let slot = (j-272u)/24u;
+    if j>=416u {
+        let slot = (j-416u)/32u;
         let bud = bodies[base+slot].place;
         if bud.x<0.0 || bud.y>=0.18 { return Particle(); }
-        let m = (j-272u)%24u;
-        let a = TAU*bud.z + now*(0.78+0.35*bud.z);
-        let roll = TAU*fract(2.37*bud.z+seed);
+        let m = (j-416u)%32u;
+        let age = min(bud.x,birth-0.67)-0.16*bud.w;
+        let grow = select(smoothstep(0.0,0.41,age),1.0,still)*(1.0-smoothstep(0.0,0.18,bud.y));
+        let a = TAU*bud.z + now*(1.65+0.35*bud.z);
         let tilt = 0.64+0.52*bud.z;
-        let orbit = vec3f(rotate(vec2f(cos(a),sin(a)*cos(tilt)),roll),sin(a)*sin(tilt));
-        let grow = select(bang_smoother(bud.x/0.34)*(1.0-bang_smoother(bud.y/0.18)),1.0,still);
-        let tip = orbit*(1.65+0.3*bud.z)*grow;
-        let hit = impact(arrival-select(0.13+0.035*bud.w,0.0,still));
+        let orbit = vec3f(rotate(vec2f(cos(a),sin(a)*cos(tilt)),phase),sin(a)*sin(tilt));
+        let tip = orbit*1.82*grow;
+        let lag = (rec.label.z-0.14-0.058*bud.w)/0.08;
+        let ripple = select(exp(-lag*lag),0.0,still);
         var delta = tip;
-        var light = 0.78+1.1*hit;
-        if m<8u {
-            let u = f32(m)/8.0;
-            delta = mix(orbit*0.78,tip,u) + 0.11*sin(0.5*TAU*u)*orbit.yzx;
-            light *= 0.35;
+        var light = 1.05+4.0*ripple;
+        if m<12u {
+            let u = f32(m)/12.0;
+            let bow = vec3f(rotate(vec2f(0.28,0),u*6.0+now),0.21*sin(5.0*u));
+            delta = tip*u + bow*sin(0.5*TAU*u)*grow;
+            light = 0.56+ripple;
         } else {
-            delta += sphere_sample(m-8u,16u,a)*(0.15+select(0.09*hit,0.0,still))*pow(rand,0.3333);
+            delta += sphere_sample(m-12u,20u,a)*(0.24+0.07*ripple)*pow(rand,0.3333);
         }
-        let fade = bang_formed(birth)*smoothstep(0.0,0.1,bud.x)*(1.0-smoothstep(0.0,0.18,bud.y));
+        delta = turn_node(delta,phase,now);
         let cover = select(0.22+0.78*smoothstep(0.55,1.1,length(delta.xy)),1.0,delta.z>=0.0);
-        light *= fade*cover*(1.0-smoothstep(0.0,0.5,end));
-        return mote(center+delta*radius,energy*light,1.13,select(0.0,tint,m>=8u),0.0);
+        light *= grow*cover*(1.0-smoothstep(0.0,0.5,end));
+        return mote(center+delta*radius,energy*light,1.27,select(0.0,tint,m>=12u),-ripple);
     }
 
     let nucleus = j<32u;
-    let beat = select(heartbeat(q,seed,1.0),0.0,end>=0.0);
     var normal: vec3f;
-    var shell: f32;
+    var local: vec3f;
     if nucleus {
         normal = sphere_sample(j,32u,phase);
-        shell = 0.32*pow(rand,0.3333)*(1.0+0.08*sin(phase*2.0));
-    } else if j<128u {
-        // Six interleaved meridians twist as the shell turns.
-        let u = (f32((j-32u)%16u)+0.5)/16.0;
-        let a = 0.5*TAU*u;
-        let turn = TAU*f32((j-32u)/16u)/6.0 + phase + 1.1*sin(2.0*a+phase);
-        normal = vec3f(sin(a)*cos(turn),cos(a),sin(a)*sin(turn));
-        shell = 0.89+0.11*rand;
+        local = normal*select(7.5,3.8,j<16u);
     } else {
-        normal = sphere_sample(j-128u,64u,-phase);
-        shell = 0.36+0.75*pow(rand,0.6);
+        let lobes = 6u+min(3u,u32(seed*4.0));
+        let angle = TAU*f32((j-32u)%lobes)/f32(lobes);
+        let u = (f32(j-32u)+0.5)/224.0;
+        let v = TAU*fract(f32(j)*0.618034);
+        local = lobe(u,v,angle,now,beat);
+        let du = lobe(u+0.002,v,angle,now,beat)-local;
+        let dv = lobe(u,v+0.002,angle,now,beat)-local;
+        let n = cross(du,dv);
+        normal = n/max(0.00000001,length(n));
     }
-    normal = vec3f(rotate(normal.xy,0.54+0.18*sin(phase)),normal.z);
-    let flow = turbulence(normal*shell,now);
-    let delta = normal*shell + select(0.11,0.045,j<128u)*flow;
-    let sun = normalize(SUN);
-    let day = smoothstep(-0.45,0.95,dot(normal,sun));
-    let rim = pow(1.0-abs(normal.z),2.0);
-    let spec = pow(max(0.0,dot(normal,normalize(sun+vec3f(0,0,1)))),22.0);
-    let face = 0.76+0.24*normal.z;
-    var light = (0.33+0.72*day+0.52*rim*day+1.4*spec)*face;
-    if nucleus { light = (0.68+0.4*day)*(1.0+0.10*sin(phase*2.0)); }
-    let across = 0.5+0.5*dot(normal,center/max(1.0,length(center)));
-    let hit = impact(arrival-select(0.13*across,0.0,still));
-    let recoil = 1.0-smoothstep(0.0,0.12,min(rec.label.w,arrival));
-    let wave = select(0.12*hit+0.08*beat-0.065*recoil,0.0,still);
-    let form = select(bang_smoother((birth-0.12*rand)/0.93),1.0,still);
-    let curl = rotate(delta.xz,3.8*(1.0-form));
-    var pos = center + vec3f(curl.x,delta.y,curl.y)*radius*(1.0+wave)*(1.0+0.7*(1.0-form));
-    light *= smoothstep(0.0,0.25,birth+select(0.0,0.09,nucleus));
-    light += select(1.25,0.32,still)*hit + beat*(0.75+0.65*rim);
+    normal = turn_node(normal,phase,now);
+    local = turn_node(local,phase,now);
+    local += turbulence(local/16.0,now)*0.52;
+    let rim = pow(max(0.0,1.0-abs(normal.z)),3.0);
+    let face = normal*select(1.0,-1.0,normal.z<0.0);
+    let sun = max(0.0,dot(face,vec3f(-0.66,-0.64,0.39)));
+    let spec = pow(max(0.0,dot(face,vec3f(-0.44,-0.41,0.798))),18.0);
+    var light = (0.29+1.47*sun+1.64*rim+1.92*spec)*(0.42+0.76*rand);
+    light *= 0.28+0.72*smoothstep(-10.0,4.0,local.z);
+    if nucleus { light = select(0.66,1.5,j<16u); }
+    let born = select(smoothstep(0.0,0.688,birth),1.0,still);
+    let flare = select(exp(-pow(abs(hit-0.06)/0.15,2.0)),0.0,still);
+    let wave = (length(local)-hit*61.0)/3.0;
+    light *= 1.0+select(3.0*exp(-wave*wave),0.0,still)+select(0.5,2.0,nucleus)*flare;
+    light *= 1.0+beat;
+    let spin = rotate(local.xz,2.0*(1.0-born));
+    let delta = vec3f(spin.x,local.y,spin.y)*(0.16+0.84*born+0.17*flare)/16.0;
+    var pos = center+delta*radius;
     var tag = select(0.0,-1.0,nucleus);
-    if beat>0.0 || (asking && rim>0.5) {
-        tag = max(beat,select(0.0,0.24,asking && rim>0.5));
+    if beat>0.0 || (asking && rim>0.35 && !nucleus) {
+        tag = max(beat,select(0.0,0.24,asking && !nucleus));
+    }
+    // Reuse a sparse shell layer for the expanding front.
+    if !still && j>=208u && hit<0.65 {
+        let f = smoothstep(0.0,0.10,hit);
+        let shock = sphere_sample(j-208u,48u,phase)*(5.0+hit*(65.0+18.0*rand));
+        if hit<0.54 {
+            pos = mix(pos,center+shock*k,f);
+            light = mix(light,2.5*(1.0-smoothstep(0.14,0.54,hit)),f);
+            if f>0.5 {tag = -2.0;}
+        } else {
+            light *= smoothstep(0.54,0.65,hit);
+        }
     }
     if end>=0.0 {
         let travel = bang_smoother((end-0.8*rand)/1.2);
-        if !still {
-            let spin = rotate(delta.xz,travel*TAU*1.6);
-            pos = axon(i,1.0-travel) + radius*vec3f(spin.x,delta.y,spin.y)*(1.0-travel);
-        }
-        light *= 1.0-smoothstep(0.7,1.0,travel);
+        if !still { pos = axon(i,1.0-travel)+radius*delta*(1.0-travel); }
+        light *= 1.0-smoothstep(0.65,1.0,travel);
     }
-    let size = select(1.66*face,1.24,nucleus)*(0.91+0.18*rand);
-    return mote(pos,energy*light,size,select(0.0,tint,!nucleus && rim>0.12),tag);
+    return mote(pos,energy*light,1.18+0.54*rand,select(0.0,tint,!nucleus),tag);
 }
 
 fn potential(slot: u32) -> Particle {
@@ -204,12 +224,12 @@ fn potential(slot: u32) -> Particle {
     let tail = j>=24u;
     let still = viewport.reduced_motion!=0u;
     let f = max(0.0,(f32(j)-23.0)/48.0);
-    let age = send.y-0.22*f;
+    let age = send.y-0.20*f;
     if age<0.0 || (still && tail) { return Particle(); }
-    let t = select(bang_smoother(age/0.75),1.0,still);
-    let pulse = sin(0.5*TAU*send.y/0.75);
+    let t = select(1.0-pow(1.0-saturate(age/0.75),2.0),1.0,still);
+    let pulse = smoothstep(0.0,0.08,send.y)*(1.0-smoothstep(0.68,0.75,send.y));
     let rand = fract(f32(j)*0.754877666);
-    var pos = axon(i,t);
+    var pos = mix(bundle(i,j%5u,t,select(viewport.elapsed,0.0,still)),center3(i),smoothstep(0.88,1.0,t));
     var light = select(1.05*pulse,0.18*pulse,still);
     if tail {
         pos += sphere_sample(j-24u,48u,age*8.0)*(0.45+1.2*f);
@@ -218,7 +238,7 @@ fn potential(slot: u32) -> Particle {
         let r = select(4.8-2.5*smoothstep(0.0,0.15,age),3.5,still);
         pos += sphere_sample(j,24u,t*TAU)*pow(rand,0.3333)*r;
     }
-    var grain = mote(pos,light*lane.open,1.42,0.0,select(-1.0,0.0,tail));
+    var grain = mote(pos,light*lane.open,1.42,0.0,select(-2.0,-1.5,tail));
     if tail {
         let velocity = project(axon(i,min(1.0,t+0.01)))-project(axon(i,max(0.0,t-0.01)));
         grain.a1 = vec4f(velocity*25.0*pulse,grain.a1.zw);
@@ -227,19 +247,20 @@ fn potential(slot: u32) -> Particle {
 }
 
 fn lightning(slot: u32) -> Particle {
-    let age = lane.wave_age/1.16;
+    let age = lane.wave_age;
     let count = u32(icon.soma.w);
     if viewport.reduced_motion!=0u { return Particle(); }
-    let fade = 1.0-smoothstep(0.29,0.40/1.16,age);
+    let fade = 1.0-smoothstep(0.35,0.60,age);
     let f = fract(f32(slot)*0.618034);
-    if count==0u || slot>=384u {
-        let radius = (9.0+age*106.0)*(0.7+0.3*f);
+    if slot>=384u {
+        let radius = 10.0+(30.0+80.0*f)*(1.0-pow(1.0-saturate(age/(0.51+0.45*f)),2.0));
         let p = sphere_sample(slot%96u,96u,age*2.0+f32(slot/96u))*radius;
-        return mote(p,0.46*fade,1.14,0.0,0.0);
+        return mote(p,1.8*pow(1.0-saturate(age/0.96),2.0),1.38,0.0,0.0);
     }
+    if count==0u || fade<=0.0 { return Particle(); }
     let i = u32(bodies[bud_base(slot%count)].label.x);
     let seed = bodies[bud_base(i)+1u].motion.z;
-    let head = 1.0-pow(1.0-saturate(age/0.29),1.65);
+    let head = saturate((age-0.045)/0.305);
     let samples = (288u+count-1u-slot%count)/count;
     var u = f32(slot/count)/f32(samples-1u);
     var light = select(0.51,1.65,u>=head-0.018);
@@ -249,13 +270,13 @@ fn lightning(slot: u32) -> Particle {
     let binormal = cross(end/max(1.0,length(end)),normal);
     if slot>=288u {
         let second = slot>=336u;
-        let t = age-select(0.07,0.16,second);
-        if t<0.0 || t>0.12 { return Particle(); }
+        let t = age-select(0.145,0.245,second);
+        if t<0.0 || t>0.16 { return Particle(); }
         let k = f32((slot%48u)/count)/ceil(48.0/f32(count));
         let reach = k*bang_smoother(t/0.06);
         u = select(0.34,0.72,second)+reach*0.15;
         offset = select(-1.0,1.0,second)*reach*(normal*(12.0+4.0*f)+binormal*11.0);
-        light = 0.83*(1.0-smoothstep(0.05,0.12,t));
+        light = 0.83*(1.0-smoothstep(0.05,0.16,t));
     } else if u>head { return Particle(); }
     let v = u*12.0;
     let bend = floor(v);
@@ -264,5 +285,5 @@ fn lightning(slot: u32) -> Particle {
     let a = TAU*(u*3.0+seed+age*1.6);
     let jitter = normal*((noise-0.5)*14.0+2.6*cos(a)) + binormal*(5.0*sin(a));
     let p = axon(i,u)+offset+jitter*tension*sin(0.5*TAU*u);
-    return mote(p,light*fade*lane.open,1.28,0.0,select(0.0,-2.0,u>=head-0.018));
+    return mote(p,light*fade*lane.open,1.28,0.0,select(-1.5,-2.0,u>=head-0.018));
 }

@@ -21,6 +21,7 @@ pub struct Presence {
     turns: HashMap<&'static str, usize>,
     start: Option<Vec<Point>>,
     voice: Voice,
+    flow: crate::neural::Flow,
     pub diagram: Diagram,
     pub light: bool,
     pub gates: [f32; 640],
@@ -74,6 +75,7 @@ impl Presence {
             turns: HashMap::new(),
             start: None,
             voice: Voice::new(),
+            flow: Default::default(),
             diagram: Diagram::new(),
             light: false,
             gates: [0.; 640],
@@ -103,6 +105,10 @@ impl Presence {
     }
     // A launch can precede its thread ID. Emit one wave per gather, even for a batch.
     pub fn wave(&self, tick: u64) -> Option<f32> {
+        if self.pack.neural() {
+            let fire = self.age(tick) - genesis::BOOM_FIRE;
+            return (self.name == "send_genesis" && (0.0..0.96).contains(&fire)).then_some(fire);
+        }
         let age = (self.age(tick) - 0.64) * 1.16;
         (self.name == "send_genesis" && (0.0..0.40).contains(&age)).then_some(age)
     }
@@ -140,7 +146,8 @@ impl Presence {
             self.old = (self.name, self.since);
             self.held_y = self.form_y;
         }
-        self.start = (sketch::NAMES.contains(&name)
+        self.start = (!self.pack.neural()
+            && sketch::NAMES.contains(&name)
             && !voiced(self.old.0)
             && !matches!(
                 self.old.0,
@@ -216,7 +223,11 @@ impl Presence {
                 tick,
             )
         }
-        if self.name == "sink" && self.age(tick) >= 5. {
+        if self.name == "sink" && self.age(tick) >= 5.
+            || self.pack.neural()
+                && self.name == "send_genesis"
+                && self.age(tick) >= genesis::SEND_END
+        {
             self.change("loop", tick)
         }
         let age = self.age(tick);
@@ -281,16 +292,50 @@ impl Presence {
                 0.2,
             )
         }
-        let delay = if still {
-            0.
-        } else if boom {
-            0.30
-        } else {
-            self.delay()
-        };
-        let fly = if still {
-            0.
-        } else if boom && self.old.0 != "loop" {
+        if neural {
+            self.strands.clear();
+            self.mode[0] = self.light as u8 as f32;
+            self.mode[1] = (name != "loop") as u8 as f32;
+            self.mode[2] = 0.;
+            self.motion = [age, 0., 0., 1.];
+            self.count = crate::neural::COUNT;
+            if matches!(name, "render" | "frame") {
+                self.flow = Default::default();
+                if name == "render" {
+                    let n = self.diagram.targets(age, &mut self.goals);
+                    self.goals[n..n.max(self.count)].fill([0.; 4]);
+                    self.count = n.max(self.count);
+                } else {
+                    let close = self
+                        .close
+                        .map_or(-1., |at| tick.saturating_sub(at) as f32 * DT);
+                    card::targets(
+                        now,
+                        age,
+                        close,
+                        self.card[0],
+                        self.card[1],
+                        0,
+                        level,
+                        &mut self.goals[..640],
+                    );
+                    self.goals[640..self.count].fill([0.; 4]);
+                }
+            } else {
+                self.flow.update(
+                    name,
+                    if still { 6. } else { now },
+                    if still { 3. } else { age },
+                    &self.voice,
+                    &mut self.goals[..self.count],
+                    &mut self.held[..self.count],
+                    still,
+                );
+            }
+            return;
+        }
+        let delay = if boom { 0.30 } else { self.delay() };
+        let fly = if boom && self.old.0 != "loop" {
             0.16
         } else if home || voiced(name) {
             0.
@@ -326,7 +371,7 @@ impl Presence {
             self.glare,
         ];
         self.kick = [-1.; 4];
-        if !home && !still && age >= 0.3 * self.delay() + fly + 0.45 {
+        if !home && age >= 0.3 * self.delay() + fly + 0.45 {
             self.loose += 16. * DT;
             if self.loose >= 1. {
                 self.loose -= 1.;
@@ -345,8 +390,6 @@ impl Presence {
             }
             let out = &mut out[..640];
             let form = self.pack.form(n);
-            let now = if still && n != "frame" { 6. } else { now };
-            let age = if still && n != "frame" { 3. } else { age };
             match n {
                 "loop" => (),
                 "frame" => {
@@ -383,9 +426,6 @@ impl Presence {
                     }
                 }
             }
-            if neural && !still {
-                crate::neural::contact(n, now, age, out);
-            }
             640
         };
         self.gates.fill(0.);
@@ -408,11 +448,7 @@ impl Presence {
                     &mut self.held[..640],
                 );
             }
-            self.strands = self.voice.strands(
-                self.pack.form("helix"),
-                if still { 6. } else { now },
-                1.,
-            );
+            self.strands = self.voice.strands(self.pack.form("helix"), now, 1.);
         }
     }
 }

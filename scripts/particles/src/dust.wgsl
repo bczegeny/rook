@@ -153,11 +153,11 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_dust(vertex, gid, spark, g);
     }
     let scale = viewport.scale;
-    let now = viewport.dust_time % DUST_TIME_WRAP;
+    let now = select(viewport.dust_time % DUST_TIME_WRAP, 0.0, neural() && viewport.reduced_motion!=0u);
     let intensity = icon.style.x;
     let share = icon.style.y;
     let grow = icon.style.z;
@@ -238,9 +238,15 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
+    if neural() && slot < min(1280u,icon.active_count) {
+        let gold = mix(look.gold[0].rgb, look.gold[2].rgb, saturate(d_val*0.26));
+        let hue = mix(gold,look.ember.rgb,err);
+        let strength = select(0.78,0.12*smoothstep(1.45,3.0,d_val),spark);
+        col = hue * (strength*d_val*intensity);
+    }
     if neural() && slot >= icon.active_count && !spark {
         if g.a2.w < 0.0 {
-            col = select(look.spark.rgb,vec3f(1.0,0.98,0.91),g.a2.w < -1.0)*d_val*intensity;
+            col = select(look.spark.rgb,vec3f(0.61,0.87,1.0),g.a2.w < -1.0)*d_val*intensity;
         }
         if g.a2.w>0.0 {
             col = mix(vec3f(1.0,0.423,0.061),vec3f(0.871,0.133,0.054),saturate(g.a2.w))*d_val;
@@ -277,7 +283,7 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_paper(vertex, gid, shadow, g);
     }
     let scale = viewport.scale;
@@ -363,6 +369,9 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale + l_off, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
+    if neural() && slot < min(1280u,icon.active_count) {
+        alpha *= smoothstep(0.0,0.55,d_val);
+    }
     if neural() && slot >= icon.active_count && !shadow {
         if g.a2.w<0.0 {col = look.core.rgb;}
         if g.a2.w>0.0 {

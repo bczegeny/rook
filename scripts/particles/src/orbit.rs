@@ -516,7 +516,11 @@ impl Orbit {
         } else if open && previous.span < TAU && fits[self.crescent as usize].span == TAU {
             for p in &mut self.planets {
                 let raw = p.seat.value + self.trace_phase;
-                p.angle.target = raw - 0.22 * (2. * raw).sin();
+                p.angle.target = if self.neural {
+                    raw
+                } else {
+                    raw - 0.22 * (2. * raw).sin()
+                };
             }
         }
         if !open {
@@ -581,6 +585,8 @@ impl Orbit {
             let raw = p.seat.value + self.trace_phase;
             let target = if partial {
                 fit.arc + fit.span * (p.slot + sway)
+            } else if self.neural {
+                raw
             } else {
                 raw - 0.22 * (2. * raw).sin()
             };
@@ -603,7 +609,7 @@ impl Orbit {
             let previous = p.place;
             p.place(size, fit);
             if self.neural && !self.reduced {
-                p.node.weave(&mut p.place, previous, self.tick, dt);
+                p.node.weave(&mut p.place, previous, self.tick, dt, fit);
             }
         }
         self.place_labels();
@@ -687,7 +693,13 @@ impl Orbit {
                         next.fits[next.crescent as usize],
                     );
                     if next.neural && !next.reduced {
-                        p.node.weave(&mut p.place, old.place, next.tick, 0.);
+                        p.node.weave(
+                            &mut p.place,
+                            old.place,
+                            next.tick,
+                            0.,
+                            next.fits[next.crescent as usize],
+                        );
                     }
                 }
             }
@@ -759,6 +771,7 @@ impl Orbit {
     pub(crate) fn grains(&mut self, templates: &[Seed]) -> Vec<Seed> {
         let mut rows = templates[..640].to_vec();
         if self.neural {
+            rows.extend_from_slice(&templates[..crate::neural::COUNT - 640]);
             for (i, planet) in self.planets.iter_mut().enumerate() {
                 let start = rows.len();
                 for j in 0..neural::NODE + neural::AXON + neural::BUD * planet.node.slots() {
@@ -831,7 +844,11 @@ impl Orbit {
         };
         self.sway += pace;
         if self.targets[self.crescent as usize].span == TAU {
-            self.trace_phase += 0.09 * pace * (1. + 9. * smooth(f64::from(closing) / 0.14));
+            self.trace_phase += if self.neural {
+                0.48 * pace
+            } else {
+                0.09 * pace * (1. + 9. * smooth(f64::from(closing) / 0.14))
+            };
         }
         let lift_ease = 1.0 - (-dt / 0.22).exp();
         self.population.step(dt);
@@ -842,7 +859,9 @@ impl Orbit {
                 // Count down in seconds, then speed up the planet, moons, trail and label together.
                 let birth = &mut planet.event[1];
                 *birth += dt as f32;
-                *birth += 0.6 * birth.clamp(0., dt as f32);
+                if !self.neural {
+                    *birth += 0.6 * birth.clamp(0., dt as f32);
+                }
                 if planet.event[2] >= 0. {
                     planet.event[2] += dt as f32;
                 }

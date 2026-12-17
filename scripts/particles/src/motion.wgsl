@@ -69,6 +69,34 @@ fn carried(hash: u32, xy: vec2f, goal: vec2f) -> vec2f {
 
 fn spring(i: u32, s: Seed) -> Particle {
     let prev = rows[i];
+    if neural() && i < 1280u {
+        let goal = goals[i];
+        let scale = select(1.0,icon.loop_scale,icon.mode.y==0.0);
+        let dest = icon.anchor + scale*goal.xy + icon.carry_velocity;
+        var p = prev.a0.xy;
+        var v = prev.a1.xy;
+        var light = prev.a0.zw;
+        if viewport.reduced_motion!=0u || viewport.elapsed<0.017 {
+            p = dest;
+            v = vec2f(0);
+            light = goal.zw;
+        } else {
+            let hash = i*2654435761u;
+            if any(icon.carry.xy != vec2f(0)) { p = carried(hash,p,dest); }
+            // Exact critically damped step. Changing the guide never overwrites momentum.
+            let w = 30.0 + 12.0*icon.carry.w;
+            let decay = exp(-w/60.0);
+            let d = p-dest;
+            let curl = icon.carry.z*0.18*vec2f(-d.y,d.x);
+            let advance = (v+w*(d+curl))/60.0;
+            p = dest+(d+advance)*decay;
+            v = (v-w*advance)*decay;
+            light += (goal.zw-light)*0.28;
+        }
+        let salt = f32((i*1597334677u)>>24u)/255.0;
+        let size = (0.96+0.94*salt)*perspective(48.0*light.y);
+        return Particle(vec4f(p,light),vec4f(v,size,salt),vec4f(1,1,1,0));
+    }
     var xy = prev.a0.xy;
     var velocity = prev.a1.xy;
     var glow = prev.a0.z;
@@ -144,14 +172,6 @@ fn spring(i: u32, s: Seed) -> Particle {
     let curl = 0.7*icon.carry.z*s.color.w*k*vec2f(-d.y,d.x);
     velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
     xy += velocity/60.0;
-    if neural() && i < 640u {
-        if viewport.reduced_motion != 0u {
-            xy = goal.xy;
-            velocity = vec2f(0);
-        } else {
-            xy += icon.carry_velocity / 60.0;
-        }
-    }
     return Particle(vec4f(xy,glow,z),vec4f(velocity,size,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }
 fn peel(progress: f32, lag: f32) -> f32 {
@@ -331,8 +351,8 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     if i >= viewport.count { return; }
     if i < icon.active_count {
         // Rebase once even when the host redraws without advancing the clock.
-        if i<640u && icon.shift_y!=0.0 { rows[i].a0.y += icon.shift_y; }
-        if viewport.step>0u { rows[i] = spring(i,seeds[i%640u]); }
+        if i<select(640u,1280u,neural()) && icon.shift_y!=0.0 { rows[i].a0.y += icon.shift_y; }
+        if viewport.step>0u { rows[i] = spring(i,seeds[i%select(640u,1280u,neural())]); }
         return;
     }
     if i >= u32(bodies[ORBIT].motion.y) {

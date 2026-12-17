@@ -158,23 +158,6 @@ pub fn targets(
     true
 }
 
-// Follow the pen or edit cursor in its moving coordinate system.
-pub(crate) fn pen_phase(name: &str, now: f32, age: f32) -> impl Fn(usize) -> (f32, f32) {
-    let seed = &SEEDS.get_or_init(seeds)[NAMES.binary_search(&name).unwrap()];
-    let shift = seed.phase(now, age);
-    let nib = name == "writing2_a";
-    move |i| {
-        let row = seed.phased(i, shift);
-        if nib && row[1] == 2. {
-            (1. + row[4] / 48., 1.)
-        } else if !nib && row[1] == 3. {
-            (0.5 + row[4] / 12., 1.)
-        } else {
-            (0., 0.)
-        }
-    }
-}
-
 fn xyz(a: &[f32]) -> V3 {
     [a[0], a[1], a[2]]
 }

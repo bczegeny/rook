@@ -738,9 +738,11 @@ impl Engine {
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
         let p = &self.presence;
         let mut count = p.count as u32;
-        if p.mode[1] > 0. {
+        if !neural && p.mode[1] > 0. {
             self.queue
                 .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
+        }
+        if neural || p.mode[1] > 0. {
             self.queue
                 .write_buffer(&self.goals, 0, cast_slice(&p.goals[..p.count]));
         }
@@ -772,7 +774,14 @@ impl Engine {
                 let mut targets = 0;
                 for i in 0..self.time.orbit.len() {
                     let rec = bodies[orbit::SYSTEMS + i];
-                    if rec[4] >= 0. && rec[5] < 0.13 && rec[6] < 0. {
+                    if rec[4] >= 0. && rec[5] < 0.26 && rec[6] < 0. {
+                        let base = orbit::PLANETS + orbit::MOONS * i;
+                        if let Some(fire) = wave_age.filter(|_| !self.reduced_motion) {
+                            let (dx, dy) = (bodies[base][4], bodies[base][5] - anchor);
+                            let kick = -5. * (fire * 15.).sin() * (-4. * fire).exp()
+                                / dx.hypot(dy).max(1.);
+                            recoil = [dx * kick, dy * kick];
+                        }
                         bodies[orbit::PLANETS + orbit::MOONS * targets][8] = i as f32;
                         targets += 1;
                     }
@@ -801,10 +810,10 @@ impl Engine {
                         continue;
                     }
                     rec[11] = rec[11].min(0.75 - age);
-                    if age < 0.24 {
+                    if age < 0.24 && !self.reduced_motion {
                         let base = orbit::PLANETS + orbit::MOONS * target;
                         let (dx, dy) = (bodies[base][4], bodies[base][5] - anchor);
-                        let kick = -28. * (1. - age / 0.24) / dx.hypot(dy).max(1.);
+                        let kick = -5. * (age * 13.).sin() * (1. - age / 0.24) / dx.hypot(dy).max(1.);
                         recoil = [dx * kick, dy * kick];
                     }
                 }
@@ -834,7 +843,7 @@ impl Engine {
             self.queue.write_buffer(
                 &self.bodies,
                 ((orbit::SYSTEMS - 2) * 48 + 16) as u64,
-                cast_slice(&[p.extra, 640., WAVE as f32]),
+                cast_slice(&[p.extra, p.count as f32, WAVE as f32]),
             );
         } else {
             self.queue.write_buffer(

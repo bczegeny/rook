@@ -47,6 +47,7 @@ pub struct Voice {
     level_at: f64,
     said: f64,
     envelope: f64,
+    petals: [f32; 9],
     trough: f64,
     armed: bool,
     voice: f64,
@@ -62,6 +63,7 @@ impl Voice {
             level_at: f64::NEG_INFINITY,
             said: 0.0,
             envelope: 0.0,
+            petals: [0.; 9],
             trough: 0.0,
             armed: true,
             voice: 0.0,
@@ -80,6 +82,11 @@ impl Voice {
 
     pub fn level(&self) -> f32 {
         self.heard[0] as f32
+    }
+    pub fn petals(&self, layer: usize) -> f32 {
+        let ticks = layer as f32 * 3.6;
+        let i = ticks as usize;
+        self.petals[i] + (self.petals[i + 1] - self.petals[i]) * ticks.fract()
     }
     pub fn intensity(&self) -> f32 {
         self.voice as f32
@@ -111,6 +118,8 @@ impl Voice {
         let last = self.envelope;
         let tau = if said > last { 0.04 } else { 0.12 };
         self.envelope += (said - last) * glide(DT, tau);
+        self.petals.rotate_right(1);
+        self.petals[0] = self.envelope as f32;
         let envelope = self.envelope;
         if envelope < last && !self.armed {
             self.armed = true;

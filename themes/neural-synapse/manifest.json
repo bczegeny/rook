@@ -5,7 +5,7 @@
   "kind": "points",
   "base": "devs",
   "choreography": "neural_synapse",
-  "description": "Gold fibers connect Rook to each thread. A flash creates a connection. Later messages follow the same path.",
+  "description": "Gold dust forms rotating sculptures. Five winding fibers carry each message to its orbiting thread.",
   "palette": {
     "gold": "#E8B04A",
     "champagne": "#FFE8A3",
@@ -39,16 +39,16 @@
     "waiting": "card",
     "result": "result"
   },
-  "transition": {"kind": "flight", "seconds": 0.35},
+  "transition": {"kind": "flight", "seconds": 0.54},
   "look": {
     "sparkle_fraction": 0.08,
-    "bloom_threshold": 0.52,
+    "bloom_threshold": 0.84,
     "bloom_knee": 0.30,
     "bloom_strength": 0.40,
     "tonemap_exposure": 1.52,
     "blue_max_share": 0,
     "dark": {
-      "tones_lin": [[0.81, 0.43, 0.069], [1, 0.66, 0.15], [1, 0.81, 0.37]],
+      "tones_lin": [[0.89, 0.34, 0.036], [1, 0.66, 0.15], [1, 0.87, 0.51]],
       "accent_lin": [0.097, 0.687, 1],
       "ember_lin": [0.745, 0.084, 0.032],
       "spark_lin": [1, 0.896, 0.672]

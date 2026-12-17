@@ -1,9 +1,9 @@
 use super::*;
 
 // Keep these ranges aligned with nerve() in neural.wgsl.
-pub(super) const NODE: usize = 192;
-pub(super) const AXON: usize = 80;
-pub(super) const BUD: usize = 24;
+pub(super) const NODE: usize = 256;
+pub(super) const AXON: usize = 160;
+pub(super) const BUD: usize = 32;
 
 #[derive(Clone, Default)]
 struct Bud {
@@ -106,17 +106,26 @@ impl Node {
         node
     }
 
-    pub(super) fn weave(&mut self, place: &mut Place, old: Place, tick: u64, dt: f64) {
+    pub(super) fn weave(&mut self, place: &mut Place, old: Place, tick: u64, dt: f64, fit: Fit) {
         let phase = tick as f64 / 60. * 0.83 + (self.seed % 997) as f64 * TAU / 997.;
         place.y += 3.2 * phase.sin();
         place.depth = 0.94 * place.depth + 0.06 * phase.cos();
-        place.radius *= 1. + 0.035 * (phase * 1.7).sin();
+        // Tilt the full ellipse. Fade the tilt near fitted arcs to respect the screen edges.
+        let (sin, cos) = (-0.18 * fit.rotation()).sin_cos();
+        let f = 320. / (320. - 69. * place.depth);
+        let x = place.x - fit.x;
+        let y = place.y - fit.y - fit.cy;
+        let scale = 1. + fit.rotation() * (0.90 * f - 1.);
+        place.x = fit.x + scale * (x * cos - y * sin);
+        place.y = fit.y + fit.cy + scale * (x * sin + y * cos);
+        place.radius *= f / (1. + 0.16 * place.depth);
+
         if dt > 0. {
             // Filter the tangent over a quarter second so the bend survives a change of direction.
             let delta = [
                 place.x - old.x,
                 place.y - old.y,
-                48. * (place.depth - old.depth),
+                69. * (place.depth - old.depth),
             ];
             for (drag, d) in self.drag.iter_mut().zip(delta) {
                 *drag += ((0.45 * d / dt).clamp(-36., 36.) - *drag) * (1. - (-4. * dt).exp());
@@ -341,7 +350,7 @@ impl Orbit {
             rows[base][4..8].copy_from_slice(&[
                 (k * p.place.x + sx) as f32,
                 (y + k * p.place.y + sy) as f32,
-                (48. * k * depth) as f32,
+                (69. * k * depth) as f32,
                 k as f32,
             ]);
             if !self.reduced {
@@ -477,7 +486,8 @@ mod tests {
         let p = &o.planets[0];
         assert!(p.place.x - start.x > 50.);
         assert!((p.place.depth - start.depth).abs() > 0.02);
-        assert!(p.node.drag[0] > 1.);
+        assert!(p.node.drag[0] < -1.);
+        assert!((p.angle.value - 2.4).abs() < 1e-5);
         let mut rows = o.bodies();
         o.route(&mut rows, 0., 0.6, true);
         let [x, y, _, k]: [f32; 4] = rows[PLANETS][4..8].try_into().unwrap();
@@ -496,9 +506,9 @@ mod tests {
             .join(",");
         let mut o = replace(&o, &format!("[{roster}]"));
         let grains = o.grains(&[[0.; 16]; 640]);
-        assert_eq!(grains.len(), 640 + 16 * (192 + 80 + 6 * 24));
+        assert_eq!(grains.len(), 1280 + 16 * (256 + 160 + 6 * 32));
         let total = grains.len() + crate::gpu::WAVE as usize + crate::gpu::SENDS * 72;
-        assert_eq!(total, 11016);
+        assert_eq!(total, 14728);
         assert!(total <= crate::presence::MAX_GRAINS);
     }
 }

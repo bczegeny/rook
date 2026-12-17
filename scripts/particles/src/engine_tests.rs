@@ -2354,7 +2354,7 @@ fn planet_trails_match_family_colors() {
 const NEURAL: &[u8] = include_bytes!("../../../themes/neural-synapse/manifest.json");
 
 #[test]
-fn neural_forms_and_spatial_contacts() {
+fn neural_sculptures() {
     let mut p = Presence::new([0.85, 0.035, 1., 1.]);
     p.pack = Pack::new(Json::parse(NEURAL).unwrap()).unwrap();
     assert!(p.pack.neural());
@@ -2362,71 +2362,124 @@ fn neural_forms_and_spatial_contacts() {
     assert_eq!(p.pack.state("send", 0), "send_genesis");
     assert_eq!(p.pack.state("result", 0), "cloud");
     let mut time = Timeline::new(vec![], false, false);
-    for name in [
-        "hourglass",
-        "aperture",
-        "prism",
-        "globe",
-        "globe3_a",
-        "tesseract",
-        "prompt2_c",
-        "message2_c",
-        "book2_a",
-        "overlook3_b",
-        "writing2_a",
-        "read7_a",
-        "git4_d",
-        "eye2_c",
-        "cog2_a",
-        "tiles2_a",
-        "film2_b",
-        "spinner2_b",
-        "power2_a",
-        "cloud",
-    ] {
-        p.select(name, time.tick + 1);
-        time.tick += 160;
-        p.update(&time);
+    let mut shapes = std::collections::HashSet::new();
+    for &name in ["loop", "helix", "ear", "sphere"]
+        .iter()
+        .chain(crate::thinking::FORMS)
+        .chain(crate::sketch::NAMES)
+    {
+        p.select(name, 1);
+        for tick in 1..=32 {
+            time.tick = tick;
+            p.update(&time);
+        }
         assert_eq!(p.name, name);
-        let mut changed = false;
-        for step in 0..15 {
-            let mut rows = p.goals[..640].to_vec();
-            let age = step as f32 * 0.05;
-            crate::neural::contact(
-                name,
-                6. + time.tick as f32 * DT - 159. * DT + age,
-                age,
-                &mut rows,
+        assert_eq!(p.count, 1280);
+        let mut positions = Vec::new();
+        for row in &p.goals[..p.count] {
+            assert!(row.iter().all(|x| x.is_finite()) && row[2] > 0., "{name}");
+            positions.push([row[0], row[1], row[3] * 48.].map(|x| x.round() as i32));
+        }
+        for axis in 0..3 {
+            let values = positions.iter().map(|p| p[axis]);
+            assert!(
+                values.clone().max().unwrap() - values.min().unwrap() > 12,
+                "{name}"
             );
-            assert!(rows.iter().flatten().all(|v| v.is_finite()));
-            for (a, b) in rows.iter().zip(&p.goals) {
-                assert_eq!([a[0], a[1], a[3]], [b[0], b[1], b[3]], "{name}");
-            }
-            changed |= rows.iter().zip(&p.goals).any(|(a, b)| a[2] > b[2]);
         }
-        assert!(changed, "{name}");
-    }
-    let mut devs = Presence::new(p.style);
-    for name in [
-        "helix", "ear", "rows", "sphere", "rook", "lattice", "astrolabe", "spinner2_a",
-        "question", "send_genesis", "breath", "sink", "thinking",
-    ] {
-        p.select(name, time.tick + 1);
-        devs.select(name, time.tick + 1);
-        time.tick += 30;
+        let pose = p.goals[..p.count].to_vec();
+        time.tick += 4;
         p.update(&time);
-        devs.update(&time);
-        assert_eq!(p.name, devs.name);
-        assert_eq!(p.goals[..640], devs.goals[..640], "{name}");
-        assert!(p.goals[..640].iter().flatten().all(|x| x.is_finite()));
-        // The lattice hides the faces that point away from the camera.
-        if name == "lattice" {
-            assert!(p.goals[..640].iter().any(|v| v[2] == 0.));
-            assert!(p.goals[..640].iter().any(|v| v[2] > 0.));
-        } else {
-            assert!(p.goals[..640].iter().all(|v| v[2] > 0.), "{name}");
+        assert!(
+            pose.iter()
+                .zip(&p.goals)
+                .any(|(a, b)| a[3] != b[3] && a[2] != b[2]),
+            "{name}"
+        );
+        positions.sort_unstable();
+        positions.dedup();
+        assert!(positions.len() > 950 && shapes.insert(positions), "{name}");
+    }
+    assert_eq!(shapes.len(), 49);
+    p.select("sink", 62);
+    time.tick = 362;
+    p.update(&time);
+    assert_eq!(p.name, "loop");
+}
+
+#[test]
+fn neural_voice_opens_the_inner_layer_first() {
+    let mut v = crate::voice::Voice::new();
+    v.step(6., 1., false);
+    assert_eq!(v.level(), 1.);
+    v.step_without_level(6. + DT, false);
+    assert!((0.8..0.9).contains(&v.level()));
+    for i in 0..9 {
+        v.step(7. + i as f32 * DT, 1., true);
+        assert!(v.petals(0) > 0.);
+        assert_eq!(v.petals(1) > 0., i >= 3);
+        assert_eq!(v.petals(2) > 0., i >= 7);
+    }
+    for i in 0..60 {
+        v.step_without_level(8. + i as f32 * DT, true);
+    }
+    assert!(v.level() < 0.001 && v.petals(2) < 0.001);
+}
+
+#[test]
+fn neural_springs_keep_momentum_on_interruption() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, NEURAL).unwrap();
+    assert!(h.tick(0.8, None, 1., 0., 0.));
+    let sample = |h: &EngineHandle| {
+        let data = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&data)[..1280].to_vec()
+    };
+    let mut prev = sample(&h);
+    for name in [
+        "helix",
+        "rook",
+        "sphere",
+        "writing2_a",
+        "loop",
+        "breath",
+        "send_genesis",
+        "sink",
+        "loop",
+    ] {
+        h.gpu.presence.select(name, h.gpu.time.tick + 1);
+        let start: f32 = prev.iter().map(|p| p[2]).sum();
+        let mut lowest = start;
+        for tick in 0..if name == "send_genesis" { 68 } else { 16 } {
+            assert!(h.tick(DT, None, 1., 0., 0.));
+            let next = sample(&h);
+            let mut energy = 0.;
+            let mut momentum = 0.;
+            for ((p, q), goal) in prev.iter().zip(&next).zip(&h.gpu.presence.goals) {
+                assert!(q.iter().all(|x| x.is_finite()));
+                if tick == 0 {
+                    // Reconstruct the first step from the previous GPU velocity on both axes.
+                    for k in 0..2 {
+                        let offset = p[k] - goal[k];
+                        let travel = (p[4 + k] + 30. * offset) * DT;
+                        let expected = goal[k] + (offset + travel) * (-0.5_f32).exp();
+                        assert!((q[k] - expected).abs() < 0.001, "{name}");
+                    }
+                }
+                let d = (q[0] - p[0]).hypot(q[1] - p[1]);
+                assert!(d < 9., "{name} tick {tick} moved {d}");
+                momentum += p[4] * q[4] + p[5] * q[5];
+                energy += q[2];
+            }
+            assert!(energy > 200., "{name} tick {tick} energy {energy}");
+            if tick == 0 {
+                assert!(momentum > 0., "{name}");
+            }
+            lowest = lowest.min(energy);
+            prev = next;
         }
-        assert_eq!(p.strands, devs.strands);
+        let finish: f32 = prev.iter().map(|p| p[2]).sum();
+        assert!(lowest > 0.78 * start.min(finish), "{name}");
     }
 }
 
@@ -2449,20 +2502,36 @@ fn neural_flights_and_live_switch() {
         bytemuck::cast_slice::<_, [f32; 12]>(&data).to_vec()
     };
     let resting = rows(&h);
-    assert!(resting[640][11] < 0.);
-    assert!(resting[640 + 272 + 8][2] > 0.);
-    let shell = &resting[672..832];
+    assert!(resting[1280][11] < 0.);
+    assert!(resting[1280 + 416 + 8][2] > 0.);
+    let shell = &resting[1312..1536];
     let z = |g: &[f32; 12]| g[3];
     assert!(shell.iter().map(z).fold(-1., f32::max) - shell.iter().map(z).fold(1., f32::min) > 0.3);
-    let last = 640 + 2 * (192 + 80) + 24;
+    let cable = &resting[1536..1696];
+    let span = |block: &[[f32; 12]]| {
+        let [x, y, ..] = block[0];
+        block
+            .iter()
+            .map(|p| (p[0] - x).hypot(p[1] - y))
+            .fold(0., f32::max)
+    };
+    // Five adjacent slots share a section. Both roots flare wider than the middle.
+    assert!(span(&cable[..5]) > span(&cable[80..85]));
+    assert!(span(&cable[155..]) > span(&cable[80..85]));
+    assert!(span(&cable[80..85]) > 2.);
+    let last = 1280 + 2 * (256 + 160) + 32;
     assert!(h.gpu.time.orbit.bodies()[1][10] > 0.);
     h.command(br#"{"cmd":"effect","effect":"launch","event_id":1,"thread_id":"b"}"#)
         .unwrap();
     assert!(h.tick(0.85, None, 1., 0., 0.));
     let wave = rows(&h);
+    // A turning lobe changes its depth relative to the nucleus.
+    let relative = |r: &[[f32; 12]], i: usize| r[i][3] - r[1280][3];
+    assert!((1312..1536).any(|i| (relative(&resting, i) - relative(&wave, i)).abs() > 0.2));
     assert!(wave[last..last + 288].iter().any(|g| g[2] > 0.));
     assert!(wave[last + 336..last + 384].iter().any(|g| g[2] > 0.));
-    assert!(h.tick(1., None, 1., 0., 0.));
+    // Switch while the second seat is still behind the sculpture.
+    assert!(h.tick(0.71, None, 1., 0., 0.));
     assert!(h.gpu.time.orbit.trace_phase() > phase);
     // A packet behind the rear name is deliberately masked. Sample the unobstructed front path.
     h.command(br#"{"cmd":"effect","effect":"send","event_id":2,"thread_id":"a"}"#)
@@ -2494,9 +2563,24 @@ fn neural_flights_and_live_switch() {
     h.command(br#"{"cmd":"effect","effect":"complete","event_id":3,"thread_id":"b"}"#)
         .unwrap();
     assert!(h.tick(1., None, 1., 0., 0.));
-    assert!(rows(&h)[last - 272..last].iter().any(|p| p[2] > 0.01));
+    assert!(rows(&h)[last - 416..last].iter().any(|p| p[2] > 0.01));
     assert!(h.tick(1., None, 1., 0., 0.));
-    assert!(rows(&h)[last - 272..last].iter().all(|p| p[2] < 0.002));
+    assert!(rows(&h)[last - 416..last].iter().all(|p| p[2] < 0.002));
+
+    // On each shell the first sample from the next winding returns to the same lobe.
+    h.command(br#"{"cmd":"snapshot","revision":2,"orrery":{"want_open":true},"threads":[{"id":"c","seed":0},{"id":"d","seed":4},{"id":"e","seed":1},{"id":"f","seed":3}]}"#).unwrap();
+    assert!(h.tick(1.5, None, 1., 0., 0.));
+    let cloud = rows(&h);
+    for (i, lobes) in [6, 7, 8, 9].into_iter().enumerate() {
+        let start = 1280 + 416 * i + 32;
+        let distance = |n: usize| {
+            let a = cloud[start];
+            let b = cloud[start + n];
+            (a[0] - b[0]).hypot(a[1] - b[1]).hypot(64. * (a[3] - b[3]))
+        };
+        let nearest = (1..=9).min_by(|&a, &b| distance(a).total_cmp(&distance(b)));
+        assert_eq!(nearest, Some(lobes));
+    }
 }
 
 #[test]
@@ -2511,15 +2595,15 @@ fn neural_reduced_motion_keeps_the_two_beats_in_place() {
         assert!(h.tick(ticks as f32 * DT, None, 1., 0., 0.));
         let data = read(&h.gpu, &h.gpu.rows);
         let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
-        // The lit loop stores sunlight in the size channel and separates the crossing in depth.
-        assert!(rows[..640].iter().all(|g| (1.0..=2.0).contains(&g[6])));
-        assert!(rows[..640].iter().any(|g| g[3] < -0.5));
-        assert!(rows[..640].iter().any(|g| g[3] > 0.5));
-        assert!((rows[640 + 272 + 10][9] - 9.35).abs() < 0.001);
-        assert_eq!(rows[640 + 192 + 1][9], 1.);
+        // The perspective lens scales grains on both sides of the crossing.
+        assert!(rows[..1280].iter().all(|g| (0.75..=2.5).contains(&g[6])));
+        assert!(rows[..1280].iter().any(|g| g[3] < -0.5));
+        assert!(rows[..1280].iter().any(|g| g[3] > 0.5));
+        assert!((rows[1280 + 416 + 14][9] - 9.35).abs() < 0.001);
+        assert_eq!(rows[1280 + 256 + 1][9], 1.);
         // The rim stays amber between the two beats.
-        assert!(rows[672..832].iter().filter(|g| g[11] > 0.).count() > 10);
-        (rows[641][11], rows[640][..2].to_vec())
+        assert!(rows[1312..1536].iter().filter(|g| g[11] > 0.).count() > 10);
+        (rows[1281][11], rows[1280][..2].to_vec())
     };
     let (first, xy) = sample(&mut h, 12);
     let (second, other) = sample(&mut h, 15);
@@ -2530,5 +2614,5 @@ fn neural_reduced_motion_keeps_the_two_beats_in_place() {
     h.command(br#"{"cmd":"snapshot","revision":3,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"status":"working"}]}"#).unwrap();
     assert!(h.tick(0.16, None, 1., 0., 0.));
     let data = read(&h.gpu, &h.gpu.rows);
-    assert_eq!(bytemuck::cast_slice::<_, [f32; 12]>(&data)[640][11], -1.);
+    assert_eq!(bytemuck::cast_slice::<_, [f32; 12]>(&data)[1280][11], -1.);
 }
