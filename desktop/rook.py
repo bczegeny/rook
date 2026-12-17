@@ -10840,13 +10840,22 @@ class Companion:
                     is_settled = bool(t.get("settled"))
                     if settled_filter is not None and is_settled != settled_filter:
                         continue
-                    waiting = bool(t.get("waitingForInput") or (t.get("pendingRequestCount") or 0) > 0 or status == "waiting")
-                    active = status in ("running", "starting", "preparing", "queued")
-                    out.append({
+                    bg_tasks = [
+                        {"thread_id": str(bg.get("childThreadId") or ""), "description": str(bg.get("description") or "")}
+                        for bg in (t.get("pendingBackgroundTasks") or ())
+                        if isinstance(bg, dict) and (bg.get("childThreadId") or bg.get("description"))
+                    ]
+                    waiting = bool(t.get("waitingForInput") or (t.get("pendingRequestCount") or 0) > 0
+                                   or (status == "waiting" and not bg_tasks))
+                    active = status in ("running", "starting", "preparing", "queued") or bool(bg_tasks)
+                    row_out = {
                         "thread_id": tid, "title": title, "project": pname, "machine": host_label,
                         "status": status, "settled": is_settled, "snoozed": bool(t.get("snoozed")),
                         "in_flight": active, "waiting_on_owner": waiting,
-                    })
+                    }
+                    if bg_tasks:
+                        row_out["active_subagents"] = bg_tasks
+                    out.append(row_out)
                 return out
 
             try:

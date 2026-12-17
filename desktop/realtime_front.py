@@ -2135,7 +2135,8 @@ async def _check_companion():
     bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "dataripple", "workspaceRoot": "/tmp/dataripple", "deletedAt": None}]}
     bridge.list_threads.return_value = {
         "threads": [
-            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False},
+            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False,
+             "pendingBackgroundTasks": [{"kind": "subagent", "description": "Review Worker stack", "childThreadId": "t-sub-1"}]},
             {"threadId": "t-sub-1", "projectId": "p-dr", "title": "Child subagent review", "status": "running", "settled": False,
              "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
             {"threadId": "t-old-1", "projectId": "p-dr", "title": "Settled PR thread", "status": "completed", "settled": True},
@@ -2151,6 +2152,8 @@ async def _check_companion():
     }
     top_only = await env["realtime_list_t3_threads"](c, machine="nobara-pc")
     assert [t["thread_id"] for t in top_only] == ["t-orch"]
+    assert top_only[0]["in_flight"] is True and top_only[0]["waiting_on_owner"] is False
+    assert top_only[0]["active_subagents"] == [{"thread_id": "t-sub-1", "description": "Review Worker stack"}]
     assert bridge.list_threads.call_args.kwargs.get("include_subagents") is False
     assert bridge.list_threads.call_args.kwargs.get("settled") is False
     orch = await env["realtime_list_t3_threads"](c, query="Data Ripple orchestrator", machine="nobara-pc")
