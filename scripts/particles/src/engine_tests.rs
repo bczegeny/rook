@@ -2399,30 +2399,34 @@ fn neural_forms_and_spatial_contacts() {
                 &mut rows,
             );
             assert!(rows.iter().flatten().all(|v| v.is_finite()));
+            for (a, b) in rows.iter().zip(&p.goals) {
+                assert_eq!([a[0], a[1], a[3]], [b[0], b[1], b[3]], "{name}");
+            }
             changed |= rows.iter().zip(&p.goals).any(|(a, b)| a[2] > b[2]);
         }
         assert!(changed, "{name}");
     }
+    let mut devs = Presence::new(p.style);
     for name in [
-        "helix",
-        "ear",
-        "rows",
-        "sphere",
-        "rook",
-        "lattice",
-        "astrolabe",
-        "spinner2_a",
-        "question",
+        "helix", "ear", "rows", "sphere", "rook", "lattice", "astrolabe", "spinner2_a",
+        "question", "send_genesis", "breath", "sink", "thinking",
     ] {
         p.select(name, time.tick + 1);
-        time.tick += 60;
+        devs.select(name, time.tick + 1);
+        time.tick += 30;
         p.update(&time);
-        assert!(
-            p.goals[..640]
-                .iter()
-                .all(|v| v[2] > 0. && v.iter().all(|x| x.is_finite())),
-            "{name}"
-        );
+        devs.update(&time);
+        assert_eq!(p.name, devs.name);
+        assert_eq!(p.goals[..640], devs.goals[..640], "{name}");
+        assert!(p.goals[..640].iter().flatten().all(|x| x.is_finite()));
+        // The lattice hides the faces that point away from the camera.
+        if name == "lattice" {
+            assert!(p.goals[..640].iter().any(|v| v[2] == 0.));
+            assert!(p.goals[..640].iter().any(|v| v[2] > 0.));
+        } else {
+            assert!(p.goals[..640].iter().all(|v| v[2] > 0.), "{name}");
+        }
+        assert_eq!(p.strands, devs.strands);
     }
 }
 
@@ -2445,27 +2449,34 @@ fn neural_flights_and_live_switch() {
         bytemuck::cast_slice::<_, [f32; 12]>(&data).to_vec()
     };
     let resting = rows(&h);
-    assert!(resting[640 + 63][11] < 0.);
-    assert!(resting[640][11] > 0.);
-    assert!(resting[640 + 160][2] > 0.);
+    assert!(resting[640][11] < 0.);
+    assert!(resting[640 + 272 + 8][2] > 0.);
+    let shell = &resting[672..832];
+    let z = |g: &[f32; 12]| g[3];
+    assert!(shell.iter().map(z).fold(-1., f32::max) - shell.iter().map(z).fold(1., f32::min) > 0.3);
+    let last = 640 + 2 * (192 + 80) + 24;
     assert!(h.gpu.time.orbit.bodies()[1][10] > 0.);
     h.command(br#"{"cmd":"effect","effect":"launch","event_id":1,"thread_id":"b"}"#)
         .unwrap();
     assert!(h.tick(0.85, None, 1., 0., 0.));
     let wave = rows(&h);
-    assert!(wave[976..1456].iter().any(|g| g[2] > 0.));
+    assert!(wave[last..last + 288].iter().any(|g| g[2] > 0.));
+    assert!(wave[last + 336..last + 384].iter().any(|g| g[2] > 0.));
     assert!(h.tick(1., None, 1., 0., 0.));
-    assert_eq!(h.gpu.time.orbit.trace_phase(), phase);
+    assert!(h.gpu.time.orbit.trace_phase() > phase);
     // A packet behind the rear name is deliberately masked. Sample the unobstructed front path.
     h.command(br#"{"cmd":"effect","effect":"send","event_id":2,"thread_id":"a"}"#)
         .unwrap();
     assert!(h.tick(0.35, None, 1., 0., 0.));
     let packet = rows(&h);
     assert!(
-        packet[976..1048]
+        packet[last..last + 72]
             .iter()
             .all(|g| g[2] > 0. && g.iter().all(|x| x.is_finite()))
     );
+    let head = &packet[last..last + 24];
+    assert!(head.iter().all(|g| g[11] < 0.));
+    assert!(head.iter().map(z).fold(-1., f32::max) - head.iter().map(z).fold(1., f32::min) > 0.03);
     h.command(br#"{"cmd":"manifest","manifest":null}"#).unwrap();
     assert_eq!(h.gpu.presence.pack.look[49][3], 0.);
     assert_eq!(h.gpu.throws.len(), 1);
@@ -2482,14 +2493,17 @@ fn neural_flights_and_live_switch() {
     .unwrap();
     h.command(br#"{"cmd":"effect","effect":"complete","event_id":3,"thread_id":"b"}"#)
         .unwrap();
-    assert!(h.tick(2., None, 1., 0., 0.));
-    assert!(rows(&h)[816..976].iter().all(|p| p[2] < 0.002));
+    assert!(h.tick(1., None, 1., 0., 0.));
+    assert!(rows(&h)[last - 272..last].iter().any(|p| p[2] > 0.01));
+    assert!(h.tick(1., None, 1., 0., 0.));
+    assert!(rows(&h)[last - 272..last].iter().all(|p| p[2] < 0.002));
 }
 
 #[test]
 fn neural_reduced_motion_keeps_the_two_beats_in_place() {
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let mut h = EngineHandle::new(&instance(), None, NEURAL).unwrap();
+    h.command(br#"{"cmd":"loop_style","value":"e"}"#).unwrap();
     h.command(br#"{"cmd":"snapshot","revision":1,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"family":2,"moons":[0.2]}],"colors":"family"}"#).unwrap();
     assert!(h.tick(1., None, 1., 0., 0.));
     h.command(br#"{"cmd":"snapshot","revision":2,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"family":2,"moons":[0.2],"status":"asking"}],"colors":"family"}"#).unwrap();
@@ -2497,19 +2511,24 @@ fn neural_reduced_motion_keeps_the_two_beats_in_place() {
         assert!(h.tick(ticks as f32 * DT, None, 1., 0., 0.));
         let data = read(&h.gpu, &h.gpu.rows);
         let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
-        assert!((rows[800 + 10][9] - 9.35).abs() < 0.001);
-        assert_eq!(rows[704][9], 1.);
-        assert!(rows[640][11] > 0. && rows[668][11] > 0.);
+        // The lit loop stores sunlight in the size channel and separates the crossing in depth.
+        assert!(rows[..640].iter().all(|g| (1.0..=2.0).contains(&g[6])));
+        assert!(rows[..640].iter().any(|g| g[3] < -0.5));
+        assert!(rows[..640].iter().any(|g| g[3] > 0.5));
+        assert!((rows[640 + 272 + 10][9] - 9.35).abs() < 0.001);
+        assert_eq!(rows[640 + 192 + 1][9], 1.);
+        // The rim stays amber between the two beats.
+        assert!(rows[672..832].iter().filter(|g| g[11] > 0.).count() > 10);
         (rows[641][11], rows[640][..2].to_vec())
     };
     let (first, xy) = sample(&mut h, 12);
     let (second, other) = sample(&mut h, 15);
     assert!(first > 0.95 && (0.55..0.65).contains(&second));
     assert_eq!(xy, other);
-    assert_eq!(sample(&mut h, 40).0, 0.);
+    assert_eq!(sample(&mut h, 40).0, -1.);
     assert!((sample(&mut h, 89).0 - first).abs() < 0.001);
     h.command(br#"{"cmd":"snapshot","revision":3,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"status":"working"}]}"#).unwrap();
     assert!(h.tick(0.16, None, 1., 0., 0.));
     let data = read(&h.gpu, &h.gpu.rows);
-    assert_eq!(bytemuck::cast_slice::<_, [f32; 12]>(&data)[640][11], 0.);
+    assert_eq!(bytemuck::cast_slice::<_, [f32; 12]>(&data)[640][11], -1.);
 }

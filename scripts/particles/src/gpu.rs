@@ -12,8 +12,8 @@ use crate::{
     presence::{MAX_GRAINS, Presence, voiced},
 };
 // A send lasts 45 ticks. A new click can arrive on every tick.
-const SENDS: usize = 45;
-const WAVE: u32 = 480;
+pub(crate) const SENDS: usize = 45;
+pub(crate) const WAVE: u32 = 480;
 
 // Version 3. Each row starts on a WGSL 16-byte boundary.
 #[repr(C, align(16))]
@@ -738,7 +738,7 @@ impl Engine {
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
         let p = &self.presence;
         let mut count = p.count as u32;
-        if p.mode[1] > 0. && !(neural && matches!(p.name, "sink" | "send_genesis" | "breath")) {
+        if p.mode[1] > 0. {
             self.queue
                 .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
             self.queue
@@ -757,7 +757,7 @@ impl Engine {
         }
         let wave_age = p.wave(self.time.tick);
         let mut label_count = 0;
-        let mut soma = p.soma_modes(self.time.tick);
+        let mut soma = [0.; 4];
         let mut recoil = [0.; 2];
         if busy {
             let mut bodies = self.time.orbit.bodies();
@@ -767,13 +767,8 @@ impl Engine {
                 p.form_y
             };
             if neural {
-                let (_, fold, _) =
-                    self.time
-                        .orbit
-                        .fold_transform(self.time.open(), self.time.closing, 0., anchor);
-                self.time
-                    .orbit
-                    .route(&mut bodies, anchor, self.loop_scale, fold as f32);
+                let open = self.time.open();
+                self.time.orbit.route(&mut bodies, anchor, open, self.time.closing);
                 let mut targets = 0;
                 for i in 0..self.time.orbit.len() {
                     let rec = bodies[orbit::SYSTEMS + i];
@@ -808,11 +803,8 @@ impl Engine {
                     rec[11] = rec[11].min(0.75 - age);
                     if age < 0.24 {
                         let base = orbit::PLANETS + orbit::MOONS * target;
-                        let path = &bodies[base][4..8];
-                        let bend = bodies[base + 1][4] / bodies[base + 3][6];
-                        let (x, y) = (path[2] - path[0], path[3] - path[1]);
-                        let (dx, dy) = (0.30 * x - bend * y, 0.30 * y + bend * x);
-                        let kick = -2. * (1. - age / 0.24) / dx.hypot(dy).max(1.);
+                        let (dx, dy) = (bodies[base][4], bodies[base][5] - anchor);
+                        let kick = -28. * (1. - age / 0.24) / dx.hypot(dy).max(1.);
                         recoil = [dx * kick, dy * kick];
                     }
                 }
@@ -1061,6 +1053,8 @@ impl Engine {
                     0..4,
                     if p.light {
                         count..2 * count
+                    } else if neural {
+                        0..2 * count
                     } else {
                         0..count + p.count as u32
                     },

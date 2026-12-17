@@ -153,7 +153,7 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_dust(vertex, gid, spark, g);
     }
     let scale = viewport.scale;
@@ -171,7 +171,8 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let hue = min(i32(a2.y) >> 2u, 3);  // 0 for Rook's own gold, else an agent family's tint,
     let hk = select(0.0, fract(a2.y), hue > 0);  // blended in by this weight.
     let hi = max(hue, 1) - 1;
-    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
+    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z))
+        && (!neural() || slot < icon.active_count || a2.x > 0.0);
     if (d_val <= 0.002 || (spark && (!is_spark || a2.z < 0.0))) {
         out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
         out.uv = vec2f(0.0);
@@ -237,10 +238,12 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
-    if neural() {
-        if g.a2.w<0.0 {col = vec3f(0.90,0.966,1.0)*d_val*intensity;}
-        if slot>=icon.active_count && g.a2.w>0.0 {
-            col = mix(vec3f(1.0,0.423,0.061),vec3f(0.87,0.117,0.055),saturate(g.a2.w))*d_val;
+    if neural() && slot >= icon.active_count && !spark {
+        if g.a2.w < 0.0 {
+            col = select(look.spark.rgb,vec3f(1.0,0.98,0.91),g.a2.w < -1.0)*d_val*intensity;
+        }
+        if g.a2.w>0.0 {
+            col = mix(vec3f(1.0,0.423,0.061),vec3f(0.871,0.133,0.054),saturate(g.a2.w))*d_val;
         }
     }
     out.color = icon_color(slot, a0.xy, col);
@@ -274,7 +277,7 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_paper(vertex, gid, shadow, g);
     }
     let scale = viewport.scale;
@@ -291,7 +294,8 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let hue = min(i32(a2.y) >> 2u, 3);
     let hk = select(0.0, fract(a2.y), hue > 0);
     let hi = max(hue, 1) - 1;
-    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z));
+    let is_spark = ((gid * 2654435761u) % 100u) < u32(round(100.0*look.falloff.z))
+        && (!neural() || slot < icon.active_count || a2.x > 0.0);
     if (d_val <= 0.002 || (a2.z < 0.0 && shadow)) {
         out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
         out.uv = vec2f(0.0);
@@ -359,9 +363,9 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale + l_off, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
-    if neural() && !shadow {
+    if neural() && slot >= icon.active_count && !shadow {
         if g.a2.w<0.0 {col = look.core.rgb;}
-        if slot>=icon.active_count && g.a2.w>0.0 {
+        if g.a2.w>0.0 {
             col = mix(vec3f(1.0,0.682,0.275),vec3f(0.941,0.4,0.259),saturate(g.a2.w));
         }
         alpha *= smoothstep(0.0,0.45,d_val);

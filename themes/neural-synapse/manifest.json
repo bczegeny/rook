@@ -42,9 +42,9 @@
   "transition": {"kind": "flight", "seconds": 0.35},
   "look": {
     "sparkle_fraction": 0.08,
-    "bloom_threshold": 0.46,
-    "bloom_knee": 0.34,
-    "bloom_strength": 0.48,
+    "bloom_threshold": 0.52,
+    "bloom_knee": 0.30,
+    "bloom_strength": 0.40,
     "tonemap_exposure": 1.52,
     "blue_max_share": 0,
     "dark": {

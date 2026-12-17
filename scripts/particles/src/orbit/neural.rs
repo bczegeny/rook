@@ -1,5 +1,10 @@
 use super::*;
 
+// Keep these ranges aligned with nerve() in neural.wgsl.
+pub(super) const NODE: usize = 192;
+pub(super) const AXON: usize = 80;
+pub(super) const BUD: usize = 24;
+
 #[derive(Clone, Default)]
 struct Bud {
     id: Option<String>,
@@ -11,6 +16,8 @@ struct Bud {
 #[derive(Default)]
 pub(super) struct Node {
     seed: u32,
+    drag: [f64; 3],
+    second_row: bool,
     asking_at: Option<u64>,
     answered: Option<(u64, u64)>,
     buds: [Option<Bud>; MOONS],
@@ -30,6 +37,8 @@ impl Node {
         let tick = orbit.tick;
         let mut node = Self {
             seed: spec.seed,
+            drag: old.map_or([0.; 3], |p| p.drag),
+            second_row: old.is_some_and(|p| p.second_row),
             number: old.map_or(0, |p| p.number),
             ..Default::default()
         };
@@ -95,6 +104,24 @@ impl Node {
             }
         }
         node
+    }
+
+    pub(super) fn weave(&mut self, place: &mut Place, old: Place, tick: u64, dt: f64) {
+        let phase = tick as f64 / 60. * 0.83 + (self.seed % 997) as f64 * TAU / 997.;
+        place.y += 3.2 * phase.sin();
+        place.depth = 0.94 * place.depth + 0.06 * phase.cos();
+        place.radius *= 1. + 0.035 * (phase * 1.7).sin();
+        if dt > 0. {
+            // Filter the tangent over a quarter second so the bend survives a change of direction.
+            let delta = [
+                place.x - old.x,
+                place.y - old.y,
+                48. * (place.depth - old.depth),
+            ];
+            for (drag, d) in self.drag.iter_mut().zip(delta) {
+                *drag += ((0.45 * d / dt).clamp(-36., 36.) - *drag) * (1. - (-4. * dt).exp());
+            }
+        }
     }
 
     pub(super) fn slots(&self) -> usize {
@@ -210,7 +237,9 @@ impl Orbit {
                                         && (q.place.x - x).abs()
                                             < p.name_half + q.name_half + NAME_GAP
                                 });
-                            let value = w
+                            // Keep the current row through small changes in available width.
+                            let stay = p.node.second_row == (top != first);
+                            let value = w + if stay { 1.5 } else { 0. }
                                 - if priority { 0.65 } else { 1.8 } * shift
                                 - if overlap {
                                     5.
@@ -246,6 +275,9 @@ impl Orbit {
                 self.name_spans[i] = [left, right];
                 self.planets[i].node.top = top;
                 self.planets[i].node.compact = compact;
+                if !reserve {
+                    self.planets[i].node.second_row = top != first;
+                }
             }
         }
     }
@@ -273,14 +305,6 @@ impl Orbit {
             }
         }
         rows[base + 1][6] = node.seed.wrapping_mul(2654435761) as f32 / u32::MAX as f32;
-        let [l, r] = self.name_spans[i];
-        let alpha = rows[i][10];
-        rows[base + 2][4..8].copy_from_slice(&[
-            l as f32,
-            r as f32,
-            self.name_top(p) as f32 + self.y,
-            alpha,
-        ]);
         let (start, release) = if let Some(at) = node.asking_at {
             (age(at), -1.)
         } else if let Some((at, end)) = node.answered {
@@ -293,117 +317,44 @@ impl Orbit {
     }
 }
 
-// A socket follows the live form anchor, even while the fitted seats move.
 impl Orbit {
-    pub(crate) fn route(&mut self, rows: &mut [[f32; 12]], anchor: f32, scale: f32, fold: f32) {
-        let mut order = [(0usize, 0f32); PLANETS];
-        let order = &mut order[..self.len()];
-        for (i, item) in order.iter_mut().enumerate() {
-            *item = (i, (rows[i][1] - anchor).atan2(rows[i][0]));
-        }
-        order.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        for (rank, &(i, angle)) in order.iter().enumerate() {
-            let [x, y, r, ..] = rows[i];
+    // Apply the same closing rotation as layout() before constructing the 3D paths.
+    pub(crate) fn route(&mut self, rows: &mut [[f32; 12]], anchor: f32, open: f32, closing: bool) {
+        let (progress, k, y) = self.fold_transform(open, closing, 0., anchor);
+        let fit = self.fit();
+        let angle = if self.reduced {
+            0.
+        } else {
+            swirl(progress, 0.).1 * fit.rotation()
+        };
+        let (sin, cos) = angle.sin_cos();
+        let aspect = fit.rx / fit.ry;
+        let cy = fit.y + fit.cy;
+        for i in 0..self.len() {
             let base = PLANETS + MOONS * i;
-            let seed = rows[base + 1][6];
-            let (sy, cx) = angle.sin_cos();
-            let mut clearance = f32::INFINITY;
-            let mut left = std::f32::consts::PI;
-            let mut right = left;
-            let mut trunk = None;
-            let length = x.hypot(y - anchor);
-            for &(j, a) in order.iter() {
-                if j == i {
-                    continue;
-                }
-                let q = rows[j];
-                let delta = signed((a - angle) as f64) as f32;
-                if delta < 0. {
-                    left = left.min(-delta);
-                } else {
-                    right = right.min(delta);
-                }
-                let along = q[0] * cx + (q[1] - anchor) * sy;
-                let cross = (q[0] * sy - (q[1] - anchor) * cx).abs();
-                let free = cross.hypot(along - along.clamp(0., length)) - q[2];
-                clearance = clearance.min(free.max(0.));
-                if delta.abs() < 0.095
-                    && along < length - r
-                    && along > 48.
-                    && trunk.is_none_or(|(_, dist)| along < dist)
-                {
-                    trunk = Some((j, along));
-                }
-            }
-            let offset = 0.5 * ((0.14 - left).max(0.) - (0.14 - right).max(0.));
-            let (s, c) = (angle + offset).sin_cos();
-            let radius = scale / (c / 27.).hypot(s / 18.);
-            let (ax, ay) = (c * radius, anchor + s * radius);
-            let flip = if cx * self.fit().sign as f32 >= 0. {
-                1.
-            } else {
-                -1.
-            };
-            let (bx, by) = (
-                x - r * (0.85 * cx + 0.11 * sy * flip),
-                y - r * (0.85 * sy - 0.11 * cx * flip),
-            );
-            let (dx, dy) = (bx - ax, by - ay);
-            let len = dx.hypot(dy).max(1.);
-            let (nx, ny) = (-dy / len, dx / len);
-            let cap = match self.len() {
-                1..=4 => 18.,
-                5..=8 => 10.,
-                _ => 5.,
-            };
-            let side = if seed < 0.5 { -1. } else { 1. };
-            let sector = if side > 0. { right } else { left };
-            let mut bow = side
-                * (0.12 * len)
-                    .min(cap)
-                    .min(0.25 * clearance)
-                    .min(0.14 * len * sector);
-            for _ in 0..3 {
-                let conflict = (1..16).any(|k| {
-                    let t = k as f32 / 16.;
-                    let v = 1. - t;
-                    let along = t * (0.90 * v * v + 2.28 * v * t + t * t);
-                    let across = 3. * t * v * (v + 0.45 * t) * bow;
-                    let px = ax + along * dx + across * nx;
-                    let py = ay + along * dy + across * ny;
-                    order.iter().any(|&(j, _)| {
-                        let q = rows[j];
-                        let [l, h, top, alpha]: [f32; 4] =
-                            rows[PLANETS + j * MOONS + 2][4..8].try_into().unwrap();
-                        (i != j && (px - q[0]).hypot(py - q[1]) < q[2] + 4.)
-                            || (alpha > 0.
-                                && px > l - 4.
-                                && px < h + 4.
-                                && py > top - 4.
-                                && py < top + 26.)
-                    })
-                });
-                if !conflict {
-                    break;
-                }
-                bow *= 0.5;
-            }
-            // The label and hit layout follow the same cubic as the closing lip.
-            let v = 1. - fold;
-            let along = fold * (0.90 * v * v + 2.28 * v * fold + fold * fold);
-            let across = 3. * fold * v * (v + 0.45 * fold) * bow;
-            self.planets[i].node.fold_shift = [
-                (ax * v + (along - fold) * dx + across * nx) as f64,
-                ((ay - anchor) * v + (along - fold) * dy + across * ny) as f64,
-            ];
-            rows[base][4..8].copy_from_slice(&[ax, ay, bx, by]);
-            rows[base + 1][4..8].copy_from_slice(&[bow, (clearance * 0.25).min(6.), seed, flip]);
-            rows[base + 3][4..8].copy_from_slice(&[
-                trunk.map_or(-1., |(j, _)| j as f32),
-                rank as f32,
-                len,
-                0.,
+            let p = &mut self.planets[i];
+            let (dx, dy) = (p.place.x - fit.x, p.place.y - cy);
+            let sx = k * (dx * (cos - 1.) + dy * aspect * sin);
+            let sy = k * (dy * (cos - 1.) - dx / aspect * sin);
+            p.node.fold_shift = [sx, sy];
+            let depth = (p.angle.value + angle).cos() - p.angle.value.cos() + p.place.depth;
+            rows[base][4..8].copy_from_slice(&[
+                (k * p.place.x + sx) as f32,
+                (y + k * p.place.y + sy) as f32,
+                (48. * k * depth) as f32,
+                k as f32,
             ]);
+            if !self.reduced {
+                rows[base + 3][4..7].copy_from_slice(&p.node.drag.map(|d| (d * k) as f32));
+            }
+            if let Some(label) = self.label(i, rows[i][10], open, k, y) {
+                rows[base + 2][4..8].copy_from_slice(&[
+                    label.left as f32,
+                    label.right as f32,
+                    label.top as f32,
+                    label.alpha as f32,
+                ]);
+            }
         }
     }
 }
@@ -438,6 +389,10 @@ mod tests {
         );
         let after = &b.planets[1].node;
         assert_eq!(after.asking_at, Some(12));
+        assert_eq!(
+            after.buds[1].as_ref().unwrap().phase,
+            before.buds[1].as_ref().unwrap().phase
+        );
         assert_eq!(after.buds[1].as_ref().unwrap().id.as_deref(), Some("y"));
         assert_eq!(after.buds[0].as_ref().unwrap().tucked, Some(92));
         assert!(
@@ -504,6 +459,34 @@ mod tests {
     }
 
     #[test]
+    fn orbit_advances_in_depth_and_labels_follow_the_swirl() {
+        let mut o = Orbit::new(vec![]);
+        o.neural = true;
+        o.persistent_labels = true;
+        let mut o = replace(&o, r#"[{"id":"a","name_half":30}]"#);
+        let start = o.planets[0].place;
+        for _ in 0..300 {
+            let angle = o.planets[0].angle.value;
+            o.tick += 1;
+            o.step(crate::DT, None, 0.);
+            let p = &o.planets[0];
+            assert!(p.angle.value > angle);
+            let [left, right] = o.name_spans[0];
+            assert!(((left + right) / 2. - p.place.x).abs() < 1e-5);
+        }
+        let p = &o.planets[0];
+        assert!(p.place.x - start.x > 50.);
+        assert!((p.place.depth - start.depth).abs() > 0.02);
+        assert!(p.node.drag[0] > 1.);
+        let mut rows = o.bodies();
+        o.route(&mut rows, 0., 0.6, true);
+        let [x, y, _, k]: [f32; 4] = rows[PLANETS][4..8].try_into().unwrap();
+        let label = &rows[PLANETS + 2][4..8];
+        assert!((x - (label[0] + label[1]) / 2.).abs() < 0.001);
+        assert!((y - rows[0][1] * k).abs() > 20.);
+    }
+
+    #[test]
     fn full_roster_and_all_transients_fit() {
         let mut o = Orbit::new(vec![]);
         o.neural = true;
@@ -513,8 +496,9 @@ mod tests {
             .join(",");
         let mut o = replace(&o, &format!("[{roster}]"));
         let grains = o.grains(&[[0.; 16]; 640]);
-        assert_eq!(grains.len(), 4736);
-        assert_eq!(grains.len() + 480 + 45 * 72, 8456);
-        assert!(8456 <= crate::presence::MAX_GRAINS);
+        assert_eq!(grains.len(), 640 + 16 * (192 + 80 + 6 * 24));
+        let total = grains.len() + crate::gpu::WAVE as usize + crate::gpu::SENDS * 72;
+        assert_eq!(total, 11016);
+        assert!(total <= crate::presence::MAX_GRAINS);
     }
 }

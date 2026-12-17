@@ -220,26 +220,6 @@ impl Voice {
         }
     }
 
-    pub fn sample(&self, lag: usize) -> f32 {
-        self.heard[lag] as f32
-    }
-
-    pub fn expansion(&self, now: f32, along: f32) -> f32 {
-        let now = f64::from(now);
-        if now - self.level_at >= 0.3 {
-            return self.intensity() * 0.4;
-        }
-        self.waves
-            .iter()
-            .map(|wave| {
-                let t = (now - wave.start) / WAVE_SECONDS;
-                let d = (along as f64 - t) * PI / WAVE_WIDTH;
-                wave.loud * (1. - d.abs()).max(0.) * (t * FRAC_PI_2).cos()
-            })
-            .sum::<f64>()
-            .min(1.) as f32
-    }
-
     fn sphere(&self, form: Form, now: f64, out: &mut [[f32; 4]]) {
         let rotation = Rotation::new(
             now * form.spin.unwrap_or(0.25) as f64,

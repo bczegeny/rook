@@ -76,7 +76,7 @@ fn spring(i: u32, s: Seed) -> Particle {
     var loose = prev.a2.w;
     let hash = i * 2654435761u;
     let period = 2.0 + 2.0 * f32((hash >> 8u) & 255u) / 255.0;
-    let now = viewport.elapsed + 6.0;
+    let now = select(viewport.elapsed + 6.0, 6.0, neural() && viewport.reduced_motion != 0u);
     let age = icon.motion.x;
     let boom = icon.mode.y == 2.0;
     let blend = select(0.0,smoothstep(0.0,0.12,age)*(1.0-smoothstep(1.15,1.47,age)),boom);
@@ -86,24 +86,18 @@ fn spring(i: u32, s: Seed) -> Particle {
     var loop_goal = vec4f(loop_point(a)+vec2f(0,s.id.y),0.775+0.225*cos(a),0);
     // A lit grain carries its sun, 1 to 2, in a1.z at rest. lit_loop does its own twinkle.
     var size = 0.0;
-    if i < 640u && neural() {
-        loop_goal = tissue(i,0.0,age);
-        loop_goal.y += icon.rest_y;
-    } else if i < 640u && loop_style() == 6u {
+    if i < 640u && loop_style() == 6u {
         let styled = lit_loop(i, s, now);
         loop_goal = styled.goal;
         size = styled.size*select(0.0, 1.0, icon.mode.y == 0.0 || boom);
     }
     var goal = loop_goal;
     if icon.mode.y > 0.0 { goal = goals[i]; goal.y += icon.form_y; }
-    if neural() && icon.soma.x>0.0 {
-        goal = tissue(i,icon.soma.x,age);
-        goal.y += icon.form_y;
-    } else if boom {
+    if boom {
         // Keep the lit loop moving at the dispatch anchor throughout the burst.
         goal = mix(loop_goal+vec4f(0,icon.form_y-icon.rest_y,0,0),goal,blend);
     }
-    if i<640u && icon.mode.y>0.0 && (!neural() || icon.soma.x==0.0) {
+    if i<640u && icon.mode.y>0.0 {
         let gate = goals[32768u+i/4u][i%4u];
         if gate>0.0 {
             let dist = abs(xy-goal.xy);
@@ -116,10 +110,6 @@ fn spring(i: u32, s: Seed) -> Particle {
     if i < 640u && icon.mode.z > 0.0 && since < icon.motion.z {
         var old = loop_goal;
         if icon.mode.z == 2.0 { old = goals[16384u+i]; old.y += icon.held_y; }
-        if neural() && icon.mode.z==2.0 && icon.soma.y>0.0 {
-            old = tissue(i,icon.soma.y,icon.soma.z);
-            old.y += icon.held_y;
-        }
         let u = max(0.0,since)/max(icon.motion.z,0.00001);
         let e = 1.0-pow(1.0-u,3.0);
         let scatter = select(0.0,9.0/0.49*s.color.w*s.color.w*sin(0.5*TAU*e),goal.w<1.5 && !boom);
@@ -133,7 +123,6 @@ fn spring(i: u32, s: Seed) -> Particle {
         let d = (fract((a-now*TAU/4.0)/TAU+0.5)-0.5)*TAU/0.4;
         gain = mix(gain,1.0+1.4*exp(-d*d),smoothstep(0.0,1.0,icon.spring.w));
     }
-    if neural() && i<640u { gain = 1.0; }
     let delta = select(1.0/6.0,100.0,icon.voice_mode>0.0 && icon.voice_mode!=3.0 && age>0.6);
     if i % max(1u,u32(look.tone.w)) != 0u { gain *= bodies[ORBIT].motion.x; }
     glow = clamp(goal.z*gain,glow-delta,glow+delta);
@@ -155,20 +144,13 @@ fn spring(i: u32, s: Seed) -> Particle {
     let curl = 0.7*icon.carry.z*s.color.w*k*vec2f(-d.y,d.x);
     velocity += (k*d-mix(1.18*w,2.0*sqrt(k),gather)*velocity+bend*vec2f(-d.y,d.x)+jitter+curl)/60.0;
     xy += velocity/60.0;
-    if neural() && i<640u {
-        if boom {
-            // Keep the split on its scored tick even when the spring still carries a previous pose.
-            let lock = bang_smoother((age-0.12)/0.30)*(1.0-bang_smoother((age-0.64)/0.30));
-            xy = mix(xy,goal.xy,lock);
-            velocity *= 1.0-lock;
+    if neural() && i < 640u {
+        if viewport.reduced_motion != 0u {
+            xy = goal.xy;
+            velocity = vec2f(0);
+        } else {
+            xy += icon.carry_velocity / 60.0;
         }
-        if viewport.reduced_motion!=0u {
-            xy=goal.xy;
-            velocity=vec2f(0);
-        }
-        let white = i>=320u && i<416u && (icon.mode.y==0.0 || (boom && (age<0.42 || age>1.32)) || icon.soma.x==2.0);
-        let rank = select(s.color.y,1.0,white);
-        return Particle(vec4f(xy,glow,z),vec4f(velocity,size,s.geometry.z),vec4f(s.geometry.w,s.color.x,rank,select(loose,-1.0,white)));
     }
     return Particle(vec4f(xy,glow,z),vec4f(velocity,size,s.geometry.z),vec4f(s.geometry.w,s.color.xy,loose));
 }

@@ -121,7 +121,6 @@ pub fn targets(
     start: Option<&[[f32; 4]]>,
     gates: &mut [f32],
     out: &mut [[f32; 4]],
-    neural: bool,
 ) -> bool {
     let (Ok(index), Some(out)) = (NAMES.binary_search(&name), out.get_mut(..GRAINS)) else {
         return false;
@@ -131,15 +130,13 @@ pub fn targets(
     }
     let seed = &SEEDS.get_or_init(seeds)[index];
     if !seed.delays.is_empty() {
-        // Neural forms use the common spring flight instead of departing from the loop again.
-        let advance = if neural { seed.lock() } else { 0. };
         let start = start.and_then(|rows| rows.get(..GRAINS));
         sketch(
             persp.unwrap_or(seed.persp),
             name,
             seed,
-            now + advance,
-            age + advance,
+            now,
+            age,
             start,
             out,
         );

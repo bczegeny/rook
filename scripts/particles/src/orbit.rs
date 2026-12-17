@@ -600,7 +600,11 @@ impl Orbit {
             } else {
                 0.
             };
+            let previous = p.place;
             p.place(size, fit);
+            if self.neural && !self.reduced {
+                p.node.weave(&mut p.place, previous, self.tick, dt);
+            }
         }
         self.place_labels();
     }
@@ -682,6 +686,9 @@ impl Orbit {
                         scale(next.population.value),
                         next.fits[next.crescent as usize],
                     );
+                    if next.neural && !next.reduced {
+                        p.node.weave(&mut p.place, old.place, next.tick, 0.);
+                    }
                 }
             }
             next.place_labels();
@@ -754,7 +761,7 @@ impl Orbit {
         if self.neural {
             for (i, planet) in self.planets.iter_mut().enumerate() {
                 let start = rows.len();
-                for j in 0..160 + 16 * planet.node.slots() {
+                for j in 0..neural::NODE + neural::AXON + neural::BUD * planet.node.slots() {
                     let mut seed = [0.; 16];
                     seed[1] = i as f32;
                     seed[2] = j as f32;
@@ -817,7 +824,7 @@ impl Orbit {
         let hovered = f64::from(u8::from(self.hover.is_some()));
         self.hover_k += (hovered - self.hover_k) * (1.0 - (-dt / 0.3).exp());
         self.hover_a = ramp(self.hover_a, hovered, dt / 0.25);
-        let pace = if self.neural {
+        let pace = if self.neural && self.reduced {
             0.
         } else {
             dt * (1. - self.hover_k)
@@ -1015,7 +1022,7 @@ impl Orbit {
                 smooth((bang[1] as f64 / 1.10 - 0.48) / 0.52) * (1. - smooth(bang[2] as f64 / 0.8));
         }
         let [left, right] = self.name_spans[i];
-        let [sx, sy] = if self.neural && k < 1. {
+        let [sx, sy] = if self.neural {
             p.node.fold_shift
         } else {
             [0.; 2]
@@ -1040,7 +1047,7 @@ impl Orbit {
         use std::fmt::Write;
         let rows = self.bodies();
         let (progress, k, anchor) = self.fold_transform(open, closing, offset, fold_y);
-        let rotation = if self.neural {
+        let rotation = if self.neural && self.reduced {
             0.
         } else {
             self.fit().rotation()
@@ -1069,13 +1076,8 @@ impl Orbit {
             } = p.place;
             let (dx, dy) = (x - fit.x, y - cy);
             let tx = dy * aspect;
-            let [sx, sy] = if self.neural && k < 1. {
-                p.node.fold_shift
-            } else {
-                [0.; 2]
-            };
-            let px = k * (fit.x + dx * cos + tx * sin) + sx;
-            let py = anchor + k * (cy + dy * cos - dx / aspect * sin) + sy;
+            let px = k * (fit.x + dx * cos + tx * sin);
+            let py = anchor + k * (cy + dy * cos - dx / aspect * sin);
             write!(out,r#"{comma}{{"id":{},"index":{i},"x":{px:.4},"y":{py:.4},"depth":{depth:.4},"radius":{:.4},"label_left":{:.4},"label_right":{:.4},"label_top":{:.4},"label_alpha":{alpha:.4},"behind":{},"moons":{}}}"#,
                 p.id,radius*k,left,right,top,p.behind>0.5,p.moon_sizes.len()).unwrap();
             if self.neural && self.persistent_labels && p.node.compact {
