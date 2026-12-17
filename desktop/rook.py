@@ -6021,6 +6021,11 @@ class Companion:
                     kwargs = {}
                     if relay_stamp is not None:
                         kwargs["on_delivered"] = lambda s=relay_stamp: self.close_stamp(s)
+                    if self.journal and hasattr(self.journal, "sync_front_cursor_to_latest"):
+                        try:
+                            self.journal.sync_front_cursor_to_latest()
+                        except Exception:
+                            pass
                     self.realtime_front.schedule_rook_update(
                         spoken=spoken_lead(marked), details=answer, source=self.turn_source or "watch", **kwargs)
                     continue
@@ -11012,18 +11017,27 @@ class Companion:
         if not rows:
             return "", 0
         relayed = getattr(self, "_front_relayed_turns", None) or ()
+        now = time.time()
         lines = []
         for r in rows:
             if r.get("turn") in relayed:
                 continue
             src = r.get("source") or "main"
+            if src == "startup":
+                continue
+            ts = float(r.get("at") or 0.0)
+            when = ""
+            if ts > 0:
+                age_min = max(0, round((now - ts) / 60))
+                age_str = "just now" if age_min < 1 else f"{age_min} min ago"
+                when = f", {realtime_front._format_seed_time(ts, now=now)} ({age_str})"
             ans_t = " ".join((r.get("answer") or "").split())
             if src in ("spoken", "typed"):
                 user_t = " ".join((r.get("text") or "").split())
                 if user_t or ans_t:
-                    lines.append(f"- ({src}) Owner: {user_t} | Rook: {ans_t}")
+                    lines.append(f"- ({src}{when}) Owner: {user_t} | Rook: {ans_t}")
             elif ans_t:
-                lines.append(f"- ({src}) Rook: {ans_t}")
+                lines.append(f"- ({src}{when}) Rook: {ans_t}")
         if not lines:
             return "", max_seq
         return "[Completed main Rook updates since your last turn]\n" + "\n".join(lines), max_seq

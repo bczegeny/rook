@@ -2046,18 +2046,22 @@ async def _check_companion():
                for call in c.show.call_args_list)
     assert not c.realtime_tasks
 
-    # Verify realtime_drain_main_delta skips raw batch prompt wrappers and already-relayed turns.
+    # Verify realtime_drain_main_delta skips raw batch prompt wrappers, startup greetings, and already-relayed turns,
+    # and stamps timestamps/age when present so older updates never read as happening right now.
     c._front_relayed_turns = {"relayed-1"}
     c.journal = Mock()
+    now_ts = time.time()
     c.journal.read_main_turns_since_cursor.return_value = ([
-        {"seq": 10, "turn": "relayed-1", "source": "batch", "text": "HUGE WRAPPER", "answer": "Already spoken."},
-        {"seq": 11, "turn": "batch-2", "source": "batch", "text": "HUGE WRAPPER 2", "answer": "Fresh batch answer."},
+        {"seq": 9, "turn": "startup-0", "source": "startup", "at": now_ts - 3600, "text": "BOOT", "answer": "Old startup greeting."},
+        {"seq": 10, "turn": "relayed-1", "source": "batch", "at": now_ts - 3500, "text": "HUGE WRAPPER", "answer": "Already spoken."},
+        {"seq": 11, "turn": "batch-2", "source": "batch", "at": now_ts - 120, "text": "HUGE WRAPPER 2", "answer": "Fresh batch answer."},
         {"seq": 12, "turn": "spoken-3", "source": "spoken", "text": "Real question", "answer": "Real answer."},
     ], 12)
     delta_text, delta_seq = env["realtime_drain_main_delta"](c)
     assert delta_seq == 12
+    assert "Old startup greeting." not in delta_text
     assert "Already spoken." not in delta_text and "HUGE WRAPPER" not in delta_text
-    assert "- (batch) Rook: Fresh batch answer." in delta_text
+    assert "2 min ago" in delta_text and "Rook: Fresh batch answer." in delta_text
     assert "- (spoken) Owner: Real question | Rook: Real answer." in delta_text
     c.journal = None
     # Verify handle_realtime_front updates presence fields (last_request, last_matt_wall, matt_turn_seq, save_presence).
