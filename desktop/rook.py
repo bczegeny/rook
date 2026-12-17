@@ -139,7 +139,6 @@ import media  # Desktop media attention, MPRIS playback control, and music ducki
 import memory  # Rook's own self-contained memory when the owner's shared hook is absent.
 import models  # Live T3 model table reconciliation and role/family selection.
 import plugin_loader  # Which plugins are active, published once per agent launch for relay.py and the harnesses.
-import plugin_loader
 import realtime_front
 import t3_bridge
 import vision_glance

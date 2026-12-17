@@ -1116,7 +1116,8 @@ def check_words():
             pass
 
         def do_GET(self):
-            body = json.dumps({"loaded": True}).encode()
+            loaded_now = not med_fail[0] if self.path == "/health" else True
+            body = json.dumps({"loaded": loaded_now}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1262,11 +1263,11 @@ def check_words():
         assert b"".join(gen("It is lighve now.", threading.Event())) and small_seen[-1] == "It is lyve now.", small_seen[-1]
         # A male medium voice falls back to the owner's small voice, and a female one to the female small voice.
         assert small_voice[-1] is None, small_voice
+        assert load_done.wait(2.0) and loads[0] == ({"voice": "jarvis-poe"}, "application/json"), loads
         for ready in (FEMALE_FALLBACK_VOICE, None):  # None: the female voice could not load at start.
             female = medium(f"http://127.0.0.1:{srv.server_address[1]}", "fireside-alto", 24000, small_standin,
                             female=ready)
             assert b"".join(female("Hello.", threading.Event())) and small_voice[-1] == ready, small_voice
-        assert load_done.wait(2.0) and loads[0] == ({"voice": "jarvis-poe"}, "application/json"), loads
     finally:
         srv.shutdown()
         srv.server_close()

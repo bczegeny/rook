@@ -3564,8 +3564,10 @@ def check():
                 # Progress lines print at most once a minute, checked with a fake clock.
                 import contextlib
                 import io
+                import restart_needs
                 fake_now = [0.0]
-                real_mono, real_sleep, real_ask = time.monotonic, time.sleep, ask_rook
+                real_mono, real_sleep, real_ask, real_head = time.monotonic, time.sleep, ask_rook, restart_needs.head
+                restart_needs.head = lambda *a, **k: None  # Never fork git while time.sleep is mocked.
                 globals()["ask_rook"] = lambda cmd, body="", wait=300: (
                     {"ok": True, "granted": True, "id": "t"} if fake_now[0] >= 130
                     else {"ok": True, "granted": False, "busy": ["recording"]})
@@ -3581,6 +3583,7 @@ def check():
                 finally:
                     time.monotonic, time.sleep = real_mono, real_sleep
                     globals()["ask_rook"] = real_ask
+                    restart_needs.head = real_head
 
                 # House-style phrasing checks: articles, terminal phrasing, and active voice when stopped.
                 assert blocker_text(["recording", "turn", "scene", "overlay reload"]) == (

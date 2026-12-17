@@ -37,7 +37,9 @@
       "desktop/deploy.py",
       "desktop/session_record.py",
       "desktop/jobs.py",
-      "desktop/snapshot.py"
+      "desktop/snapshot.py",
+      "desktop/t3_bridge.py",
+      "desktop/vision_glance.py"
     ],
     "platform": [
       "desktop/desk.py"
@@ -263,6 +265,20 @@
       "to": "phone/check.py",
       "kind": "phone",
       "reason": "rook --check-phone self-check drives the headless phone browser flow lazily (rook_checks.py)."
+    },
+    {
+      "from": "desktop/realtime_front.py",
+      "function": "_model_table_section",
+      "to": "desktop/watch.py",
+      "kind": "extension",
+      "reason": "realtime_front reads watch.local_machine lazily when rendering the live T3 model table (realtime_front.py)."
+    },
+    {
+      "from": "desktop/realtime_front.py",
+      "function": "_check_companion",
+      "to": "desktop/watch.py",
+      "kind": "extension",
+      "reason": "realtime_front self-check verifies roster rows against watch.ROSTER_ROW lazily (realtime_front.py)."
     }
   ]
 }

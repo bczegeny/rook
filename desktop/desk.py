@@ -3853,6 +3853,7 @@ def _check_portability():
         os.environ.pop("ROOK_MAC_HELPER", None)
         os.environ.pop("ROOK_HELPER", None)
         os.environ.pop("ROOK_MAC_TIER", None)
+        os.environ.pop("ROOK_PYTHON", None)
         with patch.object(Path, "read_text", return_value="{}"):
             assert mac_install() == ("python", "python3.12")
         with patch.object(Path, "read_text", return_value='{"mac_tier":2}'):

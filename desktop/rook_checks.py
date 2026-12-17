@@ -2056,7 +2056,7 @@ def check_agent():
         transport = SimpleNamespace(get_write_buffer_size=lambda: 0, get_write_buffer_limits=lambda: (0, 65536))
         c.mac_helper.stdin = SimpleNamespace(write=mac_lines.append, is_closing=lambda: False, transport=transport)
         c.talk_key_names = ["RightAlt"]
-        c.overlay_last, c.replay_rec, c.phone, c.overlay = {}, None, None, None
+        c.overlay_last, c.replay_rec, c.phone, c.overlay, c.matt_turn = {}, None, None, None, False
         assert c.guide({"text": "Hold Right Option to answer", "until": "listening"})
         assert c.arm_talk_keys({"talk_keys": ["RightShift"]}) == ["RightShift"]
         assert [json.loads(line) for line in mac_lines] == [
@@ -2084,6 +2084,7 @@ def check_agent():
 
     # Answering by typing clears an active talk-key guide, while a pairing code guide stays up; talk_keys=[] clears too.
     async def check_typed_guide():
+        import io
         buf = io.BytesIO()
         g = Companion.__new__(Companion)
         g.__dict__.update(args=SimpleNamespace(hold_key=relay.settings.HOLD_KEYS), talk_keys=set(), chord_keys=set(),
@@ -21890,7 +21891,11 @@ def check_desktop():
 
                 p3_exact = (
                     "For anything about the desktop, the window manager, keybindings, themes, the bar, "
-                    "monitors, or system settings, use the omarchy skill first and follow it. You make "
+                    "monitors, or system settings, use the omarchy skill first and follow it. For live "
+                    "Hyprland windows, monitors, multi-window tiling, offscreen window or workspace "
+                    "screenshots, and launch-and-wait placement, use the omarchy-windows skill "
+                    "(`relay.py omarchy-state`, `omarchy-window`, `omarchy-shot`, `omarchy-launch`) and "
+                    "check `omarchy-state` before choosing a monitor or workspace. You make "
                     "small changes yourself: one setting or one command that the skill covers directly, such "
                     "as a theme, night light, or a keybinding ⟦verb:he names|they name⟧. A problem that needs diagnosis, "
                     "touches more than one config file, reloads Hyprland, or did not work on your first try "
