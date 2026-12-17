@@ -859,7 +859,7 @@ impl EngineHandle {
         #[cfg(not(target_os = "linux"))]
         let dma = "";
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3","neural_synapse_v1"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3","neural_synapse_v1","koi_pond_v1"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),

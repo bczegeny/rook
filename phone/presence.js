@@ -784,18 +784,20 @@ const RookPresence = (() => {
     sendPeekGeometry();
   }
 
-  let neuralSupport, selectedManifest, manifestKey = "null", reportedFallback = false;
+  // Each sculpted choreography and the engine capability that draws it. stats.neuralSynapse means any of them.
+  const SCULPTED = { neural_synapse: "neural_synapse_v1", koi_pond: "koi_pond_v1" };
+  let sculptedSupport, selectedManifest, manifestKey = "null", reportedFallback = false;
   function setManifest(manifest) {
     if (manifest?.kind !== "points") manifest = null;
     selectedManifest = manifest;
-    const neural = manifest?.choreography === "neural_synapse";
-    if (neural && metal && neuralSupport === undefined) return;
-    if (neural && (!metal || !neuralSupport)) {
-      if (!reportedFallback) console.warn("The particle engine lacks Neural Synapse support. Using Devs.");
+    const need = SCULPTED[manifest?.choreography];
+    if (need && metal && sculptedSupport === undefined) return;
+    if (need && (!metal || !sculptedSupport.includes(need))) {
+      if (!reportedFallback) console.warn(`The particle engine lacks ${manifest.title || "this theme's"} support. Using Devs.`);
       reportedFallback = true;
       manifest = null;
     }
-    stats.neuralSynapse = manifest?.choreography === "neural_synapse";
+    stats.neuralSynapse = Boolean(SCULPTED[manifest?.choreography]);
     const key = JSON.stringify(manifest);
     if (key === manifestKey) return;
     manifestKey = key;
@@ -804,9 +806,9 @@ const RookPresence = (() => {
 
   function onMetalLayout(layout) {
     if (!metal) return;
-    const neural = layout.capabilities?.includes("neural_synapse_v1") ?? false;
-    if (neuralSupport !== neural) {
-      neuralSupport = neural;
+    const support = Object.values(SCULPTED).filter((cap) => layout.capabilities?.includes(cap));
+    if (sculptedSupport?.join() !== support.join()) {
+      sculptedSupport = support;
       if (selectedManifest) setManifest(selectedManifest);
     }
     metalForm = layout.form;

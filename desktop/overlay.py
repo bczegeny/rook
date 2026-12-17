@@ -512,6 +512,8 @@ ACTIVITY_LABELS = {"find_npc": "SEARCHING THE MAP", "find_object": "FINDING THE 
                    "background": "RUNNING A LONG JOB"}
 ACTIVITY_LABELS.update(find="SEARCHING FILES", waypoint="SETTING A WAYPOINT")
 RETRY_LABEL = "RETRYING (503)"
+# Each sculpted choreography and the engine capability that draws it. An engine without it shows Devs.
+SCULPTED = {"neural_synapse": "neural_synapse_v1", "koi_pond": "koi_pond_v1"}
 # Turning speed (radians per second) of the three-dimensional forms.
 SPIN = {"lattice": 0.4, "sphere": 0.25, "globe": 0.35, "ear": 0.3, "rook": 0.45}
 # Plain thinking alternates the rook with each of the theme's thinking forms.
@@ -5461,8 +5463,8 @@ class FlightsState:
         give = scene._flights_can_draw() and (
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
-        if (peek_always and scene.engine and scene.pack.get("choreography") == "neural_synapse"
-                and scene.engine.supports("neural_synapse_v1")):
+        sculpted = SCULPTED.get(scene.pack.get("choreography"))
+        if peek_always and scene.engine and sculpted and scene.engine.supports(sculpted):
             give = (scene._flights_can_draw() and not scene.flights_hidden and not scene.flights_card
                     and not scene.flights_panel and scene.state not in ("frame", "permission", "hidden"))
         if self.orbit_fit and not self.orbit_fit["open"]:
@@ -11995,9 +11997,10 @@ class _ParticleEngine:
 
     def select(self, scene):
         pack = scene.pack if scene.pack_name != pack_player.DEFAULT_PACK else None
-        if pack and pack.get("choreography") == "neural_synapse" and not self.supports("neural_synapse_v1"):
+        need = SCULPTED.get(pack.get("choreography")) if pack else None
+        if need and not self.supports(need):
             if self.layout and not self.reported_fallback:
-                print("The particle engine lacks Neural Synapse support. Using Devs.", file=sys.stderr)
+                print(f"The particle engine lacks {pack.get('title', 'this theme')} support. Using Devs.", file=sys.stderr)
                 self.reported_fallback = True
             pack = None
         if self.pack is not pack and self.pack != pack:

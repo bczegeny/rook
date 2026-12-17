@@ -2,6 +2,7 @@
 use crate::voice::Voice;
 use std::f32::consts::{PI, TAU};
 use std::ops::{Add, Mul, Sub};
+mod koi;
 
 pub const COUNT: usize = 1280;
 type Point = [f32; 4];
@@ -123,6 +124,8 @@ struct Model {
     weight: usize,
     total: usize,
     t: f32,
+    /// Koi Pond calms the surface currents so a fish keeps its silhouette.
+    crisp: f32,
 }
 impl Model {
     // The first walk counts surface weights. Cumulative rounding allocates exactly COUNT samples.
@@ -146,6 +149,8 @@ impl Model {
             let v = (i as f32 * 0.618034 + offset).fract();
             let phase = TAU * hash(h + 522);
             let (u, v) = current.sample(u, v, self.t, phase);
+            // Drift can land a hair past an open end. A root or power of that turns into NaN.
+            let (u, v) = (u.clamp(0., 1.), v.clamp(0., 1.));
             let (p, power) = f(u, v);
             let n = (f(u + 0.00035, v).0 - p)
                 .cross(f(u, v + 0.00035).0 - p)
@@ -160,7 +165,7 @@ impl Model {
             };
             let noise = V(hash(h + 676), hash(h + 1729), hash(h + 4096)) * 2. - V(1., 1., 1.);
             let curl = p.curl(self.t * 1.35 + 0.4 * phase);
-            let p = p + noise * (scatter * loose) + (curl - n * (0.76 * n.dot(curl))) * 0.86;
+            let p = p + noise * (scatter * loose) + (curl - n * (0.76 * n.dot(curl))) * (0.86 * (1. - self.crisp));
             let crest = (0.5 + 0.5 * (TAU * (2. * v + 3. * u) - self.t * 4.6).cos()).powi(6);
             let power = power * (0.88 + 0.66 * crest) * if a > 0.93 { 0.56 } else { 1. };
             self.dots.push(Dot { p, n, power });
@@ -1021,6 +1026,8 @@ fn pair(
 
 #[derive(Default)]
 pub struct Flow {
+    pub koi: bool,
+    drawn_koi: bool,
     model: Model,
     name: &'static str,
     flight: f32,
@@ -1038,8 +1045,12 @@ impl Flow {
         held: &mut [Point],
         still: bool,
     ) {
-        let changed = self.name != name;
+        // A theme switch keeps the form name, so it must also re-count the surfaces.
+        let changed = self.name != name || self.drawn_koi != self.koi;
+        self.drawn_koi = self.koi;
+        let sculpt = if self.koi { koi::sculpt } else { sculpt };
         let m = &mut self.model;
+        m.crisp = if self.koi { 0.8 } else { 0. };
         m.t = t;
         m.dots.clear();
         m.weight = 0;
@@ -1099,12 +1110,15 @@ mod tests {
 
     #[test]
     fn currents_change_internal_distances_without_jumps() {
-        for &name in ["loop", "sphere", "ear", "helix"]
-            .iter()
-            .chain(crate::thinking::FORMS)
-            .chain(crate::sketch::NAMES)
-        {
-            let mut flow = Flow::default();
+        // Koi Pond must sculpt every name Neural Synapse does, or the engine would panic on it.
+        for (koi, &name) in [false, true].into_iter().flat_map(|koi| {
+            ["loop", "sphere", "ear", "helix", "sink", "send_genesis", "breath"]
+                .iter()
+                .chain(crate::thinking::FORMS)
+                .chain(crate::sketch::NAMES)
+                .map(move |name| (koi, name))
+        }) {
+            let mut flow = Flow { koi, ..Default::default() };
             let mut voice = Voice::new();
             let mut first = Vec::new();
             let mut prev = Vec::new();
@@ -1131,8 +1145,8 @@ mod tests {
                     (distance(first[i], first[j]) - distance(prev[i], prev[j])).abs() > 1.
                 })
                 .count();
-            assert!(changed > COUNT * 7 / 10, "{name} changed {changed} pairs");
-            assert!(max_step < 6.5, "{name} stepped {max_step}");
+            assert!(changed > COUNT * 7 / 10, "{name} koi {koi} changed {changed} pairs");
+            assert!(max_step < 6.5, "{name} koi {koi} stepped {max_step}");
         }
     }
 

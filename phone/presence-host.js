@@ -2404,7 +2404,8 @@
         ready: state.ready,
         revision: rrev, phase: spatial?.phase || settling?.phase || "idle", zone: spatial?.zone || null,
         connected: state.connected,
-        pack: packManifest?.choreography === "neural_synapse" && !presence?.stats?.neuralSynapse ? "devs" : pack || "devs",
+        pack: ["neural_synapse", "koi_pond"].includes(packManifest?.choreography) && !presence?.stats?.neuralSynapse
+          ? "devs" : pack || "devs",
         gl: Boolean(presence?.stats?.gl),
         metal: Boolean(presence?.stats?.metal),
         metalV2: Boolean(presence?.stats?.metalV2),

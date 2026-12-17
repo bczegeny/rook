@@ -1,5 +1,7 @@
 // Look.paper.w selects the choreography independently of the loop preference.
-fn neural() -> bool { return look.paper.w == 1.0; }
+// Neural() is true for both sculpted choreographies. Koi() picks the pond's orbit rows.
+fn neural() -> bool { return look.paper.w >= 1.0; }
+fn koi() -> bool { return look.paper.w == 2.0; }
 
 fn bud_base(i: u32) -> u32 { return 16u + i*6u; }
 

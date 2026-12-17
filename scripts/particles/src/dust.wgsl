@@ -246,7 +246,9 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     }
     if neural() && slot >= icon.active_count && !spark {
         if g.a2.w < 0.0 {
-            col = select(look.spark.rgb,vec3f(0.61,0.87,1.0),g.a2.w < -1.0)*d_val*intensity;
+            // Neural's transfer light is cold blue. Koi Pond's water is jade.
+            let water = select(vec3f(0.61,0.87,1.0),vec3f(0.34,0.66,0.55),koi());
+            col = select(look.spark.rgb,water,g.a2.w < -1.0)*d_val*intensity;
         }
         if g.a2.w>0.0 {
             col = mix(vec3f(1.0,0.423,0.061),vec3f(0.871,0.133,0.054),saturate(g.a2.w))*d_val;

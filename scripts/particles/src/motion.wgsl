@@ -368,6 +368,11 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     if i >= u32(bodies[ORBIT].motion.y) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         let wave_grains = u32(bodies[ORBIT].motion.z);
+        if koi() {
+            if slot < wave_grains {rows[i] = koi_drop(slot);}
+            else {rows[i] = koi_stone(slot-wave_grains);}
+            return;
+        }
         if neural() {
             if slot < wave_grains {rows[i] = lightning(slot);}
             else {rows[i] = potential(slot-wave_grains);}
@@ -382,6 +387,7 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     }
     let s = seeds[i];
 
+    if koi() {rows[i] = koi_thread(s); return;}
     if neural() {rows[i] = nerve(s); return;}
     if s.id.x == 0.0 { rows[i] = Particle(); return; }
     if s.id.x == 1.0 { rows[i] = trail(s); return; }

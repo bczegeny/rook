@@ -329,6 +329,7 @@ impl Presence {
                     self.goals[640..self.count].fill([0.; 4]);
                 }
             } else {
+                self.flow.koi = self.pack.koi();
                 self.flow.update(
                     name,
                     if still { 6. } else { now },
