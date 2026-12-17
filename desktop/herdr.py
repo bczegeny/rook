@@ -99,6 +99,10 @@ def target(info):
     return info.get("name") or info["pane_id"]
 
 
+def family(kind):
+    return "antigravity" if kind == "agy" else kind
+
+
 def short_path(path):
     home = str(Path.home())
     return "~" + path[len(home):] if path and (path == home or path.startswith(home + "/")) else path or "?"

@@ -603,7 +603,7 @@ class Watcher:
         # says the thread's pending count is zero, which closes its waits.
         self.capture = None
         self.wake = asyncio.Event()
-        # A Herdr event wakes the loop to read only the panes it names. Events only say when: the read says what.
+        # Events update flights immediately. A fresh read confirms what the watcher announces.
         self.pushed, self.dirty = asyncio.Event(), set()
         self.stream, self.stream_panes, self.pushes = None, [], False  # The subscription to this machine's Herdr.
         self.mcp_bridge_factory = None  # Optional () -> T3McpBridge for event-driven waits and zero-SSH reads.
@@ -1102,11 +1102,16 @@ class Watcher:
                 return False
             return None
         entry["failed_since"] = None
+        info = (result or {}).get("agent") or {}
+        state, seq = info.get("agent_status"), info.get("state_change_seq") or 0
+        # A ready pane at the pre-send sequence has yet to accept the prompt.
+        waiting = state in herdr.READY and entry.get("sent_at") and seq == entry.get("since")
+        if self.roster and key not in self.dirty and not waiting:
+            self.roster.herdr_status(machine or entry["machine"], agent, "exited" if error else state,
+                                     info.get("agent"), info.get("pane_id") or entry.get("pane"))
         if error and entry.get("needs_only"):  # A wait on the owner ends with its agent.
             self.entries.pop(key, None)
             return False
-        info = (result or {}).get("agent") or {}
-        state, seq = info.get("agent_status"), info.get("state_change_seq") or 0
         if not error and "pane" not in entry:  # A watch with no send's row takes its place at its first read.
             found = await asyncio.to_thread(herdr.place, machine, info)
             if entry.get("send_key") != send_key:  # A send during the await placed the watch itself.
@@ -1697,11 +1702,16 @@ class Watcher:
         self.pushed.set()
 
     def listen(self, full):
-        """Keep one subscription to this machine's Herdr for the panes the watch reads. A changed set subscribes again
+        """Keep one subscription to this machine's Herdr for watched and roster panes. A changed set subscribes again
         at once. A stream that ended opens again only at a full poll, so a refused subscription never loops. Saved Herdr
         machines are polled only."""
-        panes = sorted({entry["pane"] for entry in self.entries.values() if entry["thread"].startswith(HERDR)
-                        and herdr_target(entry["thread"])[0] is None and entry.get("pane")})
+        panes = {entry["pane"] for entry in self.entries.values() if entry["thread"].startswith(HERDR)
+                 and herdr_target(entry["thread"])[0] is None and entry.get("pane")}
+        if self.roster:
+            here = local_machine()
+            panes.update(row["pane"] for key, row in self.roster.rows.items()
+                         if key[:2] == ("herdr", here) and row.get("pane"))
+        panes = sorted(panes)
         if panes == self.stream_panes and not (full and (self.stream is None or self.stream.done())):
             return
         if self.stream:
@@ -1714,13 +1724,15 @@ class Watcher:
         or one that never started a subscription, such as one too old for events, leaves the poll as it was. Once
         Herdr has started one, a stream that ends, by events_lost, a refused pane, a drop or a Herdr restart, reads
         every watched pane, since events in the gap are gone."""
+        here = local_machine()
         try:
             reader, writer = await asyncio.open_unix_connection(str(herdr_socket()))
         except OSError:
             return
         try:
             writer.write(json.dumps({"id": "rook-watch", "method": "events.subscribe", "params": {"subscriptions": [
-                {"type": "pane.agent_status_changed", "pane_id": pane} for pane in panes]}}).encode() + b"\n")
+                {"type": "pane.exited"}, {"type": "pane.closed"},
+                *({"type": "pane.agent_status_changed", "pane_id": pane} for pane in panes)]}}).encode() + b"\n")
             await writer.drain()
             async for line in reader:
                 try:
@@ -1732,8 +1744,15 @@ class Watcher:
                 if isinstance(data.get("result"), dict) and data["result"].get("type") == "subscription_started":
                     self.pushes = True
                     self.push()  # A change before the stream started is read now.
-                elif isinstance(event := data.get("data", data), dict) and event.get("pane_id"):
-                    self.push(event["pane_id"])
+                elif isinstance(event := data.get("data", data), dict) and (pane := event.get("pane_id")) in panes:
+                    if self.roster:
+                        status = event.get("agent_status")
+                        if data.get("event", event.get("type")) in ("pane_exited", "pane_closed", "pane.exited", "pane.closed"):
+                            status = "exited"
+                        for key, row in list(self.roster.rows.items()):
+                            if key[:2] == ("herdr", here) and row.get("pane") == pane:
+                                self.roster.herdr_status(here, key[2], status, event.get("agent"), pane)
+                    self.push(pane)
         except (OSError, ValueError):  # ValueError: a line longer than the reader takes.
             pass
         finally:
@@ -1906,6 +1925,24 @@ class Roster:
         self.flights = {}
         self.flights_begun = {}  # machine: monotonic time its last flights read there began.
         self.herdr_seen = {}  # machine: monotonic time its Herdr last answered a refresh. Gone while it does not.
+        self.flights_wake = self.herdr_panes_changed = None
+
+    def herdr_status(self, machine, agent, status, kind, pane):
+        """Keep a pane's live state separate from the watcher's completion and delivery records."""
+        key = ("herdr", machine, agent)
+        old = self.rows.get(key, {})
+        if status == "exited":
+            self.drop(*key)
+        elif status in ("working", "blocked", "done", "idle", "unknown"):
+            fields = {"status": status, "agent": herdr.family(kind) or old.get("agent"), "pane": pane or old.get("pane")}
+            if all(old.get(k) == v for k, v in fields.items()) and key in self.touched:
+                self.touched[key] = time.time()
+                return
+            self.put({"orchestrator": "herdr", "machine": machine, "id": agent, "title": agent, "scope": "herdr", **fields})
+        else:
+            return
+        if self.flights_wake:
+            self.flights_wake.set()
 
     def _saved(self, puts, drops):
         if self.save and (puts or drops):
@@ -2732,9 +2769,12 @@ async def refresh_roster(roster, log, projects=None, local=True):
         roster.herdr_seen[machine] = time.monotonic()
         roster.replace("herdr", machine, {"herdr"}, [
             {"orchestrator": "herdr", "machine": machine, "id": herdr.target(agent), "title": herdr.target(agent),
+             "agent": herdr.family(agent.get("agent")), "pane": agent.get("pane_id"),
              "project": Path(agent.get("foreground_cwd") or agent.get("cwd") or "").name, "status":
              agent.get("agent_status") or "", "settled": False, "snoozed": False, "updated_at": since, "scope": "herdr"}
             for agent in agents or () if isinstance(agent, dict)], since)
+        if not label and roster.herdr_panes_changed:
+            roster.herdr_panes_changed.set()
 
     labels = await asyncio.to_thread(herdr.machines)
     here = local_machine()

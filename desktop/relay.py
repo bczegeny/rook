@@ -1694,6 +1694,8 @@ def herdr_command(argv):
             said = f"Started {agent} ({kind}) in {herdr.short_path(info.get('cwd'))}. "
         outcome, words, row = herdr.send(machine, agent, text)
         if outcome in ("sent", "unknown") or verb == "start":  # A started agent is watched whatever its prompt did.
+            if row and verb == "start":
+                row["start"] = True
             words += herdr_watch(machine, agent, row if outcome in ("sent", "unknown") else None, herdr.mark_watched)
         if outcome != "sent":
             sys.exit(said + words)  # herdr.send renders its own words; the agent's name is data.

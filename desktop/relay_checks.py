@@ -745,6 +745,7 @@ def check_settings():
                             "speak_thoughts": {"value": sp_mode, "source": sp_source},
                             "companion_screen": dict(zip(("value", "source"), settings.companion_screen_in_force(cur))),
                             "companion_home": dict(zip(("value", "source"), settings.companion_home_in_force(cur))),
+                            "theme": dict(zip(("value", "source"), theme_pack_in_force(cur))),
                             # A Rook that knows the engine settings, so a voice set applies at once.
                             **({k: {"value": cur.get(k, d), "source": "settings file"}
                                 for k, d in (("voice_engine", "small"), ("voice_medium", "jarvis-poe"))}
@@ -777,6 +778,7 @@ def check_settings():
                             "speak_thoughts_beats_pending": speak_thoughts_in_force(cur)[0] in ("beats", "both"),
                             "companion_screen": settings.companion_screen_in_force(cur)[0],
                             "companion_home": settings.companion_home_in_force(cur)[0],
+                            "theme": theme_pack_in_force(cur)[0],
                         }, "said": False}
                     elif cmd == "overlay" and "overlay" not in refuse:  # Rook tells its overlay a setting.
                         resp = {"ok": True}
@@ -794,6 +796,10 @@ def check_settings():
             assert run_cli("quick-type").returncode == 0 and asked[-1] == ("quick_type", json.dumps({"action": "toggle"}))
             assert "DP-1" in run_cli("set", "presence_mode", "peek").stdout
             assert asked[-1] == ("peek", json.dumps({"action": "open"}))
+            for pack in ("nova", "devs"):
+                assert f"theme is now {pack}." in run_cli("set", "theme", pack).stdout
+                assert asked[-1][0] == "apply"
+                assert f"{pack} (current)" in run_cli("themes").stdout and asked[-1][0] == "get"
             for key, old, new in switches:
                 assert f"{key}: {old} (live)" in run_cli("get", key).stdout
                 assert f"{key} is now {new}." in run_cli("set", key, new.capitalize()).stdout
@@ -2231,6 +2237,19 @@ def check_herdr():
         finally:
             os.environ["PATH"] = real_path
 
+        # The relay carries one confirmed send to the live watch, including the first prompt of a new pane.
+        from unittest.mock import patch
+        with patch.dict(os.environ, env), patch.dict(globals(), ask_rook=lambda cmd, body: requests.append(
+                (cmd, json.loads(body))) or {"ok": True}):
+            requests = []
+            herdr_command(["start", "/tmp/live", "--kind", "agy", "Begin."])
+            fake(machines={"local": {"agy-live": agent("agy-live", "done", 4, "agy")}})
+            herdr_command(["send", "agy-live", "Continue."])
+            assert [cmd for cmd, _ in requests] == ["watch", "watch"]
+            assert [data["place"].get("start", False) for _, data in requests] == [True, False]
+            assert all(data["thread"] == "herdr:agy-live" and data["place"]["kind"] == "agy"
+                       and data["place"]["outcome"] == "sent" for _, data in requests)
+
         # Screens as Claude Code and Codex draw them: blank padding above the bottom box, and dialogs Herdr reads as idle.
         pad = "\n" * 40
         rule = "─" * 60
@@ -2733,7 +2752,9 @@ def check_herdr():
 
                 async def serve(reader, writer):
                     request = json.loads(await reader.readline())
-                    asked.append(sorted(one["pane_id"] for one in request["params"]["subscriptions"]))
+                    subscriptions = request["params"]["subscriptions"]
+                    assert {"pane.closed", "pane.exited"} <= {one["type"] for one in subscriptions}
+                    asked.append(sorted(one["pane_id"] for one in subscriptions if "pane_id" in one))
                     while gap:  # What changes between the poll and the answer.
                         gap.pop()()
                     if refuse:  # A closed pane in the list: Herdr refuses the whole request and closes.
@@ -2861,6 +2882,25 @@ def check_herdr():
                     loop_task.cancel()
                     await until(lambda: flood.stream.done())
                     assert flood.stream.cancelled()
+                    # A roster pane with no delivery watch updates before any poll or agent read.
+                    live = counted("live")
+                    key = ("herdr", here, "site")
+                    live.roster = watch.Roster([{"orchestrator": "herdr", "machine": here, "id": "site",
+                                                 "pane": "w1:site", "status": "idle"}])
+                    live.roster.flights_wake = asyncio.Event()
+                    loop_task = asyncio.ensure_future(live.run())
+                    await until(lambda: asked[-1:] == [["w1:site"]] and live.pushes)
+                    for status in ("working", "blocked", "working", "done", "idle", "working", "exited"):
+                        live.roster.flights_wake.clear()
+                        kind = "pane_exited" if status == "exited" else "pane_agent_status_changed"
+                        streams[-1].write(json.dumps({"event": kind, "data": {"type": kind, "pane_id": "w1:site",
+                            "agent_status": status, "agent": "agy"}}).encode() + b"\n")
+                        await asyncio.wait_for(live.roster.flights_wake.wait(), 1)
+                        if status == "exited":
+                            assert key not in live.roster.rows
+                        else:
+                            row = live.roster.rows[key]
+                            assert (row["status"], row["agent"]) == (status, "antigravity")
                 finally:
                     loop_task.cancel()
                     server.close()

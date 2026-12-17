@@ -990,7 +990,7 @@ def flight_id(machine, thread):
 
 def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
     """The flights the overlay draws, as {id: flight}. t3 is {machine: what t3_state.read gave there, or None for
-    unknown}. herdr_rows are the roster's fresh Herdr rows, and herdr_known the machines whose Herdr answered lately.
+    unknown}. herdr_rows are fresh Herdr rows. herdr_known holds machines and individual flights that answered lately.
     names is {(machine, thread): its open work entry's name}. here is this machine's name. before is the last
     result. A flight that left a source that still answers has landed: it stays KEEP_SECONDS with its finish time.
     A flight of a source that does not answer now is dropped, as its state is unknown. State comes only from T3 and
@@ -1021,13 +1021,15 @@ def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
         if row.get("status") in ("working", "blocked"):
             fid = watch.herdr_thread(None if row["machine"] == here else row["machine"], row["id"])
             name, old = t3_state.clean(row.get("title") or row["id"]) or "An agent", before.get(fid)
-            flights[fid] = {"id": fid, "name": name, "agent": "herdr", "model": None, "machine": row["machine"],
+            flights[fid] = {"id": fid, "name": name, "agent": row.get("agent") or "herdr", "model": None,
+                            "machine": row["machine"],
                             "state": "asking" if row["status"] == "blocked" else "working",
                             # Herdr gives no start time: the first time Rook saw it working.
                             "since": old["since"] if old and old["state"] != "landed" else int(now), "finished": None,
                             "doing": name, "children": []}
     for fid, old in before.items():
-        known = old["machine"] in herdr_known if fid.startswith(watch.HERDR) else t3.get(old["machine"]) is not None
+        known = ((old["machine"] in herdr_known or fid in herdr_known) if fid.startswith(watch.HERDR)
+                 else t3.get(old["machine"]) is not None)
         if fid not in flights and known and now - (old["finished"] or now) < watch.KEEP_SECONDS:
             flights[fid] = {**old, "state": "landed", "finished": old["finished"] or int(now), "children": []}
     return dict(sorted(flights.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
@@ -3576,6 +3578,7 @@ class Companion:
         # only its changes: roster_given is (conversation, the directory as last given).
         self.roster = watch.Roster(roster_rows, lambda puts, drops: self.journal_write("roster_save", puts, drops))
         self.watcher.roster = self.roster  # The blocked-thread scan reads the projects the roster knows by id too.
+        self.roster.herdr_panes_changed = self.watcher.pushed
         self.flow_closed_at = 0.0  # When a turn's call last closed a flow, such as an answer to a thread.
         self.closing_calls = set()  # tool_use ids of such calls, until their result comes.
         self.nudged = {}  # mailbox item id: when a nudge last surfaced it.
@@ -8235,6 +8238,16 @@ class Companion:
                                 **({"waiting": waiting} if waiting else {})})
         if _desk.uses_helper():
             panel = {"flights_view": self.flights_view, **colors}
+            if _desk.IS_MAC:
+                panel.update(pack=theme_pack, pack_manifest=None)
+                for root in (settings.user_themes_dir(), settings.THEMES_DIR):
+                    try:
+                        manifest = json.loads((root / theme_pack / "manifest.json").read_text())
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(manifest, dict):
+                        panel["pack_manifest"] = manifest
+                        break
             if font:
                 panel["font"] = font
             if dust and ("light_dust" in saved or _desk.IS_WINDOWS):
@@ -8632,13 +8645,24 @@ class Companion:
                 note = f" ({err})" if err else ""
                 return {"ok": False, "error": f"No machine named {machine}. Machines: {', '.join(watch.machines())}.{note}"}
             place = data.get("place") if isinstance(data.get("place"), dict) else None  # A Herdr send's row.
+            entry = self.watcher.entries.get((machine, thread))
+            if thread.startswith(watch.HERDR) and place and entry and place.get("key") == entry.get("send_key"):
+                return {"ok": True, "watching": self.watcher.listing()}
             # It answers nothing. A repeat on a watch whose work is still open changes nothing: it adds no send.
-            if place or not watch.still_open(self.watcher.entries.get((machine, thread))):
+            if place or not watch.still_open(entry):
                 self.watcher.add(thread, machine, data.get("title"), mark_work=False, place=place)
             if thread.startswith(watch.HERDR):  # relay.py herdr sent to or started this agent.
                 where, agent = watch.herdr_target(thread)
-                self.roster.put({"orchestrator": "herdr", "machine": where or machine, "id": agent, "title": agent,
-                                 "status": "working", "scope": "herdr"})
+                self.roster.herdr_status(where or machine, agent, "working", (place or {}).get("kind"), (place or {}).get("pane"))
+                if place and place.get("outcome") == "sent" and place.get("key"):
+                    launch = bool(place.get("start")) or thread not in self._active_flights()
+                    row = {"id": place["key"], "name": agent, "flight": thread, "launch": launch, "outcome": "landed"}
+                    if launch:
+                        family = self.roster.rows[("herdr", where or machine, agent)].get("agent")
+                        self._spawn_launched(thread, {**row, "agent": family or "herdr"})
+                    if self.flights_surface() is not None:
+                        with contextlib.suppress(OSError, RuntimeError):
+                            self.show(None, send=[row])
                 self.flight_pulse(thread, "out")
             return {"ok": True, "watching": self.watcher.listing()}
         if verb == "watching":
@@ -13643,14 +13667,16 @@ class Companion:
     def _spawn_launched(self, flight, row):
         """Place a newly launched or newly woken planet into flights now, while the Big Bang gather can give it birth."""
         planet_name = "" if row.get("unnamed") else row["name"]
-        machine = flight.split("/", 1)[0]
+        machine = (watch.herdr_target(flight)[0] or watch.local_machine()
+                   if flight.startswith(watch.HERDR) else flight.split("/", 1)[0])
         self.launched = {**(getattr(self, "launched", None) or {}), flight: (time.monotonic(), {
             "id": flight, "name": planet_name, "agent": row.get("agent"), "model": row.get("model"),
             "machine": machine, "state": "working", "since": int(time.time()), "finished": None,
             "doing": planet_name, "children": []})}
         if wake := getattr(self, "flights_wake", None):  # Its planet now, while the burst can still give it birth.
             wake.set()
-        if machine != watch.local_machine() and (rwake := getattr(self, "remote_flights_wake", None)):
+        if (not flight.startswith(watch.HERDR) and machine != watch.local_machine()
+                and (rwake := getattr(self, "remote_flights_wake", None))):
             rwake.set()
 
     def fan_send(self, key, tool, args):
@@ -13796,7 +13822,7 @@ class Companion:
         """Keep the overlay's flights list: each FLIGHT_SECONDS one read on a worker thread, never on the event loop,
         while flights_view is not off and the overlay runs. The list goes to the overlay only when it changed, and once
         after each overlay start. Remote flights come from keep_remote_flights."""
-        self.flights_wake = asyncio.Event()
+        self.roster.flights_wake = self.flights_wake = asyncio.Event()
         flights, names, problem = {}, (None, {}), None
         while True:
             overlay = self.flights_surface()
@@ -13825,6 +13851,14 @@ class Companion:
                 known = {machine for machine, at in self.roster.herdr_seen.items() if time.monotonic() - at < fresh}
                 rows = [row for key, row in self.roster.rows.items() if key[0] == "herdr" and (
                     key[1] in known or now - self.roster.touched.get(key, 0) < fresh)]
+                # A pane can finish before the first full list. Its event confirms only that flight.
+                known.update(watch.herdr_thread(None if machine == here else machine, agent)
+                             for (source, machine, agent), at in self.roster.touched.items()
+                             if source == "herdr" and now - at < fresh)
+                for fid, (_, flight) in list((self.launched or {}).items()):
+                    if fid.startswith(watch.HERDR):
+                        flights[fid] = flight
+                        del self.launched[fid]
                 flights = flight_list(flights, t3, rows, known, names[1], here, now)
                 for fid, (at, flight) in list((self.launched or {}).items()):
                     # A launch or wake's planet appears with the burst. Keep it until a read that began after it says

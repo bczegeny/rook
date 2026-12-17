@@ -3941,6 +3941,36 @@ def check_agent():
                 c.watcher.add, c.watcher.listing = lambda *a, **k: None, lambda: []
                 assert (await c.request("watch", json.dumps({"thread": "herdr:pi-1", "title": "pi-1"})))["ok"]
                 assert pulses() == [{"id": "herdr:pi-1", "way": "out"}]
+                # A start always launches. A send wakes a landed flight and leaves a live one in place.
+                dispatches = []
+                c.show = lambda state, **fields: dispatches.append(fields)
+                c.watcher.add = lambda thread, machine, title, **opts: watch.add(
+                    c.watcher.entries, thread, machine, title, place=opts["place"])
+                for kind, family, where, start, active in (
+                        ("claude", "claude", None, True, True), ("codex", "codex", "host-b", False, False),
+                        ("agy", "antigravity", "host-b", False, True), ("pi", "pi", None, False, False)):
+                    fid = watch.herdr_thread(where, kind)
+                    c.flights_sent = [{"id": fid, "state": "working" if active else "landed"}]
+                    place = {"key": f"k-{kind}", "kind": kind, "outcome": "sent", "pane": f"p-{kind}", "start": start}
+                    request = json.dumps({"thread": fid, "place": place})
+                    assert (await c.request("watch", request))["ok"] and (await c.request("watch", request))["ok"]
+                    launch = start or not active
+                    assert dispatches == [{"send": [{"id": place["key"], "name": kind, "flight": fid,
+                                                     "launch": launch, "outcome": "landed"}]}], dispatches
+                    dispatches.clear()
+                    assert pulses() == [{"id": fid, "way": "out"}]
+                    assert (fid in c.launched) == launch
+                    if launch:
+                        planet = c.launched[fid][1]
+                        assert (planet["machine"], planet["agent"], planet["children"]) == (where or local_m, family, [])
+                    row = c.roster.rows[("herdr", where or local_m, kind)]
+                    flights = flight_list({}, {}, [row], {row["machine"]}, {}, local_m, 1000)
+                    assert flights[fid]["agent"] == family and flights[fid]["children"] == []
+                    for status, expected in (("blocked", "asking"), ("working", "working"), ("done", "landed"),
+                                             ("working", "working"), ("idle", "landed")):
+                        flights = flight_list(flights, {}, [{**row, "status": status}], {row["machine"]}, {}, local_m, 1010)
+                        assert flights[fid]["state"] == expected and flights[fid]["children"] == []
+                c.show = lambda state, **fields: None
                 # Only a real send pulses: listing or reading a thread's questions sends nothing, an answer does, and a
                 # send to an empty thread id names no flight.
                 await through({"type": "assistant", "message": {"content": [
@@ -4078,6 +4108,13 @@ def check_agent():
                     assert [f["id"] for f in [m["flights"] for m in heard if "flights" in m][-1]] == [
                         f"{local_m}/t1", "herdr:saved"], heard[-1]
                     c.roster.herdr_seen.clear()
+                    # A pane can exit between a launch and the first flight read, before any list confirms its machine.
+                    c._spawn_launched("herdr:host-b/fast", {"name": "fast", "agent": "pi"})
+                    c.roster.herdr_status("host-b", "fast", "exited", "pi", "p-fast")
+                    await asyncio.sleep(0.06)
+                    fast = next(f for f in c.flights_sent if f["id"] == "herdr:host-b/fast")
+                    assert fast["state"] == "landed" and fast["finished"] and not c.launched
+                    assert all(f["id"] != "herdr:saved" for f in c.flights_sent)
                     # A launch on another machine: its planet shows once the result names its thread, before the
                     # roster reads that machine, and lands when a read that began after the launch does not name it.
                     c.show = lambda *args, **kwargs: None
@@ -7976,6 +8013,7 @@ def check_speech():
                 Companion.show(c, "listening", level=0.1)
                 Companion.show(c, "speaking", caption="Hi.", seconds=0.5)
                 Companion.send_font(c)
+                assert json.loads(shown_to[-1])["pack"] == "devs"
                 _desk.IS_MAC = True
                 assert piped == [], piped
                 # The mic meter's 30 levels a second write a level line each, and one overlay line only at the change.
@@ -7990,10 +8028,25 @@ def check_speech():
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"
                 Companion.send_font(c)
-                colors = {"planet_colors": False, "companion_home": None}
+                colors = {"planet_colors": False, "companion_home": None, "pack": "devs",
+                          "pack_manifest": json.loads((settings.THEMES_DIR / "devs/manifest.json").read_text())}
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover", **colors}},
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
+                with tempfile.TemporaryDirectory() as folder, patch.object(settings, "user_themes_dir", return_value=Path(folder)):
+                    custom = Path(folder) / "nova/manifest.json"
+                    custom.parent.mkdir()
+                    saved_font["theme"] = "nova"
+                    for text, expected in (('{"title":"Custom"}', {"title": "Custom"}),
+                                           ("{", json.loads((settings.THEMES_DIR / "nova/manifest.json").read_text()))):
+                        custom.write_text(text)
+                        Companion.send_font(c)
+                        panel = json.loads(piped[-1])["overlay"]
+                        assert panel["pack"] == "nova" and panel["pack_manifest"] == expected
+                    saved_font.pop("theme")
+                    with patch.object(settings, "THEMES_DIR", Path(folder)):
+                        Companion.send_font(c)
+                        assert json.loads(piped[-1])["overlay"]["pack_manifest"] is None
 
                 async def helper_says(*chunks):
                     out = [*chunks, b""]
