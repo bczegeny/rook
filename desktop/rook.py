@@ -4419,9 +4419,12 @@ class Companion:
                   f"Everything you write is spoken or shown to {OWNER} as you write it. Before your "
                   f"first tool call, you may write one short sentence that tells {pn('him')} something "
                   f"real about what you are doing, such as what you are checking for {pn('him')}. For a handoff, "
-                  "always write it: where it goes, and how you read the "
-                  "request, such as \"That goes to Opus: the halo should scatter.\" Your answer then confirms "
-                  "it in a few words. Never "
+                  "instead write your single two-part reply right before calling the send or launch tool: one "
+                  "smooth spoken summary naming the thread and what it will do, then a blank line and the written "
+                  "details. Leave the machine name out of spoken handoffs unless you are disambiguating two "
+                  "machines, reporting one offline, or asked. When the send succeeds, write nothing more aloud "
+                  "and put any machine or delivery details in the written part only, or end silently. If a send "
+                  "or launch fails, speak the failure plainly right away. Never "
                   "write filler such as \"let me check\" or \"one moment\". Write nothing between later "
                   "tool calls. When you need no tools, start with the answer. When a task needs several files, "
                   "read them all in one step.\n\n"
@@ -6349,6 +6352,7 @@ class Companion:
                         call, named = record[:2], record[2] if len(record) > 2 else None
                         handsoff_call = record[3] if len(record) > 3 else None
                         sent_key = None  # The key of a send whose entry moves once its result says where it went.
+                        send_failed = bool(block.get("is_error"))
                         if call[0] in SEND_TOOLS and isinstance(call[1], dict) and (
                                 key := self.call_key(block.get("tool_use_id"), *call, done=True)):
                             sent_key = key
@@ -6356,7 +6360,10 @@ class Companion:
                             if outcome:
                                 self.journal_write("send_settle", key, *outcome)
                                 if outcome[0] == "failed":  # Its draft says the send failed, and a retry takes it.
+                                    send_failed = True
                                     self.work_job(self.failed_work, key)
+                            elif watch.text_of(block.get("content")).strip():
+                                send_failed = True  # Refusal or non-landed error text must still be spoken aloud.
                             if (handsoff_call and not block.get("is_error") and (not outcome or outcome[0] != "failed")
                                     and call[1].get("threadId")
                                     and (call[0] != "mcp__t3__t3_pending_request" or call[1].get("action") == "respond")):
@@ -6364,6 +6371,11 @@ class Companion:
                                                    watch.machine_for(call[1].get("environmentId")),
                                                    call[1]["threadId"], time.time())
                             self.settle_fan(key, outcome[0] if outcome else "unknown")
+                        if send_failed and (call[0] in SEND_TOOLS or call[0] == "Bash"):
+                            # A pre-send handoff reply must never mute the spoken report of a failed send or launch.
+                            self.turn_reply = None
+                            self.answer_block = None
+                            self.turn_answer_started = False
                         if named and message.get("parent_tool_use_id") is not None:  # A subagent's, under its id.
                             self.share_note(block.get("tool_use_id"))
                         elif named and block.get("tool_use_id") not in getattr(self, "ids_shared", {}):

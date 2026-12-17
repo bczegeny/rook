@@ -7052,6 +7052,56 @@ def check_speech():
         assert [m["text"] for _, m in sent] == ["Build finished."], sent
         assert c.last_reply == {"spoken": "Build finished.", "details": "Build finished."}, c.last_reply
 
+        # 4f. Option A handoff: a two-part reply right before t3_thread_send stays silent after a landed send (keeping
+        # written delivery notes only), while a failed or refused send clears turn_reply so the error is spoken aloud.
+        send_call = {"name": "mcp__t3__t3_thread_send",
+                     "input": {"threadId": "t-handoff", "message": "Fix the planet glow.", "mode": "auto"}}
+        handoff_reply = ("Sending that to Tech. ", "It will tighten the planet glow.\n\n", "Written brief.")
+        handoff_whole = "Sending that to Tech. It will tighten the planet glow.\n\nWritten brief."
+
+        c, sent, _, _, _, _, _ = make_companion()
+        await c.submit("Have Tech fix the planet glow.", source="spoken")
+
+        async def handoff_landed(_):
+            for event in blocks(handoff_reply, send_call):
+                yield event
+            yield {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "d1",
+                   "content": '{"messageId": "m-1", "delivery": "steered"}', "is_error": False}]}}
+            for event in blocks(("Delivery: steered on server.",)):
+                yield event
+            yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                   "result": "Delivery: steered on server.", "terminal_reason": "completed"}
+
+        c.harness.read = handoff_landed
+        await c.read_stream()
+        assert [m["text"] for _, m in sent] == ["Sending that to Tech.", "It will tighten the planet glow."], sent
+        assert c.last_reply == {"spoken": "Sending that to Tech. It will tighten the planet glow.",
+                                "details": handoff_whole + "\n\nDelivery: steered on server."}, c.last_reply
+
+        for tool_content, is_err, apology in (
+            ("Unable to reach server", True, "Hold on, that send failed."),
+            ('{"error": "offline"}', False, "Hold on, the server refused that send."),
+        ):
+            c, sent, _, _, _, _, _ = make_companion()
+            await c.submit("Have Tech fix the planet glow.", source="spoken")
+
+            async def handoff_failed(_):
+                for event in blocks(handoff_reply, send_call):
+                    yield event
+                yield {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "d1",
+                       "content": tool_content, "is_error": is_err}]}}
+                for event in blocks((apology,)):
+                    yield event
+                yield {"type": "result", "user_message_uuids": sorted(c.pending_turns),
+                       "result": apology, "terminal_reason": "completed"}
+
+            c.harness.read = handoff_failed
+            await c.read_stream()
+            assert [m["text"] for _, m in sent] == [
+                "Sending that to Tech.", "It will tighten the planet glow.", apology
+            ], (tool_content, is_err, sent)
+            assert c.last_reply == {"spoken": apology, "details": apology}, c.last_reply
+
         # 5. Interrupt mid-paragraph: sentence 2 is never spoken after interrupt().
         c, sent, _, _, _, _, _ = make_companion()
         await c.submit("Tell me more.", source="spoken")

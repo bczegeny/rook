@@ -4146,7 +4146,7 @@ def check_memory():
             sample_rook_prompt = (
                 "You run as a full Claude Code session.\n" + own_prompt
                 + "Before your first tool call, you may write one short sentence. "
-                + "Your answer then confirms it in a few words. Never write filler."
+                + "If a send fails, speak the failure plainly right away. Never write filler."
             )
             agy_prompt = antigravity_home.prompt(sample_rook_prompt, str(base))
             assert "full Antigravity session" in agy_prompt and "relay.py remember" in agy_prompt

@@ -63,9 +63,10 @@ PROMPT = [
     # asked: Rook speaks text before a tool at once, so in any other turn it would break the silence of a PASS.
     ("first tool call, you may write one short sentence",
      "first tool call in a request ⟦owner⟧ spoke or typed, or in your startup turn, always write one short sentence"),
-    ("it in a few words. Never ",
-     "it in a few words. In any other turn, write nothing before your tools, not even for a handoff, so that PASS "
-     "stays silent. Write that first sentence once in a turn, even when ⟦owner⟧ speaks again before you finish. Never "),
+    ("speak the failure plainly right away. Never ",
+     "speak the failure plainly right away. In any other turn, write nothing before your tools, not even for a handoff, "
+     "so that PASS stays silent. Write that first sentence once in a turn, even when ⟦owner⟧ speaks again before you "
+     "finish. Never "),
 ]
 # When opt-in between-tool beats are enabled, lift the once-per-turn cap while keeping PASS silent on other turns.
 PROMPT_BEATS_DROP = "Write that first sentence once in a turn, even when ⟦owner⟧ speaks again before you finish. "
@@ -1104,7 +1105,8 @@ def check():
     # Opt-in beats=True lifts the once-per-turn cap while preserving PASS silence on non-owner turns.
     sample_prompt = (
         "a full Claude Code session; that your session start message names; "
-        "Before your first tool call, you may write one short sentence. Confirm it in a few words. Never write filler."
+        "Before your first tool call, you may write one short sentence. "
+        "If a send fails, speak the failure plainly right away. Never write filler."
     )
     default_p = prompt(sample_prompt, str(ROOT), beats=False)
     beats_p = prompt(sample_prompt, str(ROOT), beats=True)
