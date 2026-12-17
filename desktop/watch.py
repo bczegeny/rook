@@ -416,22 +416,48 @@ def decision(report):
 PROSE_ASK = re.compile(r"\b(let me know (when|whenever|if)|tell me (when|whenever|if)|ready (when|whenever) you want"
                        r"|want me to|should I|do you want|waiting (on|for) (you|your|the owner)|confirm before|go ahead"
                        r"|needs? your (approval|go-ahead|call|input)|things? need you|please ask .* to)\b", re.I)
-# What a prose ask is never read from: code, quotes, links, and the proof lines.
-NOT_PROSE = re.compile(r"```.*?```|`[^`\n]*`|^\s*>.*$|\"[^\"\n]*\"|“[^”\n]*”|\S+://\S+", re.S | re.M)
+# What a prose ask is never read from: code, blockquotes, links, markdown headings, bold section/bullet headers,
+# and quoted text (stripped in order so code or bold labels cannot mis-pair quotes on collapsed single-line reports).
+_NOT_PROSE_CODE = re.compile(r"```.*?```|`[^`\n]*`|^\s*>.*$|\S+://\S+", re.S | re.M)
+_MD_HEADING_LINE = re.compile(r"^\s*#{1,6}\s+[^\n]*$", re.M)
+_MD_HEADING_INLINE = re.compile(r"(?:^|\s)#{1,6}\s+[^.!?\n]*[?!]")
+_BOLD_HEADER = re.compile(r"\*\*[^*\n]{1,200}?(?:\?|:)\*\*|\*\*[^*\n]{1,200}?\*\*:")
+_NOT_PROSE_QUOTES = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”")
+
+
+def _strip_non_prose(text):
+    cleaned = PROOF_LINE.sub("", text or "")
+    cleaned = _NOT_PROSE_CODE.sub(" ", cleaned)
+    cleaned = _MD_HEADING_LINE.sub(" ", cleaned)
+    cleaned = _MD_HEADING_INLINE.sub(" ", cleaned)
+    cleaned = _BOLD_HEADER.sub(" ", cleaned)
+    return _NOT_PROSE_QUOTES.sub(" ", cleaned)
 
 
 def prose_decision(report):
     """The sentence with which a report waits on the owner in plain prose, when it has no Decision needed line: a
-    waiting phrase anywhere, or a question in its last paragraph, outside code, quotes and links. Any Decision needed
-    line, such as "Decision needed: none", opts out. None when it asks nothing."""
+    waiting phrase anywhere, or a trailing question at the end of the last paragraph (or a For Rook lead line),
+    outside code, headings, bold headers, quotes and links. Any Decision needed line, such as "Decision needed: none",
+    opts out. None when it asks nothing."""
     if any(match[1].lower() == "decision needed" for match in PROOF_LINE.finditer(report or "")):
         return None
-    text = NOT_PROSE.sub(" ", PROOF_LINE.sub("", report or ""))
+    raw = report or ""
+    lead_q = None
+    if raw.startswith("For Rook:") and "\n" in raw:
+        lead_line = _strip_non_prose(raw.split("\n", 1)[0][len("For Rook:"):])
+        lead_sents = [s for s in re.split(r"(?<=[.!?])\s+", " ".join(lead_line.split())) if s]
+        if lead_sents and lead_sents[-1].rstrip().endswith("?"):
+            lead_q = lead_sents[-1]
+    text = _strip_non_prose(raw)
     paragraphs = [part for part in re.split(r"\n\s*\n", text) if part.strip()]
-    found = [sentence for at, part in enumerate(paragraphs)
-             for sentence in re.split(r"(?<=[.!?])\s+", " ".join(part.split()))
-             if PROSE_ASK.search(sentence) or at == len(paragraphs) - 1 and "?" in sentence]
-    return found[-1] if found else None
+    found = []
+    for at, part in enumerate(paragraphs):
+        sentences = [s for s in re.split(r"(?<=[.!?])\s+", " ".join(part.split())) if s]
+        for idx, sentence in enumerate(sentences):
+            is_final = at == len(paragraphs) - 1 and idx == len(sentences) - 1
+            if PROSE_ASK.search(sentence) or (is_final and sentence.rstrip().endswith("?")):
+                found.append(sentence)
+    return found[-1] if found else lead_q
 
 
 def needs_owner(text):
@@ -2835,6 +2861,14 @@ def _check():
     assert prose_decision("Done. The flag stays, as asked.\nDecision needed: none") is None
     assert prose_decision("Done. You asked \"why is it slow?\" and it was the cache.\n```\nok?\n```") is None
     assert prose_decision("Is it the cache? It was.\n\nAll fixed.") is None and prose_decision(go) is None
+    # Markdown headings, bold section/bullet headers with quoted questions, and mid-paragraph rhetorical questions
+    # never file false-positive decision items (even after last_words collapses newlines).
+    assert prose_decision("## What is genuinely better in 2.1?\nLatency dropped by half.") is None
+    assert prose_decision("Summary. ## What is genuinely better in 2.1? Latency dropped by half.") is None
+    assert prose_decision("**What tools does the realtime model have right now, and how does T3 work?** It has 18 tools.") is None
+    assert prose_decision('Cache `verdict = "done"` and `auto_settle_done`.\n4. **"What\'s still waiting on me?" upgrade:** Update mailbox.md.') is None
+    assert prose_decision("First, can Pi be the harness for Realtime1-Mini-Thinker? No, Pi cannot run raw audio models. All verified.") is None
+    assert prose_decision("For Rook: Ready to ship tonight?\nDetailed audit. All tests passed.") == "Ready to ship tonight?"
     assert decision("Ship it?\nDecision needed: Ship it?") == "Ship it?"
 
     global MACHINES, _MACHINES_WARNING, _LAST_MACHINES_ERROR
