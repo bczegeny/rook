@@ -72,7 +72,8 @@ fn spring(i: u32, s: Seed) -> Particle {
     if neural() && i < 1280u {
         let goal = goals[i];
         let scale = select(1.0,icon.loop_scale,icon.mode.y==0.0);
-        let dest = icon.anchor + scale*goal.xy + icon.carry_velocity;
+        let salt = f32((i*1597334677u)>>24u)/255.0;
+        var dest = icon.anchor + scale*goal.xy + icon.carry_velocity;
         var p = prev.a0.xy;
         var v = prev.a1.xy;
         var light = prev.a0.zw;
@@ -83,17 +84,23 @@ fn spring(i: u32, s: Seed) -> Particle {
         } else {
             let hash = i*2654435761u;
             if any(icon.carry.xy != vec2f(0)) { p = carried(hash,p,dest); }
-            // Exact critically damped step. Changing the guide never overwrites momentum.
-            let w = 30.0 + 12.0*icon.carry.w;
-            let decay = exp(-w/60.0);
+            let gather = icon.carry.w;
+            let phase = TAU*salt + viewport.elapsed*(1.35 + 0.85*salt);
+            dest += scale*(1.0-gather)*(1.0+0.65*salt)*vec2f(cos(phase),sin(phase));
+            // The exact damped step carries velocity through a change of guide.
+            let w = mix(20.0+14.0*salt,42.0,gather);
+            let decay = exp(-0.8*w/60.0);
+            let c = cos(0.6*w/60.0);
+            let k = sin(0.6*w/60.0)/(0.6*w);
             let d = p-dest;
             let curl = icon.carry.z*0.18*vec2f(-d.y,d.x);
-            let advance = (v+w*(d+curl))/60.0;
-            p = dest+(d+advance)*decay;
-            v = (v-w*advance)*decay;
-            light += (goal.zw-light)*0.28;
+            p = dest + decay*(c*d + k*(v + 0.8*w*d + w*curl));
+            v = decay*(c*v - k*w*(0.8*v + w*(d+curl)));
+            let period = 2.0 + 2.0*f32((hash>>8u)&255u)/255.0;
+            let fleck = 0.9 + 0.52*sin(TAU*viewport.elapsed/period + phase*0.25);
+            let gain = select(0.95,fleck,hash%100u<14u);
+            light += (vec2f(goal.z*gain,goal.w)-light)*0.28;
         }
-        let salt = f32((i*1597334677u)>>24u)/255.0;
         let size = (0.96+0.94*salt)*perspective(48.0*light.y);
         return Particle(vec4f(p,light),vec4f(v,size,salt),vec4f(1,1,1,0));
     }

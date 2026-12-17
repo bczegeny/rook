@@ -240,10 +240,12 @@ impl Presence {
         let error = name == "sink";
         let glide = |x: &mut f32, goal: f32, tau: f32| *x += (goal - *x) * (1. - (-DT / tau).exp());
         let level = t.raw_level().unwrap_or(0.);
-        if t.raw_level().is_some() {
-            self.voice.step(now, level, name == "sphere")
-        } else {
-            self.voice.step_without_level(now, name == "sphere")
+        if !still {
+            if t.raw_level().is_some() {
+                self.voice.step(now, level, name == "sphere")
+            } else {
+                self.voice.step_without_level(now, name == "sphere")
+            }
         }
         let level = self.voice.level();
         let intensity = if home {
@@ -294,6 +296,11 @@ impl Presence {
         }
         if neural {
             self.strands.clear();
+            if still {
+                self.style[0] = intensity;
+                self.style[1] = share;
+                self.mode[3] = error as u8 as f32;
+            }
             self.mode[0] = self.light as u8 as f32;
             self.mode[1] = (name != "loop") as u8 as f32;
             self.mode[2] = 0.;

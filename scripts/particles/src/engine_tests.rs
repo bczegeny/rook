@@ -2510,10 +2510,16 @@ fn neural_springs_keep_momentum_on_interruption() {
                 assert!(q.iter().all(|x| x.is_finite()));
                 if tick == 0 {
                     // Reconstruct the first step from the previous GPU velocity on both axes.
-                    for k in 0..2 {
-                        let offset = p[k] - goal[k];
-                        let travel = (p[4 + k] + 30. * offset) * DT;
-                        let expected = goal[k] + (offset + travel) * (-0.5_f32).exp();
+                    let salt = p[7];
+                    let w = 20. + 14. * salt;
+                    let phase = std::f32::consts::TAU * salt
+                        + h.gpu.time.tick as f32 * DT * (1.35 + 0.85 * salt);
+                    for (k, orbit) in [phase.cos(), phase.sin()].into_iter().enumerate() {
+                        let dest = goal[k] + (1. + 0.65 * salt) * orbit;
+                        let offset = p[k] - dest;
+                        let (sin, cos) = (0.6 * w * DT).sin_cos();
+                        let travel = (p[4 + k] + 0.8 * w * offset) * sin / (0.6 * w);
+                        let expected = dest + (offset * cos + travel) * (-0.8 * w * DT).exp();
                         assert!((q[k] - expected).abs() < 0.001, "{name}");
                     }
                 }
@@ -2654,11 +2660,16 @@ fn neural_reduced_motion_keeps_the_two_beats_in_place() {
         assert_eq!(rows[1280 + 256 + 1][9], 1.);
         // The rim stays amber between the two beats.
         assert!(rows[1312..1536].iter().filter(|g| g[11] > 0.).count() > 10);
-        (rows[1281][11], rows[1280][..2].to_vec())
+        (
+            rows[1281][11],
+            rows[..1280].to_vec(),
+            rows[1280][..2].to_vec(),
+        )
     };
-    let (first, xy) = sample(&mut h, 12);
-    let (second, other) = sample(&mut h, 15);
+    let (first, sculpture, xy) = sample(&mut h, 12);
+    let (second, later, other) = sample(&mut h, 15);
     assert!(first > 0.95 && (0.55..0.65).contains(&second));
+    assert_eq!(sculpture, later);
     assert_eq!(xy, other);
     assert_eq!(sample(&mut h, 40).0, -1.);
     assert!((sample(&mut h, 89).0 - first).abs() < 0.001);

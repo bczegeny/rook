@@ -83,6 +83,27 @@ impl Voice {
     pub fn level(&self) -> f32 {
         self.heard[0] as f32
     }
+    // The mouth receives the latest sample. The throat receives it 31 ticks later.
+    pub fn inward(&self, u: f32) -> f32 {
+        let lag = (1. - u.clamp(0., 1.)) * (self.heard.len() - 1) as f32;
+        let i = (lag as usize).min(self.heard.len() - 2);
+        let a = self.heard[i] as f32;
+        a + (self.heard[i + 1] as f32 - a) * (lag - i as f32)
+    }
+
+    pub fn expansion(&self, now: f32, delay: f32) -> f32 {
+        let mut lift = 0.;
+        for wave in &self.waves {
+            let age = now - wave.start as f32 - delay;
+            // A short trough follows each crest before the petal settles.
+            if (0.0..0.32).contains(&age) {
+                let phase = age * std::f32::consts::TAU / 0.32;
+                lift += wave.loud as f32 * phase.sin() * (1. - age / 0.32).powi(2);
+            }
+        }
+        lift
+    }
+
     pub fn petals(&self, layer: usize) -> f32 {
         let ticks = layer as f32 * 3.6;
         let i = ticks as usize;

@@ -83,6 +83,40 @@ struct Dot {
     n: V,
     power: f32,
 }
+enum Current {
+    Patch,
+    Flute,
+    Circuit,
+    Tube,
+    Pearl,
+    Petal,
+}
+
+impl Current {
+    fn sample(&self, u: f32, v: f32, t: f32, phase: f32) -> (f32, f32) {
+        // Open coordinates slow to a stop at the boundary. Only closed coordinates wrap.
+        let drift = |x: f32, a: f32| x + 0.11 * (PI * x).sin() * a.sin();
+        let swirl = (v + 0.17 * t + 0.045 * (phase + t).sin()).fract();
+        match self {
+            Self::Patch => (drift(u, phase + t), drift(v, phase + t + PI / 2.)),
+            Self::Flute => (drift(u, phase + 1.35 * t), swirl),
+            Self::Circuit => ((u + 0.084 * t + 0.009 * (phase + t).sin()).fract(), swirl),
+            Self::Tube => (drift(u, phase + 1.1 * t), swirl),
+            Self::Pearl => (drift(u, phase + 2.3 * t), (swirl + 0.12 * t).fract()),
+            Self::Petal => {
+                // The outward current follows the ridge. It returns along either lip.
+                let a = TAU * u + 1.8 * t + 0.18 * (t + phase).sin();
+                let (s, c) = (a + 0.17 * (2. * a).sin()).sin_cos();
+                let side = if v < 0.5 { -1. } else { 1. };
+                (
+                    0.5 - 0.49 * c + 0.13 * s * s,
+                    0.25 + side * (0.14 - 0.105 * s + 0.07 * phase.cos()),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Model {
     dots: Vec<Dot>,
@@ -92,7 +126,13 @@ struct Model {
 }
 impl Model {
     // The first walk counts surface weights. Cumulative rounding allocates exactly COUNT samples.
-    fn skin(&mut self, weight: usize, power: f32, scatter: f32, f: impl Fn(f32, f32) -> V) {
+    fn skin(
+        &mut self,
+        weight: usize,
+        scatter: f32,
+        current: Current,
+        f: impl Fn(f32, f32) -> (V, f32),
+    ) {
         self.weight += weight;
         if self.total == 0 {
             return;
@@ -104,8 +144,12 @@ impl Model {
             let h = base + i;
             let u = (i as f32 + 0.5) / count as f32;
             let v = (i as f32 * 0.618034 + offset).fract();
-            let p = f(u, v);
-            let n = (f(u + 0.00035, v) - p).cross(f(u, v + 0.00035) - p).unit();
+            let phase = TAU * hash(h + 522);
+            let (u, v) = current.sample(u, v, self.t, phase);
+            let (p, power) = f(u, v);
+            let n = (f(u + 0.00035, v).0 - p)
+                .cross(f(u, v + 0.00035).0 - p)
+                .unit();
             let a = hash(h + 1837);
             let loose = if a > 0.93 {
                 4.5
@@ -115,37 +159,65 @@ impl Model {
                 1.
             };
             let noise = V(hash(h + 676), hash(h + 1729), hash(h + 4096)) * 2. - V(1., 1., 1.);
-            let p = p + (noise * scatter + p.curl(self.t * 1.7) * 0.19) * loose;
-            let crest = (0.5 + 0.5 * (6. * v * TAU + 9. * u - self.t * 2.6).cos()).powi(6);
+            let curl = p.curl(self.t * 1.35 + 0.4 * phase);
+            let p = p + noise * (scatter * loose) + (curl - n * (0.76 * n.dot(curl))) * 0.86;
+            let crest = (0.5 + 0.5 * (TAU * (2. * v + 3. * u) - self.t * 4.6).cos()).powi(6);
             let power = power * (0.88 + 0.66 * crest) * if a > 0.93 { 0.56 } else { 1. };
             self.dots.push(Dot { p, n, power });
         }
     }
     fn surface(&mut self, w: usize, f: impl Fn(f32, f32) -> V) {
-        self.skin(w, 1., 0.52, f)
+        self.skin(w, 0.52, Current::Flute, |u, v| (f(u, v), 1.))
+    }
+    fn patch(&mut self, w: usize, f: impl Fn(f32, f32) -> V) {
+        self.skin(w, 0.52, Current::Patch, |u, v| (f(u, v), 1.))
     }
     fn ball(&mut self, p: V, r: V, w: usize, power: f32) {
-        self.skin(w, power, 0.35, |u, v| {
+        self.skin(w, 0.35, Current::Pearl, |u, v| {
             let z = 2. * u - 1.;
             let d = polar((1. - z * z).max(0.).sqrt(), v * TAU, z);
-            p + V(r.0 * d.0, r.1 * d.1, r.2 * d.2)
+            (p + V(r.0 * d.0, r.1 * d.1, r.2 * d.2), power)
         })
     }
     fn seed(&mut self, p: V, r: f32) {
         self.ball(p, V(r, r, r), 210, 2.5)
     }
     fn tube(&mut self, w: usize, r: f32, twist: f32, power: f32, path: impl Fn(f32) -> V) {
-        self.skin(w, power, 0.32, |u, v| {
+        self.pipe(w, r, twist, power, Current::Tube, V(0.01, 0.12, 1.), path)
+    }
+    fn pipe(
+        &mut self,
+        w: usize,
+        r: f32,
+        twist: f32,
+        power: f32,
+        current: Current,
+        axis: V,
+        path: impl Fn(f32) -> V,
+    ) {
+        let t = self.t;
+        self.skin(w, 0.32, current, |u, v| {
             let p = path(u);
             let dir = (path(u + 0.001) - p).unit();
-            let x = dir.cross(V(0.01, 0.12, 1.)).unit();
+            let x = dir.cross(axis).unit();
             let y = x.cross(dir);
             let b = TAU * v;
-            p + (x * b.cos() + y * b.sin()) * (r * (1. + 0.14 * (5. * b + twist * u).sin()))
+            let p =
+                p + (x * b.cos() + y * b.sin()) * (r * (1. + 0.14 * (5. * b + twist * u).sin()));
+            let pulse = (0.5 + 0.5 * (TAU * 3. * u - t * 3.).cos()).powi(5);
+            (p, power * (0.9 + 0.65 * pulse))
         })
     }
     fn ring(&mut self, p: V, r: f32, width: f32, pitch: f32, w: usize) {
-        self.tube(w, width, 14., 1., |u| p + polar(r, u * TAU, 0.).x(pitch))
+        self.pipe(
+            w,
+            width,
+            2. * TAU,
+            1.,
+            Current::Circuit,
+            V(0., 0., 1.).x(pitch),
+            |u| p + polar(r, u * TAU, 0.).x(pitch),
+        )
     }
     fn lathe(&mut self, y1: f32, y2: f32, r1: f32, r2: f32, w: usize, groove: f32) {
         let t = self.t;
@@ -164,7 +236,7 @@ impl Model {
     fn block(&mut self, p: V, r: V, w: usize, angles: V) {
         for k in 0..3 {
             for s in [-1., 1.] {
-                self.surface(w / 6, |u, v| {
+                self.patch(w / 6, |u, v| {
                     let (u, v) = (2. * u - 1., 2. * v - 1.);
                     let q = match k {
                         0 => V(s, u, v),
@@ -185,42 +257,54 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
     let t = m.t;
     let a = t * 0.96;
     let b = (t * 1.52).sin();
-    let (mut pitch, mut yaw, mut roll) =
-        (-0.28 + 0.2 * b, 0.62 * (t * 1.14 + 0.6).sin(), 0.095 * b);
+    let (mut pitch, mut yaw, mut roll) = (-0.28, 0.36, 0.);
     let sides = [-1., 1.];
-    let level = voice.level();
+
     match name {
         "loop" | "breath" => {
-            m.tube(5800, 7.1 + 1.3 * b, 42., 1., |u| {
-                let q = u * TAU;
-                let h = 3. * q + a;
-                polar(29. + 11. * h.cos(), 2. * q, 16. * h.sin()).x(0.46 * a.sin())
-            });
-            m.seed(O, 6. + b);
-            roll = t * 0.53;
-            yaw = 0.41 * t.sin();
+            m.pipe(
+                5800,
+                6.6 + 0.55 * b,
+                7. * TAU,
+                1.,
+                Current::Circuit,
+                V(0., 0., 1.),
+                |u| {
+                    let q = u * TAU;
+                    let h = 3. * q;
+                    polar(30. + 12. * h.cos(), 2. * q, 16. * h.sin())
+                },
+            );
+            m.seed(O, 6. + 0.72 * (1.12 * t).sin());
+            roll = 0.48;
+            yaw = 0.22;
         }
         "helix" => {
-            m.surface(6200, |u, v| {
+            m.skin(6200, 0.52, Current::Flute, |u, v| {
                 let q = TAU * v;
-                let r = 6. + u * u * (32. + 6. * level) + 2. * (12. * q - 5. * u - a).cos();
-                polar(r, q, 51. * u - 27. + 6. * (3. * q - a).sin() * u)
-                    + polar(14. * (1. - u), TAU * u + a, 0.)
+                let wave = voice.inward(u);
+                let r = 6. + u * u * 32. + 3.6 * wave + 2. * (12. * q - 5. * u - a).cos();
+                let p = polar(r, q, 51. * u - 27. + 6. * (3. * q - a).sin() * u)
+                    + polar(14. * (1. - u), TAU * u, 0.);
+                (p, 1. + 1.25 * wave)
             });
-            m.seed(polar(9., a * 3., 12. + 10. * level), 6.);
-            m.ring(V(0., 0., 25.), 38. + 6. * level, 2., 0.09, 950);
-            yaw = 0.71 * (a + 1.25).sin();
-            roll = a;
+            m.seed(V(7., 0., 10.), 6. + 2. * voice.inward(0.));
+            m.ring(V(0., 0., 25.), 38. + 3.6 * voice.level(), 2., 0.09, 950);
+            yaw = 0.51;
         }
         "ear" => {
             for k in sides {
                 let s = m.dots.len();
-                m.surface(2400, |u, v| {
-                    polar(5. + (22. + 5. * level) * u * u, v * TAU, 33. * u)
+                m.skin(2400, 0.52, Current::Flute, |u, v| {
+                    let wave = voice.inward(u);
+                    (
+                        polar(5. + 22. * u * u + 3.5 * wave, v * TAU, 33. * u),
+                        1. + wave,
+                    )
                 });
                 m.turn(s, 0., k * 1.02, 0., O)
             }
-            m.seed(V(0., 0., 9. * level), 6.);
+            m.seed(O, 6. + 2. * voice.inward(0.));
             roll = 0.34;
         }
         "rows" => {
@@ -228,10 +312,14 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             for i in 0..7 {
                 let x = i as f32 * 12. - 36.;
                 let s = m.dots.len();
+                let lift = (-((x - bank) / 9.).powi(2)).exp();
                 for j in 0..12 {
                     let q = TAU * j as f32 / 12. + if i % 2 == 0 { a } else { -a };
-                    let r = 22. + 5. * (-((x - bank) / 9.).powi(2)).exp();
+                    let r = 22. + 5. * lift;
                     m.block(polar(r, q, 0.), V(3.3, 4.5, 3.4), 72, V(0., 0., q))
+                }
+                for d in &mut m.dots[s..] {
+                    d.power *= 1. + lift * (0.95 + 0.45 * (d.p.1 * 0.2 - age * 6.).cos());
                 }
                 m.turn(s, 0., PI / 2., 0., V(x, 0., 0.))
             }
@@ -255,35 +343,54 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 )
             }
             for y in [27., 30., -18., -23.] {
-                m.tube(340, 1.45, 14., 1.4, |u| {
-                    V(0., y, 0.) + polar(if y > 0. { 23. } else { 21. }, TAU * u, 0.).x(PI / 2.)
-                })
+                m.pipe(
+                    340,
+                    1.45,
+                    TAU * 2.,
+                    1.4,
+                    Current::Circuit,
+                    V(0., 1., 0.),
+                    |u| {
+                        V(0., y, 0.) + polar(if y > 0. { 23. } else { 21. }, TAU * u, 0.).x(PI / 2.)
+                    },
+                )
             }
             m.seed(V(0., -32., 0.), 5.);
-            yaw = t * 0.91;
-            pitch = -0.21 + 0.09 * b;
-            roll = 0.04 * b;
+            for d in &mut m.dots {
+                let V(x, y, z) = d.p;
+                let phase = if y < -31. {
+                    z.atan2(x) - 2.4 * t
+                } else {
+                    0.11 * y + 3.4 * t
+                };
+                d.power *= 0.9 + 0.86 * (0.5 + 0.5 * phase.cos()).powi(5);
+            }
+            yaw = 0.24;
         }
         "sphere" => {
+            yaw = 0.16;
+            pitch = -0.19;
+            let intensity = voice.intensity();
             for layer in 0..3 {
                 let j = layer as f32;
                 let open = voice.petals(2 - layer);
                 for k in 0..9 {
-                    m.surface(228, |u, v| {
-                        let q = TAU * k as f32 / 9.
-                            + 0.29 * j
-                            + a * if layer == 1 { -0.52 } else { 0.39 }
-                            + 0.51 * u;
+                    let angle = TAU * k as f32 / 9. + 0.29 * j;
+                    m.skin(310 - layer * 82, 0.42, Current::Petal, |u, v| {
+                        let wave = voice.expansion(t, 0.06 * (2. - j) + 0.22 * u);
+                        let u = u + 0.042 * intensity * (TAU * u).sin();
                         let w = (u * PI).sin();
-                        V(
-                            8. + (34. - j * 8. + open * 7.) * u,
-                            9. * w * (TAU * v).cos(),
+                        let p = V(
+                            8. + (34. - j * 8. + 6. * open + 0.85 * b) * u + 6. * wave,
+                            8. * w * (TAU * v).cos(),
                             -9. + 11. * j
                                 + 14. * w
-                                + (open - 0.5) * 18. * u
-                                + 3. * w * (TAU * v).sin(),
+                                + (open - 0.5) * 14. * u
+                                + 3. * w * (TAU * v).sin()
+                                + 5. * wave,
                         )
-                        .z(q)
+                        .z(angle + 0.51 * u);
+                        (p, 0.66 + 0.46 * u + 1.65 * wave + 0.16 * open)
                     })
                 }
             }
@@ -299,14 +406,17 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.turn(
                     s,
                     if k < 0. { PI } else { 0. },
-                    k * a,
+                    k * 0.24,
                     0.,
                     V(0., k * (14. + 3. * b), 0.),
                 )
             }
-            m.seed(O, 5.);
+            for d in &mut m.dots {
+                d.power *= 1. + 0.7 * ease((24. - d.p.1.abs()) / 12.) * (0.5 + 0.5 * b);
+            }
+            m.seed(O, 5. + 0.65 * b);
             roll = 0.47;
-            pitch = -0.23 + 0.08 * b;
+            pitch = -0.23;
         }
         "sink" => {
             for j in 0..22 {
@@ -326,33 +436,43 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 )
             }
             m.seed(O, 6.);
-            yaw = a;
+            m.skin(480, 0.35, Current::Flute, |u, v| {
+                let (s, c) = (TAU * u + 2.1 * t).sin_cos();
+                let rise = 0.5 - 0.5 * c;
+                let p = polar(3. + 9. * rise, TAU * v + 5. * rise, 0.).x(PI / 2.);
+                (p + V(0., -38. * rise, 0.), 0.05 + 2. * s.max(0.).powi(2))
+            });
         }
 
         "lattice" => {
             for j in 0..3 {
                 let s = m.dots.len();
-                m.surface(1870, |u, v| {
+                m.skin(1870, 0.52, Current::Circuit, |u, v| {
                     let q = TAU * u;
-                    polar(
-                        27. + 6. * (TAU * v).cos() + 9. * (3. * q + a).cos(),
-                        q,
-                        6. * (TAU * v).sin() + 14. * (3. * q + a).sin(),
+                    (
+                        polar(
+                            27. + 6. * (TAU * v).cos() + 9. * (3. * q + a).cos(),
+                            q,
+                            6. * (TAU * v).sin() + 14. * (3. * q + a).sin(),
+                        ),
+                        1.,
                     )
                 });
                 m.turn(s, j as f32 * PI / 3., 0., 0., O)
             }
-            yaw = a
         }
         "astrolabe" => {
             for j in [0., 1., 2.] {
                 let s = m.dots.len();
-                m.surface(1570, |u, v| {
+                m.skin(1570, 0.52, Current::Circuit, |u, v| {
                     let q = u * TAU;
-                    polar(
-                        39. - j * 10. + 3. * (12. * q).cos() + 3. * (v * TAU).cos(),
-                        q,
-                        4. * (v * TAU).sin(),
+                    (
+                        polar(
+                            39. - j * 10. + 3. * (12. * q).cos() + 3. * (v * TAU).cos(),
+                            q,
+                            4. * (v * TAU).sin(),
+                        ),
+                        1.,
                     )
                 });
                 m.turn(s, 0.6 + j * 0.94, a * (1. + j * 0.3), j * 1.7, O)
@@ -367,7 +487,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                         14. * (PI * u).sin() * (TAU * v).cos(),
                         14. * (5. * u).sin() + 5. * (TAU * v).sin(),
                     )
-                    .z(j * TAU / 3. + a * 2. + 1.9 * u)
+                    .z(j * TAU / 3. + 0.4 * (2. * a - 4. * u).sin() + 1.9 * u)
                 })
             }
             m.seed(O, 7.)
@@ -380,7 +500,6 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.lathe(0., 17., 13., 0., 360, 0.);
                 m.turn(s, 0.45, a, q, polar(17., q - PI / 2., 0.))
             }
-            roll = 0.54 * t
         }
         "tesseract" | "send_array" => {
             for x in sides {
@@ -395,14 +514,12 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                     }
                 }
             }
-            yaw = a;
             roll = 0.41
         }
         "hourglass" => {
             let spiral = |u: f32| polar(5. + 34. * u, 12. * u, 32. * u - 18.);
             m.tube(4900, 6., 28., 1., spiral);
-            m.seed(spiral((t * 0.36).fract()), 7.);
-            roll = a * 0.8
+            m.seed(spiral(0.5 - 0.5 * (t * 0.86).cos()), 7.);
         }
         "aperture" => {
             for i in 0..6 {
@@ -418,7 +535,6 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.turn(s, 0.47 + 0.36 * b, 0., TAU * i as f32 / 6., V(0., 0., -17.))
             }
             m.seed(O, 8.);
-            roll = a * 0.5
         }
         "prism3" => {
             let p = V(-8., -9., 0.);
@@ -437,7 +553,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             });
             m.tube(700, 4., 0., 1., |u| V(0., 0., 50. * u - 20.));
             m.seed(V(0., 0., 30.), 7.);
-            yaw = 0.85 + 0.58 * b
+            yaw = 0.85
         }
         "prompt2_c" => {
             m.block(V(0., 17., 0.), V(32., 8., 27.), 2100, O);
@@ -447,7 +563,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
         }
         "message2_c" => {
             for k in sides {
-                m.surface(2200, |u, v| {
+                m.patch(2200, |u, v| {
                     V(
                         (3. + 31. * v) * u * k,
                         85. * u - 48. - 16. * v * u,
@@ -457,7 +573,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 })
             }
             m.tube(960, 3., 0., 1., |u| V(0., 84. * u - 48., -10. * u));
-            roll = 0.87 + 0.19 * b;
+            roll = 0.87;
             pitch = -0.65
         }
         "message3_a" => {
@@ -468,7 +584,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.turn(
                     s,
                     if k > 0. { 0. } else { PI },
-                    k * a,
+                    k * 0.24,
                     0.,
                     V(0., k * (8. + 4. * b), 0.),
                 )
@@ -502,26 +618,26 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                     1720,
                 )
             }
-            roll = -0.62 + a * 0.28
+            roll = -0.62
         }
         "globe3_c" => {
             for j in 0..4 {
                 let p = polar(
                     29.,
-                    j as f32 * TAU / 4. + a,
+                    j as f32 * TAU / 4. + 0.22 * (a + j as f32).sin(),
                     if j % 2 == 1 { 15. } else { -15. },
                 );
                 m.ball(p, V(10., 10., 10.), 780, 1.);
                 m.tube(580, 3., 0., 1., |u| {
-                    p * u + polar(7. * (u * PI).sin(), a + u * 4., 0.)
+                    p * u + polar(5. * (u * PI).sin(), a + u * 4., 0.)
                 })
             }
             m.seed(O, 8.)
         }
         "overlook3_b" => {
             for j in [0., 1., 2.] {
-                m.tube(1720, 5.9, 28., 1., |u| {
-                    let q = TAU * j / 3. + a * 2. + 8. * u;
+                m.pipe(1720, 5.9, 28., 1., Current::Tube, V(0., 1., 0.), |u| {
+                    let q = TAU * j / 3. + 0.6 * (a - 6. * u).sin() + 8. * u;
                     V(19. * q.cos(), 74. * u - 37., 18. * q.sin())
                 })
             }
@@ -532,7 +648,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             for k in sides {
                 m.ring(V(0., k * 30., 0.), 24., 5., PI / 2., 970)
             }
-            m.tube(1900, 2.4, 0., 1., |u| {
+            m.pipe(1900, 2.4, 0., 1., Current::Tube, V(0., 1., 0.), |u| {
                 V(
                     22. * (37. * u + a).cos(),
                     49. * u - 24.,
@@ -554,7 +670,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             }
             m.lathe(-42., -24., 15., 19., 1200, 1.3);
             m.seed(V(0., 40., 8.), 3.);
-            roll = 0.56 + 0.15 * b
+            roll = 0.56
         }
         "writing2_b" => {
             m.lathe(-32., 20., 10., 10., 2320, 1.6);
@@ -566,7 +682,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
         "read7_a" => {
             for j in -3..=3 {
                 let q = j as f32 * 0.48 + if j == 0 { 1.26 * b } else { 0. };
-                m.surface(595, |u, v| {
+                m.patch(595, |u, v| {
                     V(0., (v - 0.5) * 52., 43. * u).y(q) + V(0., 0., 6. * (PI * u).sin() - 15.)
                 });
                 m.tube(245, 1.1, 0., 1.3, |u| {
@@ -575,10 +691,10 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             }
             m.tube(700, 4., 0., 1., |u| V(0., 54. * u - 27., -15.));
             pitch = -0.89;
-            yaw = 0.36 * b
+            yaw = 0.18
         }
         "read7_b" => {
-            m.surface(3100, |u, v| {
+            m.patch(3100, |u, v| {
                 V(58. * u - 29., 49. * v - 24., 6. * (u * 5. + a).sin())
             });
             for k in sides {
@@ -597,7 +713,6 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.ball(V(k * 21., -30., -10. * k), V(9., 9., 9.), 600, 1.)
             }
             m.ball(V(0., 33., 0.), V(10., 10., 10.), 700, 1.);
-            yaw = 0.8 * a.sin()
         }
         "eye2_c" => {
             for i in [0., 1., 2.] {
@@ -655,7 +770,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 }
             }
             m.tube(1200, 12., 0., 1., |u| V(0., 0., 36. * u - 18.));
-            yaw = 0.52 + 0.37 * b
+            yaw = 0.52
         }
         "film3_c" => {
             m.block(V(-7., 9., 0.), V(21., 14., 14.), 1800, O);
@@ -670,15 +785,15 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
         }
         "spinner2_b" => {
             for q in [0., PI] {
-                m.tube(2350, 5., 0., 1., |u| {
-                    polar(28., TAU * u + a + q, 15. * (TAU * u * 2. + a).sin())
+                m.pipe(2350, 5., 0., 1., Current::Circuit, V(0., 0., 1.), |u| {
+                    polar(28., TAU * u + q, 15. * (TAU * u * 2.).sin())
                 });
-                m.seed(polar(28., 2. * a + q, 15. * (3. * a).sin()), 8.)
+                m.seed(polar(28., 2. * a + q, 15. * (4. * a).sin()), 8.)
             }
             pitch = 0.9
         }
         "spinner2_c" => {
-            m.tube(4350, 6., 0., 1., |u| {
+            m.pipe(4350, 6., 0., 1., Current::Tube, V(0., 1., 0.), |u| {
                 V(
                     22. * (16. * u + 3. * a).cos(),
                     70. * u - 35.,
@@ -729,11 +844,12 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             });
             m.ring(O, 30., 3., 0., 1120);
             m.tube(1300, 3.7, 0., 2., |u| {
-                if u < 0.35 {
-                    V(-18. + 37. * u, 42. * u, 5.)
-                } else {
-                    V(-5. + 37. * (u - 0.35), 15. - 46. * (u - 0.35), 5.)
-                }
+                let corner = u - 0.35;
+                V(
+                    -18. + 37. * u,
+                    15. - 2. * corner - 44. * corner.hypot(0.05),
+                    5.,
+                )
             })
         }
         "chest2_a" => {
@@ -768,7 +884,7 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 let s = m.dots.len();
                 m.lathe(-4., 4., 23., 23., 440, 1.);
                 m.ring(O, 22., 3., PI / 2., 510);
-                m.turn(s, 0., a, 0., V(j * 4. * b, j * 13., 0.))
+                m.turn(s, 0., 0., 0., V(j * 4. * b, j * 13., 0.))
             }
             pitch = -0.5
         }
@@ -778,7 +894,13 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 m.lathe(-4., 4., 20., 20., 840, 1.);
                 m.ring(O, 18., 4., PI / 2., 1180);
                 m.seed(O, 7.);
-                m.turn(s, PI / 2., k * a, 0., V(k * 20., k * 11., k * 6.))
+                m.turn(
+                    s,
+                    PI / 2.,
+                    k * (0.42 + 0.32 * b),
+                    0.,
+                    V(k * 20., k * 11., k * 6.),
+                )
             }
         }
         "exclaim2_a" => {
@@ -786,7 +908,6 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             m.lathe(-42., -33., 2., 13., 730, 2.2);
             m.ball(V(0., 29., 0.), V(10., 10., 10.), 1100, 1.);
             m.ring(V(0., 30., 0.), 19., 2.8, PI / 2., 850);
-            yaw = a
         }
         "sword3_a" => {
             m.lathe(-46., -28., 0., 9., 670, 0.);
@@ -798,7 +919,13 @@ fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
         }
         _ => unreachable!("Unknown sculpture {name}"),
     }
-    m.turn(0, pitch, yaw, roll, O);
+    m.turn(
+        0,
+        pitch + 0.025 * (0.81 * t).sin(),
+        yaw + 0.03 * (0.66 * t).sin(),
+        roll,
+        O,
+    );
 }
 
 fn cell([x, y, ..]: Point) -> usize {
@@ -958,5 +1085,84 @@ impl Flow {
             goal[0] -= bend * old[1];
             goal[1] += bend * old[0];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DT;
+
+    fn distance(a: V, b: V) -> f32 {
+        (a - b).dot(a - b).sqrt()
+    }
+
+    #[test]
+    fn currents_change_internal_distances_without_jumps() {
+        for &name in ["loop", "sphere", "ear", "helix"]
+            .iter()
+            .chain(crate::thinking::FORMS)
+            .chain(crate::sketch::NAMES)
+        {
+            let mut flow = Flow::default();
+            let mut voice = Voice::new();
+            let mut first = Vec::new();
+            let mut prev = Vec::new();
+            let mut max_step = 0_f32;
+            let mut goals = [[0.; 4]; COUNT];
+            let mut held = goals;
+            for i in 0..=60 {
+                let t = 8. + i as f32 * DT;
+                voice.step(t, if i % 24 < 8 { 1. } else { 0. }, name == "sphere");
+                flow.update(name, t, t, &voice, &mut goals, &mut held, false);
+                let points: Vec<_> = flow.model.dots.iter().map(|d| d.p).collect();
+                if i == 0 {
+                    first = points.clone();
+                }
+                for (&a, &b) in points.iter().zip(&prev) {
+                    max_step = max_step.max(distance(a, b));
+                }
+                prev = points;
+            }
+            // A rigid transform preserves every pair distance before projection.
+            let changed = (0..COUNT)
+                .filter(|&i| {
+                    let j = (i + 397) % COUNT;
+                    (distance(first[i], first[j]) - distance(prev[i], prev[j])).abs() > 1.
+                })
+                .count();
+            assert!(changed > COUNT * 7 / 10, "{name} changed {changed} pairs");
+            assert!(max_step < 6.5, "{name} stepped {max_step}");
+        }
+    }
+
+    #[test]
+    fn speech_and_mic_waves_travel_through_the_sculpture() {
+        let mut voice = Voice::new();
+        for i in 0..32 {
+            voice.step(6. + i as f32 * DT, if i == 0 { 1. } else { 0. }, false);
+            assert!((voice.inward(1. - i as f32 / 31.) - 1.).abs() < 0.00001);
+        }
+        let mut quiet = Voice::new();
+        for i in 0..9 {
+            let now = 7. + i as f32 * DT;
+            voice.step(now, 1., true);
+            quiet.step(now, 0., true);
+        }
+        assert!(voice.expansion(7.14, 0.08) > 0.4);
+        assert_eq!(voice.expansion(7.14, 0.24), 0.);
+        let sphere = |v| {
+            let mut flow = Flow::default();
+            let mut goals = [[0.; 4]; COUNT];
+            let mut held = goals;
+            flow.update("sphere", 7.14, 0., v, &mut goals, &mut held, false);
+            flow.model.dots
+        };
+        let moved = sphere(&voice)
+            .iter()
+            .zip(sphere(&quiet))
+            .filter(|(a, b)| distance(a.p, b.p) > 2.)
+            .count();
+        assert!(moved > COUNT / 3);
     }
 }
