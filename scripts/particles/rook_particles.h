@@ -73,6 +73,7 @@ bool rook_metal_engine_set_label(MetalEngine *state,
     uint32_t width, uint32_t height, float logical_scale);
 bool rook_metal_engine_clear_label(MetalEngine *state,
     const uint8_t *thread_id, size_t thread_id_len);
+bool rook_metal_engine_layout(MetalEngine *state, uint8_t *out_layout, size_t cap, size_t *len);
 bool rook_metal_engine_tick(MetalEngine *state, float dt_sec, uint32_t width, uint32_t height,
     float scale, float top, uint8_t *out_layout, size_t out_layout_cap, size_t *out_layout_len);
 int32_t rook_metal_engine_hit_test(MetalEngine *state, float x, float y);
@@ -83,6 +84,10 @@ void rook_metal_engine_free(MetalEngine *state);
 /*
 Send one UTF-8 JSON object per command. Check layout.capabilities before using new commands.
 "scene_snapshot_v3" accepts one atomic scene revision. "effects_v3" accepts named one-shot events.
+"neural_synapse_v1" supports the points manifest selector "choreography":"neural_synapse".
+The optional child_ids array aligns with moons. Missing child IDs use their sibling index.
+Use status "asking" until the thread receives an answer. Set orrery.persistent_labels for Peek.
+If a planet has compact_index, display this one-based number until the user focuses the name.
 "shimmer" enables containment_break. Older engines accept the individual commands below.
 
 {"cmd":"snapshot","revision":1,"mode":"peek",

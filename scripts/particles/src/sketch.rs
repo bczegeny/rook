@@ -121,6 +121,7 @@ pub fn targets(
     start: Option<&[[f32; 4]]>,
     gates: &mut [f32],
     out: &mut [[f32; 4]],
+    neural: bool,
 ) -> bool {
     let (Ok(index), Some(out)) = (NAMES.binary_search(&name), out.get_mut(..GRAINS)) else {
         return false;
@@ -130,13 +131,15 @@ pub fn targets(
     }
     let seed = &SEEDS.get_or_init(seeds)[index];
     if !seed.delays.is_empty() {
+        // Neural forms use the common spring flight instead of departing from the loop again.
+        let advance = if neural { seed.lock() } else { 0. };
         let start = start.and_then(|rows| rows.get(..GRAINS));
         sketch(
             persp.unwrap_or(seed.persp),
             name,
             seed,
-            now,
-            age,
+            now + advance,
+            age + advance,
             start,
             out,
         );
@@ -156,6 +159,23 @@ pub fn targets(
         target[1] = target[1] * scale + dy;
     }
     true
+}
+
+// Follow the pen or edit cursor in its moving coordinate system.
+pub(crate) fn pen_phase(name: &str, now: f32, age: f32) -> impl Fn(usize) -> (f32, f32) {
+    let seed = &SEEDS.get_or_init(seeds)[NAMES.binary_search(&name).unwrap()];
+    let shift = seed.phase(now, age);
+    let nib = name == "writing2_a";
+    move |i| {
+        let row = seed.phased(i, shift);
+        if nib && row[1] == 2. {
+            (1. + row[4] / 48., 1.)
+        } else if !nib && row[1] == 3. {
+            (0.5 + row[4] / 12., 1.)
+        } else {
+            (0., 0.)
+        }
+    }
 }
 
 fn xyz(a: &[f32]) -> V3 {

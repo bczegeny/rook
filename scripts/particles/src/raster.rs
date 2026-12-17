@@ -2,6 +2,7 @@ use wgpu::*;
 pub const SHADER: &str = concat!(
     include_str!("uniforms.wgsl"),
     include_str!("motion.wgsl"),
+    include_str!("neural.wgsl"),
     include_str!("effects.wgsl"),
     include_str!("bang.wgsl"),
     include_str!("strand.wgsl"),

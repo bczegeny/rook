@@ -137,7 +137,12 @@ impl Pack {
         apply(&mut look, &devs()["look"]);
         apply(&mut look, &custom["look"]);
         look[49][3] = std::env::var("ROOK_LOOP_STYLE").ok().and_then(|v| loop_style(&v)).unwrap_or(6.);
+        // The last component of the paper row is reserved for native choreography.
+        look[50][3] = (custom["choreography"].text() == Some("neural_synapse")) as u8 as f32;
         Some(Self { look, custom })
+    }
+    pub fn neural(&self) -> bool {
+        self.look[50][3] == 1.
     }
     pub fn form(&self, name: &str) -> Form {
         let f = self.entry("forms", name);

@@ -50,7 +50,16 @@ impl Presence {
         // Decode the shared seeds before the first frame deadline.
         let mut warm = [[0.; 4]; 640];
         thinking::targets(Default::default(), "rook", 0., 0., &mut warm);
-        sketch::targets(None, "read7_a", 0., 0., None, &mut [0.; 640], &mut warm);
+        sketch::targets(
+            None,
+            "read7_a",
+            0.,
+            0.,
+            None,
+            &mut [0.; 640],
+            &mut warm,
+            false,
+        );
         genesis::targets(0., 0., &mut warm);
         card::targets(0., 0., -1., 384., 192., 0, 0., &mut warm);
         Self {
@@ -190,6 +199,21 @@ impl Presence {
         }
     }
 
+    pub fn soma_modes(&self, tick: u64) -> [f32; 4] {
+        let pose = |name| match name {
+            "send_genesis" => 1.,
+            "breath" => 2.,
+            "sink" => 3.,
+            _ => 0.,
+        };
+        [
+            pose(self.name),
+            pose(self.old.0),
+            tick.saturating_sub(self.old.1) as f32 * DT,
+            0.,
+        ]
+    }
+
     pub fn update(&mut self, t: &Timeline) {
         let tick = t.tick;
         let now = 6. + tick as f32 * DT;
@@ -213,6 +237,9 @@ impl Presence {
         }
         let age = self.age(tick);
         let name = self.name;
+        let neural = self.pack.neural();
+        let still = neural && t.orbit.reduced;
+
         let boom = name == "send_genesis";
         let home = name == "loop" || boom;
         let error = name == "sink";
@@ -270,8 +297,16 @@ impl Presence {
                 0.2,
             )
         }
-        let delay = if boom { 0.30 } else { self.delay() };
-        let fly = if boom && self.old.0 != "loop" {
+        let delay = if still || neural && error {
+            0.
+        } else if boom {
+            0.30
+        } else {
+            self.delay()
+        };
+        let fly = if still || neural && error {
+            0.
+        } else if boom && self.old.0 != "loop" {
             0.16
         } else if home || voiced(name) {
             0.
@@ -307,7 +342,7 @@ impl Presence {
             self.glare,
         ];
         self.kick = [-1.; 4];
-        if !home && age >= 0.3 * self.delay() + fly + 0.45 {
+        if !home && !neural && age >= 0.3 * self.delay() + fly + 0.45 {
             self.loose += 16. * DT;
             if self.loose >= 1. {
                 self.loose -= 1.;
@@ -326,6 +361,20 @@ impl Presence {
             }
             let out = &mut out[..640];
             let form = self.pack.form(n);
+            if neural && matches!(n, "loop" | "breath" | "send_genesis" | "sink") {
+                return 640;
+            }
+            let now = if still && n != "frame" {
+                6.
+            } else if neural && n == "cloud" {
+                age.min(0.7)
+            } else {
+                now
+            };
+            let age = if still && n != "frame" { 3. } else { age };
+            if neural && crate::neural::targets(n, now, age, &self.voice, out) {
+                return 640;
+            }
             match n {
                 "loop" => (),
                 "frame" => {
@@ -343,7 +392,7 @@ impl Presence {
                 n if voiced(n) => {
                     self.voice.targets(form, n, now, out);
                     if self.light && n == "sphere" {
-                        for p in out {
+                        for p in out.iter_mut() {
                             p[2] *= 0.7
                         }
                     }
@@ -356,17 +405,20 @@ impl Presence {
                             None
                         };
                         assert!(
-                            sketch::targets(form.persp, n, now, age, from, gates, out),
+                            sketch::targets(form.persp, n, now, age, from, gates, out, neural),
                             "Missing evaluator for {n}"
                         );
                     }
                 }
             }
+            if neural && !still {
+                crate::neural::contact(n, now, age, out);
+            }
             640
         };
         self.gates.fill(0.);
         self.count = evaluate(name, age, &mut self.gates, &mut self.goals);
-        if self.mode[2] == 2. && age < 0.31 * self.motion[1] {
+        if self.mode[2] == 2. && (neural || age < 0.31 * self.motion[1]) {
             evaluate(
                 self.old.0,
                 tick.saturating_sub(self.old.1) as f32 * DT,
@@ -375,6 +427,17 @@ impl Presence {
             );
         }
         self.strands.clear();
+        if neural {
+            if name == "helix" || self.old.0 == "helix" && self.mode[2] == 2. {
+                for side in [0, 256] {
+                    for i in 0..64 {
+                        let [x, y, b, z] = crate::neural::receptor(side + 64 + i, &self.voice);
+                        self.strands.push([x, y, z, b, level, 0.32]);
+                    }
+                }
+            }
+            return;
+        }
         if name == "helix" || self.old.0 == "helix" && age < 1.0 {
             if name != "helix" && self.mode[2] == 0. {
                 self.voice.targets(

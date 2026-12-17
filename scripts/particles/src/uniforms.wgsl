@@ -13,6 +13,7 @@ struct PresenceUniform {
     rest_y: f32, form_y: f32, loop_scale: f32, envelope: f32,
     shift_y: f32, held_y: f32, voice_mode: f32, active_count: u32,
     carry_velocity: vec2f, scene_mode: u32, version: u32,
+    soma: vec4f,
 }
 struct OrbitUniform {
     center: vec2f, radii: vec2f,

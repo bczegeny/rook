@@ -2350,3 +2350,166 @@ fn planet_trails_match_family_colors() {
         vec![1, 2, 3, 0]
     );
 }
+
+const NEURAL: &[u8] = include_bytes!("../../../themes/neural-synapse/manifest.json");
+
+#[test]
+fn neural_forms_and_spatial_contacts() {
+    let mut p = Presence::new([0.85, 0.035, 1., 1.]);
+    p.pack = Pack::new(Json::parse(NEURAL).unwrap()).unwrap();
+    assert!(p.pack.neural());
+    assert_eq!(p.pack.look[45][2], 0.08);
+    assert_eq!(p.pack.state("send", 0), "send_genesis");
+    assert_eq!(p.pack.state("result", 0), "cloud");
+    let mut time = Timeline::new(vec![], false, false);
+    for name in [
+        "hourglass",
+        "aperture",
+        "prism",
+        "globe",
+        "globe3_a",
+        "tesseract",
+        "prompt2_c",
+        "message2_c",
+        "book2_a",
+        "overlook3_b",
+        "writing2_a",
+        "read7_a",
+        "git4_d",
+        "eye2_c",
+        "cog2_a",
+        "tiles2_a",
+        "film2_b",
+        "spinner2_b",
+        "power2_a",
+        "cloud",
+    ] {
+        p.select(name, time.tick + 1);
+        time.tick += 160;
+        p.update(&time);
+        assert_eq!(p.name, name);
+        let mut changed = false;
+        for step in 0..15 {
+            let mut rows = p.goals[..640].to_vec();
+            let age = step as f32 * 0.05;
+            crate::neural::contact(
+                name,
+                6. + time.tick as f32 * DT - 159. * DT + age,
+                age,
+                &mut rows,
+            );
+            assert!(rows.iter().flatten().all(|v| v.is_finite()));
+            changed |= rows.iter().zip(&p.goals).any(|(a, b)| a[2] > b[2]);
+        }
+        assert!(changed, "{name}");
+    }
+    for name in [
+        "helix",
+        "ear",
+        "rows",
+        "sphere",
+        "rook",
+        "lattice",
+        "astrolabe",
+        "spinner2_a",
+        "question",
+    ] {
+        p.select(name, time.tick + 1);
+        time.tick += 60;
+        p.update(&time);
+        assert!(
+            p.goals[..640]
+                .iter()
+                .all(|v| v[2] > 0. && v.iter().all(|x| x.is_finite())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn neural_flights_and_live_switch() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, &[]).unwrap();
+    assert!(h.layout().contains("neural_synapse_v1"));
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"peek","orrery":{"want_open":true,"persistent_labels":true},"threads":[{"id":"a","status":"asking","name_half":30,"moons":[0.2],"child_ids":["c"]},{"id":"b","name_half":40}]}"#).unwrap();
+    h.command(br#"{"cmd":"loop_style","value":"classic"}"#)
+        .unwrap();
+    h.command(
+        br#"{"cmd":"manifest","manifest":{"kind":"points","choreography":"neural_synapse"}}"#,
+    )
+    .unwrap();
+    assert!(h.tick(1., None, 1., 0., 0.));
+    let phase = h.gpu.time.orbit.trace_phase();
+    let rows = |h: &EngineHandle| {
+        let data = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&data).to_vec()
+    };
+    let resting = rows(&h);
+    assert!(resting[640 + 63][11] < 0.);
+    assert!(resting[640][11] > 0.);
+    assert!(resting[640 + 160][2] > 0.);
+    assert!(h.gpu.time.orbit.bodies()[1][10] > 0.);
+    h.command(br#"{"cmd":"effect","effect":"launch","event_id":1,"thread_id":"b"}"#)
+        .unwrap();
+    assert!(h.tick(0.85, None, 1., 0., 0.));
+    let wave = rows(&h);
+    assert!(wave[976..1456].iter().any(|g| g[2] > 0.));
+    assert!(h.tick(1., None, 1., 0., 0.));
+    assert_eq!(h.gpu.time.orbit.trace_phase(), phase);
+    // A packet behind the rear name is deliberately masked. Sample the unobstructed front path.
+    h.command(br#"{"cmd":"effect","effect":"send","event_id":2,"thread_id":"a"}"#)
+        .unwrap();
+    assert!(h.tick(0.35, None, 1., 0., 0.));
+    let packet = rows(&h);
+    assert!(
+        packet[976..1048]
+            .iter()
+            .all(|g| g[2] > 0. && g.iter().all(|x| x.is_finite()))
+    );
+    h.command(br#"{"cmd":"manifest","manifest":null}"#).unwrap();
+    assert_eq!(h.gpu.presence.pack.look[49][3], 0.);
+    assert_eq!(h.gpu.throws.len(), 1);
+    assert!(h.tick(0.1, None, 1., 0., 0.));
+    assert_ne!(h.gpu.time.orbit.trace_phase(), phase);
+    assert_eq!(h.gpu.time.orbit.bodies()[1][10], 0.);
+    h.command(
+        format!(
+            r#"{{"cmd":"manifest","manifest":{}}}"#,
+            std::str::from_utf8(NEURAL).unwrap()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    h.command(br#"{"cmd":"effect","effect":"complete","event_id":3,"thread_id":"b"}"#)
+        .unwrap();
+    assert!(h.tick(2., None, 1., 0., 0.));
+    assert!(rows(&h)[816..976].iter().all(|p| p[2] < 0.002));
+}
+
+#[test]
+fn neural_reduced_motion_keeps_the_two_beats_in_place() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, NEURAL).unwrap();
+    h.command(br#"{"cmd":"snapshot","revision":1,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"family":2,"moons":[0.2]}],"colors":"family"}"#).unwrap();
+    assert!(h.tick(1., None, 1., 0., 0.));
+    h.command(br#"{"cmd":"snapshot","revision":2,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"family":2,"moons":[0.2],"status":"asking"}],"colors":"family"}"#).unwrap();
+    let sample = |h: &mut EngineHandle, ticks: u32| {
+        assert!(h.tick(ticks as f32 * DT, None, 1., 0., 0.));
+        let data = read(&h.gpu, &h.gpu.rows);
+        let rows = bytemuck::cast_slice::<_, [f32; 12]>(&data);
+        assert!((rows[800 + 10][9] - 9.35).abs() < 0.001);
+        assert_eq!(rows[704][9], 1.);
+        assert!(rows[640][11] > 0. && rows[668][11] > 0.);
+        (rows[641][11], rows[640][..2].to_vec())
+    };
+    let (first, xy) = sample(&mut h, 12);
+    let (second, other) = sample(&mut h, 15);
+    assert!(first > 0.95 && (0.55..0.65).contains(&second));
+    assert_eq!(xy, other);
+    assert_eq!(sample(&mut h, 40).0, 0.);
+    assert!((sample(&mut h, 89).0 - first).abs() < 0.001);
+    h.command(br#"{"cmd":"snapshot","revision":3,"reduced_motion":true,"orrery":{"want_open":true},"threads":[{"id":"a","seed":0,"status":"working"}]}"#).unwrap();
+    assert!(h.tick(0.16, None, 1., 0., 0.));
+    let data = read(&h.gpu, &h.gpu.rows);
+    assert_eq!(bytemuck::cast_slice::<_, [f32; 12]>(&data)[640][11], 0.);
+}

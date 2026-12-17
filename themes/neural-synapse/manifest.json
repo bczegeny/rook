@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "name": "neural-synapse",
+  "title": "Neural Synapse",
+  "kind": "points",
+  "base": "devs",
+  "choreography": "neural_synapse",
+  "description": "Gold fibers connect Rook to each thread. A flash creates a connection. Later messages follow the same path.",
+  "palette": {
+    "gold": "#E8B04A",
+    "champagne": "#FFE8A3",
+    "core": "#FFF3D6",
+    "deep_blue": "#2476FF",
+    "electric_cyan": "#58D8FF",
+    "white_hot": "#F2FBFF",
+    "signal_gold": "#FFD46B",
+    "waiting": "#FFAE46",
+    "waiting_red": "#F06642",
+    "error": "#E05232",
+    "ink": "#0B0B12"
+  },
+  "icons": {
+    "cascade": {"form": "send_genesis"},
+    "tesseract": {"form": "tesseract"},
+    "power": {"form": "power"},
+    "web": {"cycle": ["globe3_a", "globe3_c"]},
+    "command": {"form": "prompt2_c"},
+    "message": {"cycle": ["message2_c", "message3_a"]},
+    "memory": {"form": "book2_a"},
+    "writing": {"cycle": ["writing2_a", "writing2_b"]},
+    "reading": {"cycle": ["read7_a", "read7_b"]},
+    "skill": {"form": "cog2_a"},
+    "result": {"form": "cloud"}
+  },
+  "states": {
+    "send": "cascade",
+    "open": "vortex",
+    "search": "globe",
+    "waiting": "card",
+    "result": "result"
+  },
+  "transition": {"kind": "flight", "seconds": 0.35},
+  "look": {
+    "sparkle_fraction": 0.08,
+    "bloom_threshold": 0.46,
+    "bloom_knee": 0.34,
+    "bloom_strength": 0.48,
+    "tonemap_exposure": 1.52,
+    "blue_max_share": 0,
+    "dark": {
+      "tones_lin": [[0.81, 0.43, 0.069], [1, 0.66, 0.15], [1, 0.81, 0.37]],
+      "accent_lin": [0.097, 0.687, 1],
+      "ember_lin": [0.745, 0.084, 0.032],
+      "spark_lin": [1, 0.896, 0.672]
+    }
+  }
+}

@@ -116,6 +116,14 @@ pub fn targets(form: Form, name: &str, now: f32, age: f32, out: &mut [[f32; 4]])
     true
 }
 
+pub(crate) fn corner_phase(i: usize) -> (f32, f32) {
+    let index = FORMS.iter().position(|&name| name == "tesseract").unwrap();
+    let [x, y, z, ..] = seeds()[index * (GRAINS + 1) + 1 + i];
+    let high = x.abs().max(y.abs()).max(z.abs());
+    let low = x.abs().min(y.abs()).min(z.abs());
+    ((high - 17.5) / 17.5, (1. - (high - low) / 3.).max(0.))
+}
+
 fn evaluate(points: &[Seed], out: &mut [[f32; 4]], target: impl Fn(Seed) -> [f32; 4]) {
     for (point, row) in points.iter().zip(out) {
         *row = target(*point);

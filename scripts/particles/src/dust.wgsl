@@ -153,7 +153,7 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_dust(vertex, gid, spark, g);
     }
     let scale = viewport.scale;
@@ -162,7 +162,7 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let share = icon.style.y;
     let grow = icon.style.z;
     let size_k = icon.style.w;
-    let err = icon.mode.w;
+    let err = select(icon.mode.w,0.0,neural() && slot>=icon.active_count);
 
     var out: DustOut;
     out.world = vec4f(0.0);
@@ -237,6 +237,12 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
+    if neural() {
+        if g.a2.w<0.0 {col = vec3f(0.90,0.966,1.0)*d_val*intensity;}
+        if slot>=icon.active_count && g.a2.w>0.0 {
+            col = mix(vec3f(1.0,0.423,0.061),vec3f(0.87,0.117,0.055),saturate(g.a2.w))*d_val;
+        }
+    }
     out.color = icon_color(slot, a0.xy, col);
     out.falloff = falloff;
     return out;
@@ -268,14 +274,14 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
-    if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
+    if (!neural() && loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_paper(vertex, gid, shadow, g);
     }
     let scale = viewport.scale;
     let intensity = icon.style.x;
     let grow = icon.style.z;
     let size_k = icon.style.w;
-    let err = icon.mode.w;
+    let err = select(icon.mode.w,0.0,neural() && slot>=icon.active_count);
 
     var out: PaperOut;
     out.world = vec4f(0.0);
@@ -353,6 +359,13 @@ fn paper(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: 
     let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale + l_off, rad, stretch, vdir);
     out.position = q.position;
     out.uv = q.uv;
+    if neural() && !shadow {
+        if g.a2.w<0.0 {col = look.core.rgb;}
+        if slot>=icon.active_count && g.a2.w>0.0 {
+            col = mix(vec3f(1.0,0.682,0.275),vec3f(0.941,0.4,0.259),saturate(g.a2.w));
+        }
+        alpha *= smoothstep(0.0,0.45,d_val);
+    }
     out.color = col;
     if !shadow { out.color = icon_color(slot, a0.xy, col); }
     out.alpha = alpha;

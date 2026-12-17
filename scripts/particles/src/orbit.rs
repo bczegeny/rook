@@ -2,6 +2,8 @@ use std::f64::consts::{PI, TAU};
 
 use crate::json::{Json, quote};
 
+mod neural;
+
 pub const PLANETS: usize = 16;
 pub const MOONS: usize = 6;
 // Body storage holds the planets, moon slots, orbit dimensions and grain ranges.
@@ -224,6 +226,7 @@ pub(crate) struct ThreadSpec {
     lap: Option<f64>,
     seed: u32,
     moons: Vec<f64>,
+    child_ids: Vec<String>,
     name_half: f64,
     status: Option<String>,
     kind: u32,
@@ -284,7 +287,18 @@ impl ThreadSpec {
                     moons.push(f64::from(size));
                 }
             }
+            let mut child_ids = Vec::new();
+            if v["child_ids"] != Json::Null {
+                let ids = v["child_ids"].list()?;
+                if ids.len() > MOONS {
+                    return None;
+                }
+                for child in ids {
+                    child_ids.push(child.text().filter(|id| id.len() <= 800)?.to_owned());
+                }
+            }
             threads.push(Self {
+                child_ids,
                 id,
                 size,
                 family,
@@ -328,6 +342,7 @@ struct Planet {
     moon_sizes: Vec<f64>,
     id: PlanetId,
     landed: bool,
+    node: neural::Node,
     family: Option<u32>,
     hue: u32,
     kind: usize,
@@ -369,6 +384,7 @@ impl Planet {
             moon_sizes: vec![moon0, moon1],
             id: PlanetId::Legacy(0),
             landed: false,
+            node: Default::default(),
             family: None,
             hue: 0,
             kind: 0,
@@ -404,6 +420,11 @@ pub(crate) struct LabelPlacement {
 
 pub struct Orbit {
     pub(crate) y: f32,
+    pub(crate) tick: u64,
+    pub(crate) neural: bool,
+    pub(crate) reduced: bool,
+    pub(crate) persistent_labels: bool,
+    pub(crate) label_bounds: [f64; 2],
     fits: [Fit; 2],
     targets: [Fit; 2],
     velocities: [Fit; 2],
@@ -442,6 +463,11 @@ impl Orbit {
     fn from_planets(planets: Vec<Planet>, phase: f64, crescent: bool, fits: [Fit; 2]) -> Self {
         let mut orbit = Self {
             y: 0.,
+            tick: 0,
+            neural: false,
+            reduced: false,
+            persistent_labels: false,
+            label_bounds: [-224., 224.],
             fits,
             targets: fits,
             velocities: [Fit::default(); 2],
@@ -576,7 +602,7 @@ impl Orbit {
             };
             p.place(size, fit);
         }
-        self.name_spans = place_names(&self.planets, fit);
+        self.place_labels();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -627,9 +653,16 @@ impl Orbit {
                 p.lift = old.lift;
                 p.behind = old.behind;
             }
+            p.node = neural::Node::inherit(self, spec);
             planets.push(p);
         }
         let mut next = Self::from_planets(planets, self.trace_phase, self.crescent, self.fits);
+        next.tick = self.tick;
+        next.neural = self.neural;
+        next.reduced = self.reduced;
+        next.persistent_labels = self.persistent_labels;
+        next.label_bounds = self.label_bounds;
+        next.assign_numbers();
         if open {
             next.population = self.population;
             next.population.target = next.len() as f64;
@@ -651,9 +684,12 @@ impl Orbit {
                     );
                 }
             }
-            next.name_spans = place_names(&next.planets, next.fit());
+            next.place_labels();
         }
         next.y = self.y;
+        if next.neural && !open {
+            next.place_labels();
+        }
         next.targets = self.targets;
         next.velocities = self.velocities;
         next
@@ -715,6 +751,19 @@ impl Orbit {
     // Keep each system contiguous so the GPU can reduce all its grains to one trail scale.
     pub(crate) fn grains(&mut self, templates: &[Seed]) -> Vec<Seed> {
         let mut rows = templates[..640].to_vec();
+        if self.neural {
+            for (i, planet) in self.planets.iter_mut().enumerate() {
+                let start = rows.len();
+                for j in 0..160 + 16 * planet.node.slots() {
+                    let mut seed = [0.; 16];
+                    seed[1] = i as f32;
+                    seed[2] = j as f32;
+                    rows.push(seed);
+                }
+                planet.range = [start, rows.len()];
+            }
+            return rows;
+        }
         rows.extend(templates[640..].iter().filter(|s| s[0] == 1.).copied());
         for (i, p) in self.planets.iter_mut().enumerate() {
             let start = rows.len();
@@ -768,7 +817,11 @@ impl Orbit {
         let hovered = f64::from(u8::from(self.hover.is_some()));
         self.hover_k += (hovered - self.hover_k) * (1.0 - (-dt / 0.3).exp());
         self.hover_a = ramp(self.hover_a, hovered, dt / 0.25);
-        let pace = dt * (1. - self.hover_k);
+        let pace = if self.neural {
+            0.
+        } else {
+            dt * (1. - self.hover_k)
+        };
         self.sway += pace;
         if self.targets[self.crescent as usize].span == TAU {
             self.trace_phase += 0.09 * pace * (1. + 9. * smooth(f64::from(closing) / 0.14));
@@ -802,6 +855,15 @@ impl Orbit {
             }
             let place = planet.place;
             let (dx, dy) = (f64::from(x) - place.x, f64::from(y - self.y) - place.y);
+            if self.neural && self.persistent_labels {
+                let [left, right] = self.name_spans[index];
+                let top = planet.node.top;
+                if (left..right).contains(&f64::from(x))
+                    && (top..top + NAME_ROW).contains(&f64::from(y - self.y))
+                {
+                    return Some(index);
+                }
+            }
             let reach = REACH * place.radius;
             let distance = dx * dx + dy * dy;
             if dx.abs() <= reach && dy.abs() <= reach && distance < best {
@@ -858,6 +920,9 @@ impl Orbit {
             if alpha <= 0.01 || (!pointed && fit < 32.0 && fit < 2.0 * planet.name_half - 0.5) {
                 alpha = 0.0;
             }
+            if self.neural && self.persistent_labels && planet.name_half > 0. {
+                alpha = if pointed { 1. } else { 0.9 };
+            }
             bodies[index] = [
                 x,
                 y,
@@ -868,12 +933,16 @@ impl Orbit {
                 depth,
                 planet.lift,
                 left + planet.name_half,
-                lane.name_top(planet.place) + f64::from(self.y),
+                self.name_top(planet) + f64::from(self.y),
                 alpha,
                 planet.name_half,
             ]
             .map(|value| value as f32);
 
+            if self.neural {
+                self.node_bodies(index, &mut bodies);
+                continue;
+            }
             let (roll_sin, roll_cos) = planet.moon_roll.sin_cos();
             for (moon, moon_size) in planet.moon_sizes.iter().copied().enumerate() {
                 let angle = planet.moon_at
@@ -918,7 +987,11 @@ impl Orbit {
         fold_y: f32,
     ) -> (f64, f64, f64) {
         let progress = if closing { 1. - open as f64 } else { 0. };
-        let k = 1. - peel(progress, 0.);
+        let k = if self.neural && self.reduced {
+            1.
+        } else {
+            1. - peel(progress, 0.)
+        };
         let anchor = f64::from(offset + fold_y) + k * f64::from(self.y - fold_y);
         (progress, k, anchor)
     }
@@ -942,10 +1015,15 @@ impl Orbit {
                 smooth((bang[1] as f64 / 1.10 - 0.48) / 0.52) * (1. - smooth(bang[2] as f64 / 0.8));
         }
         let [left, right] = self.name_spans[i];
+        let [sx, sy] = if self.neural && k < 1. {
+            p.node.fold_shift
+        } else {
+            [0.; 2]
+        };
         Some(LabelPlacement {
-            left: left * k,
-            right: right * k,
-            top: self.fit().name_top(p.place) * k + anchor,
+            left: left * k + sx,
+            right: right * k + sx,
+            top: self.name_top(p) * k + anchor + sy,
             alpha: light as f64 * reveal,
             reveal,
         })
@@ -962,7 +1040,12 @@ impl Orbit {
         use std::fmt::Write;
         let rows = self.bodies();
         let (progress, k, anchor) = self.fold_transform(open, closing, offset, fold_y);
-        let (sin, cos) = (swirl(progress, 0.).1 * self.fit().rotation()).sin_cos();
+        let rotation = if self.neural {
+            0.
+        } else {
+            self.fit().rotation()
+        };
+        let (sin, cos) = (swirl(progress, 0.).1 * rotation).sin_cos();
         let aspect = rows[SYSTEMS - 2][1] as f64 / rows[SYSTEMS - 2][2] as f64;
         let fit = self.fit();
         let cy = fit.y + fit.cy;
@@ -986,10 +1069,19 @@ impl Orbit {
             } = p.place;
             let (dx, dy) = (x - fit.x, y - cy);
             let tx = dy * aspect;
-            let px = k * (fit.x + dx * cos + tx * sin);
-            let py = anchor + k * (cy + dy * cos - dx / aspect * sin);
+            let [sx, sy] = if self.neural && k < 1. {
+                p.node.fold_shift
+            } else {
+                [0.; 2]
+            };
+            let px = k * (fit.x + dx * cos + tx * sin) + sx;
+            let py = anchor + k * (cy + dy * cos - dx / aspect * sin) + sy;
             write!(out,r#"{comma}{{"id":{},"index":{i},"x":{px:.4},"y":{py:.4},"depth":{depth:.4},"radius":{:.4},"label_left":{:.4},"label_right":{:.4},"label_top":{:.4},"label_alpha":{alpha:.4},"behind":{},"moons":{}}}"#,
                 p.id,radius*k,left,right,top,p.behind>0.5,p.moon_sizes.len()).unwrap();
+            if self.neural && self.persistent_labels && p.node.compact {
+                out.pop();
+                write!(out, r#","compact_index":{}}}"#, p.node.number).unwrap();
+            }
             comma = ",";
         }
     }
