@@ -166,6 +166,7 @@ def _read_personality(path=None):
 
 
 def _parse_skill_frontmatter(path):
+    import baseline
     try:
         with Path(path).open(errors="replace") as src:
             text = src.read(20000)
@@ -176,10 +177,8 @@ def _parse_skill_frontmatter(path):
         return Path(path).parent.name, ""
     head = match.group(1)
     name_m = re.search(r"^name:\s*(.+)$", head, re.M)
-    desc_m = re.search(r"^description:\s*(.+)$", head, re.M)
     name = name_m.group(1).strip().strip("\"'") if name_m else Path(path).parent.name
-    desc = desc_m.group(1).strip().strip("\"'") if desc_m else ""
-    desc = desc.replace('\\"', '"')
+    desc = baseline.frontmatter_description(text)
     first = re.split(r"(?<=[.!?])\s+", desc, maxsplit=1)[0].strip() if desc else ""
     if len(first) > 180:
         first = first[:177].rstrip() + "..."

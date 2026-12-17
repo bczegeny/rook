@@ -433,15 +433,8 @@ def _work_md(since):
 
 
 def _description(text):
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return ""
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return ""
-        if line.startswith("description:"):
-            return line.partition(":")[2].strip().strip("\"'")
-    return ""
+    import baseline
+    return baseline.frontmatter_description(text)
 
 
 def _wow_active():
@@ -762,7 +755,12 @@ def check():
     for key, name, about in (("claude", "omarchy", "Claude's omarchy."), ("agents", "omarchy", "Another omarchy."),
                              ("claude", "hidden", "Not allowed.")):
         (places[key] / name / "references").mkdir(parents=True, exist_ok=True)
-        (places[key] / name / "SKILL.md").write_text(f'---\ndescription: "{about}"\n---\n')
+        if key == "claude" and name == "omarchy":
+            (places[key] / name / "SKILL.md").write_text(
+                "---\nname: omarchy\ndescription: >\n  Claude's omarchy.\n  Triggers: Hyprland, keybindings, themes.\n---\n"
+            )
+        else:
+            (places[key] / name / "SKILL.md").write_text(f'---\ndescription: "{about}"\n---\n')
         (places[key] / name / "references/how.md").write_text(f"How, from {key}.")
     plugin_loader.host_skills_allow = lambda: ("omarchy", "absent")
     runtime = desk.runtime_dir()
@@ -844,7 +842,12 @@ def check():
     assert "- demo (the owner's own): A test skill." in index and "- delegate (built in)" in index, index
     assert "- bundled-skill (built in): A bundled plugin skill." in index, index
     assert "- user-skill (a user plugin's): A user plugin skill." in index, index
-    assert "- omarchy (a host skill): Claude's omarchy." in index and "Another omarchy" not in index, index
+    assert "- omarchy (a host skill): Claude's omarchy. Triggers: Hyprland, keybindings, themes." in index \
+        and "Another omarchy" not in index, index
+    assert _description("---\ndescription: |-\n  Line one.\n  Line two.\n---\n") == "Line one. Line two."
+    assert _description("---\ndescription: >-\n  Folded one.\n\n  Folded two.\nname: x\n---\n") == "Folded one. Folded two."
+    import baseline
+    assert baseline.skill_about(places["claude"] / "omarchy/SKILL.md").startswith("Claude's omarchy. Triggers: Hyprland")
     assert "- hidden (" not in index and "- absent (" not in index, index
     assert text("skills/omarchy/references/how.md") == "How, from claude."
     assert all(index.count(f"- {name} (") == 1 for name in ("demo", "delegate", "bundled-skill", "user-skill"))

@@ -1816,8 +1816,20 @@ def send_receipt(row):
         made = [(thread, datetime.fromisoformat(thread["createdAt"].replace("Z", "+00:00")).timestamp())
                 for thread in threads if isinstance(thread, dict) and isinstance(thread.get("createdAt"), str)]
         if found := next((thread for thread, at in made if at >= row["at"] - 60
+                          and row["description"] and not t3_state.is_placeholder_title(row["description"])
                           and thread.get("title") == row["description"]), None):
             return "landed", found.get("threadId")
+        # generateTitle launches rewrite placeholder titles immediately; match by first-message digest when available.
+        nearby = [thread for thread, at in sorted(made, key=lambda pair: abs(pair[1] - row["at"]))
+                  if at >= row["at"] - 60 and abs(at - row["at"]) < 600 and thread.get("threadId")]
+        if row.get("digest") and nearby:
+            for cand in nearby[:8]:
+                shown = t3("thread", "show", cand["threadId"], "--messages", "4", "--json")
+                messages = shown.get("messages") if isinstance(shown, dict) else None
+                for message in messages or ():
+                    if isinstance(message, dict) and message.get("role") == "user" and row["digest"] == journal.digest(
+                            message.get("text") or ""):
+                        return "landed", cand["threadId"]
         # A thread made then under another title may be this one, renamed.
         return None if any(abs(at - row["at"]) < 600 for _, at in made) else ("missing", None)
     shown = t3("thread", "show", row["thread"] or "", "--messages",
@@ -13524,12 +13536,19 @@ class Companion:
         """On the record's worker, after link_send: the entry of a send that landed is sent, or running when the send
         started or steered a run, and an exact retry closes the drafts whose own sends failed."""
         number = self.__dict__.setdefault("send_works", {}).get(key)
-        if number is None:
-            return
+        roster = getattr(self, "roster", None)
+        roster_proj = (roster.rows.get(("t3", machine, thread)) or {}).get("project") if roster and thread else None
 
         def step(data, now):
-            work.thread_sent(data, machine, thread, title, delivery, now, number)
-            if entry := work.find(data, number):
+            entry_id = number
+            if entry_id is None and key:
+                entry_id = next((e["id"] for e in data["entries"] if e.get("send") == key), None)
+            if entry_id is None:
+                return
+            work.thread_sent(data, machine, thread, title, delivery, now, entry_id)
+            if entry := work.find(data, entry_id):
+                if roster_proj and not entry.get("project"):
+                    entry["project"] = roster_proj
                 work.supersede(data, entry, now)
         self.keep_work(step)
 
@@ -13866,12 +13885,29 @@ class Companion:
                     self.journal_write("send_settle", row["key"], "landed", found[1])
                     launch = row["tool"] == "t3_thread_launch"  # Its thread is the one the lookup found.
                     if row["work"] and (row["thread"] or launch and found[1]):
-                        self.watcher.keep_work(lambda data, now, row=row, launch=launch: work.thread_sent(
-                            data, row["machine"] or watch.local_machine(), row["thread"] or found[1],
-                            row["description"] if launch else None, None, now, row["work"]))
+                        desc = row["description"] if launch and not t3_state.is_placeholder_title(row["description"]) else None
+                        self.watcher.keep_work(lambda data, now, row=row, desc=desc, tid=row["thread"] or found[1]: work.thread_sent(
+                            data, row["machine"] or watch.local_machine(), tid, desc, None, now, row["work"]))
                 elif outcome == "missing":  # T3 never got it: its draft says the send failed.
                     self.work_job(self.failed_work, row["key"])
                 await asyncio.wrap_future(self.journal_writes.submit(self.tell_send, row, outcome))
+            # Heal any open drafted launch whose send already settled as landed with a threadId (e.g. crash between
+            # send_settle and sent_work).
+            heal_fut = self.journal_write(
+                "read",
+                "SELECT machine, result, description, work FROM sends WHERE client = ? AND tool = 't3_thread_launch' "
+                "AND outcome = 'landed' AND work IS NOT NULL AND result IS NOT NULL AND result != ''",
+                (self.journal.client,),
+            ) if getattr(self, "journal", None) else None
+            landed_launches = await asyncio.wrap_future(heal_fut) if heal_fut else ()
+            if landed_launches:
+                def heal_launches(data, now):
+                    for row in landed_launches:
+                        entry = work.find(data, row["work"])
+                        if entry and work.is_open(entry) and entry["state"] == "drafted" and not entry.get("thread"):
+                            desc = None if t3_state.is_placeholder_title(row["description"]) else row["description"]
+                            work.thread_sent(data, row["machine"] or watch.local_machine(), row["result"], desc, None, now, row["work"])
+                self.watcher.keep_work(heal_launches)
         except RuntimeError:  # Rook stopped, and the record's worker with it. The next start looks again.
             pass
 

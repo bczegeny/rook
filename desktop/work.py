@@ -49,6 +49,7 @@ WEEK = 7 * 86400
 STALE_FAILED_DRAFT = 86400  # Failed unsent drafts auto-retire after 24 hours.
 STALE_UNCONFIRMED_DRAFT = 6 * 3600  # Attempted sends never confirmed in T3 Code auto-retire after 6 hours.
 STALE_RUNNING = 3 * 86400  # Unwatched running/sent entries auto-close after 3 days.
+STALE_COMPLETED_RUNNING = 2 * 3600  # Unwatched running/sent entries whose thread completed in T3 close after 2 hours.
 STALE_UNSENT_DRAFT = STALE_RUNNING  # Unsent drafts with no send auto-retire after 3 days.
 STALE_ORPHAN = 5 * 86400  # Running/sent entries with no change for 5 days auto-close even without watcher state.
 SETTLED_GRACE_SECONDS = 300  # Allow post-send watcher bookkeeping right after settledAt.
@@ -455,10 +456,14 @@ def thread_sent(data, machine, thread, title, delivery, now, number=None):
         if number is not None and entry is not own:
             if answered:
                 supersede_wait(entry, now)
-        elif (answered or entry["state"] == "drafted" and not (number is None and entry.get("send")) and (
-                entry["thread"] == thread or not entry["thread"] and title and entry["title"] == title)):
-            change(entry, {"thread": thread, "state": "running" if delivery in ("started", "steered") else "sent"},
-                   "watcher", now)
+        elif (answered or entry["state"] == "drafted" and (
+                (number is not None and (entry["thread"] == thread or not entry["thread"]))
+                or (number is None and not entry.get("send") and (
+                    entry["thread"] == thread or not entry["thread"] and title and entry["title"] == title)))):
+            fields = {"thread": thread, "state": "running" if delivery in ("started", "steered") else "sent"}
+            if title and not entry.get("title"):
+                fields["title"] = title
+            change(entry, fields, "watcher", now)
 
 
 def thread_title(data, machine, thread, title, now):
@@ -583,9 +588,10 @@ def _commit_merged(commit, merged_commits):
     return any(len(m) >= 7 and (m.startswith(c) or c.startswith(m)) for m in merged_commits)
 
 
-def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_threads=None, gone_threads=None):
+def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_threads=None, gone_threads=None,
+              completed_threads=None):
     """Heal boilerplate wishes on open entries and retire stale drafts, stale unwatched/idle running entries,
-    settled or deleted threads, and entries whose commits have merged. Returns the list of entry ids modified."""
+    settled, completed, or deleted threads, and entries whose commits have merged. Returns the list of entry ids modified."""
     now = time.time() if now is None else now
     active = None if active_threads is None else {(_machine_name(m), t) for m, t in active_threads if t}
     merged = {str(c).strip().lower() for c in (merged_commits or ()) if len(str(c).strip()) >= 7}
@@ -593,6 +599,10 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_
         settled_map = {(_machine_name(m), t): ts for (m, t), ts in settled_threads.items() if t}
     else:
         settled_map = {(_machine_name(m), t): None for m, t in (settled_threads or ()) if t}
+    if isinstance(completed_threads, dict):
+        completed_map = {(_machine_name(m), t): ts for (m, t), ts in completed_threads.items() if t}
+    else:
+        completed_map = {(_machine_name(m), t): None for m, t in (completed_threads or ()) if t}
     gone = {(_machine_name(m), t) for m, t in (gone_threads or ()) if t}
     touched = []
     for (m, t), ts in settled_map.items():
@@ -658,6 +668,18 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_
             entry["closed"], entry["closed_by"] = now, "stale"
             touched.append(entry["id"])
             continue
+        # 4b. Auto-close unwatched running/sent entries (such as idle needs_only build threads) once T3 confirms the
+        # thread completed with no active run, no pending requests, and no held work for STALE_COMPLETED_RUNNING.
+        if state in ("running", "sent") and not is_watched and key in completed_map and age >= STALE_COMPLETED_RUNNING:
+            comp_ts = completed_map[key]
+            if comp_ts is None or comp_ts >= entry["changed"] - SETTLED_GRACE_SECONDS:
+                fields = {"state": "done"}
+                if not entry.get("news"):
+                    fields["news"] = "Closed automatically: thread completed in T3 Code."
+                change(entry, fields, "watcher", now)
+                entry["closed"], entry["closed_by"] = now, "completed"
+                touched.append(entry["id"])
+                continue
         if changed:
             touched.append(entry["id"])
     return touched
@@ -1183,6 +1205,32 @@ def check():
         assert (e_gone["state"], e_gone["closed_by"]) == ("dropped", "gone") and not is_open(e_gone)
         assert thread_settled(rec, "oak", "t-set-wake", now) == [e_settled_fresh["id"]]
         assert not is_open(e_settled_fresh) and e_settled_fresh["closed_by"] == "settled"
+        # generateTitle launch: thread_sent binds threadId directly by work entry number even when both stored and
+        # incoming titles are None, so subsequent thread_news and thread_settled match by thread ID.
+        gen = empty()
+        e_gen = for_send(gen, "t3_thread_launch", "oak", None, None,
+                         "New work on Rook's list: Research voice.\n\nGo.", "call:gen1", "rook", now, "rook-research")
+        assert e_gen["thread"] is None and e_gen["title"] is None and e_gen["state"] == "drafted"
+        thread_sent(gen, "oak", "mcp:launch:abc123", None, "started", now + 1, e_gen["id"])
+        assert e_gen["thread"] == "mcp:launch:abc123" and e_gen["state"] == "running", e_gen
+        thread_title(gen, "oak", "mcp:launch:abc123", "Voice Front End Research", now + 2)
+        assert e_gen["title"] == "Voice Front End Research"
+        thread_news(gen, "oak", "mcp:launch:abc123", "finished", "Done.", "finished its turn", now + 3)
+        assert e_gen["state"] == "done", e_gen
+        # Unwatched running entry whose T3 thread completed hours ago closes as done/completed, while a fresh one stays open.
+        e_comp_old = add(rec, {"wish": "old completed build", "project": "rook", "thread": "t-comp-old", "machine": "oak",
+                               "state": "running"}, "rook", now - STALE_COMPLETED_RUNNING - 120)
+        e_comp_fresh = add(rec, {"wish": "fresh completed build", "project": "rook", "thread": "t-comp-fresh", "machine": "oak",
+                                 "state": "running"}, "rook", now - 300)
+        e_comp_stale_ts = add(rec, {"wish": "restarted build after old completion", "project": "rook", "thread": "t-comp-older-ts",
+                                    "machine": "oak", "state": "running"}, "rook", now - STALE_COMPLETED_RUNNING - 120)
+        reconcile(rec, active_threads=set(), now=now,
+                  completed_threads={("oak", "t-comp-old"): now - STALE_COMPLETED_RUNNING,
+                                     ("oak", "t-comp-fresh"): now - 60,
+                                     ("oak", "t-comp-older-ts"): now - STALE_COMPLETED_RUNNING - 3600})
+        assert (e_comp_old["state"], e_comp_old["closed_by"]) == ("done", "completed") and not is_open(e_comp_old), e_comp_old
+        assert e_comp_fresh["state"] == "running" and is_open(e_comp_fresh), e_comp_fresh
+        assert e_comp_stale_ts["state"] == "running" and is_open(e_comp_stale_ts), e_comp_stale_ts
         assert all(well_formed(e) for e in rec["entries"])
     print("Work list: all checks passed.")
 

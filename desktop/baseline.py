@@ -97,16 +97,63 @@ def folder_digest(folder):
     return whole.hexdigest()
 
 
+_BLOCK_SCALAR_RE = re.compile(r"^[>|][+-]?[1-9]?[+-]?(?:\s+#.*)?$")
+
+
+def _unquote_yaml_scalar(value):
+    text = value.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text[1:-1].replace('\\"', '"').replace("\\\\", "\\").strip()
+    if len(text) >= 2 and text[0] == "'" and text[-1] == "'":
+        return text[1:-1].replace("''", "'").strip()
+    return text
+
+
+def frontmatter_description(text):
+    """Extract a SKILL.md YAML frontmatter description on one clean line, including multiline >, >-, |, |- blocks."""
+    lines = str(text or "").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return ""
+    front = []
+    for line in lines[1:]:
+        if line.strip() in ("---", "..."):
+            break
+        front.append(line)
+    else:
+        return ""
+    for idx, line in enumerate(front):
+        match = re.match(r"^description:[ \t]*(.*)$", line)
+        if not match:
+            continue
+        rest = match.group(1).strip()
+        if not rest or _BLOCK_SCALAR_RE.match(rest):
+            parts = []
+            for cont in front[idx + 1:]:
+                if not cont.strip():
+                    continue
+                if cont[0] not in (" ", "\t"):
+                    break
+                parts.append(cont.strip())
+            return " ".join(" ".join(parts).split())
+        # Single-line scalar, optionally continued on indented lines.
+        parts = [rest]
+        for cont in front[idx + 1:]:
+            if not cont.strip() or cont[0] not in (" ", "\t"):
+                break
+            parts.append(cont.strip())
+        joined = _unquote_yaml_scalar(" ".join(parts))
+        return " ".join(joined.split())
+    return ""
+
+
 def skill_about(skill_md):
     """A skill's frontmatter description on one line, cut at ABOUT_LIMIT, or "" when it has none."""
     try:
         with open(skill_md, encoding="utf-8", errors="replace") as file:
-            head = file.read(4096)
+            head = file.read(8192)
     except OSError:
         return ""
-    front = head[4:].split("\n---", 1)[0] if head.startswith("---\n") else ""
-    found = re.search(r"(?m)^description:[ \t]*(.*)$", front)
-    about = found.group(1).strip().strip("\"'") if found else ""
+    about = frontmatter_description(head)
     return about[:ABOUT_LIMIT].rstrip() + ("..." if len(about) > ABOUT_LIMIT else "")
 
 

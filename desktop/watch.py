@@ -279,8 +279,11 @@ def delegation(name, tool_input, result, failed):
         if not isinstance(data, dict) or not data.get("threadId") or not machine:
             return None
         raw_title = None if (name == "mcp__t3__t3_thread_launch" and tool_input.get("generateTitle")) else tool_input.get("title")
+        if not raw_title and isinstance(data.get("title"), str):
+            raw_title = data.get("title")
         title = None if t3_state.is_placeholder_title(raw_title) else raw_title
-        return data["threadId"], machine, title, ordinal(data.get("runId")), data.get("delivery")
+        delivery = data.get("delivery") or ("started" if name == "mcp__t3__t3_thread_launch" and data.get("runId") else None)
+        return data["threadId"], machine, title, ordinal(data.get("runId")), delivery
     if name == "Bash":
         words = t3_thread_command(tool_input.get("command") or "")
         if words and words[0] == "send" and len(words) > 1 and re.fullmatch(THREAD_ID, words[1]):
@@ -479,12 +482,16 @@ def classify(thread):
     return status if status in STOPPED else "idle"
 
 
+def _held_tasks(thread):
+    return [task for task in thread.get("pendingBackgroundTasks") or () if isinstance(task, dict)
+            and (task.get("awaited") is True or task.get("kind") in ("subagent", "background_task"))]
+
+
 def held_work(thread):
     """What T3 says the thread still waits on after a turn end, in plain words such as "2 subagents". T3's own rule:
     a subagent, a background task, or any task it awaits, such as the watch on a pull request whose checks or merge
     it waits for. A command or monitor it does not await holds nothing."""
-    tasks = [task for task in thread.get("pendingBackgroundTasks") or () if isinstance(task, dict)
-             and (task.get("awaited") is True or task.get("kind") in ("subagent", "background_task"))]
+    tasks = _held_tasks(thread)
     words = [f"{count} {word}{'s' if count > 1 else ''}"
              for kind, word in (("subagent", "subagent"), ("background_task", "background task"), ("command", "command"))
              if (count := sum(task.get("kind") == kind for task in tasks))]
@@ -1586,9 +1593,9 @@ class Watcher:
             self.announce(text, delivered, source)
 
     async def reconcile_work(self):
-        """Reconcile work.json against active watches, merged commits, and T3 settled/gone state for open entries."""
+        """Reconcile work.json against active watches, merged commits, and T3 settled/completed/gone state for open entries."""
         active = {k for k, e in self.entries.items() if not e.get("needs_only") or e.get("busy") or e.get("asked")}
-        settled_threads, gone_threads = {}, set()
+        settled_threads, completed_threads, gone_threads = {}, {}, set()
         work_path = self.path.with_name("work.json")
         if work_path.exists():
             try:
@@ -1630,12 +1637,15 @@ class Watcher:
                     if (thread.get("settled") and (thread.get("pendingRequestCount") or 0) == 0
                             and classify(thread) != "busy"):
                         settled_threads[key] = settled_time(thread)
+                    elif ((thread.get("pendingRequestCount") or 0) == 0
+                            and classify(thread) == "finished" and not _held_tasks(thread)):
+                        completed_threads[key] = updated(thread)
 
             if by_machine:
                 await asyncio.gather(*(probe_machine(m, items) for m, items in by_machine.items()))
         merged = await asyncio.to_thread(recent_main_commits)
-        self.keep_work(lambda data, now, a=active, m=merged, s=settled_threads, g=gone_threads: work.reconcile(
-            data, a, now, m, settled_threads=s, gone_threads=g))
+        self.keep_work(lambda data, now, a=active, m=merged, s=settled_threads, c=completed_threads, g=gone_threads: work.reconcile(
+            data, a, now, m, settled_threads=s, gone_threads=g, completed_threads=c))
 
     async def run(self):
         """Poll about once a minute, faster while it matters. A new watch wakes it at once, even one added while a poll
@@ -3609,11 +3619,14 @@ def _check():
             await news({build: thread(build, "running", 0)})
             assert build_state() == "running"
             # Passive idle needs_only build threads do not shield stale running entries from retirement, and
-            # reconcile_work closes unwatched open entries whose T3 threads are settled or gone.
+            # reconcile_work closes unwatched open entries whose T3 threads are settled, completed (>2h), or gone.
             old_ts = time.time() - work.STALE_RUNNING - 60
+            comp_ts = time.time() - work.STALE_COMPLETED_RUNNING - 120
             with work.changing(work_file) as data:
                 e_stale_build = work.add(data, {"wish": "old build task", "thread": build, "machine": "host-a",
                                                 "state": "running"}, "rook", old_ts)
+                e_comp_build = work.add(data, {"wish": "completed build task", "thread": build, "machine": "host-a",
+                                               "state": "running"}, "rook", comp_ts)
                 e_settled_unwatched = work.add(data, {"wish": "old settled wait", "thread": "mcp:uw-set",
                                                       "machine": "host-a", "state": "waiting", "waits_on": "decision"},
                                                "rook", time.time() - 3600)
@@ -3633,9 +3646,15 @@ def _check():
             watcher.note_settled("host-a", "mcp:note-set")
             by_id = {e["id"]: e for e in work.load(work_file)["entries"]}
             assert by_id[e_stale_build["id"]]["state"] == "dropped" and by_id[e_stale_build["id"]]["closed_by"] == "stale"
+            assert by_id[e_comp_build["id"]]["state"] == "done" and by_id[e_comp_build["id"]]["closed_by"] == "completed"
             assert by_id[e_settled_unwatched["id"]]["state"] == "done" and by_id[e_settled_unwatched["id"]]["closed_by"] == "settled"
             assert by_id[e_gone_unwatched["id"]]["state"] == "dropped" and by_id[e_gone_unwatched["id"]]["closed_by"] == "gone"
             assert by_id[e_note_set["id"]]["state"] == "done" and by_id[e_note_set["id"]]["closed_by"] == "settled"
+            # generateTitle t3_thread_launch returns threadId, strips placeholder title, and marks delivery started when runId exists.
+            del_gen = delegation("mcp__t3__t3_thread_launch",
+                                 {"environmentId": "env-a", "projectId": "p1", "title": "New thread", "generateTitle": True},
+                                 json.dumps({"threadId": "mcp:launch:xyz", "runId": "run:xyz:ordinal:1"}), False)
+            assert del_gen == ("mcp:launch:xyz", "host-a", None, 1, "started"), del_gen
             settings_file.write_text("{}")
             watcher.sync_build_threads()
 
