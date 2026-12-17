@@ -14,11 +14,17 @@ ABI_SIGNATURES = {
     "rook_metal_engine_command": ([P, P, N], C.c_bool),
     "rook_metal_engine_set_label": ([P, P, N, P, N, U, U, F], C.c_bool),
     "rook_metal_engine_clear_label": ([P, P, N], C.c_bool),
+    "rook_metal_engine_layout": ([P, P, N, C.POINTER(N)], C.c_bool),
     "rook_metal_engine_tick": ([P, F, U, U, F, F, P, N, C.POINTER(N)], C.c_bool),
     "rook_metal_engine_hit_test": ([P, F, F], C.c_int32),
     "rook_metal_engine_hit_test_thread": ([P, F, F, P, N], N),
 }
-OPTIONAL = {"rook_metal_engine_hit_test_thread", "rook_metal_engine_set_label", "rook_metal_engine_clear_label"}
+OPTIONAL = {
+    "rook_metal_engine_hit_test_thread",
+    "rook_metal_engine_set_label",
+    "rook_metal_engine_clear_label",
+    "rook_metal_engine_layout",
+}
 
 
 def library_path():
