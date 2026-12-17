@@ -79,6 +79,9 @@ def discrete_layout(layout):
         if not isinstance(planet, dict) or "id" not in planet:
             continue
         member = {"id": planet["id"]}
+        if planet.get("compact_index"):
+            member["compact_index"] = planet["compact_index"]
+            member["index"] = planet["index"]
         fields = ("label_left", "label_right", "label_top", "label_alpha")
         if (isinstance(hover, int) and hover >= 0 and planet.get("index") == hover
                 and numbers([planet.get(k) for k in fields], 4)):
@@ -87,7 +90,7 @@ def discrete_layout(layout):
                 member[key] = rounded(planet[key] * factor) / factor
             state["hover_planet"] = member
         members.append(member)
-    state["ids"] = {p["id"] for p in members}
+    state["ids"] = {p["id"]: p.get("compact_index") for p in members}
     layout["planets"] = members
     return state
 

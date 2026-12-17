@@ -110,7 +110,8 @@ const RookPresence = (() => {
     compact = !peek && anchorTop === 110;
     observer.observe(canvas);
     lightMode.addEventListener("change", sendTheme);
-    fit(options.manifest);
+    fit();
+    if (options.manifest) setManifest(options.manifest);
     sendTheme();
     sendState();
   }
@@ -147,7 +148,7 @@ const RookPresence = (() => {
     wake();
   }
 
-  function fit(manifest) {
+  function fit() {
     if (metal && spatialMotion && lastConfig && stats.running) return;
     const box = canvas.getBoundingClientRect();
     // WebGL draws at most four pixels to a form unit: enough for the soft grains, and a bound on the cost.
@@ -168,7 +169,6 @@ const RookPresence = (() => {
       const key = JSON.stringify(config);
       if (key === lastConfig) return;
       lastConfig = key;
-      if (manifest) config.manifest = manifest;
       sendCommand(config);
       return;
     }
@@ -570,7 +570,7 @@ const RookPresence = (() => {
     const bridge = metal;
     metal = null;
     stats.metal = stats.metalV2 = false;
-    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = false;
+    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = stats.neuralSynapse = false;
     uploaded.clear();
     pending.length = 0;
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
@@ -582,7 +582,7 @@ const RookPresence = (() => {
 
   // Keep the current scene while the first layout negotiates capabilities. One JS turn publishes one revision.
   const scene = { mode: "overlay", voice: { state: "rest" }, threads: [], orrery: { want_open: false,
-    crescent: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
+    crescent: false, persistent_labels: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
     orbit_y: 0, loop_scale: 1, offset_y: 0, viewport: "auto", origin: null, orbit_fit: {} };
   let revision = 0, eventId = 0, scheduled = null;
   const pending = [];
@@ -597,6 +597,11 @@ const RookPresence = (() => {
   function setLabels(next = names) {
     names = next;
     if (!stats.gpuLabels) return;
+    for (const thread_id of [...uploaded.keys()]) {
+      if (names.some(l => l.thread_id === thread_id)) continue;
+      uploaded.delete(thread_id);
+      sendCommand({ cmd: "clear_label", thread_id });
+    }
     // Publish a new roster before its bitmaps. Rust discards entries outside the current roster.
     if (scheduled) {
       if (!labelsQueued) {
@@ -604,11 +609,6 @@ const RookPresence = (() => {
         queueMicrotask(() => { labelsQueued = false; setLabels(); });
       }
       return;
-    }
-    for (const thread_id of [...uploaded.keys()]) {
-      if (names.some(l => l.thread_id === thread_id)) continue;
-      uploaded.delete(thread_id);
-      sendCommand({ cmd: "clear_label", thread_id });
     }
     const theme = scene.theme;
     for (const { thread_id, text, font, hue } of names) {
@@ -700,7 +700,10 @@ const RookPresence = (() => {
       case "roster":
         scene.threads = args.planets.map(({ seat, ...planet }) => planet);
         break;
-      case "orrery": Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent }); break;
+      case "orrery":
+        Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent,
+                                     persistent_labels: args.persistent_labels ?? false });
+        break;
       case "hover":
         scene.orrery.hovered_thread_id = stats.sceneV3 ? args.thread_id : scene.threads[args.index]?.id ?? null;
         break;
@@ -781,8 +784,31 @@ const RookPresence = (() => {
     sendPeekGeometry();
   }
 
+  let neuralSupport, selectedManifest, manifestKey = "null", reportedFallback = false;
+  function setManifest(manifest) {
+    if (manifest?.kind !== "points") manifest = null;
+    selectedManifest = manifest;
+    const neural = manifest?.choreography === "neural_synapse";
+    if (neural && metal && neuralSupport === undefined) return;
+    if (neural && (!metal || !neuralSupport)) {
+      if (!reportedFallback) console.warn("The particle engine lacks Neural Synapse support. Using Devs.");
+      reportedFallback = true;
+      manifest = null;
+    }
+    stats.neuralSynapse = manifest?.choreography === "neural_synapse";
+    const key = JSON.stringify(manifest);
+    if (key === manifestKey) return;
+    manifestKey = key;
+    sendCommand({ cmd: "manifest", manifest });
+  }
+
   function onMetalLayout(layout) {
     if (!metal) return;
+    const neural = layout.capabilities?.includes("neural_synapse_v1") ?? false;
+    if (neuralSupport !== neural) {
+      neuralSupport = neural;
+      if (selectedManifest) setManifest(selectedManifest);
+    }
     metalForm = layout.form;
     const hadLabels = stats.gpuLabels;
     stats.gpuLabels = layout.capabilities?.includes("gpu_labels_v3") ?? false;
@@ -1056,7 +1082,7 @@ const RookPresence = (() => {
   }
 
   return { load, set, setLevel, linux, setSpeech, setZoom, setLayer, setPeek, setSpatialMotion, form, stats, wake, halt,
-           sendCommand, setLabels, labelScale: () => labelScale, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
+           sendCommand, setManifest, setLabels, labelScale: () => labelScale, _onMetalLayout: onMetalLayout, _metalFailed: metalFailed,
            _onMetalScale: value => { if (metal) { metalScale = value; fit(); } },
            waves: () => view.waves.length, forms: () => Object.keys(data?.forms ?? forms), restY: REST_Y };
 })();

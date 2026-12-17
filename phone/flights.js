@@ -154,6 +154,8 @@ const RookFlights = (() => {
     const metalBoxes = [];
     let roster = [], metalOpen = false, metalCrescent = false, metalShowNames = false, metalHover = null, metalColors = null;
     let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
+    let persistentLabels = false;
+    const compactLabels = new Map();
     let wakeTimer;
     const returning = new Set();
 
@@ -176,7 +178,7 @@ const RookFlights = (() => {
       }
       RookPresence.setLabels(roster.filter(p => bodies.has(p.id) && bodies.get(p.id).name).map(({ id }) => {
         const b = bodies.get(id);
-        return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
+        return { thread_id: id, text: compactLabels.get(id) ?? b.name, font, hue: fl.planetColors ? b.hue : 0 };
       }));
     }
 
@@ -188,13 +190,14 @@ const RookFlights = (() => {
       const cap = maxLabelWidth();
       for (const b of bodies.values()) {
         if (metalContext.mode === "panel" || planets.length === 16) break;
-        const moons = b.moons.filter((m) => m.gone === null).slice(0, 6).map(() => 0.21);
+        const children = b.moons.filter((m) => m.gone === null).slice(0, 6);
         // Include the 6 px CoreText halo padding (3 px each side) plus a small metric cushion so uncrowded
         // titles never trigger Rust's neighbor-clip fade on the right edge.
         const measured = b.name ? Math.ceil(metalContext.measure(b.name, font) * 1.06) + 8 : 0;
         planets.push({ id: b.id, seed: hashId(b.id), size: b.look.size, rhythm: b.look.rhythm,
-                       family: b.hue, moons, name_half: b.name ? min(measured, cap) / 2 : 0,
-                       ...(v3() ? { status: fl.known.get(b.id)?.state ?? "working" } : { seat: b.seat }) });
+                       family: b.hue, moons: children.map(() => 0.21), child_ids: children.map(m => m.id),
+                       name_half: b.name ? min(measured, cap) / 2 : 0, status: fl.known.get(b.id)?.state ?? "working",
+                       ...(!v3() && { seat: b.seat }) });
       }
       const fresh = planets.filter((p) => !roster.some((old) => old.id === p.id) || returning.has(p.id));
       for (const planet of roster) {
@@ -249,16 +252,19 @@ const RookFlights = (() => {
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const peekAlways = fl.view === "peek" && Boolean(ctx.peek?.open);
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
-        (fan || ctx.mode === "companion" || ctx.resting && (hover || fl.view === "always" || peekAlways)));
+        (fan || ctx.mode === "companion" || peekAlways && RookPresence.stats.neuralSynapse ||
+         ctx.resting && (hover || fl.view === "always" || peekAlways)));
       // Match Linux familiars.ALWAYS: in "always" view, planets stay visible while names stay hidden until hovered.
       // In "peek" view, Peek Mode keeps both planets and names visible as if hovered.
       const showNames = open && (ctx.mode === "companion" || hover || fan || peekAlways);
       const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !fan;
-      if (metalOpen !== open || metalCrescent !== crescent) {
+      const persistent = open && peekAlways;
+      if (metalOpen !== open || metalCrescent !== crescent || persistentLabels !== persistent) {
         metalOpen = open;
         metalCrescent = crescent;
+        persistentLabels = persistent;
         layoutFresh = false;  // Wait for a fresh post-transition layout before firing throws.
-        RookPresence.sendCommand({ cmd: "orrery", open, crescent });
+        RookPresence.sendCommand({ cmd: "orrery", open, crescent, persistent_labels: persistent });
       }
       if (metalShowNames !== showNames) {
         metalShowNames = showNames;
@@ -311,6 +317,21 @@ const RookFlights = (() => {
     function metalLayout(layout, now) {
       snapshot = layout;
       layoutFresh = true;
+      let changed = false;
+      for (const p of layout.planets) {
+        const focused = layout.hover >= 0 && layout.hover === p.index;
+        const number = p.compact_index && !focused ? String(p.compact_index) : undefined;
+        if (compactLabels.get(p.id) === number) continue;
+        if (number) compactLabels.set(p.id, number);
+        else compactLabels.delete(p.id);
+        changed = true;
+      }
+      for (const id of compactLabels.keys()) {
+        if (!layout.planets.some(p => p.id === id)) {
+          compactLabels.delete(id);
+          changed = true;
+        }
+      }
       if (returning.size) {
         for (const id of returning) if (!layout.planets.some((p) => p.id === id)) {
           returning.delete(id);
@@ -318,6 +339,7 @@ const RookFlights = (() => {
         }
       }
       syncMetal(now);
+      if (changed && metalShowNames) syncMetalLabels();
       labels.length = metalBoxes.length = 0;
       if (metalContext?.mode === "panel" || metalContext?.peek && !fl.drawable) return;
       const gpuLabels = RookPresence.stats.gpuLabels;
@@ -327,7 +349,7 @@ const RookFlights = (() => {
         if (p.label_left !== undefined && p.label_right !== undefined && p.label_top !== undefined) {
           const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha ?? 0;
           if (!gpuLabels && metalShowNames && b.name && a > 0 && p.label_right > p.label_left) {
-            labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
+            labels.push({ id: b.id, kind: "name", text: compactLabels.get(b.id) ?? b.name, x, y, a, width: p.label_right - p.label_left,
                           hue: fl.planetColors ? b.hue : 0 });
           }
           if (layout.hover === p.index && a > 0) {
@@ -562,7 +584,7 @@ const RookFlights = (() => {
         seen.add(id);
         const kids = [], kidIds = new Set();
         for (const c of Array.isArray(f.children) ? f.children : []) {
-          const cid = c && typeof c === "object" ? text(c.id) : "";
+          const cid = c && typeof c === "object" ? text(c.id || c.name) : "";
           if (cid && !kidIds.has(cid)) {
             kidIds.add(cid);
             kids.push({ id: cid, agent: text(c.agent, 60), model: text(c.model, 60) });
@@ -1308,7 +1330,8 @@ const RookFlights = (() => {
         RookPresence.sendCommand({ cmd: "orrery", open: false, crescent: false });
         RookPresence.sendCommand({ cmd: "roster", planets: [] });
         RookPresence.sendCommand({ cmd: "offset_y", value: 0 });
-        metalOpen = metalCrescent = metalShowNames = layoutFresh = false;
+        metalOpen = metalCrescent = metalShowNames = layoutFresh = persistentLabels = false;
+        compactLabels.clear();
         metalColors = snapshot = metalContext = null;
         roster = [];
         rosterDirty = true;

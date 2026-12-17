@@ -5055,7 +5055,7 @@ def _parse_flights(items):
         seen.add(fid)
         kids, kid_ids = [], set()
         for c in f.get("children") if isinstance(f.get("children"), list) else ():
-            if isinstance(c, dict) and (cid := _clean_dispatch_text(c.get("id"))) and cid not in kid_ids:
+            if isinstance(c, dict) and (cid := _clean_dispatch_text(c.get("id") or c.get("name"))) and cid not in kid_ids:
                 kid_ids.add(cid)
                 kids.append({"id": cid, "name": _clean_dispatch_text(c.get("name")),
                              "agent": _clean_dispatch_text(c.get("agent"), 60),
@@ -5107,6 +5107,7 @@ class FlightsState:
         self.spots = []
         self.boxes = []  # (id, x, y, w, h) of each body the pointer may rest on, loop-relative, while names show.
         self.native_open = self.native_away = False
+        self.compact_labels = {}
         self.native_hit = None
         self.edge = None  # Half the room names have about the loop: the stage's half width less its margin.
         self.foot = []  # The stage's foot line: (x0, y0, x1, y1, strength) about the loop (see CompanionStage.step).
@@ -5460,6 +5461,10 @@ class FlightsState:
         give = scene._flights_can_draw() and (
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
+        if (peek_always and scene.engine and scene.pack.get("choreography") == "neural_synapse"
+                and scene.engine.supports("neural_synapse_v1")):
+            give = (scene._flights_can_draw() and not scene.flights_hidden and not scene.flights_card
+                    and not scene.flights_panel and scene.state not in ("frame", "permission", "hidden"))
         if self.orbit_fit and not self.orbit_fit["open"]:
             out = give = False
         if not self.flock.bodies and not (self.staged and self.flock.landed):
@@ -5552,6 +5557,7 @@ class FlightsState:
         flock.closing = layout["closing"]
         self.spots, self.boxes = [], []
         self.native_hit = scene.engine.hit
+        self.compact_labels = {}
         for b in flock.bodies.values():
             b.last = None
         for p in layout["planets"]:
@@ -5568,10 +5574,15 @@ class FlightsState:
             ink_left = left + pad
             ink_right = max(ink_left, right - pad)
             b.low, b.half = top - y - familiars.NAME_GAP, (ink_right - ink_left) / 2
-            b.shown, b.cut = b.name, ink_right - ink_left if b.half + 0.01 < b.name_half else None
+            if p.get("compact_index") and layout.get("hover", -1) != p.get("index"):
+                self.compact_labels[b.tid] = str(p["compact_index"])
+            number = self.compact_labels.get(b.tid) if b.tid != flock.hovered else None
+            b.shown = number or b.name
+            b.cut = ink_right - ink_left if not number and b.half + 0.01 < b.name_half else None
             b.swap = float(b.cut is not None and b.told and b.tid == flock.hovered)
             if b.name and b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
-                self.spots.append((_cased(b.name, "name"), ink_left + b.name_half, top, b.name_a, -1.0, "c",
+                centre = (left + right) / 2 if number else ink_left + b.name_half
+                self.spots.append((_cased(b.shown, "name"), centre, top, b.name_a, -1.0, "c",
                                    grow * familiars.NAME_SIZE, "name", b.cut, _name_tint(b.family)))
         if self.native_open and self.out == 1 and not scene.flights_hidden and not scene.dispatch:
             self.boxes = self.body_boxes()
@@ -11872,6 +11883,7 @@ class _ParticleEngine:
         self.layout, self.sent, self.events, self.ids = {}, {}, set(), []
         self.aliases = {}
         self.unsupported = set()
+        self.reported_fallback = False
         self.snapshot = {"voice": {}, "orrery": {}, "offset_y": 0.0}
         self.pending = []
         self.revision = self.event_id = 0
@@ -11887,6 +11899,11 @@ class _ParticleEngine:
         if self.handle:
             handle, self.handle = self.handle, None
             self.lib.rook_engine_free(handle)
+            self.pack = self.roster_key = self.label_key = self.layout_bytes = None
+            self.sent.clear()
+            self.layout.clear()
+            self.label_cache.clear()
+            self.unsupported.clear()
 
     def hit(self, x, y):
         if self.hit_thread and self.supports("scene_snapshot_v3"):
@@ -11922,7 +11939,8 @@ class _ParticleEngine:
         elif cmd == "roster":
             self.snapshot["threads"] = args["planets"]
         elif cmd == "orrery":
-            self.snapshot["orrery"].update(want_open=args["open"], crescent=args["crescent"])
+            self.snapshot["orrery"].update(want_open=args["open"], crescent=args["crescent"],
+                                           persistent_labels=args.get("persistent_labels", False))
         elif cmd == "hover":
             index = args.get("index")
             self.snapshot["orrery"]["hovered_thread_id"] = self.ids[index] if index is not None else args.get("thread_id")
@@ -11976,13 +11994,17 @@ class _ParticleEngine:
             self.sent[key] = cmd, args
 
     def select(self, scene):
-        if self.pack is not scene.pack and self.pack != scene.pack:
-            if self.pack is not None or scene.pack_name != pack_player.DEFAULT_PACK:
-                manifest = {k: v for k, v in scene.pack.items() if not k.startswith("_")}
-                manifest.setdefault("kind", "points")
-                self.change("manifest", manifest=manifest if scene.pack_name != pack_player.DEFAULT_PACK else None)
-                self.sent.pop("selection", None)
-            self.pack = scene.pack
+        pack = scene.pack if scene.pack_name != pack_player.DEFAULT_PACK else None
+        if pack and pack.get("choreography") == "neural_synapse" and not self.supports("neural_synapse_v1"):
+            if self.layout and not self.reported_fallback:
+                print("The particle engine lacks Neural Synapse support. Using Devs.", file=sys.stderr)
+                self.reported_fallback = True
+            pack = None
+        if self.pack is not pack and self.pack != pack:
+            manifest = {"kind": "points", **{k: v for k, v in pack.items() if not k.startswith("_")}} if pack else None
+            self.change("manifest", manifest=manifest)
+            self.sent.pop("selection", None)
+            self.pack = pack
         state = scene.state
         if scene.dispatch is not None:
             if scene.form not in devs_pack.SEND_FORMS:
@@ -11999,7 +12021,7 @@ class _ParticleEngine:
             others = devs_pack.THINK_OTHERS
             form = devs_pack.THINK_ANCHOR if turn % 2 == 0 else others[(turn // 2 + first) % len(others)]
             self.change("form", form=form)
-        elif state == "listening" and FORM_FOR_STATE[state] == "ear" and scene.pack_name == pack_player.DEFAULT_PACK:
+        elif state == "listening" and FORM_FOR_STATE[state] == "ear" and pack is None:
             self.change("form", form="ear")
         elif state == "result":
             self.change("form", form="cloud")
@@ -12036,16 +12058,19 @@ class _ParticleEngine:
                     self.aliases[wire_id] = tid
                 elif not v3 and len(tid.encode()) > 256:
                     wire_id = i
+                children = [y for y in b.young if y.gone is None][:6]
                 planets.append(dict(id=wire_id, size=b.spec.size, rhythm=b.rhythm,
                                     lap=b.spec.lap, family=familiars.HUES.get(b.family, 0), seed=b.seed,
-                                    moons=[y.spec.size for y in b.young if y.gone is None][:6], name_half=label_half))
+                                    moons=[y.spec.size for y in children], child_ids=[y.cid for y in children],
+                                    name_half=label_half))
                 if v3:
                     planets[-1]["status"] = fl.known.get(tid, {}).get("state", "landed")
             self.change("roster", planets=planets)
             self.roster_key, self.ids = key, ids
         opened = bool(not panel and fl and fl.native_open and (not scene.orbit_fit or self.supports("orbit_fit2")))
         crescent = bool(fl and fl.flock and fl.flock.stage.arc)
-        self.change("orrery", open=opened, crescent=crescent)
+        self.change("orrery", open=opened, crescent=crescent,
+                    persistent_labels=opened and fl.view == "peek" and bool(scene.orbit_fit))
         self.change("colors", value="family" if familiars.PLANET_HUES else "gold")
         hover = flock.hovered if opened and (v3 or self.layout.get("open") == 1) else None
         if v3:
@@ -12083,9 +12108,10 @@ class _ParticleEngine:
             return
         flock = flights.flock if flights else None
         stage = flock.stage if flock else None
+        compact = flights.compact_labels if flock else {}
         font = _flight_font()
         key = (self.roster_key, id(PALETTE), familiars.PLANET_HUES, round(scale, 2), font,
-               stage.name_scale if stage else None, self.gpu_labels)
+               stage.name_scale if stage else None, self.gpu_labels, compact, flock.hovered if compact else None)
         if key == self.label_key:
             return
         self.label_key = key
@@ -12098,7 +12124,8 @@ class _ParticleEngine:
                     continue
                 wire = str(planet["id"]).encode()
                 theme = id(PALETTE), _name_tint(body.family)
-                wanted[wire] = (wire, _cased(body.name, "name"), theme, round(scale, 2), font, grow)
+                text = compact.get(tid, body.name) if tid != flock.hovered else body.name
+                wanted[wire] = (wire, _cased(text, "name"), theme, round(scale, 2), font, grow)
         for wire in self.label_cache.keys() - wanted.keys():
             self.clear_label(self.handle, wire, len(wire))
             del self.label_cache[wire]
@@ -22968,12 +22995,70 @@ def _check_particle_pacing():
     print("Cold 0..50 and warm 51..230 submissions, delayed presentations and mode resets: ok")
 
 
+def _check_points_pack():
+    import tempfile
+    from pathlib import Path
+    from unittest.mock import Mock, patch
+
+    name = "neural-synapse"
+    with tempfile.TemporaryDirectory() as root, patch.object(settings, "THEMES_DIR", Path(root)):
+        for folder in ("devs", name):
+            path = Path(root, folder, "manifest.json")
+            path.parent.mkdir()
+            path.write_text('{"kind":"points","icons":{},"states":{}}')
+        assert settings.theme_pack_in_force({})[0] == "devs"
+        assert settings.theme_pack_in_force(settings.valid({"theme": name}))[0] == name
+        manifest = dict(kind="points", base="devs", icons={}, states={}, choreography="neural_synapse")
+        path.write_text(json.dumps(manifest))
+        pack = pack_player.validate_pack(name, themes_dir=root)
+        assert pack["choreography"] == "neural_synapse"
+        path.write_text(json.dumps(dict(manifest, choreography=False)))
+        try:
+            pack_player.validate_pack(name, themes_dir=root)
+        except ValueError as exc:
+            assert "choreography" in str(exc)
+        else:
+            raise AssertionError("A points pack accepted a boolean choreography")
+
+    engine, scene = _ParticleEngine(Mock()), Scene(0.)
+    scene.pack_name, scene.pack, scene.spring_gl = name, pack, True
+    with patch.object(sys, "stderr", io.StringIO()) as log:
+        engine.select(scene)
+        assert not log.getvalue() and "manifest" not in engine.sent
+        engine.layout = {"capabilities": ["scene_snapshot_v3", "orbit_fit2", "gpu_labels_v3"]}
+        engine.select(scene)
+        engine.select(scene)
+        assert engine.pack is None and log.getvalue().count("Using Devs") == 1
+    engine.layout["capabilities"].append("neural_synapse_v1")
+    engine.select(scene)
+    assert engine.sent["manifest"][1]["manifest"]["choreography"] == "neural_synapse"
+    scene.orbit_fit = peek.layout(640, 400, dict(x=0, y=0, w=1280, h=800))["orbit"]
+    scene.handle({"state": "speaking", "flights_view": "peek", "flights": [
+        dict(id="a", name="Build", state="asking", agent="codex", children=[dict(id="one"), dict(name="two")])]}, 0.)
+    scene.step(1 / 60, engine=engine)
+    engine.flights(scene)
+    thread, = engine.snapshot["threads"]
+    assert thread["status"] == "asking" and thread["family"] == 1 and engine.snapshot["orrery"]["persistent_labels"]
+    assert thread["child_ids"] == ["one", "two"] and len(thread["moons"]) == 2
+    planet = dict(id="a", index=0, x=0, y=60, radius=12, depth=1, behind=False, compact_index=3,
+                  label_left=-40, label_right=40, label_top=90, label_alpha=1)
+    for hover, text in ((None, "3"), ("a", "Build"), (None, "3")):
+        scene.flights.flock.hover(hover)
+        scene.flights.native_layout(scene, dict(open=1, closing=False, planets=[planet]))
+        engine._labels(scene.flights, 1)
+        assert scene.flights.spots[0][0] == engine.label_cache[b"a"][1] == _cased(text, "name")
+    scene.handle({"theme": "devs"}, scene.last)
+    engine.select(scene)
+    assert engine.sent["manifest"][1]["manifest"] is None
+
+
 def _check_particle_snapshots():
     """The first two draws keep the same scene even if the first render reveals v3 support."""
     from unittest.mock import Mock, patch
 
     _check_particle_presentation()
     _check_particle_labels()
+    _check_points_pack()
     _check_particle_pacing()
 
     def layout(*args):

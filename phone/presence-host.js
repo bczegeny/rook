@@ -1,11 +1,11 @@
 // Standalone transparent presence host page for desktop web views (macOS RookHelper.app).
-// Loads phone/presence.js (WebGL gold dust) by default, or themes/forge/presence.js when ?pack=<name> is set,
-// and drives it from the same /snapshot and /events SSE stream that the phone app uses.
+// Points packs share the native flight layer. Only flipbooks use the forge player.
 "use strict";
 
 (() => {
   const params = new URLSearchParams(location.search);
-  const pack = (params.get("pack") || "").replace(/[^a-z0-9_-]/gi, "");
+  let pack = (params.get("pack") || "").replace(/[^a-z0-9_-]/gi, "");
+  let packManifest;
   const ANSWER_HISTORY = 10;
   const state = {
     rook: "ready",
@@ -67,12 +67,12 @@
   let hoverCaption = false;
   let closing = 0;
   let lastHits = "";
-  // The threads in flight round the loop (phone/flights.js), with the Devs dust only. The form's centre sits
+  // The threads in flight round the loop (phone/flights.js). The form's centre sits
   // ANCHOR_TOP CSS px under the page's top. The page tells RookHelper the room the orbits need, and each planet's box.
   const ANCHOR_TOP = 110;
   const spatialFrames = window.rookSpatialFrames === true;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
-  const liveFlights = (!pack && typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+  let liveFlights = (typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
     ? RookFlights.create() : null;
   let flights = liveFlights;
   let flightHits = "";
@@ -291,7 +291,8 @@
     return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery", peek: peekLayout?.orbit,
              mode: docked ? "panel" : companion ? "companion" : peekLayout ? "peek" : "overlay",
-             drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
+             drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media &&
+               (!presence.stats?.neuralSynapse || (permission.hidden && !state.card && state.rook !== "hidden")),
              form, font: state.font, face: flightFace, measure: measureName };
   }
 
@@ -354,6 +355,7 @@
       const l = list[i];
       if (!l) {
         if (el.style.opacity !== "0") el.style.opacity = "0";
+        if (el.textContent) el.textContent = "";
         continue;
       }
       if (el.className !== l.kind) el.className = l.kind;
@@ -1466,6 +1468,22 @@
     else presence?.setLevel(value);
   }
 
+  async function selectPack(name, manifest) {
+    pack = name;
+    packManifest = name === "devs" ? null : manifest;
+    const fetchPack = packManifest === undefined && /^[a-z0-9_-]+$/i.test(name);
+    if (fetchPack) {
+      const response = await fetch(`/themes/${name}/manifest.json`).catch(() => null);
+      const loaded = response?.ok ? await response.json().catch(() => null) : null;
+      if (name !== pack || packManifest !== undefined) return;
+      packManifest = loaded;
+    }
+    if (state.ready) {
+      presence.setManifest?.(packManifest);
+      if (fetchPack) syncMetalFlights();
+    }
+  }
+
   function apply(kind, data) {
     if (!data || typeof data !== "object") return;
     if (kind === "mode_result") return modeResult(data);
@@ -1479,6 +1497,9 @@
     if (kind === "drag_cancel") return spatialCancel();
     const command = data.overlay ?? data;
     if (typeof command === "object" && command) {
+      if (typeof command.pack === "string" || "pack_manifest" in command) {
+        selectPack(command.pack ?? command.pack_manifest?.name ?? pack, command.pack_manifest);
+      }
       if ("companion_screen" in command) {
         companion = Boolean(command.companion_screen && command.companion_screen !== "off");
         if (companion) spatialCancel();
@@ -2333,18 +2354,22 @@
   }
 
   async function boot() {
-    document.body.classList.toggle("pack-mode", Boolean(pack));
+    if (pack && packManifest === undefined) await selectPack(pack);
+    const flipbook = packManifest?.kind === "flipbook" && typeof ThemePresence !== "undefined";
+    document.body.classList.toggle("pack-mode", flipbook);
     if (guideDismiss) guideDismiss.addEventListener("click", dismissGuide);
     document.body.classList.toggle("spatial", host.spatial);
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
-    if (pack && typeof ThemePresence !== "undefined") {
+    if (flipbook) {
+      flights = liveFlights = null;
       presence = ThemePresence.phone({ base: `/themes/${pack}/` });
     } else if (typeof RookPresence !== "undefined") {
       presence = RookPresence;
     }
     if (presence) {
       await presence.load(canvas, { animateAtRest: true, anchorTop: ANCHOR_TOP });
+      if (packManifest) presence.setManifest?.(packManifest);
       if (peekLayout) presence.setPeek?.(peekLayout);
       // The native surface follows the reported stage transform. Measure its canvas before that transform.
       if (presence.stats?.metalV2) document.body.prepend(canvas);
@@ -2379,7 +2404,7 @@
         ready: state.ready,
         revision: rrev, phase: spatial?.phase || settling?.phase || "idle", zone: spatial?.zone || null,
         connected: state.connected,
-        pack: pack || "devs",
+        pack: packManifest?.choreography === "neural_synapse" && !presence?.stats?.neuralSynapse ? "devs" : pack || "devs",
         gl: Boolean(presence?.stats?.gl),
         metal: Boolean(presence?.stats?.metal),
         metalV2: Boolean(presence?.stats?.metalV2),
