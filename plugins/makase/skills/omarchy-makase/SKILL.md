@@ -14,7 +14,7 @@ Pick the right tool for the job:
 | Task | Tool to use |
 |---|---|
 | Themes, backgrounds, fonts, bar, dock, audio, brightness, Wi-Fi, Bluetooth, power, toggles, 61 Hyprland/input/appearance settings, keybindings (`bindings.lua`), login autostart (`autostart.lua`), menus, panels, and settings undo | **Makase** (`desktop_setting` / `desktop_confirm` / `desktop_undo` in the voice front end, or `makase propose` / `makase ask` / `makase apply` / `makase undo` in Main Rook) |
-| Live open-window actions (list, focus, float, center, resize, fullscreen, move across monitors or workspaces, undo window move) | **Rook's `window` tool** (`plugins/omarchy` / `relay.py omarchy-window`) |
+| Live open-window actions, desktop state snapshots, atomic batch/arrange layouts, focus-free offscreen screenshots, and launch-and-wait placement | **Rook's `omarchy-windows` plugin** (`plugins/omarchy`: `relay.py omarchy-state`, `omarchy-window`, `omarchy-shot`, `omarchy-launch`) |
 | Opening apps or files (`omarchy launch files`), system updates, snapshots, webapp installs, diagnostics, or Omarchy commands outside Makase's 62-command allowlist | **Stock `omarchy` CLI** via Main Rook |
 
 ## Fast Voice Front End Tools

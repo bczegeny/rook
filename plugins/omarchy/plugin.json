@@ -1,6 +1,6 @@
 {
   "name": "Omarchy",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Omarchy desktop control: omarchy skill routing, browser link launcher, terminal folder lookup, and desktop confirmations.",
   "activation": "auto",
   "detect": {
@@ -8,6 +8,7 @@
     "commands_on_path": ["omarchy-launch-browser"],
     "host_skill_present": "omarchy"
   },
+  "skills": ["skills"],
   "host_skills_allow": ["omarchy"],
   "prompt_slots": {
     "identity_desktop": {
@@ -20,33 +21,104 @@
   },
   "commands": {
     "module": "commands.py",
-    "names": ["omarchy-window"]
+    "names": ["omarchy-state", "omarchy-window", "omarchy-shot", "omarchy-launch"]
   },
   "hook_policy": {
     "read_only_commands": ["omarchy-cmd-terminal-cwd"],
-    "relay_commands": ["omarchy-window"],
+    "relay_commands": ["omarchy-state", "omarchy-window", "omarchy-shot", "omarchy-launch"],
     "activity_prefixes": {
       "omarchy": "windows"
     }
   },
   "front_tools": [
     {
+      "name": "desktop_state",
+      "description": "Get a one-call Hyprland snapshot of monitors with logical dimensions, windows with running commands, layout, cursor, recording status, and dwindle split trees.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": ["all", "visible", "active"],
+            "description": "Filter windows to all, visible across monitors, or active workspace. Defaults to all."
+          },
+          "workspace": {"type": "string", "description": "Optional specific workspace ID or name."},
+          "include_proc": {"type": "boolean", "description": "Include running process labels. Defaults to true."}
+        }
+      },
+      "relay_command": "omarchy-state",
+      "timeout_s": 3.0
+    },
+    {
       "name": "window",
-      "description": "List, focus, float, center, resize, fullscreen, move across workspaces or monitors, or undo the last live Hyprland window action on Omarchy.",
+      "description": "List, focus, float, center, resize, fullscreen, swap, toggle split, close, move across workspaces or monitors, or undo the last live Hyprland window action on Omarchy.",
       "parameters": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["list", "focus", "move_workspace", "move_monitor", "float", "fullscreen", "center", "resize", "undo"]
+            "enum": ["list", "focus", "move_workspace", "move_monitor", "float", "fullscreen", "center", "resize", "swap", "split", "close", "undo"]
           },
-          "target": {"type": "string", "description": "Window app class or title substring, or empty for active window."},
-          "value": {"type": "string", "description": "Workspace number (1 to 10), monitor connector/index, or WxH size for resize."}
+          "target": {"type": "string", "description": "Window hex address, app class, title, or running command substring, or empty for active window."},
+          "value": {"type": "string", "description": "Workspace number (1 to 100), monitor name or index, direction (l/r/u/d), float mode, or WxH size for resize."}
         },
         "required": ["action"]
       },
       "relay_command": "omarchy-window",
       "timeout_s": 3.0
+    },
+    {
+      "name": "window_batch",
+      "description": "Run multiple Hyprland window operations (split, swap, move, resize, float, fullscreen, center, focus, close) in one atomic frame with automatic focus restoration.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "ops": {
+            "type": "array",
+            "description": "Ordered list of operation objects (with op, target, and action params) or compact op strings like 'swap 0xabc r'.",
+            "items": {}
+          },
+          "restore_focus": {"type": "boolean", "description": "Restore previous focus at end of frame unless last op is focus. Defaults to true."},
+          "dry_run": {"type": "boolean", "description": "Preview compiled dispatches without executing."}
+        },
+        "required": ["ops"]
+      },
+      "relay_command": "omarchy-window",
+      "timeout_s": 4.0
+    },
+    {
+      "name": "window_arrange",
+      "description": "Declaratively tile windows on a dwindle workspace in one atomic frame using | (columns), / (vertical stacks), parentheses, and :weight ratios.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "spec": {"type": "string", "description": "Layout expression such as 'code/alacritty | chromium' or '0xA:60 | 0xB:40'."},
+          "workspace": {"type": "string", "description": "Target workspace ID or 'active'."},
+          "append_rest": {"type": "boolean", "description": "Place any unmentioned tiled windows on the workspace in a trailing column."},
+          "focus": {"type": "string", "description": "Optional window selector to focus after arranging."},
+          "restore_focus": {"type": "boolean", "description": "Restore prior focus when focus is omitted. Defaults to true."},
+          "dry_run": {"type": "boolean", "description": "Preview planned tree and dispatches without executing."}
+        },
+        "required": ["spec"]
+      },
+      "relay_command": "omarchy-window",
+      "timeout_s": 5.0
+    },
+    {
+      "name": "launch_app",
+      "description": "Launch an app, URL, TUI, or command on Omarchy and wait until its Hyprland window maps, returning the window address and geometry.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "target": {"type": "string", "description": "App name, URL (http/https), TUI command, or executable command."},
+          "kind": {"type": "string", "enum": ["app", "url", "tui", "exec"], "description": "Launch mode. Defaults to url for http(s) targets and app otherwise."},
+          "wait": {"type": "boolean", "description": "Wait until the new Hyprland window appears. Defaults to true."},
+          "timeout_s": {"type": "number", "description": "Max wait time in seconds (0.5 to 8.0). Defaults to 6.0."}
+        },
+        "required": ["target"]
+      },
+      "relay_command": "omarchy-launch",
+      "timeout_s": 9.0
     }
   ]
 }

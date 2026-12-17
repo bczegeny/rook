@@ -64,6 +64,7 @@ def capture_in_memory(target: str = "focused", *, runner=None, screenshots_allow
 
     geom = None
     output_mon = None
+    toplevel_id = None
     win_class = ""
     win_title = ""
     label = req
@@ -95,8 +96,14 @@ def capture_in_memory(target: str = "focused", *, runner=None, screenshots_allow
             geom = f"{int(at[0])},{int(at[1])} {int(size[0])}x{int(size[1])}"
             label = f"{win_class}: {win_title}".strip(": ") or "focused window"
     else:
-        # Named window lookup across all open clients.
+        # Named window lookup across all open clients (offscreen windows use grim -T <stableId>).
         clients = hypr_json("clients") or []
+        monitors = hypr_json("monitors") or []
+        active_ws_ids = {
+            int(m["activeWorkspace"]["id"])
+            for m in monitors
+            if isinstance(m.get("activeWorkspace"), dict) and isinstance(m["activeWorkspace"].get("id"), int)
+        }
         matches = [c for c in clients if low in f"{c.get('class', '')} {c.get('initialClass', '')} {c.get('title', '')}".casefold()]
         if not matches:
             return {"ok": False, "error": f"No open window matches {req!r}."}
@@ -105,14 +112,22 @@ def capture_in_memory(target: str = "focused", *, runner=None, screenshots_allow
         win_title = str(chosen.get("title") or "")
         if is_sensitive_window(win_class, win_title):
             return {"ok": False, "blocked": True, "reason": "Target window is a password manager."}
-        at, size = chosen.get("at"), chosen.get("size")
-        if (isinstance(at, list) and len(at) == 2 and isinstance(size, list) and len(size) == 2
-                and size[0] > 0 and size[1] > 0):
-            geom = f"{int(at[0])},{int(at[1])} {int(size[0])}x{int(size[1])}"
-            label = f"{win_class}: {win_title}".strip(": ")
+        ws_id = (chosen.get("workspace") or {}).get("id") if isinstance(chosen.get("workspace"), dict) else None
+        is_hidden_ws = bool(active_ws_ids) and isinstance(ws_id, int) and ws_id not in active_ws_ids
+        stable_id = str(chosen.get("stableId") or "").strip()
+        label = f"{win_class}: {win_title}".strip(": ")
+        if is_hidden_ws and stable_id:
+            toplevel_id = stable_id
+        else:
+            at, size = chosen.get("at"), chosen.get("size")
+            if (isinstance(at, list) and len(at) == 2 and isinstance(size, list) and len(size) == 2
+                    and size[0] > 0 and size[1] > 0):
+                geom = f"{int(at[0])},{int(at[1])} {int(size[0])}x{int(size[1])}"
 
     cmd = ["grim", "-t", "jpeg", "-q", "82"]
-    if geom:
+    if toplevel_id:
+        cmd.extend(["-T", toplevel_id])
+    elif geom:
         cmd.extend(["-g", geom])
     elif output_mon:
         cmd.extend(["-o", output_mon])
@@ -253,6 +268,7 @@ def _check():
             self.wfile.write(json.dumps({"choices": [{"message": {"content": reply}}]}).encode())
 
     img_data = [b"\xff\xd8\xffFAKEJPG1"]
+    grim_cmds = []
 
     def fake_runner(cmd, timeout, binary):
         if cmd[:2] == ["hyprctl", "-j"]:
@@ -261,12 +277,16 @@ def _check():
                 return SimpleNamespace(returncode=0, stdout=json.dumps({
                     "class": active_cls[0], "title": "Editor", "at": [10, 20], "size": [800, 600]}), stderr="")
             if what == "monitors":
-                return SimpleNamespace(returncode=0, stdout=json.dumps([{"name": "DP-1", "focused": True}]), stderr="")
+                return SimpleNamespace(returncode=0, stdout=json.dumps([
+                    {"name": "DP-1", "focused": True, "activeWorkspace": {"id": 1}}]), stderr="")
             if what == "clients":
                 return SimpleNamespace(returncode=0, stdout=json.dumps([
                     {"class": "chromium", "initialClass": "chromium", "title": "Dashboard",
-                     "at": [0, 0], "size": [1920, 1080]}]), stderr="")
+                     "workspace": {"id": 1}, "at": [0, 0], "size": [1920, 1080]},
+                    {"class": "Slack", "initialClass": "Slack", "title": "Team Chat", "stableId": "18000abc",
+                     "workspace": {"id": 4}, "at": [0, 0], "size": [1920, 1080]}]), stderr="")
         if cmd[0] == "grim":
+            grim_cmds.append(cmd)
             assert cmd[-1] == "-"  # Strictly in-memory stdout, zero disk writes!
             return SimpleNamespace(returncode=0, stdout=img_data[0], stderr=b"")
         return SimpleNamespace(returncode=1, stdout=b"" if binary else "", stderr=b"" if binary else "")
@@ -282,13 +302,15 @@ def _check():
     assert capture_in_memory("focused", runner=fake_runner, screenshots_allowed=False)["blocked"]
     assert capture_in_memory("focused", runner=fake_runner, dark_mode=True)["blocked"]
 
-    # 3) Supports focused, monitor, full_desktop, and named window captures in memory.
+    # 3) Supports focused, monitor, full_desktop, visible named window, and offscreen grim -T window captures.
     cap_f = capture_in_memory("focused", runner=fake_runner)
     cap_m = capture_in_memory("monitor", runner=fake_runner)
     cap_d = capture_in_memory("full_desktop", runner=fake_runner)
     cap_n = capture_in_memory("Dashboard", runner=fake_runner)
-    assert all(c["ok"] and c["image_bytes"] == img_data[0] for c in (cap_f, cap_m, cap_d, cap_n))
+    cap_off = capture_in_memory("Slack", runner=fake_runner)
+    assert all(c["ok"] and c["image_bytes"] == img_data[0] for c in (cap_f, cap_m, cap_d, cap_n, cap_off))
     assert "DP-1" in cap_m["label"] and "Dashboard" in cap_n["label"]
+    assert ["-T", "18000abc"] == grim_cmds[-1][-3:-1], grim_cmds[-1]
 
     with ThreadingHTTPServer(("127.0.0.1", 0), MockVlm) as srv:
         t = threading.Thread(target=srv.serve_forever, args=(0.01,))
