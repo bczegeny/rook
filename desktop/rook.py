@@ -10650,6 +10650,49 @@ class Companion:
     def _norm_t3_name(text: str) -> str:
         return re.sub(r"[-_\s]+", " ", (text or "").strip().casefold())
 
+    @staticmethod
+    def _t3_query_matches(query: str, title: str, project: str, tid: str) -> bool:
+        """Match spoken/typed queries across spaces, hyphens, word order, and compound words (e.g. Data Ripple -> DataRipple)."""
+        q_norm = re.sub(r"[-_\s]+", " ", (query or "").strip().casefold())
+        if not q_norm:
+            return True
+        hay = re.sub(r"[-_\s]+", " ", f"{title} {project} {tid}".strip().casefold())
+        if q_norm in hay:
+            return True
+        hay_compact = hay.replace(" ", "")
+        q_compact = q_norm.replace(" ", "")
+        if q_compact and q_compact in hay_compact:
+            return True
+        tokens = [tok for tok in q_norm.split() if tok]
+        if len(tokens) > 1 and all(tok in hay or tok in hay_compact for tok in tokens):
+            return True
+        return False
+
+    def _upsert_roster_row(self, machine: str, thread_id: str, *, title: str = "", project: str = "",
+                           status: str = "", settled: bool = False, snoozed: bool = False):
+        """Safely merge a live T3 thread into self.roster.rows with every ROSTER_ROW key intact."""
+        key = ("t3", machine, thread_id)
+        prev = self.roster.rows.get(key) or {}
+        base = getattr(watch, "ROSTER_ROW", None)
+        defaults = base if isinstance(base, dict) else {
+            "orchestrator": "t3", "machine": "", "project": "", "id": "", "title": "",
+            "status": "", "settled": False, "snoozed": False, "updated_at": 0.0, "scope": "",
+        }
+        proj = project or prev.get("project") or ""
+        self.roster.rows[key] = {
+            **defaults, **prev,
+            "orchestrator": "t3",
+            "machine": machine,
+            "id": thread_id,
+            "project": proj,
+            "title": title or prev.get("title") or "",
+            "status": status or prev.get("status") or "",
+            "settled": bool(settled),
+            "snoozed": bool(snoozed if snoozed else prev.get("snoozed", False)),
+            "updated_at": time.time(),
+            "scope": prev.get("scope") or proj,
+        }
+
     def _t3_linked_environments(self, bridge) -> dict[str, str]:
         """Return {label: environmentId} for reachable linked T3 environments, refreshed at least every 60 s."""
         now = time.monotonic()
@@ -10674,7 +10717,7 @@ class Companion:
         return dict(fresh)
 
     async def realtime_list_t3_threads(self, query="", machine="", project="", settled=None,
-                                       include_settled=False) -> list[dict]:
+                                       include_settled=False, limit=30) -> list[dict]:
         """Query live T3 Code threads over MCP across local and linked machines (roster fallback when unpaired)."""
         here = watch.local_machine()
         norm = self._norm_t3_name
@@ -10682,6 +10725,7 @@ class Companion:
         p_norm = norm(project)
         m_want = (machine or "").strip()
         m_norm = norm(m_want)
+        cap = max(1, min(int(limit or 30), 500))
         # Default to unsettled threads (running, waiting, idle, completed/done) unless caller asks for settled/all.
         settled_filter = None if include_settled else (bool(settled) if settled is not None else False)
 
@@ -10709,6 +10753,8 @@ class Companion:
                 proj_names = {}
                 matched_pids = []
                 query_matched_pids = []
+                q_compact = q_norm.replace(" ", "")
+                p_compact = p_norm.replace(" ", "")
                 for p in projs:
                     pid = str(p.get("id") or p.get("projectId") or "")
                     title = str(p.get("title") or p.get("name") or "")
@@ -10718,18 +10764,22 @@ class Companion:
                         continue
                     proj_names[pid] = title or base or pid
                     fields = (pid, norm(title), norm(base), norm(root))
-                    if p_norm and (project.strip() == pid or any(p_norm == f or (len(p_norm) >= 3 and p_norm in f) for f in fields if f)):
+                    compacts = tuple(f.replace(" ", "") for f in fields if f)
+                    if p_norm and (project.strip() == pid
+                                   or any(p_norm == f or (len(p_norm) >= 3 and p_norm in f) for f in fields if f)
+                                   or (len(p_compact) >= 3 and any(p_compact == c or p_compact in c for c in compacts))):
                         matched_pids.append(pid)
-                    if q_norm and any(q_norm == f or (len(q_norm) >= 3 and q_norm in f) for f in fields if f):
+                    if q_norm and (any(q_norm == f or (len(q_norm) >= 3 and q_norm in f) for f in fields if f)
+                                   or (len(q_compact) >= 3 and any(c and len(c) >= 3 and (q_compact in c or c in q_compact) for c in compacts))):
                         query_matched_pids.append(pid)
 
-                def paginate(pid=None, all_projects=False, sf=settled_filter):
+                def paginate(pid=None, all_projects=False, sf=settled_filter, max_pages=5, page_size=100, title_contains=None):
                     collected = []
                     cursor = None
-                    for _ in range(5):
+                    for _ in range(max_pages):
                         res = env_bridge.list_threads(
                             project_id=pid, all_projects=all_projects, settled=sf,
-                            limit=100, cursor=cursor, environment_id=env_id)
+                            title_contains=title_contains, limit=page_size, cursor=cursor, environment_id=env_id)
                         batch = [t for t in (res.get("threads") or ()) if isinstance(t, dict)]
                         collected.extend(batch)
                         nxt = res.get("nextCursor")
@@ -10740,38 +10790,39 @@ class Companion:
 
                 raw_threads = []
                 seen_ids = set()
-                if p_norm:
-                    for pid in matched_pids:
-                        for t in paginate(pid=pid, all_projects=False):
-                            tid = str(t.get("threadId") or t.get("id") or "")
-                            if tid and tid not in seen_ids:
-                                seen_ids.add(tid)
-                                raw_threads.append(t)
-                else:
-                    for pid in query_matched_pids:
-                        for t in paginate(pid=pid, all_projects=False):
-                            tid = str(t.get("threadId") or t.get("id") or "")
-                            if tid and tid not in seen_ids:
-                                seen_ids.add(tid)
-                                raw_threads.append(t)
-                    for t in paginate(all_projects=True):
+
+                def add_raw(items):
+                    for t in items:
+                        if not isinstance(t, dict):
+                            continue
                         tid = str(t.get("threadId") or t.get("id") or "")
                         if tid and tid not in seen_ids:
                             seen_ids.add(tid)
                             raw_threads.append(t)
 
-                # If a specific query found nothing in open/unsettled threads, try live search_threads as fallback.
-                if q_norm and not raw_threads and settled is None and not include_settled:
-                    try:
-                        sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
-                        for t in (sr.get("threads") or sr.get("results") or ()):
-                            if isinstance(t, dict):
-                                tid = str(t.get("threadId") or t.get("id") or "")
-                                if tid and tid not in seen_ids:
-                                    seen_ids.add(tid)
-                                    raw_threads.append(t)
-                    except Exception:
-                        pass
+                pages_for_scope = 5 if (p_norm or cap > 100) else 1
+                page_size = 100 if (p_norm or cap > 50) else 50
+                if p_norm:
+                    for pid in matched_pids:
+                        add_raw(paginate(pid=pid, all_projects=False, max_pages=pages_for_scope, page_size=page_size))
+                else:
+                    for pid in query_matched_pids:
+                        add_raw(paginate(pid=pid, all_projects=False, max_pages=2, page_size=100))
+                    if q_norm:
+                        # Server-side title search finds threads cleanly across large workspaces (e.g. "Data Ripple orchestrator").
+                        longest = max(q_norm.split(), key=len)
+                        if len(longest) >= 3:
+                            add_raw(paginate(all_projects=True, sf=settled_filter, max_pages=1, page_size=50,
+                                             title_contains=longest))
+                        try:
+                            sr = env_bridge.search_threads(query.strip(), limit=25, environment_id=env_id)
+                            add_raw(sr.get("matches") or sr.get("threads") or sr.get("results") or ())
+                            if longest != q_norm and len(longest) >= 3:
+                                sr2 = env_bridge.search_threads(longest, limit=25, environment_id=env_id)
+                                add_raw(sr2.get("matches") or sr2.get("threads") or sr2.get("results") or ())
+                        except Exception:
+                            pass
+                    add_raw(paginate(all_projects=True, max_pages=pages_for_scope, page_size=page_size))
 
                 out = []
                 for t in raw_threads:
@@ -10781,15 +10832,17 @@ class Companion:
                     title = str(t.get("title") or "")
                     pid = str(t.get("projectId") or "")
                     pname = proj_names.get(pid) or str(t.get("projectTitle") or t.get("project") or "")
-                    if q_norm and q_norm not in norm(f"{title} {pname} {tid}"):
+                    if q_norm and not self._t3_query_matches(query, title, pname, tid):
                         continue
                     status = str(t.get("status") or "idle")
                     is_settled = bool(t.get("settled"))
+                    if settled_filter is not None and is_settled != settled_filter:
+                        continue
                     waiting = bool(t.get("waitingForInput") or (t.get("pendingRequestCount") or 0) > 0 or status == "waiting")
                     active = status in ("running", "starting", "preparing", "queued")
                     out.append({
                         "thread_id": tid, "title": title, "project": pname, "machine": host_label,
-                        "status": status, "settled": is_settled,
+                        "status": status, "settled": is_settled, "snoozed": bool(t.get("snoozed")),
                         "in_flight": active, "waiting_on_owner": waiting,
                     })
                 return out
@@ -10797,20 +10850,16 @@ class Companion:
             try:
                 per_env = await asyncio.gather(*(asyncio.to_thread(fetch_env, lbl, eid) for lbl, eid in targets))
                 live_found = [item for group in per_env for item in group]
-                # Sync roster rows so follow-up send/organize calls know every discovered thread immediately.
-                for item in live_found:
-                    key = ("t3", item["machine"], item["thread_id"])
-                    prev = self.roster.rows.get(key) or {}
-                    self.roster.rows[key] = {
-                        **prev, "machine": item["machine"], "thread": item["thread_id"],
-                        "title": item["title"] or prev.get("title") or "",
-                        "project": item["project"] or prev.get("project") or "",
-                        "status": item["status"], "settled": item["settled"],
-                    }
-                return sorted(live_found, key=lambda t: (
+                ordered = sorted(live_found, key=lambda t: (
                     not (t["in_flight"] or t["waiting_on_owner"]),
                     bool(t["settled"]),
-                ))
+                ))[:cap]
+                # Sync roster rows safely with full ROSTER_ROW schema so follow-up calls and main Rook never hit KeyError.
+                for item in ordered:
+                    self._upsert_roster_row(
+                        item["machine"], item["thread_id"], title=item["title"], project=item["project"],
+                        status=item["status"], settled=item["settled"], snoozed=item.get("snoozed", False))
+                return [{k: v for k, v in item.items() if k != "snoozed"} for item in ordered]
             except Exception as exc:
                 self.log("t3_bridge_list_error", error=str(exc))
 
@@ -10828,7 +10877,7 @@ class Companion:
                 continue
             if p_norm and p_norm not in norm(proj_name):
                 continue
-            if q_norm and q_norm not in norm(f"{title} {proj_name} {tid}"):
+            if q_norm and not self._t3_query_matches(query, title, proj_name, tid):
                 continue
             entry = self.watcher.entries.get((host, tid), {})
             row = self.roster.rows.get(("t3", host, tid), {})
@@ -10842,7 +10891,7 @@ class Companion:
             found.append({"thread_id": tid, "title": title, "project": proj_name, "machine": host,
                           "status": status, "settled": is_settled,
                           "in_flight": active, "waiting_on_owner": waiting})
-        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
+        return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))[:cap]
 
     async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0) -> dict:
         """Execute an active plugin's validated front_tools command in a relay subprocess (zero shell, zero direct import)."""
@@ -11285,10 +11334,7 @@ class Companion:
                 self.journal.send_settle(req_key, "landed", f"started {tid} {run_id}".strip())
             except Exception:
                 pass
-        self.roster.rows[("t3", target, tid)] = {
-            "machine": target, "thread": tid, "title": res_title,
-            "project": proj_name, "status": "running", "settled": False,
-        }
+        self._upsert_roster_row(target, tid, title=res_title, project=proj_name, status="running", settled=False)
         self.watcher.add(tid, target, res_title, since=watch.ordinal(run_id), delivery="started", mark_work=False)
 
         def record(data, now):
@@ -11358,7 +11404,7 @@ class Companion:
             want_settled = True if act == "unsettle" else (False if act == "settle" else None)
             listed = await self.realtime_list_t3_threads(
                 query=query, machine=machine, project=project,
-                settled=want_settled, include_settled=(want_settled is None))
+                settled=want_settled, include_settled=(want_settled is None), limit=500)
             want_statuses = {str(s).strip().lower() for s in (statuses or ()) if isinstance(s, str) and s.strip()}
             for item in listed:
                 if want_statuses and str(item.get("status") or "").lower() not in want_statuses:
@@ -11594,6 +11640,9 @@ class Companion:
         self.realtime_tasks = self.realtime_tasks - {task}
         if not task.cancelled() and (exc := task.exception()) is not None:
             self.log("realtime_front_error", error=repr(exc))
+            if not self.is_listening() and not self.pending_turns:
+                self.show(None, activity="")
+                self.show_resting()
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
                                     source="spoken", images=(), asr_ms=None):

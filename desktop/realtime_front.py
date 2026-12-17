@@ -562,9 +562,10 @@ TOOLS = [
     _tool("list_t3_projects", "List available T3 Code projects on the local machine or a linked remote machine.",
           {"machine": {"type": "string"}}),
     _tool("list_t3_threads",
-          "Query live T3 Code threads across local and linked machines. Defaults to unsettled threads (including completed/done threads not yet settled). Filter by project name, query, machine, or set settled/include_settled.",
+          "Query live T3 Code threads across local and linked machines (returns up to limit newest/active threads, default 30). Defaults to unsettled threads (including completed/done threads not yet settled). Filter by project name, query, machine, limit, or set settled/include_settled.",
           {"query": {"type": "string"}, "project": {"type": "string"}, "machine": {"type": "string"},
-           "settled": {"type": "boolean"}, "include_settled": {"type": "boolean"}}),
+           "settled": {"type": "boolean"}, "include_settled": {"type": "boolean"},
+           "limit": {"type": "integer", "minimum": 1, "maximum": 100}}),
     _tool("read_t3_thread", "Read the status, pending request count and recent messages.",
           {"thread_id": {"type": "string"}, "machine": {"type": "string"},
            "limit": {"type": "integer", "minimum": 1}}, ("thread_id",)),
@@ -1302,6 +1303,8 @@ class RealtimeFront:
                 kw["settled"] = args["settled"]
             if args.get("include_settled") is True:
                 kw["include_settled"] = True
+            if isinstance(args.get("limit"), int) and not isinstance(args.get("limit"), bool):
+                kw["limit"] = max(1, min(args["limit"], 100))
             res = self.t3_list_cb(**kw)
             return await res if inspect.isawaitable(res) else res
         if name == "answer_t3_question" and args.get("action") in ("list", "read"):
@@ -1850,7 +1853,8 @@ async def _check_companion():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
-                    "_norm_t3_name", "_t3_linked_environments", "_t3_environment_id",
+                    "_norm_t3_name", "_t3_query_matches", "_upsert_roster_row",
+                    "_t3_linked_environments", "_t3_environment_id",
                     "_resolve_t3_machine", "_t3_bridge_for_machine",
                     "realtime_list_t3_projects", "realtime_launch_t3_thread",
                     "realtime_organize_t3_thread", "realtime_organize_t3_threads", "realtime_update_t3_thread",
@@ -1951,6 +1955,8 @@ async def _check_companion():
     assert (await send(c, "test", "local", "Merge and deploy."))["use_handoff"]
     env["t3_state"].read.return_value = [{"thread": "test", "questions": 1}]
     c._norm_t3_name = env["_norm_t3_name"]
+    c._t3_query_matches = env["_t3_query_matches"]
+    c._upsert_roster_row = lambda *a, **kw: env["_upsert_roster_row"](c, *a, **kw)
     c._t3_linked_environments = lambda bridge: env["_t3_linked_environments"](c, bridge)
     c._t3_environment_id = lambda bridge, machine: env["_t3_environment_id"](c, bridge, machine)
     assert (await env["realtime_list_t3_threads"](c, "demo"))[0]["waiting_on_owner"]
@@ -2117,8 +2123,35 @@ async def _check_companion():
     live_rr = await env["realtime_list_t3_threads"](c, project="rook research", machine="nobara")
     assert len(live_rr) == 2 and all(t["status"] == "completed" and t["settled"] is False and t["machine"] == "nobara-pc" for t in live_rr)
     assert ("t3", "nobara-pc", "t-done-1") in c.roster.rows
+    # Regression guard: every roster row written by realtime tools must keep full watch.ROSTER_ROW keys (snoozed, scope, id, etc.).
+    import watch as real_watch
+    row_done = c.roster.rows[("t3", "nobara-pc", "t-done-1")]
+    assert set(real_watch.ROSTER_ROW).issubset(row_done.keys()), row_done
+    assert real_watch.Roster([row_done]).directory()
     live_rr_q = await env["realtime_list_t3_threads"](c, query="rook research", machine="nobara-pc")
     assert len(live_rr_q) == 2
+    # Verify compound spoken query matching ("Data Ripple orchestrator" -> "DataRipple Orchestrator (6.3)") + search matches + cap.
+    bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "dataripple", "workspaceRoot": "/tmp/dataripple", "deletedAt": None}]}
+    bridge.list_threads.return_value = {
+        "threads": [{"threadId": f"t-dr-{i}", "projectId": "p-dr", "title": f"PR task {i}", "status": "completed", "settled": False} for i in range(60)],
+        "nextCursor": None,
+    }
+    bridge.search_threads.return_value = {
+        "matches": [{"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "idle", "settled": False}],
+    }
+    capped = await env["realtime_list_t3_threads"](c, machine="nobara-pc")
+    assert len(capped) == 30
+    orch = await env["realtime_list_t3_threads"](c, query="Data Ripple orchestrator", machine="nobara-pc")
+    assert len(orch) == 1 and orch[0]["thread_id"] == "t-orch"
+    # Restore rook-research mock for launch/organize assertions below.
+    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
+    bridge.list_threads.return_value = {
+        "threads": [
+            {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
+            {"threadId": "t-done-2", "projectId": "p1", "title": "Research test 2", "status": "completed", "settled": False},
+        ],
+        "nextCursor": None,
+    }
     launched = await env["realtime_launch_t3_thread"](c, "rook-research", "Research GPU tuning.", role="research")
     assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "rook-research"
     assert bridge.launch_thread.call_args.kwargs["generate_title"] is True
