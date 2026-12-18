@@ -79,11 +79,12 @@ relay.py omarchy-shot --region 0,0,1280,720
 - Hidden windows on inactive workspaces use `grim -T <stableId>` and return `mode: "window-offscreen"`.
 - Hidden workspaces capture each window via `grim -T <stableId>` and composite them onto the monitor's logical dimensions (`mode: "workspace-offscreen"`).
 - Pass `--peek` only when an idle offscreen window refuses `grim -T` and a brief switch-and-restore is acceptable.
+- Captures stay inside the private `rook-shots` runtime directory and honor Rook's `screenshots` and dark mode settings.
 - Read the returned `path` directly with your file-reading tool.
 
 ## 5. Launch and Wait (`omarchy-launch`)
 
-Launches an app, URL, TUI, or command cleanly with no shell interpolation and waits for the Hyprland window address:
+Launches a single app name, http(s) URL, or TUI app cleanly with no shell interpolation and waits for the Hyprland window address:
 
 ```bash
 relay.py omarchy-launch --url https://example.com --wait

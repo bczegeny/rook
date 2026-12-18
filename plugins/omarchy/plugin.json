@@ -25,7 +25,7 @@
   },
   "hook_policy": {
     "read_only_commands": ["omarchy-cmd-terminal-cwd"],
-    "relay_commands": ["omarchy-state", "omarchy-window", "omarchy-shot", "omarchy-launch"],
+    "relay_commands": ["omarchy-state", "omarchy-window", "omarchy-shot"],
     "activity_prefixes": {
       "omarchy": "windows"
     }
@@ -106,12 +106,12 @@
     },
     {
       "name": "launch_app",
-      "description": "Launch an app, URL, TUI, or command on Omarchy and wait until its Hyprland window maps, returning the window address and geometry.",
+      "description": "Launch an app or http(s) URL on Omarchy and wait until its Hyprland window maps, returning the window address and geometry.",
       "parameters": {
         "type": "object",
         "properties": {
-          "target": {"type": "string", "description": "App name, URL (http/https), TUI command, or executable command."},
-          "kind": {"type": "string", "enum": ["app", "url", "tui", "exec"], "description": "Launch mode. Defaults to url for http(s) targets and app otherwise."},
+          "target": {"type": "string", "description": "Single app name (no flags or shell syntax) or http(s) URL."},
+          "kind": {"type": "string", "enum": ["app", "url"], "description": "Launch mode. Defaults to url for http(s) targets and app otherwise."},
           "wait": {"type": "boolean", "description": "Wait until the new Hyprland window appears. Defaults to true."},
           "timeout_s": {"type": "number", "description": "Max wait time in seconds (0.5 to 8.0). Defaults to 6.0."}
         },

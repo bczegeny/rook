@@ -35,6 +35,7 @@ SIZE_RE = re.compile(r"^\s*(\d{2,4})\s*[xX, ]\s*(\d{2,4})\s*$")
 REGION_COMMA_RE = re.compile(r"^\s*(\d+),(\d+),(\d+),(\d+)\s*$")
 REGION_GRIM_RE = re.compile(r"^\s*(\d+),(\d+)\s+(\d+)x(\d+)\s*$")
 INT_DELTA_RE = re.compile(r"^[+-]?\d{1,4}$")
+APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 DIRECTIONS = frozenset({"l", "r", "u", "d"})
 OMARCHY_SLOTS_PER_MONITOR = 10
 DENYLIST_CLASSES = frozenset({
@@ -1146,14 +1147,17 @@ def _scale_png(path: Path, max_width: int, *, runner=None) -> bool:
             return True
     if shutil.which("ffmpeg") or runner is not None:
         tmp = path.with_suffix(".scaled.png")
+        if tmp.is_symlink():
+            return False
         rc, _, _ = _exec_cmd(
             ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-vf", f"scale='min({max_width},iw)':-2", str(tmp)],
             runner=runner, timeout=5.0,
         )
-        if rc == 0 and tmp.exists():
+        if rc == 0 and tmp.exists() and not tmp.is_symlink():
             os.replace(tmp, path)
             return True
-        tmp.unlink(missing_ok=True)
+        if not tmp.is_symlink():
+            tmp.unlink(missing_ok=True)
     return False
 
 
@@ -1229,20 +1233,115 @@ def _composite_workspace_png(
     return False
 
 
-def _default_shot_path() -> Path:
-    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "rook-shots"
+def _screenshots_allowed() -> bool:
+    """Honor Rook's screenshots setting from settings.json."""
+    cfg_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "rook"
+    path = cfg_dir / "settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if isinstance(data, dict) and str(data.get("screenshots") or "").strip().lower() == "off":
+        return False
+    return True
+
+
+def _rook_is_dark() -> bool:
+    """Honor Rook's active dark mode from dark.json (matching rook.py gone_dark: active and not hold)."""
+    state_dir = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "rook"
+    path = state_dir / "dark.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict) or data.get("hold"):
+        return False
+    until = data.get("until")
+    if until is not None:
+        try:
+            if float(until) <= time.time():
+                return False
+        except (TypeError, ValueError):
+            return False
+    return "since" in data
+
+
+def _shots_dir() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    base = Path(rt) / "rook-shots"
+    if base.is_symlink():
+        raise OSError("rook-shots must not be a symlink")
     base.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(base, 0o700)
     except OSError:
         pass
+    return base.resolve()
+
+
+def _default_shot_path() -> Path:
+    base = _shots_dir()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     return base / f"omarchy-shot-{stamp}-{os.getpid()}.png"
 
 
-def handle_shot(args: dict, *, runner=None, proc_scanner=None) -> dict:
+def _resolve_shot_path(out_raw: str) -> tuple[Path | None, str | None]:
+    """Keep every omarchy-shot output strictly inside rook-shots as a regular .png path."""
+    try:
+        base = _shots_dir()
+    except OSError as exc:
+        return None, f"Could not prepare rook-shots directory: {exc}"
+    if not out_raw:
+        return _default_shot_path(), None
+    if any(ch in out_raw for ch in ("\x00", "\n", "\r")):
+        return None, "Invalid screenshot output path."
+    raw = Path(out_raw).expanduser()
+    if ".." in raw.parts:
+        return None, "Output path must stay inside the rook-shots directory."
+    candidate = raw if raw.is_absolute() else (base / raw)
+    if candidate.suffix.lower() != ".png":
+        return None, "Output path must end with .png inside the rook-shots directory."
+    if candidate.is_symlink():
+        return None, "Output path must not target a symlink."
+    resolved_parent = candidate.parent.resolve(strict=False)
+    resolved = resolved_parent / candidate.name
+    if not resolved.is_relative_to(base) or resolved == base:
+        return None, f"Output path must stay inside {base}."
+    # Reject any symlink component inside rook-shots (both raw and resolved segments).
+    for check_rel in (resolved.relative_to(base),):
+        cur = base
+        for part in check_rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None, "Output path must not traverse or target a symlink."
+    if candidate.is_relative_to(base):
+        cur = base
+        for part in candidate.relative_to(base).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None, "Output path must not traverse or target a symlink."
+    if resolved.exists() and (resolved.is_dir() or resolved.is_symlink()):
+        return None, "Output path must be a regular .png file inside rook-shots."
+    return resolved, None
+
+
+def handle_shot(
+    args: dict,
+    *,
+    runner=None,
+    proc_scanner=None,
+    screenshots_allowed: bool | None = None,
+    dark_mode: bool | None = None,
+) -> dict:
     """Take a focus-free Wayland screenshot via grim (visible or offscreen grim -T), zero clipboard touch."""
     lay = _layout()
+    allowed = _screenshots_allowed() if screenshots_allowed is None else bool(screenshots_allowed)
+    if not allowed:
+        return {"ok": False, "blocked": True, "error": "Screenshots are turned off in Rook's settings."}
+    is_dark = _rook_is_dark() if dark_mode is None else bool(dark_mode)
+    if is_dark:
+        return {"ok": False, "blocked": True, "error": "Screenshots are blocked while Rook is in dark mode."}
+
     win_q = str(args.get("window") or args.get("match") or "").strip()
     ws_q = str(args.get("workspace") or "").strip()
     mon_q = str(args.get("monitor") or "").strip()
@@ -1267,7 +1366,9 @@ def handle_shot(args: dict, *, runner=None, proc_scanner=None) -> dict:
     if runner is None and not shutil.which("grim"):
         return {"ok": False, "error": "grim is required for omarchy-shot."}
 
-    out_path = Path(out_raw).expanduser() if out_raw else _default_shot_path()
+    out_path, out_err = _resolve_shot_path(out_raw)
+    if out_err or out_path is None:
+        return {"ok": False, "blocked": True, "error": out_err or "Invalid screenshot output path."}
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     monitors = _hypr_json("monitors", runner=runner) or []
@@ -1500,6 +1601,11 @@ def handle_shot(args: dict, *, runner=None, proc_scanner=None) -> dict:
     if scale_w is not None:
         _scale_png(out_path, scale_w, runner=runner)
 
+    if out_path.is_file():
+        try:
+            os.chmod(out_path, 0o600)
+        except OSError:
+            pass
     w, h = _png_dimensions(out_path)
     nbytes = out_path.stat().st_size if out_path.is_file() else 0
     res: dict[str, Any] = {
@@ -1526,14 +1632,24 @@ def handle_shot(args: dict, *, runner=None, proc_scanner=None) -> dict:
 
 
 def _validate_url(url: str) -> str | None:
-    parsed = urlsplit(url.strip())
+    clean = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in clean):
+        return None
+    parsed = urlsplit(clean)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         return None
-    return url.strip()
+    return clean
 
 
-def handle_launch(args: dict, *, runner=None, spawner=None, sleeper=None) -> dict:
-    """Launch an app, URL, TUI, or command and optionally wait until its Hyprland window maps."""
+def handle_launch(
+    args: dict,
+    *,
+    runner=None,
+    spawner=None,
+    sleeper=None,
+    allow_tui: bool = True,
+) -> dict:
+    """Launch a single named app, http(s) URL, or TUI app and optionally wait until its Hyprland window maps."""
     lay = _layout()
     target = str(args.get("target") or "").strip()
     if not target or any(ch in target for ch in ("\n", "\r", "\x00")):
@@ -1542,8 +1658,12 @@ def handle_launch(args: dict, *, runner=None, spawner=None, sleeper=None) -> dic
     kind = str(args.get("kind") or "").strip().lower()
     if not kind:
         kind = "url" if target.lower().startswith(("http://", "https://")) else "app"
-    if kind not in ("app", "url", "tui", "exec"):
-        return {"ok": False, "error": f"Unsupported launch kind {kind!r} (use app, url, tui, or exec)."}
+    allowed_kinds = ("app", "url", "tui") if allow_tui else ("app", "url")
+    if kind not in allowed_kinds:
+        return {
+            "ok": False,
+            "error": f"Unsupported launch kind {kind!r} (use {', '.join(allowed_kinds)}).",
+        }
 
     wait_win = args.get("wait", True) is not False
     try:
@@ -1561,25 +1681,20 @@ def handle_launch(args: dict, *, runner=None, spawner=None, sleeper=None) -> dic
             argv = ["omarchy-launch-browser", "--new-window", clean_url]
         else:
             argv = ["xdg-open", clean_url]
-    else:
-        try:
-            parts = shlex.split(target)
-        except ValueError as exc:
-            return {"ok": False, "error": f"Invalid target quoting: {exc}"}
-        if not parts:
-            return {"ok": False, "error": "Empty launch command."}
-        if kind == "tui":
-            if shutil.which("omarchy-launch-tui") or spawner is not None:
-                argv = ["omarchy-launch-tui", *parts]
-            else:
-                argv = ["xdg-terminal-exec", "-e", *parts]
-        elif kind == "app":
-            if shutil.which("omarchy-launch-or-focus") or spawner is not None:
-                argv = ["omarchy-launch-or-focus", *parts]
-            else:
-                argv = parts
+    elif kind == "tui":
+        if not APP_NAME_RE.fullmatch(target):
+            return {"ok": False, "error": "TUI launch requires a single app name with no arguments or flags."}
+        if shutil.which("omarchy-launch-tui") or spawner is not None:
+            argv = ["omarchy-launch-tui", target]
         else:
-            argv = parts
+            return {"ok": False, "error": "omarchy-launch-tui is required to launch TUI apps."}
+    else:
+        if not APP_NAME_RE.fullmatch(target):
+            return {"ok": False, "error": "App launch requires a single app name with no arguments or flags."}
+        if shutil.which("omarchy-launch-or-focus") or spawner is not None:
+            argv = ["omarchy-launch-or-focus", target]
+        else:
+            return {"ok": False, "error": "omarchy-launch-or-focus is required to launch apps."}
 
     before_clients = _hypr_json("clients", runner=runner) or [] if wait_win else []
     before_addrs = {str(c.get("address") or "") for c in before_clients}
@@ -1878,7 +1993,8 @@ def run_omarchy_shot(argv: list[str]):
 
 
 def run_omarchy_launch(argv: list[str]):
-    if not argv or (len(argv) == 1 and argv[0] in FRONT_TOOL_NAMES):
+    from_front_tool = not argv or (len(argv) == 1 and argv[0] in FRONT_TOOL_NAMES)
+    if from_front_tool:
         args = _read_stdin_json()
     else:
         args = {"wait": False}
@@ -1894,9 +2010,6 @@ def run_omarchy_launch(argv: list[str]):
                 i += 1
             elif tok == "--app":
                 args["kind"] = "app"
-                i += 1
-            elif tok == "--exec":
-                args["kind"] = "exec"
                 i += 1
             elif tok == "--wait":
                 args["wait"] = True
@@ -1923,7 +2036,7 @@ def run_omarchy_launch(argv: list[str]):
                 i += 1
         args["target"] = " ".join(parts)
 
-    res = handle_launch(args)
+    res = handle_launch(args, allow_tui=not from_front_tool)
     print(json.dumps(res))
     if not res.get("ok"):
         sys.exit(1)
@@ -2114,25 +2227,89 @@ def _check():
         arr_str = state["batches"][-1]
         assert lay.STAGE_WORKSPACE in arr_str and 'preselect r' in arr_str and 'splitratio exact 1.3' in arr_str, arr_str
 
-        # 8) Focus-free offscreen window screenshot uses grim -T <stableId> (zero workspace switch).
-        state["grims"].clear()
-        r_off = handle_shot({"window": "Mail", "out": str(td_path / "mail.png")}, runner=fake_runner, proc_scanner=fake_procs)
-        assert r_off["ok"] and r_off["mode"] == "window-offscreen" and r_off["width"] == 640 and r_off["height"] == 480, r_off
-        assert any(cmd[:3] == ["grim", "-T", "18000002"] for cmd in state["grims"]), state["grims"]
+        # 8) Focus-free offscreen window screenshot uses grim -T <stableId> (zero workspace switch) inside rook-shots.
+        env_saved = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME")}
+        try:
+            rt_dir = td_path / "rt"
+            cfg_dir = td_path / "cfg"
+            st_dir = td_path / "state"
+            rt_dir.mkdir()
+            (cfg_dir / "rook").mkdir(parents=True)
+            (st_dir / "rook").mkdir(parents=True)
+            os.environ["XDG_RUNTIME_DIR"] = str(rt_dir)
+            os.environ["XDG_CONFIG_HOME"] = str(cfg_dir)
+            os.environ["XDG_STATE_HOME"] = str(st_dir)
 
-        # 9) Password manager window capture is blocked.
-        r_blk = handle_shot({"window": "1Password", "out": str(td_path / "pw.png")}, runner=fake_runner, proc_scanner=fake_procs)
-        assert not r_blk["ok"] and r_blk.get("blocked") is True
+            shots_root = rt_dir / "rook-shots"
+            state["grims"].clear()
+            r_off = handle_shot({"window": "Mail", "out": "mail.png"}, runner=fake_runner, proc_scanner=fake_procs)
+            assert r_off["ok"] and r_off["mode"] == "window-offscreen" and r_off["width"] == 640 and r_off["height"] == 480, r_off
+            assert Path(r_off["path"]).resolve().is_relative_to(shots_root.resolve()), r_off
+            assert (Path(r_off["path"]).stat().st_mode & 0o777) == 0o600
+            assert any(cmd[:3] == ["grim", "-T", "18000002"] for cmd in state["grims"]), state["grims"]
 
-        # 10) Offscreen workspace compositing uses grim -T + magick without workspace switching.
-        state["grims"].clear()
-        state["magicks"].clear()
-        r_ws = handle_shot({"workspace": "11", "out": str(td_path / "ws11.png")}, runner=fake_runner, proc_scanner=fake_procs)
-        assert r_ws["ok"] and r_ws["mode"] == "workspace-offscreen" and len(state["magicks"]) == 1, r_ws
+            # 8b) --out outside rook-shots, traversal, non-PNG, and symlinks are blocked without touching outside files.
+            outside = td_path / "victim.png"
+            outside.write_bytes(b"keep-me")
+            for bad_out in (str(outside), "../victim.png", "note.txt"):
+                r_bad = handle_shot({"window": "Mail", "out": bad_out}, runner=fake_runner, proc_scanner=fake_procs)
+                assert not r_bad["ok"] and r_bad.get("blocked") is True, (bad_out, r_bad)
+            link_out = shots_root / "escape.png"
+            link_out.symlink_to(outside)
+            r_sym = handle_shot({"window": "Mail", "out": str(link_out)}, runner=fake_runner, proc_scanner=fake_procs)
+            assert not r_sym["ok"] and r_sym.get("blocked") is True, r_sym
+            assert outside.read_bytes() == b"keep-me"
 
-        # 11) launch --wait polls until new window appears and returns address; rejects non-http URLs.
+            # 8c) screenshots=off and active dark mode (not hold) block capture.
+            (cfg_dir / "rook" / "settings.json").write_text(json.dumps({"screenshots": "off"}), encoding="utf-8")
+            r_off_set = handle_shot({"window": "Mail"}, runner=fake_runner, proc_scanner=fake_procs)
+            assert not r_off_set["ok"] and r_off_set.get("blocked") is True, r_off_set
+            (cfg_dir / "rook" / "settings.json").write_text(json.dumps({"screenshots": "on"}), encoding="utf-8")
+
+            (st_dir / "rook" / "dark.json").write_text(json.dumps({"since": time.time() - 5, "until": None, "hold": False}), encoding="utf-8")
+            r_dark = handle_shot({"window": "Mail"}, runner=fake_runner, proc_scanner=fake_procs)
+            assert not r_dark["ok"] and r_dark.get("blocked") is True, r_dark
+            # Hold mode (not full dark) still permits explicit capture.
+            (st_dir / "rook" / "dark.json").write_text(json.dumps({"since": time.time() - 5, "until": None, "hold": True}), encoding="utf-8")
+            r_hold = handle_shot({"window": "Mail", "out": "hold-ok.png"}, runner=fake_runner, proc_scanner=fake_procs)
+            assert r_hold["ok"], r_hold
+            (st_dir / "rook" / "dark.json").unlink()
+
+            # 9) Password manager window capture is blocked.
+            r_blk = handle_shot({"window": "1Password", "out": "pw.png"}, runner=fake_runner, proc_scanner=fake_procs)
+            assert not r_blk["ok"] and r_blk.get("blocked") is True
+
+            # 10) Offscreen workspace compositing uses grim -T + magick without workspace switching.
+            state["grims"].clear()
+            state["magicks"].clear()
+            r_ws = handle_shot({"workspace": "11", "out": str(shots_root / "ws11.png")}, runner=fake_runner, proc_scanner=fake_procs)
+            assert r_ws["ok"] and r_ws["mode"] == "workspace-offscreen" and len(state["magicks"]) == 1, r_ws
+        finally:
+            for k, v in env_saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 11) launch --wait polls until new window appears, blocks exec/arbitrary args, and keeps manifest locked down.
         r_bad_url = handle_launch({"kind": "url", "target": "javascript:alert(1)"}, runner=fake_runner, spawner=lambda a: None)
         assert not r_bad_url["ok"]
+        for bad_args in (
+            {"kind": "exec", "target": "sh -c id"},
+            {"kind": "app", "target": "sh -c id"},
+            {"kind": "app", "target": "/bin/sh"},
+            {"kind": "app", "target": "--flag"},
+            {"kind": "tui", "target": "sh -c id"},
+        ):
+            r_bad_l = handle_launch(bad_args, runner=fake_runner, spawner=lambda a: (_ for _ in ()).throw(AssertionError(a)))
+            assert not r_bad_l["ok"], (bad_args, r_bad_l)
+        r_no_tui = handle_launch({"kind": "tui", "target": "btop"}, runner=fake_runner, spawner=lambda a: None, allow_tui=False)
+        assert not r_no_tui["ok"], r_no_tui
+
+        manifest = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text(encoding="utf-8"))
+        assert "omarchy-launch" not in manifest["hook_policy"]["relay_commands"], manifest["hook_policy"]
+        launch_tool = next(t for t in manifest["front_tools"] if t["name"] == "launch_app")
+        assert launch_tool["parameters"]["properties"]["kind"]["enum"] == ["app", "url"], launch_tool
 
         spawned: list[list[str]] = []
 
