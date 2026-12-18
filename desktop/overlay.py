@@ -5430,8 +5430,11 @@ class FlightsState:
         self.card_on = scene.flights_card
         hovered = self.hover_on or now < self.hover_until or self.card_on
         fan = not staged and self._fan_at_loop(scene, now)  # A send on the main overlay: the orbit comes round it,
-        away = fan and self._away(scene)  # whole where it has the room.
-        want = self._stage(hovered or fan, away)
+        # An orbit that is always out (the always view, or Peek's fitted ring) keeps its stage through a send. A new
+        # stage would fold every planet into Rook to change the ring's shape, then send them out again.
+        always = (self.view == "always" or self.view == "peek" and bool(self.orbit_fit)) and not staged
+        away = fan and not always and self._away(scene)  # whole where it has the room.
+        want = self._stage(hovered or fan and not always, away)
         # Another stage (the always view opening on hover, or closing): fold into the loop, then out on the new one.
         docked = self.rail_half is not None and scene.game_origin is None and not staged
         if docked:
@@ -5463,8 +5466,7 @@ class FlightsState:
         give = scene._flights_can_draw() and (
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
             or scene._infold())  # The orrery spirals in after its send, not faded in place.
-        sculpted = SCULPTED.get(scene.pack.get("choreography"))
-        if peek_always and scene.engine and sculpted and scene.engine.supports(sculpted):
+        if always and scene.engine and scene.game_origin is None:  # The planets stay out through every state.
             give = (scene._flights_can_draw() and not scene.flights_hidden and not scene.flights_card
                     and not scene.flights_panel and scene.state not in ("frame", "permission", "hidden"))
         if self.orbit_fit and not self.orbit_fit["open"]:

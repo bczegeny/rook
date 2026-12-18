@@ -251,13 +251,15 @@ const RookFlights = (() => {
       if (fan) next = min(next, fl.fan.until);
       const hover = fl.hoverOn || now < fl.hoverUntil;
       const peekAlways = fl.view === "peek" && Boolean(ctx.peek?.open);
+      // An orbit that is always out stays out through every state and send, in every theme (FlightsState.step).
+      const always = fl.view === "always" || peekAlways;
       const open = fl.drawable && (returning.size > 0 || bodies.size > 0 &&
-        (fan || ctx.mode === "companion" || peekAlways && RookPresence.stats.neuralSynapse ||
-         ctx.resting && (hover || fl.view === "always" || peekAlways)));
+        (fan || ctx.mode === "companion" || always || ctx.resting && hover));
       // Match Linux familiars.ALWAYS: in "always" view, planets stay visible while names stay hidden until hovered.
       // In "peek" view, Peek Mode keeps both planets and names visible as if hovered.
       const showNames = open && (ctx.mode === "companion" || hover || fan || peekAlways);
-      const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !fan;
+      // A new ring shape folds every planet in first, so an always-out orbit keeps its shape through a send.
+      const crescent = ctx.mode !== "companion" && ctx.mode !== "panel" && !(fan && !always);
       const persistent = open && peekAlways;
       if (metalOpen !== open || metalCrescent !== crescent || persistentLabels !== persistent) {
         metalOpen = open;
@@ -1245,10 +1247,11 @@ const RookFlights = (() => {
       const infold = !fan && fl.stage === ORRERY && fl.visible;
       const companion = ctx.mode === "companion";
       const peekAlways = fl.view === "peek" && Boolean(fit?.open);
-      const want = fan || companion ? ORRERY : CRESCENT;
+      const always = fl.view === "always" || peekAlways;
+      const want = fan && !always || companion ? ORRERY : CRESCENT;
       let out = (companion || hovered || fan || fl.view === "always" || peekAlways) && want === fl.stage;
       fl.showNames = out && (companion || hovered || fan || peekAlways);
-      let give = fl.drawable && (companion || (ctx.resting && !fanActive(now)) || fan || infold);
+      let give = fl.drawable && (companion || always || (ctx.resting && !fanActive(now)) || fan || infold);
       if (!bodies.size) out = give = false;  // Nothing in flight: nothing opens.
       if (!give || fan) {  // A send's orbit takes no pointer.
         fl.hoverOn = false;
