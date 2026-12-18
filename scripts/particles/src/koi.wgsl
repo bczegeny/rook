@@ -1,6 +1,7 @@
 // Koi Pond's orbit. Each thread is a gold koi swimming its seat on the pond, and its subagents swim alongside as
-// minnows. Its tail leaves small rings that widen where it swam. A send skips a stone across the water to the koi.
+// minnows. Its tail leaves soft arcs that widen where it swam. A send skips a stone across the water to the koi.
 // A launch drops into the pond and its rings carry the new koi up through the surface.
+// Two very large, faint rings drift out from Rook's loop across the whole pond, so the water never stops.
 // Slots match nerve(): 256 body, 160 water, 32 per minnow.
 
 // The pond tilts away from the viewer, as in the presence forms.
@@ -8,13 +9,16 @@ const KOI_UP = vec3f(0.0,-0.78,0.62);
 const KOI_LEN = 2.9;
 const KOI_PI = 3.14159265;
 
-fn koi_heading(i: u32) -> vec3f {
-    // Face along the orbit on screen, laid into the tilted pond, so the koi points down the curve its ripples trace.
-    let drag = bodies[bud_base(i)+3u].motion.xyz;
-    let way = koi_back(i,0.0).zw;
+// A way on screen laid into the tilted pond.
+fn koi_laid(way: vec2f, drag: vec3f) -> vec3f {
     var dir = drag + vec3f(way.x,way.y,way.y*0.78/0.62)*2.5;
     dir -= KOI_UP*dot(dir,KOI_UP);
     return dir/max(length(dir),0.0001);
+}
+
+fn koi_heading(i: u32) -> vec3f {
+    // Face along the orbit on screen, laid into the tilted pond, so the koi points down the curve its ripples trace.
+    return koi_laid(koi_back(i,0.0).zw,bodies[bud_base(i)+3u].motion.xyz);
 }
 
 // The swimming wave as a sideways offset, in body lengths.
@@ -23,7 +27,7 @@ fn koi_sway(u: f32, now: f32, phase: f32, flex: f32) -> f32 {
 }
 fn koi_girth(u: f32) -> f32 {
     let nose = saturate(u/0.2);
-    return 0.135*sqrt(1.0-(1.0-nose)*(1.0-nose))*(1.0-0.8*smoothstep(0.3,1.0,u));
+    return 0.15*sqrt(1.0-(1.0-nose)*(1.0-nose))*(1.0-0.74*smoothstep(0.32,1.0,u));
 }
 
 struct KoiGrain { p: vec3f, n: vec3f, power: f32, eye: bool }
@@ -36,16 +40,21 @@ fn koi_grain(j: u32, count: u32, now: f32, phase: f32, flex: f32, fins: bool) ->
     let body_end = select(0.72,0.5,fins);
     if f < body_end {
         let u = f/body_end;
-        let a = TAU*fract(v+0.17*now);
-        let r = koi_girth(u);
+        // The grains gather on four lines along the body. From above they read as its outline and its spine.
+        let around = TAU*fract(v+0.17*now);
+        let a = around-0.225*sin(4.0*around);
+        let r = koi_girth(u)*select(0.7,1.0,fins);
         let s = sin(a);
         let along = 0.5-u;
         let side = koi_sway(u,now,phase,flex) + r*cos(a);
         let p = vec3f(along,side,r*s*select(0.62,0.92,s>0.0));
         let head = 1.0-smoothstep(0.07,0.24,u);
-        let mark = smoothstep(0.0,1.0,(sin(u*9.0+1.7*cos(a+phase)+3.0*phase)-0.25)/0.6)*(1.0-head);
+        // Three deep patches: a saddle behind the head, one down a flank and a band before the tail.
+        let saddle = smoothstep(0.27,0.32,u)*(1.0-smoothstep(0.38,0.43,u))*smoothstep(-0.1,0.4,s);
+        let flank = smoothstep(0.5,0.55,u)*(1.0-smoothstep(0.62,0.67,u))*smoothstep(-0.15,0.35,-cos(a)*sign(sin(3.0*phase)));
+        let mark = min(1.0,saddle+flank+smoothstep(0.76,0.81,u)*(1.0-smoothstep(0.87,0.92,u)));
         let scale = pow(0.5+0.5*cos(u*58.0-2.2*now+4.0*cos(a)),10.0);
-        let power = (0.78+0.22*s)*(0.85+0.85*head-0.4*mark+0.6*scale);
+        let power = (0.78+0.22*s)*(0.85+0.85*head-0.62*mark+0.5*scale);
         return KoiGrain(p,vec3f(0.0,cos(a),s),power,false);
     }
     if fins && f < 0.66 {
@@ -54,12 +63,13 @@ fn koi_grain(j: u32, count: u32, now: f32, phase: f32, flex: f32, fins: bool) ->
         let a = fract((f-body_end)*12.5);
         let b = v;
         let r = koi_girth(0.2);
-        let ang = 0.3+1.05*b;
-        let reach = 0.36*a*(0.78+0.22*sin(KOI_PI*b));
+        // Short fins that scull back and forward, out of step with each other.
+        let ang = 0.5+0.75*b+0.24*sin(2.2*now+phase+1.3*k);
+        let reach = 0.24*a*(0.78+0.22*sin(KOI_PI*b));
         let flap = sin(2.2*now+phase+1.3*k-2.2*a+b);
         let root = vec3f(0.3-0.05*b,koi_sway(0.2,now,phase,flex)+k*r*0.7,-0.3*r);
         let p = root + vec3f(-sin(ang),k*cos(ang),0.0)*reach + vec3f(0,0,reach*(0.42*a*flap-0.12));
-        return KoiGrain(p,vec3f(0,0,1),0.52*(0.55+0.6*pow(cos(b*8.0*KOI_PI),2.0))*(1.0-0.4*a),false);
+        return KoiGrain(p,vec3f(0,0,1),0.4*(0.55+0.6*pow(cos(b*8.0*KOI_PI),2.0))*(1.0-0.4*a),false);
     }
     if fins && f < 0.72 {
         let a = fract((f-0.66)/0.06);
@@ -76,8 +86,8 @@ fn koi_grain(j: u32, count: u32, now: f32, phase: f32, flex: f32, fins: bool) ->
         let k = select(-1.0,1.0,g<0.5);
         let a = fract(g*2.0);
         let b = v;
-        let ang = k*(0.08+0.62*b);
-        let reach = select(0.3,0.5,fins)*a*(0.5+0.5*pow(b,0.6));
+        let ang = k*(0.06+0.42*b);
+        let reach = select(0.26,0.42,fins)*a*(0.5+0.5*pow(b,0.6));
         let swing = flex*sin(TAU*0.8-4.4*now+phase-2.0*a);
         let billow = sin(2.1*now+2.6*b+3.0*a+phase);
         let root = vec3f(-0.47,koi_sway(0.97,now,phase,flex),0.0);
@@ -88,7 +98,7 @@ fn koi_grain(j: u32, count: u32, now: f32, phase: f32, flex: f32, fins: bool) ->
     let r = koi_girth(0.07);
     let eye = vec3f(0.43,koi_sway(0.07,now,phase,flex)+k*r*0.78,r*0.42);
     let jitter = vec3f(fract(v*7.0),fract(v*13.0),fract(v*29.0))-0.5;
-    return KoiGrain(eye+jitter*0.02,vec3f(0,k,0.4),2.6,true);
+    return KoiGrain(eye+jitter*0.02,vec3f(0,k,0.4),1.9,true);
 }
 
 fn koi_light(n: vec3f, power: f32, rand: f32) -> f32 {
@@ -164,21 +174,26 @@ fn koi_thread(s: Seed) -> Particle {
     let fade = rise*(1.0-dive);
 
     if j>=256u && j<352u {
-        // The wake: each flick of the tail leaves a small ripple in the water. It stays where the koi swam, widens
-        // and fades, so the koi trails a short chain of rings along its curve, never a line.
+        // The wake: the tail leaves a ripple in the water. It stays where it was born, widens and fades, so the koi
+        // trails three soft arcs along the curve it swam, each older one larger and fainter.
         let m = j-256u;
-        let ring = m/24u;
-        let age = fract(now/2.4+0.25*f32(ring)+seed);
+        let ring = m/32u;
+        let age = fract(now/3.0+f32(ring)/3.0+seed);
         let unit = len*perspective(center.z);
         let speed = abs(rec.label.x)*koi_pace(i)*k;
-        let ago = 2.4*age*min(1.0,1.8*unit/max(speed*2.4,0.001));
-        let past = koi_back(i,rec.label.x*ago).xy*k;
-        let r = len*(0.07+0.42*sqrt(age));
-        let p = koi_ring(center-fwd*len*0.5+lift*0.2,side,fwd,r,m%24u,24u,now+f32(ring));
-        let next = koi_ring(center-fwd*len*0.5+lift*0.2,side,fwd,r,m%24u,24u,now+f32(ring)+0.05);
+        let ago = 3.0*age*min(1.0,2.2*unit/max(speed*3.0,0.001));
+        let back = koi_back(i,rec.label.x*ago);
+        // The arc opens the way the koi swam when it left it.
+        let was = koi_laid(back.zw,vec3f(0.0));
+        let across = normalize(cross(KOI_UP,was));
+        let u = (f32(m%32u)+0.5)/32.0;
+        let a = 2.6*(u-0.5)+0.07*sin(7.0*u+2.0*now+f32(ring));
+        let r = len*(0.12+0.5*sqrt(age));
+        let p = center-fwd*len*0.5+lift*0.2+(across*sin(a)-was*cos(a))*r+KOI_UP*0.5*sin(9.0*u-2.0*now);
         let moving = 0.35+0.65*smoothstep(0.0,0.03,abs(rec.label.x));
-        let light = 0.6*pow(1.0-age,1.6)*smoothstep(0.0,0.08,age)*moving*fade*(0.55+0.7*rand);
-        return koi_mote(project(p)+past,p.z,energy*light,0.85,select(-1.0,-2.0,rand<0.65),project(next)-project(p));
+        let light = 0.42*pow(1.0-age,1.5)*smoothstep(0.0,0.1,age)*(1.0-pow(abs(2.0*u-1.0),4.0))*moving*fade;
+        let dash = project(p+across*cos(a)+was*sin(a))-project(p);
+        return koi_mote(project(p)+back.xy*k,p.z,energy*light*(0.7+0.4*rand),0.9,-2.0,dash);
     }
     if j>=352u && j<416u {
         // Surface rings: at birth, when a send lands, while the thread waits on the owner, and as the koi dives.
@@ -203,19 +218,24 @@ fn koi_thread(s: Seed) -> Particle {
             let le = 1.4*pow(1.0-end/1.4,2.0);
             if le>light { r = len*(0.3+1.4*sqrt(end)); light = le; }
         }
-        var past = vec2f(0.0);
-        if light<=0.0 && !still {
-            // The pond keeps rippling: each koi leaves a soft ring where it swam, which spreads and fades in place.
-            let cycle = fract(now/5.2+seed+select(0.0,0.5,inner));
-            r = len*(0.3+0.7*sqrt(cycle));
-            light = 0.3*pow(1.0-cycle,1.8)*smoothstep(0.0,0.12,cycle)*fade;
-            past = koi_back(i,rec.label.x*cycle*1.2).xy*k;
+        if light<=0.0 {
+            // The pond itself: while a koi has no ring of its own, its water grains ride two very large, faint rings
+            // that drift out from Rook's loop across the whole pond. They stay well under the koi in brightness.
+            if still { return Particle(); }
+            let cycle = fract(now/18.0+select(0.0,0.5,inner));
+            let wide = 62.0+130.0*cycle;
+            let a = TAU*(f32(m)+0.5+0.4*sin(f32(m)*2.399+40.0*seed))/32.0+TAU*seed+0.03*now;
+            let east = vec3f(1.0,0.0,0.0);
+            let north = normalize(cross(east,KOI_UP));
+            let p = (east*cos(a)+north*sin(a))*wide*(1.0+0.02*sin(3.0*a+0.5*now))+KOI_UP*0.8*sin(5.0*a-0.9*now);
+            let glow = 0.17*pow(sin(KOI_PI*cycle),0.8)*fade*(0.6+0.7*rand);
+            return koi_mote(project(p),p.z,energy*glow,1.1,-2.0,project(p+north*cos(a)-east*sin(a))-project(p));
         }
-        if light<=0.0 || still && !asking { return Particle(); }
+        if still && !asking { return Particle(); }
         let p = koi_ring(center,side,fwd,r,m,32u,now);
         let next = koi_ring(center,side,fwd,r,m,32u,now+0.05);
         let tag = select(-2.0,max(beat,0.3),asking);
-        return koi_mote(project(p)+past,p.z,energy*light*(0.6+0.7*rand),1.15,tag,project(next)-project(p));
+        return koi_mote(project(p),p.z,energy*light*(0.6+0.7*rand),1.15,tag,project(next)-project(p));
     }
     if j>=416u {
         // Minnows: each subagent swims alongside its koi, tucking in and out of formation.
@@ -242,16 +262,22 @@ fn koi_thread(s: Seed) -> Particle {
     }
 
     // The koi.
-    let g = koi_grain(j,256u,now,phase,1.0+0.6*leap,true);
-    var p = center + (fwd*g.p.x+side*g.p.y+up*g.p.z)*len + lift;
-    let n = normalize(fwd*g.n.x+side*g.n.y+up*g.n.z);
+    // Each koi keeps its own tempo, and it kicks and glides. It banks toward the middle of the pond as it rounds it.
+    let pace = now*(0.85+0.3*seed);
+    let surge = 0.8+0.28*sin(1.28*pace+2.3*phase);
+    let g = koi_grain(j,256u,pace,phase,(1.0+0.6*leap)*surge,true);
+    let bank = 0.32*dot(normalize(-center),side);
+    let wing = side*cos(bank)+up*sin(bank);
+    let top = up*cos(bank)-side*sin(bank);
+    var p = center + (fwd*g.p.x+wing*g.p.y+top*g.p.z)*len + lift;
+    let n = normalize(fwd*g.n.x+wing*g.n.y+top*g.n.z);
     var light = koi_light(n,g.power,rand);
     // Grains under the waterline read dimmer while the koi rises or dives.
     light *= mix(1.0,0.25+0.75*smoothstep(-0.2,0.15,dot(p-center,up)/len+0.4),1.0-fade);
     light *= fade;
     let flare = select(exp(-pow(abs(hit-0.06)/0.15,2.0)),0.0,still);
     light *= 1.0+1.4*flare+0.8*beat;
-    if g.eye { light = 2.2*fade; }
+    if g.eye { light = 1.6*fade; }
     p += turbulence(p/16.0,now)*0.3;
     let rim = pow(max(0.0,1.0-abs(n.z)),3.0);
     var tag = select(0.0,-1.0,g.eye);

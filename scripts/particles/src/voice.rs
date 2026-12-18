@@ -52,6 +52,7 @@ pub struct Voice {
     armed: bool,
     voice: f64,
     waves: Vec<Syllable>,
+    tide: f64,
 }
 
 impl Voice {
@@ -68,6 +69,7 @@ impl Voice {
             armed: true,
             voice: 0.0,
             waves: Vec::with_capacity(WAVE_MAX),
+            tide: 0.0,
         }
     }
 
@@ -109,6 +111,11 @@ impl Voice {
         let i = ticks as usize;
         self.petals[i] + (self.petals[i + 1] - self.petals[i]) * ticks.fract()
     }
+    /// A clock in cycles that sound speeds up: 0.1 a second in silence and up to 0.6 at full voice. Koi Pond's
+    /// rings and its porpoising koi run on it, so the water moves faster while there is sound.
+    pub fn tide(&self) -> f32 {
+        self.tide as f32
+    }
     pub fn intensity(&self) -> f32 {
         self.voice as f32
     }
@@ -133,6 +140,7 @@ impl Voice {
         let mic = sample.max(self.heard[0] * (-DT / 0.1).exp());
         self.heard.rotate_right(1);
         self.heard[0] = mic;
+        self.tide = (self.tide + DT * (0.1 + 0.5 * mic)) % 1024.0;
 
         let fresh = now - self.level_at < 0.3;
         let said = if speaking && fresh { self.said } else { 0.0 };

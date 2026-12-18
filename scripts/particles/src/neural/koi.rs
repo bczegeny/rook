@@ -87,14 +87,16 @@ struct Fish {
     up: V,
     /// Above zero, the fish dims as it sinks this far under the surface, so it weaves in and out of the water.
     sink: f32,
+    /// Turns the body about its length, in radians, to bank it or to show its flank.
+    roll: f32,
 }
 
 impl Fish {
     fn koi(len: f32, phase: f32) -> Self {
-        Self { len, girth: len * 0.12, beat: 4.4, phase, glow: 1., flex: 1., fins: true, up: UP, sink: 0. }
+        Self { len, girth: len * 0.12, beat: 4.4, phase, glow: 1., flex: 1., fins: true, up: UP, sink: 0., roll: 0. }
     }
     fn minnow(len: f32, phase: f32) -> Self {
-        Self { len, girth: len * 0.15, beat: 8.2, phase, glow: 1., flex: 1.1, fins: false, up: UP, sink: 0. }
+        Self { len, girth: len * 0.15, beat: 8.2, phase, glow: 1., flex: 1.1, fins: false, up: UP, sink: 0., roll: 0. }
     }
 }
 
@@ -103,8 +105,9 @@ fn pinch(x: f32, n: f32, c: f32) -> f32 {
     x - c * (TAU * n * x).sin() / (TAU * n)
 }
 
-/// One fish along `spine`, which maps distance from the nose to a point. The koi has a champagne head, darker
-/// markings, glinting scales, long flowing pectoral fins, a dorsal ridge, a forked butterfly tail and two eyes.
+/// One fish along `spine`, which maps distance from the nose to a point. Every koi in the pond is this model: a
+/// champagne head, an outline and a spine in line work, three dark marking patches, glinting scales, two short
+/// sculling pectoral fins, a dorsal ridge, a forked tail fan and two eyes.
 fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
     let t = m.t;
     let l = f.len;
@@ -123,11 +126,13 @@ fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
         let i = x as usize;
         table[i] + (table[i + 1] - table[i]) * (x - i as f32)
     };
+    let (rs, rc) = f.roll.sin_cos();
     let frame = |u: f32| {
         let d = u * l;
         let fwd = (spine(d - 0.8) - spine(d + 0.8)).unit();
-        let side = f.up.cross(fwd).unit();
-        let up = fwd.cross(side);
+        let flat = f.up.cross(fwd).unit();
+        let top = fwd.cross(flat);
+        let (side, up) = (flat * rc + top * rs, top * rc - flat * rs);
         let sway = surge * f.flex * l * 0.07 * (0.2 + 1.4 * u * u) * (TAU * 0.8 * u - f.beat * t + f.phase).sin();
         (spine(d) + side * sway, fwd, side, up)
     };
@@ -135,27 +140,34 @@ fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
         let nose = (u / 0.2).clamp(0., 1.);
         f.girth * (1. - (1. - nose) * (1. - nose)).sqrt() * (1. - 0.8 * ease((u - 0.3) / 0.7))
     };
-    let (body, fin, tail) = if f.fins { (44, 9, 14) } else { (66, 0, 17) };
-    // Line work: four meridians run nose to tail. From above they read as the outline and the spine.
-    let ribs = w * body / 100 / 5;
-    m.skin(w * body / 100 - ribs, 0.1, Current::Flute, |u, v| {
-        let v = pinch(v, 4., 0.9);
+    let (body, fin, tail) = if f.fins { (51, 6, 13) } else { (70, 0, 15) };
+    // Line work: four meridians run nose to tail. From above they read as the outline and the spine. A large koi
+    // keeps more grains between the lines, so its markings show.
+    let lines = if l > 50. { 0.62 } else { 0.9 };
+    let flank = if (3. * f.phase).sin() > 0. { 1. } else { -1. };
+    let edge = w * body / 100 / 3;
+    m.skin(w * body / 100 - edge, 0.1, Current::Flute, |u, v| {
+        let v = pinch(v, 4., lines);
         let (c, _, side, up) = frame(u);
         let r = girth(u);
         let (s, co) = (TAU * v).sin_cos();
         let p = c + side * (r * co) + up * (r * s * if s > 0. { 0.92 } else { 0.62 });
         let head = 1. - ease((u - 0.07) / 0.17);
-        let mark = ease(((u * 9. + 1.7 * (TAU * v + f.phase).cos() + 3. * f.phase).sin() - 0.25) / 0.6) * (1. - head);
+        // Three deep patches: a saddle behind the head, one down a flank and a band before the tail.
+        let band = |a: f32, b: f32| ease((u - a) / 0.05) * ease((b - u) / 0.05);
+        let saddle = band(0.27, 0.43) * ease((s + 0.1) / 0.5);
+        let mark = (saddle + band(0.5, 0.67) * ease((0.35 - co * flank) / 0.5) + band(0.76, 0.92)).min(1.);
         let scale = (0.5 + 0.5 * (u * 58. - 2.2 * t + 4. * co).cos()).powi(10);
-        (p, f.glow * (0.78 + 0.22 * s) * (0.85 + 0.85 * head - 0.4 * mark + 0.6 * scale))
+        (p, f.glow * (0.78 + 0.22 * s) * (0.85 + 0.85 * head - 0.62 * mark + 0.5 * scale))
     });
-    m.skin(ribs, 0.1, Current::Flute, |u, v| {
-        let u = 0.1 + 0.78 * pinch(u, 6., 0.95);
+    // The outline and the spine again as clean, tight lines, so a small or distant koi still reads as a koi.
+    m.skin(edge, 0.06, Current::Flute, |u, v| {
+        let u = 0.02 + 0.98 * u;
         let (c, _, side, up) = frame(u);
         let r = girth(u);
-        let (s, co) = (TAU * v).sin_cos();
+        let (s, co) = (TAU * pinch(v, 4., 0.985)).sin_cos();
         let p = c + side * (r * co) + up * (r * s * if s > 0. { 0.92 } else { 0.62 });
-        (p, f.glow * 0.55 * (0.7 + 0.3 * s))
+        (p, f.glow * (0.8 + 0.5 * s))
     });
     if f.fins {
         for k in [-1., 1.] {
@@ -164,15 +176,16 @@ fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
                 let (c, fwd, side, up) = frame(0.2);
                 let r = girth(0.2);
                 let root = c + side * (k * r * 0.7) - up * (r * 0.3) - fwd * (b * l * 0.05);
-                let ang = 0.55 + 0.7 * b;
+                // The fins scull: they sweep back and forward, out of step with each other.
+                let ang = 0.55 + 0.7 * b + 0.24 * (0.5 * f.beat * t + f.phase + 1.3 * k).sin();
                 let dir = side * (k * ang.cos()) - fwd * ang.sin();
-                let reach = l * 0.3 * a.sqrt() * (0.72 + 0.28 * (PI * b).sin());
+                let reach = l * 0.22 * a.sqrt() * (0.72 + 0.28 * (PI * b).sin());
                 let flap = (0.5 * f.beat * t + f.phase + 1.3 * k - 2.2 * a + b).sin();
                 let p = root + dir * reach + up * (reach * (0.38 * a * flap - 0.1));
                 (p, f.glow * 0.78 * (0.6 + 0.5 * (b * 6. * PI).cos().powi(2)) * (1. - 0.35 * a))
             });
         }
-        m.skin(w * 6 / 100, 0.12, Current::Patch, |a, b| {
+        m.skin(w * 5 / 100, 0.12, Current::Patch, |a, b| {
             let a = pinch(a, 7., 0.9);
             let u = 0.24 + 0.42 * a;
             let (c, _, side, up) = frame(u);
@@ -187,7 +200,7 @@ fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
             let b = pinch(b, 6., 0.9);
             let (c, fwd, side, up) = frame(0.97);
             let ang = k * (0.06 + 0.44 * b);
-            let reach = l * if f.fins { 0.56 } else { 0.42 } * a.sqrt() * (0.45 + 0.55 * b.powf(0.6));
+            let reach = l * if f.fins { 0.42 } else { 0.3 } * a.sqrt() * (0.45 + 0.55 * b.powf(0.6));
             // The fin follows the tail root late, and its tips later still, so each beat rolls out through the veil.
             let swing = surge * f.flex * (TAU * 0.8 - f.beat * t + f.phase - 2.9 * a - 0.5 * b).sin();
             let dir = fwd * (-ang.cos()) + side * ang.sin();
@@ -202,7 +215,7 @@ fn swim(m: &mut Model, w: usize, f: Fish, spine: &dyn Fn(f32) -> V) {
             let r = girth(0.07);
             let size = 0.8 + 0.013 * l;
             // The eyes go dark with a hidden fish.
-            m.ball(c + side * (k * r * 0.78) + up * (r * 0.42), V(size, size, size), w * 3 / 200, 2.6 * ease(f.glow / 0.3));
+            m.ball(c + side * (k * r * 0.78) + up * (r * 0.42), V(size, size, size), w * 3 / 200, 1.9 * ease(f.glow / 0.3));
         }
     }
     if f.sink > 0. {
@@ -249,16 +262,40 @@ fn wave(m: &mut Model, c: V, r: f32, crest: f32, w: usize, power: f32, chop: f32
     })
 }
 
-/// A fish stitching through the ripples: it circles at `lane`, swings `reach` out and in twice a lap, and rides
-/// over the water on the way out and under it on the way in. `q` is the angle of its nose.
-fn stitch(m: &mut Model, w: usize, f: Fish, lane: f32, reach: f32, q: f32, phase: f32, z: f32) {
-    // The stitch lengthens the lane, so the koi takes a shorter arc and keeps its length.
-    let slack = lane * (1. + 2.6 * (reach / lane).powi(2)).sqrt();
-    swim(m, w, f, &|d| {
-        let a = q - d / slack;
-        let (over, out) = (2. * a + phase).sin_cos();
-        polar(lane + reach * out, a, z + 0.6 * reach * over)
-    })
+/// The water of the voice forms: three thin crests. In listening they run in from the rim to the koi, and in
+/// speaking they run out from it. Sound births them sooner and raises them. In silence one slow ring is left.
+fn sound(m: &mut Model, voice: &Voice, inward: bool) {
+    let awake = ease(drawn(voice, 0.) / 0.2);
+    for k in 0..3 {
+        let (f, dip, seen) = swell(voice.tide() + k as f32 / 3.);
+        // The newest sound is where the ring is born. It reaches the far end half a second later.
+        let loud = voice.inward(1. - f);
+        // The rings stay clear of the koi's body, so it never reads as a fish inside a hoop.
+        let r = if inward { 62. - 36. * f } else { 26. + 36. * f };
+        let edge = ease(f / 0.12) * ease((1. - f) / 0.3);
+        let power = seen * edge * if k == 0 { 1. } else { awake } * (0.24 + 0.45 * loud);
+        wave(m, V(0., 0., dip + 1.2 * loud), r, 0.35 + 0.55 * loud, 800, power, 1. + 1.4 * loud);
+    }
+}
+
+/// The koi of the voice forms holds the middle of the pond, facing `dir` along x. Sound makes it porpoise: a wave
+/// runs down its spine and lifts it through the surface, over in an arc and back under. It is bright above the
+/// water and dim below. In quiet it glides just under the surface.
+fn porpoise(m: &mut Model, voice: &Voice, dir: f32) {
+    let t = m.t;
+    let lift = (0.75 * drawn(voice, 0.) + 0.25 * voice.inward(1.)).min(1.);
+    let turn = 2. * TAU * voice.tide();
+    let mut f = Fish::koi(50., 0.4);
+    f.beat = 3.6;
+    f.flex = 0.7 + 0.5 * lift;
+    f.sink = 3.6;
+    let nose = 35. + 3. * lift * turn.sin();
+    let lean = 0.1 * (0.31 * t).sin();
+    swim(m, 2900, f, &|d| {
+        // The wave is longer than the koi, so its body is one arc and never an S.
+        let z = -2.6 + 0.5 * (0.8 * t - 0.06 * d).sin() + lift * (1.6 + 6.5 * (turn - 0.075 * d).sin());
+        V(dir * (nose - d), -1. + lean * (d - 30.), z)
+    });
 }
 
 /// A ripple crest broken into arcs, for the error.
@@ -324,12 +361,16 @@ fn drawn(voice: &Voice, lag: f32) -> f32 {
 /// A looping motion that never jumps: out over most of the cycle, then back under the water unseen.
 /// Returns how far out it is (0 to 1), its dip below the surface and whether it shows.
 fn swell(f: f32) -> (f32, f32, f32) {
-    const OUT: f32 = 0.8;
+    burst(f, 0.8)
+}
+
+/// The same loop with the first `out` of each cycle spent going out, for a quick splash inside a long cycle.
+fn burst(f: f32, out: f32) -> (f32, f32, f32) {
     let f = f.rem_euclid(1.);
-    if f < OUT {
-        (f / OUT, 0., 1.)
+    if f < out {
+        (f / out, 0., 1.)
     } else {
-        let g = (f - OUT) / (1. - OUT);
+        let g = (f - out) / (1. - out);
         (1. - ease(g), -10. * (PI * g).sin(), 0.)
     }
 }
@@ -348,56 +389,34 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
     let (mut yaw, roll) = (0., 0.);
     match name {
         "loop" | "breath" => {
-            // Rook's loop at rest: the infinity is a calm line of water, and two koi glide it half a lap apart.
+            // Rook's loop at rest: the infinity is a crisp line of water, and one slim koi lies along it and glides.
+            // Its fins are tucked, so nothing leaves the line. Its tail flicks now and then.
             pitch = 0.46;
             let lane = Track::new(true, |s| {
                 let a = TAU * s;
                 let d = 1. + 0.55 * a.sin().powi(2);
                 V(52. * a.cos() / d, 30. * (2. * a).sin() / d, 2.5 * a.sin())
             });
-            m.skin(4300, 0.12, Current::Circuit, |u, v| {
+            m.skin(4300, 0.1, Current::Circuit, |u, v| {
                 let p = lane.at(lane.len * u);
                 let fwd = (lane.at(lane.len * u + 0.6) - lane.at(lane.len * u - 0.6)).unit();
                 let side = UP.cross(fwd).unit();
                 let shimmer = (0.5 + 0.5 * (TAU * 4. * u - 0.9 * t).cos()).powi(4);
                 let (sn, co) = (TAU * v).sin_cos();
-                (p + side * (0.9 * co) + UP * (0.4 * sn), 0.55 + 0.9 * shimmer)
+                (p + side * (0.7 * co) + UP * (0.35 * sn), 0.55 + 0.9 * shimmer)
             });
-            for k in 0..2 {
-                let head = 8.5 * t + lane.len * (0.12 + 0.25 * k as f32);
-                let mut f = Fish::koi(27., 2.1 * k as f32);
-                f.beat = 2.7;
-                f.flex = 0.6;
-                f.glow = 0.8;
-                swim(m, 1900, f, &|d| lane.at(head - d) + UP * 1.5);
-            }
+            let head = 7. * t + 0.12 * lane.len;
+            let mut f = Fish::minnow(26., 0.);
+            f.girth = 2.3;
+            f.beat = 3.;
+            f.flex = 0.25 + 0.9 * (0.5 + 0.5 * (0.7 * t).sin()).powi(6);
+            swim(m, 1500, f, &|d| lane.at(head - d) + UP * 0.5);
         }
         "helix" => {
-            // Listening: the owner's voice arrives as ripples that run in toward Rook. Two koi stitch through them:
-            // each swims out over a crest and back in under it. A louder voice widens the stitch and lifts the koi
-            // through the surface. In a pause they settle to a slow glide just under it.
-            pitch = 0.9;
-            let pull = drawn(voice, 0.);
-            for k in 0..5 {
-                let (f, dip, seen) = swell(0.11 * t + k as f32 / 5.);
-                // The newest sound is at the rim. It reaches the centre half a second later.
-                let heard = voice.inward(1. - f);
-                let r = 47. - 39. * f;
-                let edge = ease(f / 0.12) * ease((1. - f) / 0.18);
-                let power = seen * edge * (0.4 + 1.7 * heard);
-                wave(m, V(0., 0., dip + 1.6 * heard), r, 0.7 + 0.5 * heard, 640, power, 1. + 3.2 * heard);
-            }
-            m.seed(V(0., 0., 1.), 2.4 + 2.2 * pull);
-            for k in 0..2 {
-                let turn = PI * k as f32;
-                let q = 0.42 * t + turn;
-                let mut f = Fish::koi(29., 1.3 * k as f32);
-                f.glow = 0.75 + 0.5 * pull;
-                f.beat = 4.2;
-                f.flex = 0.8 + 0.5 * pull;
-                f.sink = 6.5;
-                stitch(m, 2300, f, 28. - 5. * pull, 2.2 + 7.2 * pull, q, 0.7 * t + turn, -1.2);
-            }
+            // Listening: the owner's voice arrives as rings that run in to the koi, and the koi porpoises with it.
+            pitch = 0.78;
+            sound(m, voice, true);
+            porpoise(m, voice, -1.);
         }
         "ear" => {
             // The pond's rim holds twelve minnows facing in. Speech draws them toward the centre.
@@ -437,7 +456,8 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
         "rook" => {
             // Thinking: one large koi hangs in the water, its tail rippling. As its turn ends it kicks and swims
             // clean out of the frame to the right. While the next thinking form shows, it circles deep and unseen.
-            // On its next turn it glides back in from the left and settles. `age` here is the age of the whole think.
+            // On its next turn it rises in from the bottom edge, curves round and settles. `age` here is the age of
+            // the whole think.
             pitch = 0.62;
             yaw = -0.25;
             let cr = |p: &[V], s: f32| {
@@ -453,15 +473,15 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             let pts = [
                 V(-6., 0., 0.), V(10., 1., 0.), V(24., 1., 0.), V(70., -3., 1.), V(130., -9., 0.), V(190., -20., -5.),
                 V(238., -44., -16.), V(262., -84., -30.), V(250., -128., -44.), V(200., -160., -56.),
-                V(110., -176., -64.), V(0., -180., -68.), V(-110., -176., -64.), V(-200., -160., -56.),
-                V(-250., -128., -44.), V(-262., -84., -30.), V(-238., -40., -16.), V(-190., -8., -5.),
-                V(-130., 9., 0.), V(-64., 8., 1.), V(-24., 3., 0.),
+                V(110., -182., -64.), V(0., -196., -68.), V(-80., -190., -60.), V(-118., -168., -44.),
+                V(-112., -138., -22.), V(-98., -108., -7.), V(-84., -80., -1.), V(-68., -52., 0.), V(-51., -29., 0.),
+                V(-34., -12., 0.), V(-19., -3., 0.),
             ];
             // The round is long, so it takes finer steps to keep the fins from ticking over at each corner.
             let lane = Track::sampled(true, 288, |s| cr(&pts, s));
             // A turn of hanging and leaving, then a turn away. The glide in opens every turn after the first.
             let (into, out) = (2.6, 2.7);
-            let (reach, leave) = (190., 176.);
+            let (reach, leave) = (270., 204.);
             let c = age.rem_euclid(2. * TURN);
             let (swum, kick) = if c < into && age >= 2. * TURN {
                 let x = 1. - c / into;
@@ -474,21 +494,23 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             } else {
                 (leave + (lane.len - reach - leave) * (c - TURN) / TURN, 0.6)
             };
-            // The head leads the track. The koi hangs with its nose right of the centre and drifts a little.
-            let head = 30. + swum + 2.4 * (0.47 * t).sin();
-            let mid = lane.at(head - 29.);
-            // It stays bright until its tail has left the frame.
-            let seen = ease((166. - mid.0.abs()) / 28.) * ease((mid.2 + 16.) / 10.);
-            let mut f = Fish::koi(58., 0.3);
+            // The head leads the track. The koi hangs across the middle of the box and drifts a little.
+            let head = 66. + swum + 2.4 * (0.47 * t).sin();
+            let mid = lane.at(head - 60.);
+            // It stays bright until its tail has left the frame, and it is dark while it is deep.
+            let seen = ease((196. - mid.0.abs()) / 26.) * ease((mid.2 + 16.) / 10.);
+            let mut f = Fish::koi(92., 0.3);
             f.beat = 3.1;
             f.flex = 1.25 + 0.9 * kick;
             f.glow = seen;
+            // A slow roll shows its back and then its flank.
+            f.roll = 0.34 * (0.37 * t).sin();
             swim(m, 5200, f, &|x| lane.at(head - x) + UP * (0.8 * (0.7 * t).sin()));
             // The water it hangs in: two slow rings, brighter while the koi is away.
             for k in 0..2 {
                 let (g, dip, shown) = swell(0.09 * t + 0.5 * k as f32);
-                let power = shown * ease(g / 0.15) * (1. - g) * (0.35 + 0.9 * (1. - seen));
-                ripple(m, V(4., 0., dip - 3.), 12. + 30. * g, 0.9, 600, power);
+                let power = shown * ease(g / 0.15) * (1. - g) * (0.3 + 0.9 * (1. - seen));
+                ripple(m, V(4., 0., dip - 3.), 18. + 44. * g, 0.9, 600, power);
             }
         }
         "send_genesis" => {
@@ -501,30 +523,35 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             m.seed(O, 4.5 + 0.6 * (1.3 * t).sin());
         }
         "lattice" => {
-            // Thinking: a koi leaps in a slow arc, bright in the air and dim under the water, and the surface rings
-            // where it breaks out and where it dives back in.
+            // Thinking: a koi leaps in a wide arc, seen from the side with its body curved to the arc. It is bright in
+            // the air and dim under the water. Where it breaks out and where it dives back in, a ring spreads and a
+            // few drops fly up and fall back.
             pitch = 1.22;
             let lane = Track::new(true, |s| {
-                let a = TAU * s;
-                V(-30. * a.cos(), 0., (13. + 7. * a.sin()) * a.sin() - 3.)
+                let (sn, co) = (TAU * s).sin_cos();
+                V(-40. * co, 0., if sn > 0. { 25. * sn } else { 13. * sn } - 2.)
             });
             // The koi rushes up through the surface, hangs at the top of its arc and falls back in.
             let lap = t / 4.6;
-            let head = lane.len * (lap - 0.07 * (TAU * (lap - 0.3)).sin());
-            let mut f = Fish::koi(36., 0.8);
+            let head = lane.len * (lap - 0.09 * (TAU * (lap - 0.33)).sin());
+            let mut f = Fish::koi(30., 0.8);
             f.up = V(0., -1., 0.);
             f.beat = 4.2;
-            let z = lane.at(head - 18.).2;
-            f.glow = 0.16 + 0.95 * ease((z + 2.) / 6.);
-            swim(m, 4200, f, &|x| lane.at(head - x));
-            // The breach and the dive each leave a ring, a beat after the koi passes.
+            f.sink = 4.;
+            swim(m, 3600, f, &|x| lane.at(head - x));
             let pass = (head / lane.len).rem_euclid(1.);
-            for (k, at) in [(0, 0.08), (1, 0.42)] {
-                let (g, dip, shown) = swell(pass - at - 0.02);
-                let x = if k == 0 { -26. } else { 26. };
-                ripple(m, V(x, 0., dip), 2. + 17. * g, 1.1, 640, shown * 1.6 * (1. - g).powf(1.3) * ease(g / 0.06));
+            for (k, at, x) in [(0, 0.03, -40.), (1, 0.53, 40.)] {
+                let (g, dip, shown) = swell(pass - at - 0.03);
+                ripple(m, V(x, 0., dip), 3. + 20. * g, 1.1, 560, shown * 1.6 * (1. - g).powf(1.3) * ease(g / 0.06));
+                for j in 0..4 {
+                    let (g, dip, shown) = burst(pass - at, 0.17);
+                    let way = 4.5 * (j as f32 - 1.5) + if k == 0 { 5. } else { -3. };
+                    let top = 10. + 6. * hash(7 * j + k + 3);
+                    let drop = V(x + way * g, 0., 4. * top * g * (1. - g) + dip);
+                    m.ball(drop, V(0.8, 0.8, 1.3), 55, shown * 2. * ease(g / 0.1) * ease((1. - g) / 0.15));
+                }
             }
-            ripple(m, O, 40., 0.7, 700, 0.4);
+            ripple(m, O, 46., 0.7, 700, 0.3);
         }
         "astrolabe" => {
             // A school mills in a ring that breathes and tilts, every minnow with its own lane.
@@ -539,14 +566,14 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             m.seed(O, 5.);
         }
         "spinner2_a" => {
-            // Thinking: rain on the pond. Drops fall one by one, each at its own pace and each in a new place. Every
-            // drop blooms into a ring with a fainter ring behind it, while a koi glides below.
+            // Thinking: rain on the pond. Two drops fall in turn, each at its own pace and each in a new place. Every
+            // drop blooms into one clean ring, while a koi holds below the surface.
             pitch = 0.82;
             yaw = 0.2 * (0.23 * t).sin();
-            for k in 0..4 {
-                let lap = t / (3.1 + 0.55 * k as f32) - 0.27 * k as f32;
+            for k in 0..2 {
+                let lap = t / (3.4 + 0.9 * k as f32) - 0.45 * k as f32;
                 // The place moves on while the drop is out of sight.
-                let spot = |n: usize| polar(5. + 17. * hash(4 * n + k + 61), TAU * hash(4 * n + k + 977), 0.);
+                let spot = |n: usize| polar(8. + 20. * hash(4 * n + k + 61), TAU * hash(4 * n + k + 977), 0.);
                 let n = lap.floor() as usize % 512;
                 let at = spot(n) + (spot(n + 1) - spot(n)) * ease((lap.fract() - 0.8) / 0.2);
                 let (g, dip, shown) = swell(lap);
@@ -554,15 +581,16 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
                 let drop = at + V(0., 0., 38. * fall * fall + dip);
                 m.ball(drop, V(0.7, 0.7, 2.6), 150, shown * 2.2 * ease(fall / 0.1));
                 let ring = ((g - 0.3) / 0.7).max(0.);
-                let bloom = shown * 1.6 * (1. - ring).powf(1.2) * ease(ring / 0.05);
-                ripple(m, at + V(0., 0., dip), 1. + 19. * ring, 0.9, 360, bloom);
-                let echo = (ring - 0.16).max(0.);
-                ripple(m, at + V(0., 0., dip), 1. + 19. * echo, 0.7, 170, 0.55 * bloom * ease(echo / 0.05));
+                let bloom = shown * 1.5 * (1. - ring).powf(1.2) * ease(ring / 0.05);
+                ripple(m, at + V(0., 0., dip), 1. + 22. * ring, 0.8, 620, bloom);
             }
-            ripple(m, O, 42., 0.7, 700, 0.35);
-            let mut f = Fish::koi(30., 1.);
-            f.glow = 0.5;
-            circle(m, 2600, f, 28., 0.4 * t, -7., 1.);
+            ripple(m, O, 44., 0.7, 700, 0.3);
+            let mut f = Fish::koi(36., 1.);
+            f.glow = 0.55;
+            f.beat = 3.2;
+            f.flex = 0.8;
+            let lean = 0.12 * (0.4 * t).sin();
+            hold(m, 2600, f, V(26. + 4. * (0.3 * t).sin(), -4. + 3. * (0.23 * t).sin(), -5.), V(-1., lean, 0.));
         }
         "send_turbine" => {
             // Ripples: a drop keeps falling at the centre and its rings travel out and fade.
@@ -637,27 +665,10 @@ pub(super) fn sculpt(m: &mut Model, name: &str, age: f32, voice: &Voice) {
             pitch = 0.85;
         }
         "sphere" => {
-            // Speaking: Rook's voice spreads ripples outward from the centre, and one large koi rides them. The voice
-            // swings it out over a crest and back in under it, wider and higher as Rook speaks up. Between sentences
-            // it settles to a close, calm circle.
-            pitch = 0.9;
-            let loud = voice.intensity();
-            for k in 0..5 {
-                let (f, dip, seen) = swell(0.13 * t + k as f32 / 5.);
-                // The newest sound is at the koi. It reaches the rim half a second later.
-                let said = voice.inward(1. - f);
-                let r = 9. + 40. * f;
-                let edge = ease(f / 0.1) * ease((1. - f) / 0.2);
-                let power = seen * edge * (0.4 + 1.8 * said);
-                wave(m, V(0., 0., dip + 1.6 * said), r, 0.7 + 0.5 * said, 640, power, 1. + 3.2 * said);
-            }
-            let q = 0.75 * t;
-            let mut f = Fish::koi(37., 0.);
-            f.glow = 0.85 + 0.5 * loud;
-            f.beat = 4.4;
-            f.flex = 0.8 + 0.6 * loud;
-            f.sink = 6.5;
-            stitch(m, 3400, f, 17. + 4. * loud, 1.4 + 6.4 * loud, q, -0.6 * t, 0.6);
+            // Speaking: Rook's voice leaves the koi as rings that run out to the rim, and the koi porpoises with it.
+            pitch = 0.78;
+            sound(m, voice, false);
+            porpoise(m, voice, 1.);
         }
         "prism" | "prism3" | "chest2_a" | "figure2_a" | "pickaxe3_e" | "coins2_a" | "coins2_c" | "exclaim2_a"
         | "sword3_a" => {
