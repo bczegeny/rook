@@ -10704,7 +10704,7 @@ class Companion:
 
     @staticmethod
     def _t3_query_matches(query: str, title: str, project: str, tid: str) -> bool:
-        """Match spoken/typed queries across spaces, hyphens, word order, and compound words (e.g. Data Ripple -> DataRipple)."""
+        """Match spoken/typed queries across spaces, hyphens, word order, and compound words (e.g. Acme Portal -> AcmePortal)."""
         q_norm = re.sub(r"[-_\s]+", " ", (query or "").strip().casefold())
         if not q_norm:
             return True
@@ -11023,7 +11023,7 @@ class Companion:
         return t3_bridge.T3McpBridge(url, cred["token"])
 
     def _t3_environment_id(self, bridge, machine: str) -> str | None:
-        """Resolve a remote machine label (e.g. nobara-pc or nobara) to its T3 environmentId via t3_environment_links."""
+        """Resolve a remote machine label (e.g. workstation-pc or workstation) to its T3 environmentId via t3_environment_links."""
         if not machine or machine == watch.local_machine():
             return None
         links = self._t3_linked_environments(bridge)

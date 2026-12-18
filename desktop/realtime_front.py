@@ -605,7 +605,7 @@ TOOLS = [
            "snoozed_until": {"type": "string"}},
           ("thread_id", "action")),
     _tool("organize_t3_threads",
-          "Bulk settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread multiple T3 threads in parallel in ONE call. Pass thread_ids OR a project name (e.g. rook-research) or query (optional machine and statuses filter such as ['completed']). Always use this instead of looping organize_t3_thread for 2 or more threads.",
+          "Bulk settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread multiple T3 threads in parallel in ONE call. Pass thread_ids OR a project name (e.g. demo-research) or query (optional machine and statuses filter such as ['completed']). Always use this instead of looping organize_t3_thread for 2 or more threads.",
           {"action": {"type": "string", "enum": ["settle", "unsettle", "pin", "unpin", "archive", "unarchive",
                                                  "snooze", "unsnooze", "mark_unread"]},
            "thread_ids": {"type": "array", "items": {"type": "string"}},
@@ -2019,11 +2019,11 @@ async def _check_companion():
 
     async def fake_turn(**kw):
         assert not c.is_listening(), "is_listening() must be False after record() returns"
-        env["realtime_speak_chunk"](c, "Hello Matt.", first=True)
+        env["realtime_speak_chunk"](c, "Hello Sam.", first=True)
         c.overlay_last = {"state": "speaking"}
         env["realtime_speak_chunk"](c, "All systems green.", first=False)
-        spoken_during_turn.append("Hello Matt. All systems green.")
-        return {"ok": True, "spoken": "Hello Matt. All systems green."}
+        spoken_during_turn.append("Hello Sam. All systems green.")
+        return {"ok": True, "spoken": "Hello Sam. All systems green."}
 
     c.realtime_front.handle_turn = AsyncMock(side_effect=fake_turn)
     c.say.reset_mock()
@@ -2039,9 +2039,9 @@ async def _check_companion():
     assert len(launched) == 1
     await launched[0]
     await asyncio.sleep(0)
-    assert spoken_during_turn == ["Hello Matt. All systems green."]
+    assert spoken_during_turn == ["Hello Sam. All systems green."]
     assert c.say.call_count == 2
-    assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Matt. All systems green."
+    assert any(call.args == (None,) and call.kwargs.get("details") == "Hello Sam. All systems green."
                for call in c.show.call_args_list)
     assert not c.realtime_tasks
 
@@ -2101,7 +2101,7 @@ async def _check_companion():
     c._resolve_t3_machine = lambda thread_id="", machine="": env["_resolve_t3_machine"](c, thread_id=thread_id, machine=machine)
     c._t3_bridge_for_machine = lambda machine: env["_t3_bridge_for_machine"](c, machine)
     bridge = Mock()
-    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
+    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "demo-research", "workspaceRoot": "/tmp/demo-research", "deletedAt": None}]}
     bridge.launch_thread.return_value = {"ok": True, "thread_id": "t-launched", "run_id": "run:thread:t-launched:ordinal:1", "title": "New thread"}
     bridge.organize_thread.return_value = {"ok": True, "thread_id": "t-launched", "action": "settle"}
     bridge.update_thread.return_value = {"ok": True, "thread_id": "t-launched", "title": "GPU Research"}
@@ -2113,9 +2113,9 @@ async def _check_companion():
     launch_data = work.empty()
     c.watcher.keep_work.side_effect = lambda step: step(launch_data, time.time())
     projs = await env["realtime_list_t3_projects"](c)
-    assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "rook-research", "path": "/tmp/rook-research"}
+    assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "demo-research", "path": "/tmp/demo-research"}
     # Verify live MCP realtime_list_t3_threads finds unsettled completed threads across linked machines and matches hyphen/space names.
-    bridge.call_tool.return_value = {"links": [{"label": "nobara-pc", "environmentId": "env-nb", "status": "reachable"}]}
+    bridge.call_tool.return_value = {"links": [{"label": "workstation-pc", "environmentId": "env-nb", "status": "reachable"}]}
     bridge.list_threads.return_value = {
         "threads": [
             {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
@@ -2123,22 +2123,22 @@ async def _check_companion():
         ],
         "nextCursor": None,
     }
-    live_rr = await env["realtime_list_t3_threads"](c, project="rook research", machine="nobara")
-    assert len(live_rr) == 2 and all(t["status"] == "completed" and t["settled"] is False and t["machine"] == "nobara-pc" for t in live_rr)
-    assert ("t3", "nobara-pc", "t-done-1") in c.roster.rows
+    live_rr = await env["realtime_list_t3_threads"](c, project="demo research", machine="workstation")
+    assert len(live_rr) == 2 and all(t["status"] == "completed" and t["settled"] is False and t["machine"] == "workstation-pc" for t in live_rr)
+    assert ("t3", "workstation-pc", "t-done-1") in c.roster.rows
     # Regression guard: every roster row written by realtime tools must keep full watch.ROSTER_ROW keys (snoozed, scope, id, etc.).
     import watch as real_watch
-    row_done = c.roster.rows[("t3", "nobara-pc", "t-done-1")]
+    row_done = c.roster.rows[("t3", "workstation-pc", "t-done-1")]
     assert set(real_watch.ROSTER_ROW).issubset(row_done.keys()), row_done
     assert real_watch.Roster([row_done]).directory()
-    live_rr_q = await env["realtime_list_t3_threads"](c, query="rook research", machine="nobara-pc")
+    live_rr_q = await env["realtime_list_t3_threads"](c, query="demo research", machine="workstation-pc")
     assert len(live_rr_q) == 2
-    # Verify compound spoken query matching ("Data Ripple orchestrator" -> "DataRipple Orchestrator (6.3)"),
+    # Verify compound spoken query matching ("Acme Portal orchestrator" -> "AcmePortal Orchestrator (6.3)"),
     # default exclusion of subagents and settled threads, and no arbitrary 30-thread cap on top-level threads.
-    bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "dataripple", "workspaceRoot": "/tmp/dataripple", "deletedAt": None}]}
+    bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "acmeportal", "workspaceRoot": "/tmp/acmeportal", "deletedAt": None}]}
     bridge.list_threads.return_value = {
         "threads": [
-            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False,
+            {"threadId": "t-orch", "projectId": "p-dr", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False,
              "pendingBackgroundTasks": [{"kind": "subagent", "description": "Review Worker stack", "childThreadId": "t-sub-1"}]},
             {"threadId": "t-sub-1", "projectId": "p-dr", "title": "Child subagent review", "status": "running", "settled": False,
              "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
@@ -2148,25 +2148,25 @@ async def _check_companion():
     }
     bridge.search_threads.return_value = {
         "matches": [
-            {"threadId": "t-orch", "projectId": "p-dr", "title": "DataRipple Orchestrator (6.3)", "status": "waiting", "settled": False},
-            {"threadId": "t-sub-2", "projectId": "p-dr", "title": "DataRipple Orchestrator subagent", "status": "running", "settled": False,
+            {"threadId": "t-orch", "projectId": "p-dr", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False},
+            {"threadId": "t-sub-2", "projectId": "p-dr", "title": "AcmePortal Orchestrator subagent", "status": "running", "settled": False,
              "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
         ],
     }
-    top_only = await env["realtime_list_t3_threads"](c, machine="nobara-pc")
+    top_only = await env["realtime_list_t3_threads"](c, machine="workstation-pc")
     assert [t["thread_id"] for t in top_only] == ["t-orch"]
     assert top_only[0]["in_flight"] is True and top_only[0]["waiting_on_owner"] is False
     assert top_only[0]["active_subagents"] == [{"thread_id": "t-sub-1", "description": "Review Worker stack"}]
     assert bridge.list_threads.call_args.kwargs.get("include_subagents") is False
     assert bridge.list_threads.call_args.kwargs.get("settled") is False
-    orch = await env["realtime_list_t3_threads"](c, query="Data Ripple orchestrator", machine="nobara-pc")
+    orch = await env["realtime_list_t3_threads"](c, query="Acme Portal orchestrator", machine="workstation-pc")
     assert [t["thread_id"] for t in orch] == ["t-orch"]
-    with_subs = await env["realtime_list_t3_threads"](c, machine="nobara-pc", include_subagents=True)
+    with_subs = await env["realtime_list_t3_threads"](c, machine="workstation-pc", include_subagents=True)
     assert {t["thread_id"] for t in with_subs} == {"t-orch", "t-sub-1"}
-    with_settled = await env["realtime_list_t3_threads"](c, machine="nobara-pc", include_settled=True)
+    with_settled = await env["realtime_list_t3_threads"](c, machine="workstation-pc", include_settled=True)
     assert {t["thread_id"] for t in with_settled} == {"t-orch", "t-old-1"}
-    # Restore rook-research mock for launch/organize assertions below.
-    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "rook-research", "workspaceRoot": "/tmp/rook-research", "deletedAt": None}]}
+    # Restore demo-research mock for launch/organize assertions below.
+    bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "demo-research", "workspaceRoot": "/tmp/demo-research", "deletedAt": None}]}
     bridge.list_threads.return_value = {
         "threads": [
             {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
@@ -2174,25 +2174,25 @@ async def _check_companion():
         ],
         "nextCursor": None,
     }
-    launched = await env["realtime_launch_t3_thread"](c, "rook-research", "Research GPU tuning.", role="research")
-    assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "rook-research"
+    launched = await env["realtime_launch_t3_thread"](c, "demo-research", "Research GPU tuning.", role="research")
+    assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "demo-research"
     assert bridge.launch_thread.call_args.kwargs["generate_title"] is True
     assert isinstance(bridge.launch_thread.call_args.kwargs["model_selection"], dict)
     assert ("t3", "local", "t-launched") in c.roster.rows and c.roster.rows[("t3", "local", "t-launched")]["settled"] is False
     c.watcher.add.assert_called_once()
     assert launch_data["entries"][0]["thread"] == "t-launched"
-    assert (await env["realtime_launch_t3_thread"](c, "rook-research", "Merge and deploy to main."))["use_handoff"]
-    assert not (await env["realtime_launch_t3_thread"](c, "rook-research", "Test", role="nonexistent_model_xyz"))["ok"]
+    assert (await env["realtime_launch_t3_thread"](c, "demo-research", "Merge and deploy to main."))["use_handoff"]
+    assert not (await env["realtime_launch_t3_thread"](c, "demo-research", "Test", role="nonexistent_model_xyz"))["ok"]
     settled = await env["realtime_organize_t3_thread"](c, "t-launched", "settle")
     assert settled["ok"] and c.roster.rows[("t3", "local", "t-launched")]["settled"] is True
     c.watcher.note_settled.assert_called_once_with("local", "t-launched")
     # Verify bulk realtime_organize_t3_threads settles multiple threads in parallel by project or explicit thread_ids.
     c.realtime_list_t3_threads = lambda **kw: env["realtime_list_t3_threads"](c, **kw)
     c.watcher.note_settled.reset_mock()
-    bulk = await env["realtime_organize_t3_threads"](c, "settle", project="rook research", machine="nobara")
+    bulk = await env["realtime_organize_t3_threads"](c, "settle", project="demo research", machine="workstation")
     assert bulk["ok"] and bulk["matched"] == 2 and bulk["succeeded"] == 2 and bulk["failed"] == 0
-    assert c.roster.rows[("t3", "nobara-pc", "t-done-1")]["settled"] is True
-    assert c.roster.rows[("t3", "nobara-pc", "t-done-2")]["settled"] is True
+    assert c.roster.rows[("t3", "workstation-pc", "t-done-1")]["settled"] is True
+    assert c.roster.rows[("t3", "workstation-pc", "t-done-2")]["settled"] is True
     assert c.watcher.note_settled.call_count == 2
     assert not (await env["realtime_organize_t3_threads"](c, "settle"))["ok"]
     renamed = await env["realtime_update_t3_thread"](c, "t-launched", "GPU Research")
@@ -2698,7 +2698,7 @@ async def _check():
                 on_delivered=lambda: delivered_marks.append("closed"))
             assert def_res["deferred"] and not delivered_marks and len(front_def._deferred_updates) == 1
             speak_allowed[0] = True
-            replies.append({"tool_calls": [call("send_to_t3_thread", thread_id="t1", machine="nobara-pc",
+            replies.append({"tool_calls": [call("send_to_t3_thread", thread_id="t1", machine="workstation-pc",
                                                 verbatim_words="Check status.")]})
             r_rec = await front_def.handle_turn("Tell Architect to check status.", source="typed")
             assert r_rec["ok"] and r_rec["spoken"] == "I sent that to Architect."
@@ -2717,8 +2717,8 @@ async def _check():
             await front_def.close()
 
             # Verify direct T3 MCP delegation tools (list projects, launch, multi-thread settle, rename, interrupt, pending).
-            proj_cb = AsyncMock(return_value={"ok": True, "machine": "local", "projects": [{"project_id": "p1", "name": "rook-research"}]})
-            launch_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "New thread", "project": "rook-research", "model": "Opus 5.5 high"})
+            proj_cb = AsyncMock(return_value={"ok": True, "machine": "local", "projects": [{"project_id": "p1", "name": "demo-research"}]})
+            launch_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "New thread", "project": "demo-research", "model": "Opus 5.5 high"})
             org_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-1", "action": "settle", "title": "Research 1"})
             org_many_cb = AsyncMock(return_value={"ok": True, "action": "settle", "matched": 9, "succeeded": 9, "failed": 0, "titles": ["R1"]})
             upd_cb = AsyncMock(return_value={"ok": True, "thread_id": "t-9", "title": "GPU Notes"})
@@ -2732,9 +2732,9 @@ async def _check():
             replies.extend([
                 {"tool_calls": [
                     call("list_t3_projects"),
-                    call("launch_t3_thread", project="rook-research", verbatim_words="Look into GPU tuning.", role="research"),
+                    call("launch_t3_thread", project="demo-research", verbatim_words="Look into GPU tuning.", role="research"),
                     call("organize_t3_thread", thread_id="t-1", action="settle"),
-                    call("organize_t3_threads", action="settle", project="rook-research"),
+                    call("organize_t3_threads", action="settle", project="demo-research"),
                     call("rename_t3_thread", thread_id="t-9", title="GPU Notes"),
                     call("interrupt_t3_thread", thread_id="t-9"),
                     call("answer_t3_question", action="list", thread_id="t-9"),
@@ -2750,7 +2750,7 @@ async def _check():
             assert (await front_t3._call("answer_t3_question", {"action": "list"}, [], True))["ok"]
             assert "error" in await front_t3._call("launch_t3_thread", {"project": "p1", "verbatim_words": "Hi"}, [], True)
             assert "error" in await front_t3._call("organize_t3_thread", {"thread_id": "t-1", "action": "settle"}, [], True)
-            assert "error" in await front_t3._call("organize_t3_threads", {"action": "settle", "project": "rook-research"}, [], True)
+            assert "error" in await front_t3._call("organize_t3_threads", {"action": "settle", "project": "demo-research"}, [], True)
             await front_t3.close()
 
             await front_ext.close()

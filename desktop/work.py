@@ -1209,7 +1209,7 @@ def check():
         # incoming titles are None, so subsequent thread_news and thread_settled match by thread ID.
         gen = empty()
         e_gen = for_send(gen, "t3_thread_launch", "oak", None, None,
-                         "New work on Rook's list: Research voice.\n\nGo.", "call:gen1", "rook", now, "rook-research")
+                         "New work on Rook's list: Research voice.\n\nGo.", "call:gen1", "rook", now, "demo-research")
         assert e_gen["thread"] is None and e_gen["title"] is None and e_gen["state"] == "drafted"
         thread_sent(gen, "oak", "mcp:launch:abc123", None, "started", now + 1, e_gen["id"])
         assert e_gen["thread"] == "mcp:launch:abc123" and e_gen["state"] == "running", e_gen

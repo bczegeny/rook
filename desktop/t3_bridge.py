@@ -868,7 +868,7 @@ def _check():
                 elif name == "t3_thread_list":
                     payload = {"threads": [{"threadId": "t1", "title": "Build", "status": "completed", "settled": False}]}
                 elif name == "t3_project_list":
-                    payload = {"projects": [{"projectId": "p1", "name": "rook-research", "path": "/tmp/rook-research"}]}
+                    payload = {"projects": [{"projectId": "p1", "name": "demo-research", "path": "/tmp/demo-research"}]}
                 elif name == "t3_thread_launch":
                     assert args["projectId"] == "p1" and args.get("generateTitle") is True
                     payload = {"threadId": "t-new", "runId": "run:1", "title": "New thread"}
