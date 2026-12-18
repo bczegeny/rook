@@ -2115,7 +2115,7 @@ async def _check_companion():
     projs = await env["realtime_list_t3_projects"](c)
     assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "demo-research", "path": "/tmp/demo-research"}
     # Verify live MCP realtime_list_t3_threads finds unsettled completed threads across linked machines and matches hyphen/space names.
-    bridge.call_tool.return_value = {"links": [{"label": "workstation-pc", "environmentId": "env-nb", "status": "reachable"}]}
+    bridge.call_tool.return_value = {"links": [{"label": "workstation-pc", "environmentId": "env-1", "status": "reachable"}]}
     bridge.list_threads.return_value = {
         "threads": [
             {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
@@ -2135,21 +2135,21 @@ async def _check_companion():
     assert len(live_rr_q) == 2
     # Verify compound spoken query matching ("Acme Portal orchestrator" -> "AcmePortal Orchestrator (6.3)"),
     # default exclusion of subagents and settled threads, and no arbitrary 30-thread cap on top-level threads.
-    bridge.list_projects.return_value = {"projects": [{"id": "p-dr", "title": "acmeportal", "workspaceRoot": "/tmp/acmeportal", "deletedAt": None}]}
+    bridge.list_projects.return_value = {"projects": [{"id": "p-1", "title": "acmeportal", "workspaceRoot": "/tmp/acmeportal", "deletedAt": None}]}
     bridge.list_threads.return_value = {
         "threads": [
-            {"threadId": "t-orch", "projectId": "p-dr", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False,
+            {"threadId": "t-orch", "projectId": "p-1", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False,
              "pendingBackgroundTasks": [{"kind": "subagent", "description": "Review Worker stack", "childThreadId": "t-sub-1"}]},
-            {"threadId": "t-sub-1", "projectId": "p-dr", "title": "Child subagent review", "status": "running", "settled": False,
+            {"threadId": "t-sub-1", "projectId": "p-1", "title": "Child subagent review", "status": "running", "settled": False,
              "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
-            {"threadId": "t-old-1", "projectId": "p-dr", "title": "Settled PR thread", "status": "completed", "settled": True},
+            {"threadId": "t-old-1", "projectId": "p-1", "title": "Settled PR thread", "status": "completed", "settled": True},
         ],
         "nextCursor": None,
     }
     bridge.search_threads.return_value = {
         "matches": [
-            {"threadId": "t-orch", "projectId": "p-dr", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False},
-            {"threadId": "t-sub-2", "projectId": "p-dr", "title": "AcmePortal Orchestrator subagent", "status": "running", "settled": False,
+            {"threadId": "t-orch", "projectId": "p-1", "title": "AcmePortal Orchestrator (6.3)", "status": "waiting", "settled": False},
+            {"threadId": "t-sub-2", "projectId": "p-1", "title": "AcmePortal Orchestrator subagent", "status": "running", "settled": False,
              "parentThreadId": "t-orch", "relationshipToParent": "subagent"},
         ],
     }
