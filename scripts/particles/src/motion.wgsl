@@ -77,10 +77,14 @@ fn spring(i: u32, s: Seed) -> Particle {
         var p = prev.a0.xy;
         var v = prev.a1.xy;
         var light = prev.a0.zw;
+        // Koi Pond marks a grain of a water line with negative light. It draws larger and softer, and it never
+        // twinkles, so the line reads as one even crest.
+        let line = koi() && goal.z<0.0;
+        let lit = select(goal.z,-0.6*goal.z,line);
         if viewport.reduced_motion!=0u || viewport.elapsed<0.017 {
             p = dest;
             v = vec2f(0);
-            light = goal.zw;
+            light = vec2f(lit,goal.w);
         } else {
             let hash = i*2654435761u;
             if any(icon.carry.xy != vec2f(0)) { p = carried(hash,p,dest); }
@@ -101,10 +105,11 @@ fn spring(i: u32, s: Seed) -> Particle {
             v = decay*(c*v - k*w*(0.8*v + w*(d+curl)));
             let period = 2.0 + 2.0*f32((hash>>8u)&255u)/255.0;
             let fleck = 0.9 + 0.52*sin(TAU*viewport.elapsed/period + phase*0.25);
-            let gain = select(0.95,fleck,hash%100u<14u);
-            light += (vec2f(goal.z*gain,goal.w)-light)*0.28;
+            let gain = select(select(0.95,fleck,hash%100u<14u),1.0,line);
+            light += (vec2f(lit*gain,goal.w)-light)*0.28;
         }
-        let size = (0.96+0.94*salt)*perspective(48.0*light.y);
+        // Koi Pond keeps its grains closer in size, so a line of water stays even.
+        let size = select(select(0.96+0.94*salt,1.1+0.5*salt,koi()),2.3,line)*perspective(48.0*light.y);
         return Particle(vec4f(p,light),vec4f(v,size,salt),vec4f(1,1,1,0));
     }
     var xy = prev.a0.xy;
@@ -372,7 +377,9 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         let wave_grains = u32(bodies[ORBIT].motion.z);
         if koi() {
-            if slot < wave_grains {rows[i] = koi_drop(slot);}
+            // Outside a launch, the same grains are the rain on the pond.
+            if slot < wave_grains && lane.wave_age < 0.0 {rows[i] = koi_pond(slot);}
+            else if slot < wave_grains {rows[i] = koi_drop(slot);}
             else {rows[i] = koi_stone(slot-wave_grains);}
             return;
         }

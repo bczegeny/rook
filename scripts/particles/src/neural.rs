@@ -971,11 +971,16 @@ impl Model {
             } else {
                 0.
             };
-            let light = (0.29 + 1.47 * sun + 1.64 * rim + 1.92 * shine)
-                * (1. + p.2 * 0.02).clamp(0.32, 1.9)
-                * (0.28 + 1.38 * g * g)
-                * power
-                * (1. + 4. * glint + charge);
+            let light = if self.crisp > 0. && power < 0. {
+                // Koi Pond's water lines carry flat light. It stays negative, which tells the grain it is on a line.
+                power * (1. + p.2 * 0.02).clamp(0.32, 1.9)
+            } else {
+                (0.29 + 1.47 * sun + 1.64 * rim + 1.92 * shine)
+                    * (1. + p.2 * 0.02).clamp(0.32, 1.9)
+                    * (0.28 + 1.38 * g * g)
+                    * power
+                    * (1. + 4. * glint + charge)
+            };
             let f = 320. / (320. - p.2);
             // Each half of the buffer samples every surface.
             let row = &mut out[(i % 2) * COUNT / 2 + i / 2];

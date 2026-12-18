@@ -330,11 +330,6 @@ impl Presence {
                 }
             } else {
                 self.flow.koi = self.pack.koi();
-                // Koi Pond's thinking koi swims away and comes back across turns, so it keeps the age of the think.
-                let age = self
-                    .thinking
-                    .filter(|_| name == "rook" && self.flow.koi)
-                    .map_or(age, |at| tick.saturating_sub(at) as f32 * DT);
                 self.flow.update(
                     name,
                     if still { 6. } else { now },

@@ -791,7 +791,8 @@ impl Engine {
             if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
                 label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, anchor);
             }
-            let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
+            // Koi Pond keeps the wave grains out as rain on the pond.
+            let wave_grains = if wave_age.is_some() || p.pack.koi() { WAVE } else { 0 };
             count = self.count + wave_grains;
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
                 p.extra,
