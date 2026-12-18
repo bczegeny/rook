@@ -81,7 +81,6 @@ struct SceneSnapshot<'a> {
     rms: Option<f32>,
     threads: Vec<ThreadSpec>,
     want_open: bool,
-    persistent_labels: bool,
     crescent: bool,
     hovered_thread_id: Option<&'a str>,
     light: bool,
@@ -202,7 +201,6 @@ impl<'a> SceneSnapshot<'a> {
             level: sample(&voice["level"])?,
             rms: sample(&voice["rms"])?,
             threads: ThreadSpec::parse(threads, false)?,
-            persistent_labels: flag(&orrery["persistent_labels"])?,
             want_open: flag(&orrery["want_open"])?,
             crescent: flag(&orrery["crescent"])?,
             hovered_thread_id: match &orrery["hovered_thread_id"] {
@@ -552,7 +550,6 @@ impl EngineHandle {
         }
         let g = &mut self.gpu;
         let t = &mut g.time;
-        t.orbit.set_persistent_labels(scene.persistent_labels);
         t.orbit.apply_fit(scene.orbit_fit, t.open() > 0.);
         t.orbit.y = scene.orbit_y;
         t.opened = scene.want_open;
@@ -572,7 +569,6 @@ impl EngineHandle {
         g.loop_scale = scene.loop_scale;
         g.presence.light = scene.light;
         g.reduced_motion = scene.reduced_motion;
-        t.orbit.reduced = scene.reduced_motion;
         g.scene_mode = scene.mode as u32;
         g.tether = scene.bounds.tether;
         let [dx, dy] = scene.bounds.carry;
@@ -692,14 +688,8 @@ impl EngineHandle {
                 if let Some((key, turn)) = &self.mapped {
                     let target = pack.state(key, *turn);
                     if target != g.presence.pack.state(key, *turn) {
-                        if form_name(target).is_some() {
-                            g.presence.select(target, tick);
-                        } else if g.presence.pack.neural() && !pack.neural() {
-                            // A Neural activity alias may have no state in the base pack.
-                            self.mapped = None;
-                        } else {
-                            return None;
-                        }
+                        form_name(target)?;
+                        g.presence.select(target, tick);
                     }
                 }
                 g.pack(pack);
@@ -728,14 +718,9 @@ impl EngineHandle {
             }
             "orrery" | "close" => {
                 let open = key != "close" && cmd["open"].flag().or(value.flag())?;
-                let persistent = match &cmd["persistent_labels"] {
-                    Json::Null => false,
-                    v => v.flag()?,
-                };
                 if key == "orrery" && cmd["crescent"] != Json::Null {
                     g.time.want_crescent = cmd["crescent"].flag()?;
                 }
-                g.time.orbit.set_persistent_labels(persistent);
                 g.time.opened = open && g.scene_mode != SceneMode::Panel as u32;
                 if !open {
                     self.pending
@@ -816,9 +801,7 @@ impl EngineHandle {
     }
 
     fn visible(&self) -> bool {
-        self.gpu.time.open() > 0.
-            && self.gpu.presence.name != "render"
-            && !(self.gpu.presence.pack.neural() && self.gpu.presence.name == "frame")
+        self.gpu.time.open() > 0. && self.gpu.presence.name != "render"
     }
     pub(crate) fn hit(&self, x: f32, y: f32) -> i32 {
         let g = &self.gpu;
@@ -859,7 +842,7 @@ impl EngineHandle {
         #[cfg(not(target_os = "linux"))]
         let dma = "";
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3","neural_synapse_v1","koi_pond_v1"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
             p.active() || self.visible(),
@@ -1150,7 +1133,7 @@ unsafe extern "C" fn rook_engine_hit_test_thread(
 }
 
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rook_engine_layout(
+unsafe extern "C" fn rook_engine_layout(
     h: *mut EngineHandle,
     out: *mut u8,
     cap: usize,

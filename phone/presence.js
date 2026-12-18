@@ -570,7 +570,7 @@ const RookPresence = (() => {
     const bridge = metal;
     metal = null;
     stats.metal = stats.metalV2 = false;
-    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = stats.neuralSynapse = false;
+    stats.sceneV3 = stats.shimmer = stats.orbitFit = stats.gpuLabels = false;
     uploaded.clear();
     pending.length = 0;
     try { bridge.postMessage({ cmd: "stop" }).catch(() => {}); } catch {}
@@ -582,7 +582,7 @@ const RookPresence = (() => {
 
   // Keep the current scene while the first layout negotiates capabilities. One JS turn publishes one revision.
   const scene = { mode: "overlay", voice: { state: "rest" }, threads: [], orrery: { want_open: false,
-    crescent: false, persistent_labels: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
+    crescent: false, hovered_thread_id: null }, theme: "dark", colors: "gold", rest_y: 0, form_y: 0,
     orbit_y: 0, loop_scale: 1, offset_y: 0, viewport: "auto", origin: null, orbit_fit: {} };
   let revision = 0, eventId = 0, scheduled = null;
   const pending = [];
@@ -700,10 +700,7 @@ const RookPresence = (() => {
       case "roster":
         scene.threads = args.planets.map(({ seat, ...planet }) => planet);
         break;
-      case "orrery":
-        Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent,
-                                     persistent_labels: args.persistent_labels ?? false });
-        break;
+      case "orrery": Object.assign(scene.orrery, { want_open: args.open, crescent: args.crescent }); break;
       case "hover":
         scene.orrery.hovered_thread_id = stats.sceneV3 ? args.thread_id : scene.threads[args.index]?.id ?? null;
         break;
@@ -784,20 +781,9 @@ const RookPresence = (() => {
     sendPeekGeometry();
   }
 
-  // Each sculpted choreography and the engine capability that draws it. stats.neuralSynapse means any of them.
-  const SCULPTED = { neural_synapse: "neural_synapse_v1", koi_pond: "koi_pond_v1" };
-  let sculptedSupport, selectedManifest, manifestKey = "null", reportedFallback = false;
+  let manifestKey = "null";
   function setManifest(manifest) {
     if (manifest?.kind !== "points") manifest = null;
-    selectedManifest = manifest;
-    const need = SCULPTED[manifest?.choreography];
-    if (need && metal && sculptedSupport === undefined) return;
-    if (need && (!metal || !sculptedSupport.includes(need))) {
-      if (!reportedFallback) console.warn(`The particle engine lacks ${manifest.title || "this theme's"} support. Using Devs.`);
-      reportedFallback = true;
-      manifest = null;
-    }
-    stats.neuralSynapse = Boolean(SCULPTED[manifest?.choreography]);
     const key = JSON.stringify(manifest);
     if (key === manifestKey) return;
     manifestKey = key;
@@ -806,11 +792,6 @@ const RookPresence = (() => {
 
   function onMetalLayout(layout) {
     if (!metal) return;
-    const support = Object.values(SCULPTED).filter((cap) => layout.capabilities?.includes(cap));
-    if (sculptedSupport?.join() !== support.join()) {
-      sculptedSupport = support;
-      if (selectedManifest) setManifest(selectedManifest);
-    }
     metalForm = layout.form;
     const hadLabels = stats.gpuLabels;
     stats.gpuLabels = layout.capabilities?.includes("gpu_labels_v3") ?? false;

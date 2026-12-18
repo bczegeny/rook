@@ -82,20 +82,6 @@ unsafe extern "C" fn rook_metal_engine_clear_label(
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn rook_metal_engine_layout(
-    state: *mut MetalEngine,
-    layout: *mut u8,
-    cap: usize,
-    len: *mut usize,
-) -> bool {
-    unsafe {
-        state.as_mut().is_some_and(|s| {
-            crate::engine::rook_engine_layout(&mut s.handle, layout, cap, len)
-        })
-    }
-}
-
-#[unsafe(no_mangle)]
 unsafe extern "C" fn rook_metal_engine_tick(
     state: *mut MetalEngine,
     dt: f32,

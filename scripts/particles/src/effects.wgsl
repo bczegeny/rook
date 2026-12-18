@@ -17,7 +17,7 @@ fn containment_break(effect: EffectSlot, position: vec2f, rgb: vec3f) -> vec3f {
 }
 
 fn icon_color(slot: u32, position: vec2f, rgb: vec3f) -> vec3f {
-    if slot >= min(select(640u,1280u,neural()), icon.active_count) { return rgb; }
+    if slot >= min(640u, icon.active_count) { return rgb; }
     var color = rgb;
     for (var i = 0u; i < 4u; i++) {
         let effect = effects.slots[i];

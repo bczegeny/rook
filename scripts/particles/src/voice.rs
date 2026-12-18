@@ -47,12 +47,10 @@ pub struct Voice {
     level_at: f64,
     said: f64,
     envelope: f64,
-    petals: [f32; 9],
     trough: f64,
     armed: bool,
     voice: f64,
     waves: Vec<Syllable>,
-    tide: f64,
 }
 
 impl Voice {
@@ -64,12 +62,10 @@ impl Voice {
             level_at: f64::NEG_INFINITY,
             said: 0.0,
             envelope: 0.0,
-            petals: [0.; 9],
             trough: 0.0,
             armed: true,
             voice: 0.0,
             waves: Vec::with_capacity(WAVE_MAX),
-            tide: 0.0,
         }
     }
 
@@ -84,37 +80,6 @@ impl Voice {
 
     pub fn level(&self) -> f32 {
         self.heard[0] as f32
-    }
-    // The mouth receives the latest sample. The throat receives it 31 ticks later.
-    pub fn inward(&self, u: f32) -> f32 {
-        let lag = (1. - u.clamp(0., 1.)) * (self.heard.len() - 1) as f32;
-        let i = (lag as usize).min(self.heard.len() - 2);
-        let a = self.heard[i] as f32;
-        a + (self.heard[i + 1] as f32 - a) * (lag - i as f32)
-    }
-
-    pub fn expansion(&self, now: f32, delay: f32) -> f32 {
-        let mut lift = 0.;
-        for wave in &self.waves {
-            let age = now - wave.start as f32 - delay;
-            // A short trough follows each crest before the petal settles.
-            if (0.0..0.32).contains(&age) {
-                let phase = age * std::f32::consts::TAU / 0.32;
-                lift += wave.loud as f32 * phase.sin() * (1. - age / 0.32).powi(2);
-            }
-        }
-        lift
-    }
-
-    pub fn petals(&self, layer: usize) -> f32 {
-        let ticks = layer as f32 * 3.6;
-        let i = ticks as usize;
-        self.petals[i] + (self.petals[i + 1] - self.petals[i]) * ticks.fract()
-    }
-    /// A clock in cycles that sound speeds up: 0.1 a second in silence and up to 0.6 at full voice. Koi Pond's
-    /// rings and its porpoising koi run on it, so the water moves faster while there is sound.
-    pub fn tide(&self) -> f32 {
-        self.tide as f32
     }
     pub fn intensity(&self) -> f32 {
         self.voice as f32
@@ -140,15 +105,12 @@ impl Voice {
         let mic = sample.max(self.heard[0] * (-DT / 0.1).exp());
         self.heard.rotate_right(1);
         self.heard[0] = mic;
-        self.tide = (self.tide + DT * (0.1 + 0.5 * mic)) % 1024.0;
 
         let fresh = now - self.level_at < 0.3;
         let said = if speaking && fresh { self.said } else { 0.0 };
         let last = self.envelope;
         let tau = if said > last { 0.04 } else { 0.12 };
         self.envelope += (said - last) * glide(DT, tau);
-        self.petals.rotate_right(1);
-        self.petals[0] = self.envelope as f32;
         let envelope = self.envelope;
         if envelope < last && !self.armed {
             self.armed = true;

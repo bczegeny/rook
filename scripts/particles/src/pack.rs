@@ -137,21 +137,7 @@ impl Pack {
         apply(&mut look, &devs()["look"]);
         apply(&mut look, &custom["look"]);
         look[49][3] = std::env::var("ROOK_LOOP_STYLE").ok().and_then(|v| loop_style(&v)).unwrap_or(6.);
-        // The last component of the paper row is reserved for native choreography.
-        // 1 is Neural Synapse and 2 is Koi Pond. Both use the sculpted presence and its orbit rows.
-        look[50][3] = match custom["choreography"].text() {
-            Some("neural_synapse") => 1.,
-            Some("koi_pond") => 2.,
-            _ => 0.,
-        };
         Some(Self { look, custom })
-    }
-    /// True for every sculpted choreography: Neural Synapse and Koi Pond.
-    pub fn neural(&self) -> bool {
-        self.look[50][3] >= 1.
-    }
-    pub fn koi(&self) -> bool {
-        self.look[50][3] == 2.
     }
     pub fn form(&self, name: &str) -> Form {
         let f = self.entry("forms", name);

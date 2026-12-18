@@ -358,8 +358,6 @@ def load_pack(name: str = DEFAULT_PACK, themes_dir: str = THEMES_DIR, reload: bo
         pack = dict(raw)
         pack["_dir"] = pdir
         pack["icons"] = own_icons
-    if pack.get("kind", "points") == "points" and not isinstance(pack.get("choreography", ""), str):
-        raise ValueError(f"pack '{name}' choreography must be a string")
     pack["_user"] = _is_user
     pack["_own"] = tuple(own_icons)  # The icons this pack's own manifest names, not its base's.
     _PACK_CACHE[key] = pack

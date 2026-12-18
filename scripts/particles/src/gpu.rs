@@ -12,8 +12,8 @@ use crate::{
     presence::{MAX_GRAINS, Presence, voiced},
 };
 // A send lasts 45 ticks. A new click can arrive on every tick.
-pub(crate) const SENDS: usize = 45;
-pub(crate) const WAVE: u32 = 480;
+const SENDS: usize = 45;
+const WAVE: u32 = 480;
 
 // Version 3. Each row starts on a WGSL 16-byte boundary.
 #[repr(C, align(16))]
@@ -55,7 +55,6 @@ pub(crate) struct PresenceUniform {
     carry_velocity: [f32; 2],
     scene_mode: u32,
     version: u32,
-    soma: [f32; 4],
 }
 
 #[repr(C, align(16))]
@@ -97,7 +96,7 @@ pub(crate) struct EffectsUniform {
 
 const _: () = {
     assert!(size_of::<ViewportUniform>() == 80 && align_of::<ViewportUniform>() == 16);
-    assert!(size_of::<PresenceUniform>() == 176 && align_of::<PresenceUniform>() == 16);
+    assert!(size_of::<PresenceUniform>() == 160 && align_of::<PresenceUniform>() == 16);
     assert!(size_of::<OrbitUniform>() == 80 && align_of::<OrbitUniform>() == 16);
     assert!(size_of::<EffectSlot>() == 32 && align_of::<EffectSlot>() == 16);
     assert!(size_of::<EffectsUniform>() == 128 && align_of::<EffectsUniform>() == 16);
@@ -447,15 +446,6 @@ impl Engine {
     }
 
     pub(crate) fn pack(&mut self, mut pack: Pack) {
-        if pack.neural() != self.time.orbit.neural {
-            let orbit = &mut self.time.orbit;
-            orbit.neural = pack.neural();
-            orbit.reduced = self.reduced_motion;
-            orbit.place_labels();
-            let grains = orbit.grains(&self.templates);
-            self.count = grains.len() as u32;
-            self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
-        }
         pack.look[49][3] = self.presence.pack.look[49][3];
         self.queue
             .write_buffer(&self.raster.look, 0, cast_slice(&pack.look));
@@ -566,11 +556,6 @@ impl Engine {
                     -1.,
                     0.,
                 );
-            }
-            "return" if p.pack.neural() => {
-                let id = self.time.orbit.id(planet);
-                self.throws.retain(|(target, _)| target != id);
-                self.time.orbit.event(planet, 2., 0., 0.);
             }
             "return" => {
                 let b = self.time.orbit.bodies()[planet];
@@ -706,9 +691,7 @@ impl Engine {
         }
         let carry = self.carry_step(steps, out.is_some());
         let show_diagram = self.presence.name == "render";
-        let neural = self.presence.pack.neural();
-        let busy =
-            self.time.open() > 0. && !show_diagram && !(neural && self.presence.name == "frame");
+        let busy = self.time.open() > 0. && !show_diagram;
         let wide = busy || self.presence.wide() || self.still != u32::MAX;
         let active = self.presence.active();
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
@@ -725,24 +708,14 @@ impl Engine {
             _ => (width, height),
         };
         let center = origin.unwrap_or([(width / 2) as f32, (cy * scale).round()]);
-        if neural && busy && self.time.orbit.persistent_labels && out.is_some() {
-            let top = -center[1] / scale - self.time.orbit.y;
-            let bounds = [top as f64, (top + height as f32 / scale) as f64];
-            if bounds != self.time.orbit.label_bounds {
-                self.time.orbit.label_bounds = bounds;
-                self.time.orbit.place_labels();
-            }
-        }
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
         let p = &self.presence;
         let mut count = p.count as u32;
-        if !neural && p.mode[1] > 0. {
+        if p.mode[1] > 0. {
             self.queue
                 .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
-        }
-        if neural || p.mode[1] > 0. {
             self.queue
                 .write_buffer(&self.goals, 0, cast_slice(&p.goals[..p.count]));
         }
@@ -759,40 +732,17 @@ impl Engine {
         }
         let wave_age = p.wave(self.time.tick);
         let mut label_count = 0;
-        let mut soma = [0.; 4];
-        let mut recoil = [0.; 2];
         if busy {
             let mut bodies = self.time.orbit.bodies();
-            let anchor = if p.name == "loop" {
-                self.rest_y
-            } else {
-                p.form_y
-            };
-            if neural {
-                let open = self.time.open();
-                self.time.orbit.route(&mut bodies, anchor, open, self.time.closing);
-                let mut targets = 0;
-                for i in 0..self.time.orbit.len() {
-                    let rec = bodies[orbit::SYSTEMS + i];
-                    if rec[4] >= 0. && rec[5] < 0.26 && rec[6] < 0. {
-                        let base = orbit::PLANETS + orbit::MOONS * i;
-                        if let Some(fire) = wave_age.filter(|_| !self.reduced_motion) {
-                            let (dx, dy) = (bodies[base][4], bodies[base][5] - anchor);
-                            let kick = -5. * (fire * 15.).sin() * (-4. * fire).exp()
-                                / dx.hypot(dy).max(1.);
-                            recoil = [dx * kick, dy * kick];
-                        }
-                        bodies[orbit::PLANETS + orbit::MOONS * targets][8] = i as f32;
-                        targets += 1;
-                    }
-                }
-                soma[3] = targets as f32;
-            }
             if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
-                label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, anchor);
+                let fold_y = if p.name == "loop" {
+                    self.rest_y
+                } else {
+                    p.form_y
+                };
+                label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
             }
-            // Koi Pond keeps the wave grains out as rain on the pond.
-            let wave_grains = if wave_age.is_some() || p.pack.koi() { WAVE } else { 0 };
+            let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
             count = self.count + wave_grains;
             bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
                 p.extra,
@@ -804,20 +754,6 @@ impl Engine {
                     continue;
                 };
                 let age = (self.time.tick - tick) as f32 / 60.;
-                if neural {
-                    let rec = &mut bodies[orbit::SYSTEMS + target];
-                    if age >= 0.75 {
-                        rec[10] = rec[10].min(age - 0.75);
-                        continue;
-                    }
-                    rec[11] = rec[11].min(0.75 - age);
-                    if age < 0.24 && !self.reduced_motion {
-                        let base = orbit::PLANETS + orbit::MOONS * target;
-                        let (dx, dy) = (bodies[base][4], bodies[base][5] - anchor);
-                        let kick = -5. * (age * 13.).sin() * (1. - age / 0.24) / dx.hypot(dy).max(1.);
-                        recoil = [dx * kick, dy * kick];
-                    }
-                }
                 if age < 0.75 {
                     let mut send = [0.; 12];
                     send[0] = target as f32;
@@ -836,16 +772,6 @@ impl Engine {
             }
             self.queue
                 .write_buffer(&self.bodies, 0, cast_slice(&bodies));
-        } else if neural
-            && wave_age.is_some()
-            && self.scene_mode != crate::engine::SceneMode::Panel as u32
-        {
-            count += WAVE;
-            self.queue.write_buffer(
-                &self.bodies,
-                ((orbit::SYSTEMS - 2) * 48 + 16) as u64,
-                cast_slice(&[p.extra, p.count as f32, WAVE as f32]),
-            );
         } else {
             self.queue.write_buffer(
                 &self.bodies,
@@ -907,12 +833,7 @@ impl Engine {
                 3. + voiced(p.name) as u8 as f32
             },
             active_count: p.count as u32,
-            carry_velocity: if neural {
-                recoil
-            } else {
-                [-carry[0] / crate::DT, -carry[1] / crate::DT]
-            },
-            soma,
+            carry_velocity: [-carry[0] / crate::DT, -carry[1] / crate::DT],
             scene_mode: self.scene_mode,
             version: 3,
         };
@@ -971,7 +892,7 @@ impl Engine {
             pass.set_pipeline(&self.compute);
             pass.set_bind_group(0, &self.input, &[]);
             pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
-            if !neural && busy && self.time.closing && self.time.orbit.len() > 0 {
+            if busy && self.time.closing && self.time.orbit.len() > 0 {
                 pass.set_pipeline(&self.fold.0);
                 pass.set_bind_group(0, &self.fold.1, &[]);
                 pass.dispatch_workgroups(self.time.orbit.len() as u32, 1, 1);
@@ -1063,8 +984,6 @@ impl Engine {
                     0..4,
                     if p.light {
                         count..2 * count
-                    } else if neural {
-                        0..2 * count
                     } else {
                         0..count + p.count as u32
                     },

@@ -291,8 +291,7 @@
     return { resting: mood === "resting" || mood === "quiet", thinking: demo === "live" && state.rook === "thinking",
              orrery: demo === "orrery", peek: peekLayout?.orbit,
              mode: docked ? "panel" : companion ? "companion" : peekLayout ? "peek" : "overlay",
-             drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media &&
-               (!presence.stats?.neuralSynapse || (permission.hidden && !state.card && state.rook !== "hidden")),
+             drawable: !docked && (demo !== "live" || !state.dark) && !panelOpen && !quickOpen && !diagram && !media,
              form, font: state.font, face: flightFace, measure: measureName };
   }
 
@@ -2404,8 +2403,7 @@
         ready: state.ready,
         revision: rrev, phase: spatial?.phase || settling?.phase || "idle", zone: spatial?.zone || null,
         connected: state.connected,
-        pack: ["neural_synapse", "koi_pond"].includes(packManifest?.choreography) && !presence?.stats?.neuralSynapse
-          ? "devs" : pack || "devs",
+        pack: pack || "devs",
         gl: Boolean(presence?.stats?.gl),
         metal: Boolean(presence?.stats?.metal),
         metalV2: Boolean(presence?.stats?.metalV2),

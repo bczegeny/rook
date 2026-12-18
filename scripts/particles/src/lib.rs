@@ -11,7 +11,6 @@ mod labels;
 mod metal;
 #[cfg(target_os = "macos")]
 mod metal_layer;
-mod neural;
 mod orbit;
 mod pack;
 pub mod presence;
@@ -91,7 +90,6 @@ impl Timeline {
 
     pub fn step(&mut self) {
         self.tick += 1;
-        self.orbit.tick = self.tick;
         let target = if self.tick < self.voice_end {
             self.voice.powf(0.55)
         } else {

@@ -742,8 +742,8 @@ def check_presence(phone, scratch):
           let now = performance.now() + 900;  // Let the previous pointer's hover grace expire.
           performance.now = () => now;
           overlay({state:"ready", flights_view:"always", flights:[{id:"f", name:"Build", state:"working"}]});
-          window.layout = (capabilities = [], compact_index) => RookPresence._onMetalLayout({capabilities, form:"loop", open:1, closing:false, offset_y:0,
-            planets:[{id:"f", index:0, compact_index, x:100, y:40, radius:12, label_left:60, label_right:140,
+          window.layout = (capabilities = []) => RookPresence._onMetalLayout({capabilities, form:"loop", open:1, closing:false, offset_y:0,
+            planets:[{id:"f", index:0, x:100, y:40, radius:12, label_left:60, label_right:140,
                       label_top:70, label_alpha:1}]});
           layout();
         """)
@@ -1184,9 +1184,6 @@ def check_presence(phone, scratch):
         assert phone.js("probes().at(-1)") == {"cmd": "hit_test", "x": 190, "y": 65}
         phone.js("overlay({flights:[renamed]}); overlay({flights:[renamed]}); gpu()")
         assert phone.js('commands.filter(c => c.cmd === "clear_label")') == [{"cmd": "clear_label", "thread_id": "g"}]
-        # The next hover must restore the title even if the last visible bitmap was a number.
-        phone.js('layout(["scene_snapshot_v3", "gpu_labels_v3"], 1)')
-        assert phone.js('labelsFor("f").length === 4 && labelsFor("f").at(-1).text === "1"')
         # Leaving hover in "always" view clears GPU labels after VIEW_HOVER_GRACE; re-entering re-uploads cleanly.
         phone.js("el('swarm').dispatchEvent(new PointerEvent('pointerleave')); now += 900; gpu()")
         assert phone.js('commands.filter(c => c.cmd === "clear_label").at(-1)') == {"cmd": "clear_label", "thread_id": "f"}
@@ -1220,56 +1217,39 @@ def check_presence(phone, scratch):
 
 
 def check_points(phone, base):
-    """A points pack keeps the live roster while Metal reports its capabilities."""
-    import mac_host_metal
-
-    planet = dict(id="f", index=0, compact_index=3)
-    layout = {"planets": [planet]}
-    compact = mac_host_metal.discrete_layout(layout)
-    assert layout["planets"] == [planet]
-    assert compact != mac_host_metal.discrete_layout({"planets": [dict(planet, compact_index=4)]})
+    """A points pack keeps the live roster, and a pack switch reaches the engine."""
     script = phone.page.call("Page.addScriptToEvaluateOnNewDocument", source="""
       const originalFetch = window.fetch;
-      window.neural = {name:"neural-synapse", kind:"points", choreography:"neural_synapse"};
-      window.fetch = (url, ...args) => url === "/themes/neural-synapse/manifest.json"
-        ? Promise.resolve(Response.json(neural)) : originalFetch(url, ...args);
+      window.sample = {name:"sample", kind:"points"};
+      window.fetch = (url, ...args) => url === "/themes/sample/manifest.json"
+        ? Promise.resolve(Response.json(sample)) : originalFetch(url, ...args);
     """)
-    phone.page.call("Page.navigate", url=base + "presence?pack=neural-synapse")
-    phone.wait("window.neural && window.rookPresenceHost?.info().connected")
+    phone.page.call("Page.navigate", url=base + "presence?pack=sample")
+    phone.wait("window.sample && window.rookPresenceHost?.info().connected")
     phone.page.call("Page.removeScriptToEvaluateOnNewDocument", identifier=script["identifier"])
     assert phone.js("""rookPresenceHost.info().metalV2 && rookPresenceHost.info().flights &&
-        !commands.some(c => c.manifest) && !document.body.classList.contains("pack-mode")""")
+        !document.body.classList.contains("pack-mode")""")
     phone.js("""
       const host = rookPresenceHost, overlay = overlay => host.apply("overlay", {overlay});
       const last = cmd => commands.findLast(c => c.cmd === cmd);
-      const caps = ["scene_snapshot_v3", "orbit_fit2", "gpu_labels_v3", "neural_synapse_v1"];
-      const layout = (hover, capabilities = caps) => RookPresence._onMetalLayout({
-        capabilities, form:"loop", open:1, closing:false, offset_y:0, hover,
-        planets:[{id:"f", index:0, compact_index:capabilities.includes("neural_synapse_v1") ? 3 : null, x:0, y:60, radius:12,
-                  label_left:-40, label_right:40, label_top:90, label_alpha:1}]});
+      const layout = capabilities => RookPresence._onMetalLayout({
+        capabilities, form:"loop", open:1, closing:false, offset_y:0, hover:-1,
+        planets:[{id:"f", index:0, x:0, y:60, radius:12, label_left:-40, label_right:40, label_top:90, label_alpha:1}]});
       host.setPeek({on:true, revision:1, cx:370, cy:340, area:{x:0, y:0, w:740, h:680}});
       overlay({state:"ready", flights_view:"peek", planet_colors:true,
                flights:[{id:"f", name:"Build", agent:"codex", state:"asking",
                          children:[{id:"a"}, {name:"b"}, {id:"c"}, {id:"d"}, {id:"e"}, {id:"f"}, {id:"g"}]}]});
-      layout(-1);
+      layout(["scene_snapshot_v3", "orbit_fit2", "gpu_labels_v3"]);
     """)
-    assert phone.js("""last("manifest").manifest.choreography === "neural_synapse" &&
-        last("snapshot").orrery.persistent_labels && last("snapshot").colors === "family" &&
-        last("snapshot").threads.some(t => t.status === "asking" && t.family === 1 &&
-          t.moons.length === 6 && t.child_ids.join() === "a,b,c,d,e,f")""")
-    phone.js("layout(0); layout(-1); layout(-1)")
-    assert phone.js("commands.filter(c => c.cmd === 'set_label').map(c => c.text)") == ["3", "Build", "3"]
-    phone.js("overlay({state:'speaking'})")
-    assert phone.js("last('snapshot').orrery.want_open && last('snapshot').orrery.persistent_labels")
+    assert phone.js("""last("manifest").manifest.name === sample.name && last("snapshot").colors === "family" &&
+        last("snapshot").threads.some(t => t.status === "asking" && t.family === 1 && t.moons.length === 6)""")
+    assert phone.js("commands.filter(c => c.cmd === 'set_label').map(c => c.text)") == ["Build"]
     phone.js("overlay({pack:'devs', pack_manifest:null})")
-    assert phone.js("last('manifest').manifest === null && !last('snapshot').orrery.persistent_labels")
-    phone.js("overlay({pack:neural.name, pack_manifest:neural, state:'ready'})")
-    assert phone.js("last('manifest').manifest.name === neural.name && host.info().flights.bodies === 1")
-    phone.js("layout(-1, caps.filter(c => c !== 'gpu_labels_v3'))")
-    assert phone.js('document.getElementById("flights").firstChild.textContent === "3"')
-    phone.js("layout(-1, caps.slice(0, 2))")
-    assert phone.js("""last("manifest").manifest === null && host.info().pack === "devs" &&
-        document.getElementById("flights").firstChild.textContent === "Build" && !errors.length""")
+    assert phone.js("last('manifest').manifest === null && host.info().pack === 'devs'")
+    phone.js("overlay({pack:sample.name, pack_manifest:sample, state:'ready'})")
+    assert phone.js("last('manifest').manifest.name === sample.name && host.info().flights.bodies === 1")
+    phone.js("layout(['scene_snapshot_v3', 'orbit_fit2'])")
+    assert phone.js('document.getElementById("flights").firstChild.textContent === "Build" && !errors.length')
     phone.js("""
       RookPresence._metalFailed();
       const fallback = RookFlights.create();

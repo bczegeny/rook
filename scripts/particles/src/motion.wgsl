@@ -69,49 +69,6 @@ fn carried(hash: u32, xy: vec2f, goal: vec2f) -> vec2f {
 
 fn spring(i: u32, s: Seed) -> Particle {
     let prev = rows[i];
-    if neural() && i < 1280u {
-        let goal = goals[i];
-        let scale = select(1.0,icon.loop_scale,icon.mode.y==0.0);
-        let salt = f32((i*1597334677u)>>24u)/255.0;
-        var dest = icon.anchor + scale*goal.xy + icon.carry_velocity;
-        var p = prev.a0.xy;
-        var v = prev.a1.xy;
-        var light = prev.a0.zw;
-        // Koi Pond marks a grain of a water line with negative light. It draws larger and softer, and it never
-        // twinkles, so the line reads as one even crest.
-        let line = koi() && goal.z<0.0;
-        let lit = select(goal.z,-0.6*goal.z,line);
-        if viewport.reduced_motion!=0u || viewport.elapsed<0.017 {
-            p = dest;
-            v = vec2f(0);
-            light = vec2f(lit,goal.w);
-        } else {
-            let hash = i*2654435761u;
-            if any(icon.carry.xy != vec2f(0)) { p = carried(hash,p,dest); }
-            let gather = icon.carry.w;
-            let phase = TAU*salt + viewport.elapsed*(1.35 + 0.85*salt);
-            // Each grain circles its goal. Koi Pond draws finer line work, so its grains circle closer.
-            let wander = select(1.0,0.28+0.3*pow(salt,5.0),koi());
-            dest += wander*scale*(1.0-gather)*(1.0+0.65*salt)*vec2f(cos(phase),sin(phase));
-            // The exact damped step carries velocity through a change of guide.
-            // Koi Pond: most grains hold the line and a few heavy ones drag behind, so a tail beat rolls through late.
-            let w = mix(select(20.0+14.0*salt,34.0-15.0*pow(salt,3.0),koi()),42.0,gather);
-            let decay = exp(-0.8*w/60.0);
-            let c = cos(0.6*w/60.0);
-            let k = sin(0.6*w/60.0)/(0.6*w);
-            let d = p-dest;
-            let curl = icon.carry.z*0.18*vec2f(-d.y,d.x);
-            p = dest + decay*(c*d + k*(v + 0.8*w*d + w*curl));
-            v = decay*(c*v - k*w*(0.8*v + w*(d+curl)));
-            let period = 2.0 + 2.0*f32((hash>>8u)&255u)/255.0;
-            let fleck = 0.9 + 0.52*sin(TAU*viewport.elapsed/period + phase*0.25);
-            let gain = select(select(0.95,fleck,hash%100u<14u),1.0,line);
-            light += (vec2f(lit*gain,goal.w)-light)*0.28;
-        }
-        // Koi Pond keeps its grains closer in size, so a line of water stays even.
-        let size = select(select(0.96+0.94*salt,1.1+0.5*salt,koi()),2.3,line)*perspective(48.0*light.y);
-        return Particle(vec4f(p,light),vec4f(v,size,salt),vec4f(1,1,1,0));
-    }
     var xy = prev.a0.xy;
     var velocity = prev.a1.xy;
     var glow = prev.a0.z;
@@ -119,7 +76,7 @@ fn spring(i: u32, s: Seed) -> Particle {
     var loose = prev.a2.w;
     let hash = i * 2654435761u;
     let period = 2.0 + 2.0 * f32((hash >> 8u) & 255u) / 255.0;
-    let now = select(viewport.elapsed + 6.0, 6.0, neural() && viewport.reduced_motion != 0u);
+    let now = viewport.elapsed + 6.0;
     let age = icon.motion.x;
     let boom = icon.mode.y == 2.0;
     let blend = select(0.0,smoothstep(0.0,0.12,age)*(1.0-smoothstep(1.15,1.47,age)),boom);
@@ -369,25 +326,13 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     if i >= viewport.count { return; }
     if i < icon.active_count {
         // Rebase once even when the host redraws without advancing the clock.
-        if i<select(640u,1280u,neural()) && icon.shift_y!=0.0 { rows[i].a0.y += icon.shift_y; }
-        if viewport.step>0u { rows[i] = spring(i,seeds[i%select(640u,1280u,neural())]); }
+        if i<640u && icon.shift_y!=0.0 { rows[i].a0.y += icon.shift_y; }
+        if viewport.step>0u { rows[i] = spring(i,seeds[i%640u]); }
         return;
     }
     if i >= u32(bodies[ORBIT].motion.y) {
         let slot = i-u32(bodies[ORBIT].motion.y);
         let wave_grains = u32(bodies[ORBIT].motion.z);
-        if koi() {
-            // Outside a launch, the same grains are the rain on the pond.
-            if slot < wave_grains && lane.wave_age < 0.0 {rows[i] = koi_pond(slot);}
-            else if slot < wave_grains {rows[i] = koi_drop(slot);}
-            else {rows[i] = koi_stone(slot-wave_grains);}
-            return;
-        }
-        if neural() {
-            if slot < wave_grains {rows[i] = lightning(slot);}
-            else {rows[i] = potential(slot-wave_grains);}
-            return;
-        }
         if slot < wave_grains {
             rows[i] = genesis_wave(i,slot,lane.wave_age);
         } else {
@@ -397,8 +342,6 @@ fn advance(@builtin(global_invocation_id) id: vec3u) {
     }
     let s = seeds[i];
 
-    if koi() {rows[i] = koi_thread(s); return;}
-    if neural() {rows[i] = nerve(s); return;}
     if s.id.x == 0.0 { rows[i] = Particle(); return; }
     if s.id.x == 1.0 { rows[i] = trail(s); return; }
     let b = bodies[u32(s.id.y)];

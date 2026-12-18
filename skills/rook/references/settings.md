@@ -19,7 +19,7 @@ You may change only the settings in this table yourself. Everything else about y
 | `volume` | Speech volume. Higher is louder | 1 to 100, or 0 for silent |
 | `expressiveness` | How freely the voice varies. Higher is more expressive | 1 to 100. Default is 60 |
 | `font` | The font of Rook's captions and labels on screen | One of the fonts `relay.py fonts` lists |
-| `theme` | The presence theme. Use `relay.py set theme neural-synapse` for branching gold strands, or `relay.py set theme koi-pond` for gold koi on dark water. Older engines use Devs. | `devs` (the default), `neural-synapse`, `koi-pond`, or another pack from `relay.py themes` |
+| `theme` | The presence theme | `devs` (the default), or another pack from `relay.py themes` |
 | `light_dust` | Legacy light-mode dust setting. Light mode is disabled across all platforms, so Rook always uses the dark theme's gold dust | One of the looks `relay.py dusts` lists |
 | `presence_mode` | Where Rook sits when the Panel is closed and no Companion Screen is connected | `overlay` (the default) or `peek` |
 | `quick_key` | The shortcut that shows or hides Quick-Type | A chord or `off`. Linux defaults to `Alt+Space`. macOS defaults to `Command+Space` |
