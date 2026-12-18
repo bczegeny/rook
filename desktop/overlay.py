@@ -22215,7 +22215,7 @@ def _check_rail_window():
         assert feed["propagate_natural_width"] is False and feed["propagate_natural_height"] is False
         buttons = [w.kw.get("label") for w in Fake.made if isinstance(w, gtk.Button)]
         assert not ov.rail_pending.kw["visible"]
-        assert buttons == [None, "Overlay", "Stop", "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
+        assert buttons == [None, "Overlay", "Stop", None, "Latest answer", None, None, None, None, None] and not hasattr(ov, "rail_pills"), buttons
         _check_rail_lists(ov, gtk, Fake)
     finally:
         globals()["Gtk"] = saved_gtk
