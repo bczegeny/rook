@@ -86,7 +86,9 @@ fn spring(i: u32, s: Seed) -> Particle {
             if any(icon.carry.xy != vec2f(0)) { p = carried(hash,p,dest); }
             let gather = icon.carry.w;
             let phase = TAU*salt + viewport.elapsed*(1.35 + 0.85*salt);
-            dest += scale*(1.0-gather)*(1.0+0.65*salt)*vec2f(cos(phase),sin(phase));
+            // Each grain circles its goal. Koi Pond draws finer line work, so its grains circle closer.
+            let wander = select(1.0,0.28,koi());
+            dest += wander*scale*(1.0-gather)*(1.0+0.65*salt)*vec2f(cos(phase),sin(phase));
             // The exact damped step carries velocity through a change of guide.
             let w = mix(20.0+14.0*salt,42.0,gather);
             let decay = exp(-0.8*w/60.0);

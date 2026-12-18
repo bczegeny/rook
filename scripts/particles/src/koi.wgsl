@@ -1,19 +1,18 @@
-// Koi Pond's orbit. Each thread is a gold koi swimming its seat on the pond, with a V wake behind it and its
-// subagents as minnows alongside. A send skips a stone across the water to the koi. A launch drops into the
-// pond and its rings carry the new koi up through the surface. Slots match nerve(): 256 body, 160 water, 32 per
-// minnow.
+// Koi Pond's orbit. Each thread is a gold koi swimming its seat on the pond, and its subagents swim alongside as
+// minnows. Its tail leaves small rings that widen where it swam. A send skips a stone across the water to the koi.
+// A launch drops into the pond and its rings carry the new koi up through the surface.
+// Slots match nerve(): 256 body, 160 water, 32 per minnow.
 
 // The pond tilts away from the viewer, as in the presence forms.
 const KOI_UP = vec3f(0.0,-0.78,0.62);
 const KOI_LEN = 2.9;
 const KOI_PI = 3.14159265;
 
-fn koi_heading(i: u32, c: vec3f) -> vec3f {
-    let base = bud_base(i);
-    let drag = bodies[base+3u].motion.xyz;
-    let sign = select(1.0,-1.0,bodies[base+4u].motion.z<0.0);
-    let around = vec3f(-c.y*3.0,c.x*0.33,0.0)*sign;
-    var dir = drag + around/max(length(around),0.0001)*2.5;
+fn koi_heading(i: u32) -> vec3f {
+    // Face along the orbit on screen, laid into the tilted pond, so the koi points down the curve its ripples trace.
+    let drag = bodies[bud_base(i)+3u].motion.xyz;
+    let way = koi_back(i,0.0).zw;
+    var dir = drag + vec3f(way.x,way.y,way.y*0.78/0.62)*2.5;
     dir -= KOI_UP*dot(dir,KOI_UP);
     return dir/max(length(dir),0.0001);
 }
@@ -106,6 +105,27 @@ fn koi_ring(c: vec3f, side: vec3f, fwd: vec3f, r: f32, m: u32, count: u32, now: 
     return c + (fwd*cos(a)+side*sin(a))*r*(1.0+0.035*sin(5.0*a+3.0*now)) + KOI_UP*0.6*sin(7.0*a-2.0*now);
 }
 
+// Where a koi was on its orbit `dth` radians ago, as a screen offset from where it is now, and the way it swam there.
+fn koi_back(i: u32, dth: f32) -> vec4f {
+    let th = bodies[SYSTEMS+i].place.w;
+    let ahead = select(-1.0,1.0,bodies[SYSTEMS+i].label.x>=0.0);
+    let pt = orbit_at(th-dth).xy;
+    let along = orbit_at(th-dth+0.01*ahead).xy-pt;
+    return vec4f(pt-orbit_at(th).xy, along/max(length(along),0.0001));
+}
+
+// Screen pixels the orbit covers per radian at a koi.
+fn koi_pace(i: u32) -> f32 {
+    let th = bodies[SYSTEMS+i].place.w;
+    return max(length(orbit_at(th+0.01).xy-orbit_at(th).xy)/0.01,1.0);
+}
+
+fn koi_mote(xy: vec2f, z: f32, light: f32, radius: f32, tag: f32) -> Particle {
+    if !unmasked(xy) { return Particle(); }
+    let depth = clamp(z/64.0,-1.0,1.0);
+    return Particle(vec4f(xy,light*(0.84+0.24*depth),depth), vec4f(0,0,radius*perspective(z),0.58), vec4f(1,1,1,tag));
+}
+
 fn koi_thread(s: Seed) -> Particle {
     let i = u32(s.id.y);
     let j = u32(s.id.z);
@@ -129,7 +149,7 @@ fn koi_thread(s: Seed) -> Particle {
     let phase = TAU*seed;
     let rand = fract(f32(j)*0.754877666+seed);
     let beat = select(0.0,heartbeat(q,1.0),asking);
-    let fwd = koi_heading(i,center);
+    let fwd = koi_heading(i);
     let side = normalize(cross(KOI_UP,fwd));
     let up = cross(fwd,side);
     // The koi comes up through the surface when it is born and leaps a little when a send lands.
@@ -140,17 +160,20 @@ fn koi_thread(s: Seed) -> Particle {
     let fade = rise*(1.0-dive);
 
     if j>=256u && j<352u {
-        // The wake: two arms opening behind the tail, brighter when the koi swims faster.
-        let arm = select(-1.0,1.0,j<304u);
-        let d = (f32((j-256u)%48u)+0.5)/48.0;
-        let speed = clamp(length(bodies[base+3u].motion.xy)/9.0,0.35,1.0);
-        let spread = 0.46+0.06*sin(now+phase);
-        let wobble = 0.06*len*sin(9.0*d-3.0*now+arm);
-        // The arms loosen into the water as they age.
-        let scatter = (vec2f(fract(rand*13.7),fract(rand*7.3))-0.5)*len*(0.06+0.3*d);
-        let p = center - fwd*len*(0.5+0.95*d+scatter.y) + side*(arm*d*len*0.95*spread+wobble+scatter.x) + lift*0.2;
-        let light = 0.5*pow(1.0-d,1.3)*speed*fade*(0.5+0.8*rand);
-        return mote(p,energy*light,0.95,0.0,select(-1.0,-2.0,rand<0.6));
+        // The wake: each flick of the tail leaves a small ripple in the water. It stays where the koi swam, widens
+        // and fades, so the koi trails a short chain of rings along its curve, never a line.
+        let m = j-256u;
+        let ring = m/24u;
+        let age = fract(now/2.4+0.25*f32(ring)+seed);
+        let unit = len*perspective(center.z);
+        let speed = abs(rec.label.x)*koi_pace(i)*k;
+        let ago = 2.4*age*min(1.0,1.8*unit/max(speed*2.4,0.001));
+        let past = koi_back(i,rec.label.x*ago).xy*k;
+        let r = len*(0.07+0.42*sqrt(age));
+        let p = koi_ring(center-fwd*len*0.5+lift*0.2,side,fwd,r,m%24u,24u,now+f32(ring));
+        let moving = 0.35+0.65*smoothstep(0.0,0.03,abs(rec.label.x));
+        let light = 0.6*pow(1.0-age,1.6)*smoothstep(0.0,0.08,age)*moving*fade*(0.55+0.7*rand);
+        return koi_mote(project(p)+past,p.z,energy*light,0.85,select(-1.0,-2.0,rand<0.65));
     }
     if j>=352u && j<416u {
         // Surface rings: at birth, when a send lands, while the thread waits on Matt, and as the koi dives.
@@ -175,10 +198,18 @@ fn koi_thread(s: Seed) -> Particle {
             let le = 1.4*pow(1.0-end/1.4,2.0);
             if le>light { r = len*(0.3+1.4*sqrt(end)); light = le; }
         }
+        var past = vec2f(0.0);
+        if light<=0.0 && !still {
+            // The pond keeps rippling: each koi leaves a soft ring where it swam, which spreads and fades in place.
+            let cycle = fract(now/5.2+seed+select(0.0,0.5,inner));
+            r = len*(0.3+0.7*sqrt(cycle));
+            light = 0.3*pow(1.0-cycle,1.8)*smoothstep(0.0,0.12,cycle)*fade;
+            past = koi_back(i,rec.label.x*cycle*1.2).xy*k;
+        }
         if light<=0.0 || still && !asking { return Particle(); }
         let p = koi_ring(center,side,fwd,r,m,32u,now);
         let tag = select(-2.0,max(beat,0.3),asking);
-        return mote(p,energy*light*(0.6+0.7*rand),1.15,0.0,tag);
+        return koi_mote(project(p)+past,p.z,energy*light*(0.6+0.7*rand),1.15,tag);
     }
     if j>=416u {
         // Minnows: each subagent swims alongside its koi, tucking in and out of formation.
