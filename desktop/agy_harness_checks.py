@@ -111,6 +111,25 @@ def overlap_checks():
         result, = feed(agy, chunk("B's answer."), usage, answer(b))
         assert (result["user_message_uuids"], result["result"]) == (["A", "B"], "B's answer."), result
 
+    def fold_mid_text_keeps_block():  # Folding A while A is mid-markdown must not split A's written tail into a new text block.
+        agy, _ = fresh()
+        a = request(agy, "A")
+        first = [m for m in agy.handle(chunk("Spoken lead.\n\n**Notes.** [link](t3-thread://v2/c7bb"))]
+        assert [m["event"]["type"] for m in first if m.get("type") == "stream_event"] == [
+            "content_block_start", "content_block_delta"], first
+        b = request(agy, "B")
+        folded_ev = [m for m in agy.handle(answer(a))]
+        tail_ev = [m for m in agy.handle(chunk("5b01-tail) written body."))]
+        assert not any(m.get("type") == "stream_event" and m["event"]["type"] == "content_block_stop" for m in folded_ev), folded_ev
+        assert [m["event"]["type"] for m in tail_ev if m.get("type") == "stream_event"] == ["content_block_delta"], tail_ev
+        end_a = [m for m in agy.handle(usage)]
+        assert [m["event"]["type"] for m in end_a if m.get("type") == "stream_event"] == ["content_block_stop"], end_a
+        b_ev = [m for m in agy.handle(chunk("Checking your Discord window."))]
+        assert [m["event"]["type"] for m in b_ev if m.get("type") == "stream_event"] == [
+            "content_block_start", "content_block_delta"], b_ev
+        result, = feed(agy, usage, answer(b))
+        assert (result["user_message_uuids"], result["result"]) == (["A", "B"], "Checking your Discord window."), result
+
     def stopped_then_new():  # A stop while A streams, then B: A's last words never join B's result.
         agy, _ = fresh()
         a = request(agy, "A")
@@ -390,7 +409,7 @@ def overlap_checks():
         (failed,) = feed(agy, {"id": request(agy, "e"), "error": {"message": "Error 503, Status: UNAVAILABLE"}})
         assert failed["is_error"] and "failure_kind" not in failed and "UNAVAILABLE" in failed["result"], failed
 
-    return (refusal_is_quota, steer_after_words, newest_step_wins, stopped_then_new, stop_ends_folded, dropped_tool_end,
+    return (refusal_is_quota, steer_after_words, newest_step_wins, fold_mid_text_keeps_block, stopped_then_new, stop_ends_folded, dropped_tool_end,
             stopped_queued_words, stop_races_answer, stop_then_new_before_answer, fold_ends_spoken, lost_answer,
             quiet_close_then_lone, late_answer_mid_wake, held_wake_over, quiet_release_keeps_wake, held_wake_due,
             silent_steer_keeps_heard, spoken_steer_restarts_once, held_settles_older, late_text_arms_nothing,
@@ -530,11 +549,13 @@ def check():
     assert not out(asked("2", mcp, options)) and sent[-1]["result"]["outcome"]["optionId"] == "allow"
     out(update({**mcp, "sessionUpdate": "tool_call_update", "status": "completed"}))  # Before its turn ends.
     # From captures/23: a second prompt steers the first. The first's early end_turn folds into the second, and the
-    # second's answer starts there: the first's words before the fold are not the second's.
+    # second's answer starts there: the first's words before the fold are not the second's. Folding never closes an
+    # open text block mid-stream (usage_update or tool_call ends the step), so an earlier step's trailing written
+    # markdown chunks cannot open a fresh text block and leak into speech.
     out(chunk("Done. "))
     agy.turn(process, "s", "steer", "Stop.", [b"\xff\xd8"], True)
     assert sent[-1]["params"]["prompt"][0] == {"type": "image", "mimeType": "image/jpeg", "data": "/9g="}
-    assert out({"id": 6, "result": {"stopReason": "end_turn"}}) == [stream("content_block_stop")]
+    assert out({"id": 6, "result": {"stopReason": "end_turn"}}) == []
     out(chunk("Stopped."))
     # The prompt result's usage, as agy sends it, becomes the turn's usage in Claude Code's keys (usage.py).
     result = out({"id": 7, "result": {"stopReason": "end_turn", "usage": {

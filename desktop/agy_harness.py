@@ -1188,13 +1188,15 @@ class Antigravity(Harness):
                 self.tools.clear()
             interrupted = rpc in self.cancelled
             self.settle(rpc)
-            yield from self.close_text()
             if self.open and not interrupted:  # A later prompt steered this one: its text belongs to that prompt.
                 self.prompt_move(rpc, Prompt.FOLDED, "folded")
                 self.folded_rpcs.append(rpc)
                 self.folded.append(uuid)
+                # Keep self.texting open across a fold while the earlier step is still streaming chunks; closing it
+                # mid-sentence would split written notes into a fresh text block and leak them into TTS.
                 self.answer, self.step_ended, self.spoke_at = "", False, None  # The later prompt's answer starts here.
                 return
+            yield from self.close_text()
             if not interrupted:
                 self.prompt_move(rpc, Prompt.DONE, "answered")
             # A turn the owner stopped never folds into the next one. The prompts folded into it end with it.

@@ -6348,7 +6348,8 @@ class Companion:
                         if block.get("type") == "text":
                             self.block_text = ""
                         # Once the reply is whole, later text is its written part, never spoken.
-                        self.stream_text = "" if block.get("type") == "text" and self.turn_reply is None else None
+                        self.stream_text = ("" if block.get("type") == "text"
+                                            and self.turn_reply is None and not self.turn_answer_started else None)
                         self.stream_prefix = None
                         if (block.get("type") == "tool_use" and self.turn_reply is None
                                 and self.stamp and self.stamp["turn"] in self.pending_turns):

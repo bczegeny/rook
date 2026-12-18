@@ -8380,6 +8380,22 @@ def check_speech():
         assert c_th.last_reply["spoken"] == "The build is clean." and c_th.last_reply["details"] == "The build is clean.", c_th.last_reply
         assert any(ev == "thought" for ev, _ in rows_th), rows_th
 
+        # Second text block after a two-part reply crossed \n\n (no tool_use between) must never leak written notes to TTS.
+        _, sp_two, _ = await run_thoughts("off", [
+            {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}},
+            {"type": "stream_event", "event": {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "Spoken opening line.\n\n**Written notes.** [link](t3://v2/c7bb"}}},
+            {"type": "stream_event", "event": {"type": "content_block_stop"}},
+            {"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "text"}}},
+            {"type": "stream_event", "event": {"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "5b01-tail) raw uuid and markdown bullets.\n\nMore notes."}}},
+            {"type": "stream_event", "event": {"type": "content_block_stop"}},
+            {"type": "result", "user_message_uuids": [],
+             "result": "Spoken opening line.\n\n**Written notes.** [link](t3://v2/c7bb5b01-tail) raw uuid and markdown bullets.\n\nMore notes.",
+             "terminal_reason": "completed"},
+        ])
+        assert [m["text"] for m in sp_two] == ["Spoken opening line."], sp_two
+
         # Speech pause state machine: delivery policy, frozen cut clock, alarm isolation, catch-up batch,
         # dark_off/dark_on independence, and restart settlement.
         import types
