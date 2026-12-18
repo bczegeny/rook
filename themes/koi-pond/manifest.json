@@ -31,6 +31,7 @@
     "result": {"form": "cloud"}
   },
   "states": {
+    "thinking": {"rook": "rook", "turn": 8.0},
     "send": "cascade",
     "open": "vortex",
     "search": "globe",

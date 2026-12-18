@@ -99,9 +99,10 @@ fn koi_light(n: vec3f, power: f32, rand: f32) -> f32 {
     return (0.29+1.47*sun+1.64*rim+1.92*spec)*(0.42+0.76*rand)*power;
 }
 
-// A ring on the pond around c. Grain m of count sits on it, with a slight crest.
+// A ring on the pond around c. Grain m of count sits on it, with a slight crest. The grains sit unevenly and slide
+// along the ring as it widens, so two rings never line up into spokes.
 fn koi_ring(c: vec3f, side: vec3f, fwd: vec3f, r: f32, m: u32, count: u32, now: f32) -> vec3f {
-    let a = TAU*(f32(m)+0.5)/f32(count) + 0.4*now;
+    let a = TAU*(f32(m)+0.5+0.42*sin(f32(m)*2.399+0.19*r+1.7*now))/f32(count) + 0.4*now;
     return c + (fwd*cos(a)+side*sin(a))*r*(1.0+0.035*sin(5.0*a+3.0*now)) + KOI_UP*0.6*sin(7.0*a-2.0*now);
 }
 
@@ -120,10 +121,13 @@ fn koi_pace(i: u32) -> f32 {
     return max(length(orbit_at(th+0.01).xy-orbit_at(th).xy)/0.01,1.0);
 }
 
-fn koi_mote(xy: vec2f, z: f32, light: f32, radius: f32, tag: f32) -> Particle {
+// A water grain. `along` is the way its ripple runs on screen: the grain draws as a short dash that way, so a ring
+// reads as a line of water and not as a row of dots.
+fn koi_mote(xy: vec2f, z: f32, light: f32, radius: f32, tag: f32, along: vec2f) -> Particle {
     if !unmasked(xy) { return Particle(); }
     let depth = clamp(z/64.0,-1.0,1.0);
-    return Particle(vec4f(xy,light*(0.84+0.24*depth),depth), vec4f(0,0,radius*perspective(z),0.58), vec4f(1,1,1,tag));
+    let dash = along/max(length(along),0.0001)*72.0;
+    return Particle(vec4f(xy,light*(0.84+0.24*depth),depth), vec4f(dash,radius*perspective(z),0.58), vec4f(1,1,1,tag));
 }
 
 fn koi_thread(s: Seed) -> Particle {
@@ -171,12 +175,13 @@ fn koi_thread(s: Seed) -> Particle {
         let past = koi_back(i,rec.label.x*ago).xy*k;
         let r = len*(0.07+0.42*sqrt(age));
         let p = koi_ring(center-fwd*len*0.5+lift*0.2,side,fwd,r,m%24u,24u,now+f32(ring));
+        let next = koi_ring(center-fwd*len*0.5+lift*0.2,side,fwd,r,m%24u,24u,now+f32(ring)+0.05);
         let moving = 0.35+0.65*smoothstep(0.0,0.03,abs(rec.label.x));
         let light = 0.6*pow(1.0-age,1.6)*smoothstep(0.0,0.08,age)*moving*fade*(0.55+0.7*rand);
-        return koi_mote(project(p)+past,p.z,energy*light,0.85,select(-1.0,-2.0,rand<0.65));
+        return koi_mote(project(p)+past,p.z,energy*light,0.85,select(-1.0,-2.0,rand<0.65),project(next)-project(p));
     }
     if j>=352u && j<416u {
-        // Surface rings: at birth, when a send lands, while the thread waits on Matt, and as the koi dives.
+        // Surface rings: at birth, when a send lands, while the thread waits on the owner, and as the koi dives.
         let m = (j-352u)%32u;
         let inner = j>=384u;
         var r = 0.0;
@@ -208,8 +213,9 @@ fn koi_thread(s: Seed) -> Particle {
         }
         if light<=0.0 || still && !asking { return Particle(); }
         let p = koi_ring(center,side,fwd,r,m,32u,now);
+        let next = koi_ring(center,side,fwd,r,m,32u,now+0.05);
         let tag = select(-2.0,max(beat,0.3),asking);
-        return koi_mote(project(p)+past,p.z,energy*light*(0.6+0.7*rand),1.15,tag);
+        return koi_mote(project(p)+past,p.z,energy*light*(0.6+0.7*rand),1.15,tag,project(next)-project(p));
     }
     if j>=416u {
         // Minnows: each subagent swims alongside its koi, tucking in and out of formation.
@@ -293,8 +299,10 @@ fn koi_stone(slot: u32) -> Particle {
     let fwd = end/max(span,0.001);
     let side = normalize(cross(KOI_UP,fwd));
     let r = 3.0+22.0*sqrt(rage);
-    let p = koi_ring(c,side,fwd,r,m,13u,age);
-    return mote(p,1.9*pow(1.0-saturate(rage/0.9),2.0)*lane.open,1.25,0.0,select(-2.0,-1.0,m%3u==0u));
+    let p = koi_ring(c,side,fwd,r,m,13u,age+2.1*f32(ring));
+    let next = koi_ring(c,side,fwd,r,m,13u,age+2.1*f32(ring)+0.05);
+    let light = 1.9*pow(1.0-saturate(rage/0.9),2.0)*lane.open;
+    return koi_mote(project(p),p.z,light,1.25,select(-2.0,-1.0,m%3u==0u),project(next)-project(p));
 }
 
 // The stone runs straight at the koi and bounces off the water, each hop lower than the last.
@@ -318,9 +326,11 @@ fn koi_drop(slot: u32) -> Particle {
         if rage<0.0 { return Particle(); }
         let grow = 1.0-pow(1.0-saturate(rage/0.9),2.0);
         let r = 8.0+(64.0+16.0*f32(ring))*grow;
-        let p = koi_ring(vec3f(0.0),side,fwd,r,slot%48u,48u,age*0.5);
+        let turn = age*0.5+2.1*f32(ring);
+        let p = koi_ring(vec3f(0.0),side,fwd,r,slot%48u,48u,turn);
+        let next = koi_ring(vec3f(0.0),side,fwd,r,slot%48u,48u,turn+0.05);
         let light = 1.7*pow(1.0-saturate(rage/0.9),1.5);
-        return mote(p,light*lane.open,1.25,0.0,select(-2.0,-1.0,slot%2u==0u));
+        return koi_mote(project(p),p.z,light*lane.open,1.25,select(-2.0,-1.0,slot%2u==0u),project(next)-project(p));
     }
     if slot<288u {
         let k = slot-192u;
@@ -333,20 +343,24 @@ fn koi_drop(slot: u32) -> Particle {
         return mote(p,1.6*(1.0-saturate(age/0.8))*lane.open,1.2,0.0,-1.0);
     }
     if slot<384u {
+        // One crest of the splash runs out across the pond to each new koi, and the koi rises as it arrives.
         if count==0u { return Particle(); }
         let k = slot-288u;
         let i = u32(bodies[bud_base(k%count)].label.x);
         let end = center3(i);
-        let head = saturate((age-0.04)/0.3);
         let samples = (96u+count-1u-k%count)/count;
         let u = f32(k/count)/f32(max(1u,samples-1u));
-        if u>head { return Particle(); }
-        let s = u*0.999;
-        let arc = KOI_UP*sin(KOI_PI*s)*min(26.0,0.3*length(end));
-        let p = end*s + arc + sphere_sample(k,96u,age*5.0)*1.2;
-        let fade = 1.0-smoothstep(0.32,0.55,age);
-        let light = select(0.55,1.8,u>=head-0.06)*fade;
-        return mote(p,light*lane.open,1.25,0.0,select(-1.0,-2.0,u<head-0.06));
+        let reach = saturate((age-0.04)/0.42);
+        let run = 1.0-pow(1.0-reach,1.7);
+        let out = end/max(length(end),0.001);
+        let across = normalize(cross(KOI_UP,out));
+        // The crest is widest as it leaves and closes onto the koi.
+        let w = (u-0.5)*mix(1.5,0.5,run) + 0.05*sin(9.0*u+7.0*age);
+        let rim = (out*cos(w)+across*sin(w))*length(end)*run;
+        let p = rim + KOI_UP*(1.6*sin(KOI_PI*run)+0.6*sin(11.0*u-9.0*age));
+        let fade = smoothstep(0.0,0.08,reach)*(1.0-smoothstep(0.42,0.62,age))*(1.0-pow(abs(2.0*u-1.0),3.0));
+        let dash = project(rim+(across*cos(w)-out*sin(w)))-project(rim);
+        return koi_mote(project(p),p.z,1.5*fade*lane.open,1.25,select(-1.0,-2.0,k%3u!=0u),dash);
     }
     let k = slot-384u;
     let a = TAU*f32(k)/96.0;
