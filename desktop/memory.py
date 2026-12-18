@@ -7,7 +7,7 @@ When that hook is missing, Rook uses $XDG_DATA_HOME/rook/memory/ (default ~/.loc
 - relay.py dream backs up the folder (keeping the last 7) and runs Claude Code, Antigravity, or Codex confined to that folder.
 """
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,6 +18,7 @@ import re
 import select
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -55,8 +56,14 @@ INDEX_LINES = 200
 INDEX_BYTES = 25_000
 BLOCK_KB = 100
 DREAM_TIMEOUT = 3600
+ROOK_JOURNAL_DAYS = 7
+ROOK_JOURNAL_ENDED = ("closed", "interrupted", "empty")
+ROOK_USER_SOURCES = frozenset({"spoken", "typed", "side"})
+ROOK_NOISE_SOURCES = frozenset({"startup", "nudge", "event", "status"})
+DREAM_MAX_TURNS_BYTES = 300 * 1024
 
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 
 DREAM_READ_FILE_TOOLS = frozenset({"view_file", "read_file"})
 DREAM_SEARCH_TOOLS = frozenset({"list_dir", "find_by_name", "grep_search"})
@@ -253,6 +260,114 @@ def startup_prompt(python_exe, relay_path):
     if not index_text and not incoming:
         parts.append("Your memory folder has no notes yet.")
     return "\n\n".join(parts) + "\n\n"
+
+
+def _dream_state_path():
+    return desk.state_dir() / "rook/memory-dream.state.json"
+
+
+def _load_dream_state():
+    """Return the last dreamed journal request seq, or None if not recorded yet."""
+    path = _dream_state_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    seq = data.get("journal_seq")
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None
+
+
+def _save_dream_state(journal_seq):
+    _write_private_atomic(_dream_state_path(), json.dumps({"journal_seq": int(journal_seq)}) + "\n")
+
+
+def _fit_turn_budget(lines, max_bytes=DREAM_MAX_TURNS_BYTES):
+    """Keep the newest formatted turn lines within max_bytes UTF-8 bytes."""
+    if not lines:
+        return lines
+    total = sum(len(line.encode("utf-8")) + 1 for line in lines)
+    if total <= max_bytes:
+        return lines
+    kept, used = [], 0
+    for line in reversed(lines):
+        cost = len(line.encode("utf-8")) + 1
+        if kept and used + cost > max_bytes:
+            break
+        kept.append(line)
+        used += cost
+    kept.reverse()
+    omitted = len(lines) - len(kept)
+    if omitted > 0:
+        kept.insert(0, f"[... {omitted} earlier turn lines omitted to fit budget ...]")
+    return kept
+
+
+def new_journal_turns(since_seq=None, since_ts=0.0, now=None):
+    """Read Rook's SQLite main-thread journal (mailbox.db requests table) read-only after since_seq.
+
+    Stops before the first non-old request still in flight so unfinished turns are read on the next run.
+    Returns (formatted_lines, last_seq, newest_ts), or None when mailbox.db or its requests table is absent.
+    """
+    path = desk.state_dir() / "rook/mailbox.db"
+    if not path.is_file():
+        return None
+    started = time.time() if now is None else float(now)
+    oldest = started - ROOK_JOURNAL_DAYS * 86400
+    found, max_ts, last_ans_key = [], float(since_ts or 0.0), None
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'requests'"
+        ).fetchone()
+        if not has_table:
+            return None
+        top = conn.execute("SELECT max(seq) FROM requests").fetchone()[0] or 0
+        if since_seq is None or since_seq > top:
+            if since_ts and since_ts > 0:
+                start = conn.execute("SELECT max(seq) FROM requests WHERE at <= ?", (since_ts,)).fetchone()[0] or 0
+            else:
+                start = 0
+        else:
+            start = since_seq
+        last = start
+        rows = conn.execute(
+            "SELECT seq, at, source, text, state, tools, answer, draft "
+            "FROM requests WHERE seq > ? ORDER BY seq",
+            (start,),
+        )
+        for seq, at, source, text, state, tools, answer, draft in rows:
+            at_val = float(at or 0.0)
+            if at_val >= oldest and state not in ROOK_JOURNAL_ENDED:
+                break
+            last = seq
+            if at_val < oldest:
+                continue
+            src = str(source or "").strip()
+            if src in ROOK_NOISE_SOURCES:
+                continue
+            req_text = _SYSTEM_REMINDER.sub("", str(text or "")).strip()
+            ans_text = "" if draft else _SYSTEM_REMINDER.sub("", str(answer or "")).strip()
+            if ans_text == "PASS":
+                ans_text = ""
+            is_user = src in ROOK_USER_SOURCES
+            if not is_user and not ans_text:
+                continue
+            ts_iso = datetime.fromtimestamp(at_val, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if req_text:
+                label = f"User ({src})" if is_user else f"Message ({src or 'unknown'})"
+                found.append(f"[{ts_iso}] {label}: {_cut_block(req_text)}")
+                max_ts = max(max_ts, at_val)
+            if ans_text:
+                used = ", ".join(dict.fromkeys(t.strip() for t in str(tools or "").split(",") if t.strip()))
+                ans_key = (ans_text, used)
+                if ans_key != last_ans_key:
+                    last_ans_key = ans_key
+                    suffix = f" [tools: {used}]" if used else ""
+                    found.append(f"[{ts_iso}] Rook: {_cut_block(ans_text + suffix)}")
+                    max_ts = max(max_ts, at_val)
+    return _fit_turn_budget(found), last, max_ts
 
 
 def new_turns_since(since_ts):
@@ -1037,7 +1152,7 @@ def build_agent_command(saved=None, folder=None):
     return cmd, None
 
 
-def build_dream_prompt(incoming_items, turn_lines):
+def build_dream_prompt(incoming_items, turn_lines, turn_source="Rook main-thread journal"):
     """Build the nightly writer prompt from the vendored instructions, incoming notes, and recent turns."""
     base = WRITER_PROMPT.read_text(errors="replace").strip()
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -1048,7 +1163,7 @@ def build_dream_prompt(incoming_items, turn_lines):
         f"{base}\n\n"
         f"Today (UTC): {today}\nMemory folder: {memory_dir()}\n\n"
         f"## Incoming notes (incoming.jsonl)\n{incoming_text}\n\n"
-        f"## Recent Rook turns (turns.jsonl)\n{turns_text}\n"
+        f"## Recent Rook turns ({turn_source})\n{turns_text}\n"
     )
 
 
@@ -1073,7 +1188,18 @@ def run_dream(timeout=DREAM_TIMEOUT):
         except OSError:
             last_tidy = 0.0
         raw_incoming, incoming_items = _snapshot_incoming()
-        turn_lines, max_turn_ts = new_turns_since(last_tidy)
+        since_seq = _load_dream_state()
+        try:
+            journal_result = new_journal_turns(since_seq=since_seq, since_ts=last_tidy, now=started)
+        except sqlite3.Error as error:
+            return False, f"Memory dream failed: could not read Rook's journal: {error}"
+        if journal_result is not None:
+            turn_lines, journal_seq, max_turn_ts = journal_result
+            turn_source = "Rook main-thread journal"
+        else:
+            journal_seq = None
+            turn_lines, max_turn_ts = new_turns_since(last_tidy)
+            turn_source = "turns.jsonl"
         if not incoming_items and not turn_lines:
             return True, "Skipped dream: nothing new since last tidy."
         saved = settings.read_settings()[0]
@@ -1100,7 +1226,7 @@ def run_dream(timeout=DREAM_TIMEOUT):
                 return True, skip_reason
         mem_dir = _ensure_private_dir(memory_dir())
         backup_memory()
-        prompt_text = build_dream_prompt(incoming_items, turn_lines)
+        prompt_text = build_dream_prompt(incoming_items, turn_lines, turn_source=turn_source)
         if use_agy:
             ok, detail = _run_antigravity_dream(agy_exe, saved, mem_dir, prompt_text, timeout=timeout)
             if not ok:
@@ -1129,6 +1255,8 @@ def run_dream(timeout=DREAM_TIMEOUT):
                 return False, f"Memory dream failed: {detail}"
             summary = " ".join((done.stdout or "").split())[:200]
         _drain_incoming(raw_incoming)
+        if journal_seq is not None:
+            _save_dream_state(journal_seq)
         stamp_path.touch(mode=0o600, exist_ok=True)
         os.chmod(stamp_path, 0o600)
         stamp_ts = max(started, max_turn_ts)

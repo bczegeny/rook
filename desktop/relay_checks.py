@@ -4910,6 +4910,114 @@ def check_memory():
                 assert not marker.exists()
             finally:
                 os.close(lock_fd)
+
+            # 7. SQLite main-thread journal dreaming, seq watermark, in-flight holdback, 7-day cap,
+            # noise/PASS/draft filtering, steered answer dedupe, and strict shared-mode no-op.
+            import sqlite3 as _sqlite3
+            (xdg_config / "rook/settings.json").write_text(json.dumps({"agent": "claude"}) + "\n")
+            if inc_file.exists():
+                inc_file.unlink()
+            stamp_file = xdg_state / "rook/memory-dream.stamp"
+            state_file = xdg_state / "rook/memory-dream.state.json"
+            stamp_file.unlink(missing_ok=True)
+            state_file.unlink(missing_ok=True)
+            db_path = xdg_state / "rook/mailbox.db"
+            jconn = _sqlite3.connect(db_path)
+            jconn.execute("PRAGMA journal_mode=WAL")
+            jconn.execute(
+                "CREATE TABLE requests (seq INTEGER PRIMARY KEY AUTOINCREMENT, turn TEXT NOT NULL UNIQUE, "
+                "conversation TEXT NOT NULL, client TEXT NOT NULL, source TEXT NOT NULL, text TEXT NOT NULL, "
+                "at REAL NOT NULL, state TEXT NOT NULL, tools TEXT NOT NULL DEFAULT '', "
+                "tools_known INTEGER NOT NULL DEFAULT 1, answer TEXT, draft INTEGER NOT NULL DEFAULT 0, "
+                "speech TEXT, heard TEXT, unheard TEXT, reason TEXT, updated REAL NOT NULL)"
+            )
+            now_ts, day_s = time.time(), 86400.0
+            seq_idx = [0]
+
+            def add_req(text, source="spoken", state="closed", answer=None, tools="", ago=60.0, draft=0):
+                seq_idx[0] += 1
+                at_val = now_ts - ago
+                jconn.execute(
+                    "INSERT INTO requests (turn, conversation, client, source, text, at, state, tools, answer, draft, updated) "
+                    "VALUES (?, 'c1', 'desktop', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (f"jt{seq_idx[0]}", source, text, at_val, state, tools, answer, draft, at_val),
+                )
+                jconn.commit()
+                return jconn.execute("SELECT max(seq) FROM requests").fetchone()[0]
+
+            add_req("Ancient closed turn.", ago=9 * day_s, answer="Old reply.")
+            add_req("Ancient stuck turn.", state="running", ago=8 * day_s)
+            add_req("Startup ping.", source="startup", answer="Ready.", ago=3600)
+            add_req("Focus nudge.", source="nudge", answer="Nudged.", ago=3500)
+            add_req("Silent watcher batch.", source="batch", answer="PASS", ago=3400)
+            add_req("Switch theme to amber <system-reminder>ignore me</system-reminder>",
+                    source="spoken", answer="Switched to amber.", tools="set_theme,set_theme", ago=1800)
+            add_req("Also note my bike is green.", source="typed", answer="Steered combined reply.", ago=1700)
+            add_req("And I ride on Sundays.", source="side", answer="Steered combined reply.", ago=1690)
+            add_req("Build thread finished.", source="inbox", answer="The build finished cleanly.", ago=1600)
+            stopped_seq = add_req("Stop reading.", state="interrupted", answer="Half draft reply", draft=1, ago=1500)
+            inflight_seq = add_req("Still answering right now.", state="running", answer="Working...", ago=30)
+            final_seq = add_req("Queued right after in-flight.", source="typed", answer="Follow-up done.", ago=10)
+
+            # 7a. Shared mode must skip completely (no agent run, no state file, zero double-dreaming).
+            shared_hook.parent.mkdir(parents=True, exist_ok=True)
+            shared_hook.write_text("#!/bin/sh\necho shared\n")
+            try:
+                assert memory.is_shared()
+                sh_res = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd})
+                assert sh_res.returncode == 0 and "Shared memory is active" in sh_res.stdout, (sh_res.stdout, sh_res.stderr)
+                assert not marker.exists() and not state_file.exists() and not stamp_file.exists()
+            finally:
+                shared_hook.unlink()
+
+            # 7b. Failure keeps journal watermark untouched.
+            jfail = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd, "FAKE_FAIL": "1"})
+            assert jfail.returncode != 0 and not state_file.exists() and not stamp_file.exists()
+            marker.unlink()
+
+            # 7c. Success reads main-thread SQLite journal, filters noise/old/PASS/drafts, dedupes steered reply,
+            # stops before the in-flight turn, and persists mode 0600 journal_seq watermark.
+            jok = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd})
+            assert jok.returncode == 0 and "Tidied memory (0 incoming," in jok.stdout, (jok.stdout, jok.stderr)
+            jprompt = marker.read_text()
+            assert "Rook main-thread journal" in jprompt, jprompt
+            assert "Switch theme to amber" in jprompt and "ignore me" not in jprompt
+            assert "Switched to amber. [tools: set_theme]" in jprompt
+            assert "Also note my bike is green." in jprompt and "And I ride on Sundays." in jprompt
+            assert jprompt.count("Steered combined reply.") == 1, jprompt
+            assert "Message (inbox): Build thread finished." in jprompt
+            assert "The build finished cleanly." in jprompt
+            assert "Stop reading." in jprompt and "Half draft reply" not in jprompt
+            for absent in ("Ancient closed turn.", "Ancient stuck turn.", "Startup ping.", "Focus nudge.",
+                           "Silent watcher batch.", "Still answering right now.", "Queued right after in-flight."):
+                assert absent not in jprompt, (absent, jprompt)
+            assert state_file.is_file() and (state_file.stat().st_mode & 0o777) == 0o600
+            assert json.loads(state_file.read_text())["journal_seq"] == stopped_seq
+            marker.unlink()
+
+            # 7d. Still in flight: next run skips with nothing new.
+            jskip = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd})
+            assert jskip.returncode == 0 and "Skipped dream" in jskip.stdout and not marker.exists()
+
+            # 7e. Once the in-flight turn closes, the next run reads it and the turn after it, advancing seq.
+            jconn.execute("UPDATE requests SET state = 'closed', answer = 'Done answering.' WHERE seq = ?", (inflight_seq,))
+            jconn.commit()
+            jnext = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd})
+            assert jnext.returncode == 0 and "Tidied memory (0 incoming," in jnext.stdout, (jnext.stdout, jnext.stderr)
+            jprompt2 = marker.read_text()
+            assert "Still answering right now." in jprompt2 and "Done answering." in jprompt2
+            assert "Queued right after in-flight." in jprompt2 and "Follow-up done." in jprompt2
+            assert "Switch theme to amber" not in jprompt2
+            assert json.loads(state_file.read_text())["journal_seq"] == final_seq
+            marker.unlink()
+            jconn.close()
+
+            # 7f. Corrupt mailbox.db reports a clean error instead of silently skipping turns.
+            db_path.write_bytes(b"not sqlite" * 32)
+            jbad = run_cli("dream", env_extra={"ROOK_DREAM_COMMAND": fake_cmd})
+            assert jbad.returncode != 0 and "could not read Rook's journal" in jbad.stderr, (jbad.stdout, jbad.stderr)
+            for p in db_path.parent.glob("mailbox.db*"):
+                p.unlink()
         finally:
             for k, v in saved_env.items():
                 if v is None:
@@ -5435,6 +5543,127 @@ def check_shared_memory():
             rem_fallback = run_scratch([fake_home / ".agents/bin/remember", "stale path fallback fact"],
                                        cwd=fake_home / "ProjA")
             assert rem_fallback.returncode == 0, (rem_fallback.stdout, rem_fallback.stderr)
+            (fake_home / ".agents/memory.conf").write_text(orig_conf)
+
+            # 4b. Structured worker/subagent filter (T3 lineage + Codex metadata) and Rook SQLite journal export.
+            import importlib.machinery as _imach
+            import importlib.util as _iutil
+            import sqlite3 as _sqlite3
+            spec = _iutil.spec_from_loader("rook_shared_dream", _imach.SourceFileLoader(
+                "rook_shared_dream", str(fake_home / ".agents/bin/dream")))
+            sdream = _iutil.module_from_spec(spec)
+            spec.loader.exec_module(sdream)
+            t3_db = fake_home / ".t3/userdata/statev2.sqlite"
+            t3_db.parent.mkdir(parents=True, exist_ok=True)
+            assert sdream.t3_lineage(t3_db) == {} and not t3_db.exists()
+            t3_conn = _sqlite3.connect(t3_db)
+            t3_conn.execute("CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, payload_json TEXT)")
+            t3_conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads(thread_id TEXT, payload_json TEXT)")
+
+            def _bind(uid, relation, parent="root", strength="strong", driver="claudeAgent"):
+                thread = uid + str(relation)
+                lineage = {"relationshipToParent": relation, "parentThreadId": parent}
+                ref = {"nativeId": uid, "driver": driver, "strength": strength}
+                t3_conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?,?)",
+                                (thread, json.dumps({"lineage": lineage})))
+                t3_conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?,?)",
+                                (thread, json.dumps({"nativeThreadRef": ref})))
+
+            t3_conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES ('root','{}')")
+            _bind("child", "subagent")
+            _bind("fork", "fork")
+            _bind("weak", "subagent", strength="weak")
+            _bind("orphan", "subagent", parent="missing")
+            _bind("both", "subagent")
+            _bind("both", None)
+            _bind("worker", "subagent", driver="codex")
+            t3_conn.commit()
+            t3_conn.close()
+            owners = sdream.t3_lineage(t3_db)
+            filter_dir = base / "filter-sessions"
+            (filter_dir / ".claude").mkdir(parents=True)
+            (filter_dir / ".codex").mkdir(parents=True)
+            for uid in ("child", "fork", "weak", "orphan", "both", "unknown", "worker"):
+                cpath = filter_dir / ".claude" / f"{uid}.jsonl"
+                cpath.write_text(json.dumps({
+                    "type": "user", "sessionId": uid, "isSidechain": False,
+                    "message": {"content": "Act as the review sub-agent for this task."},
+                }))
+                assert sdream.delegated(str(cpath), owners) == ("T3 Claude" if uid == "child" else None), uid
+
+            def _codex(meta, bindings=owners):
+                kpath = filter_dir / ".codex/rollout-worker.jsonl"
+                kpath.write_text(json.dumps({"type": "session_meta", "payload": meta}))
+                return sdream.delegated(str(kpath), bindings)
+
+            spawn = {"id": "worker", "source": {"subagent": {"thread_spawn": {"parent_thread_id": "p"}}},
+                     "parent_thread_id": "p", "thread_source": "subagent", "forked_from_id": "p"}
+            assert _codex(spawn, {}) == "Codex spawn"
+            assert _codex({**spawn, "source": {"subagent": {"other": "guardian"}}, "thread_source": "guardian_review"}, {}) == "Codex guardian"
+            assert _codex({"id": "worker", "thread_source": "subagent", "source": "vscode"}) == "T3 Codex"
+            for change in ({"parent_thread_id": "worker"}, {"parent_thread_id": "other"}, {"id": "other"},
+                           {"thread_source": "user"}, {"source": "vscode"}, {"source": None}):
+                assert not _codex({**spawn, **change}), change
+            assert not _codex(spawn, {("codex", "worker"): None})
+            assert not _codex(spawn, None)
+
+            # Live CLI --dry-run skips T3 Claude worker without touching state, while --include-subagents and --session include it.
+            sfile_split.unlink()
+            (fake_home / ".agents/dream/state.json").unlink(missing_ok=True)
+            child_cli = fake_home / ".claude/projects/ProjA/child.jsonl"
+            child_cli.write_text(json.dumps({
+                "type": "user", "sessionId": "child", "cwd": str(fake_home / "ProjA"),
+                "message": {"content": "worker detail " * 600},
+            }) + "\n")
+            os.utime(child_cli, (time.time() - 3600,) * 2)
+            for flags in ([], ["--include-subagents"], ["--session", str(child_cli)]):
+                dry = run_scratch([fake_home / ".agents/bin/dream", "--dry-run", *flags], extra=minimal_path)
+                assert dry.returncode == 0, (flags, dry.stdout, dry.stderr)
+                assert (str(child_cli) in dry.stdout) == bool(flags), (flags, dry.stdout)
+                assert ("T3 Claude=1" in dry.stdout) == (not flags), (flags, dry.stdout)
+                assert not (fake_home / ".agents/dream/state.json").exists()
+            child_cli.unlink()
+
+            # Rook SQLite journal export in shared dream: stops before in-flight turn, skips >7d old turns.
+            rook_db = xdg_state / "rook/mailbox.db"
+            rook_db.parent.mkdir(parents=True, exist_ok=True)
+            rconn = _sqlite3.connect(rook_db)
+            rconn.execute("PRAGMA journal_mode=WAL")
+            rconn.execute(
+                "CREATE TABLE requests (seq INTEGER PRIMARY KEY AUTOINCREMENT, turn TEXT NOT NULL UNIQUE, "
+                "conversation TEXT NOT NULL, client TEXT NOT NULL, source TEXT NOT NULL, text TEXT NOT NULL, "
+                "at REAL NOT NULL, state TEXT NOT NULL, tools TEXT NOT NULL DEFAULT '', "
+                "tools_known INTEGER NOT NULL DEFAULT 1, answer TEXT, draft INTEGER NOT NULL DEFAULT 0, "
+                "speech TEXT, heard TEXT, unheard TEXT, reason TEXT, updated REAL NOT NULL)"
+            )
+            rnow, rday = time.time(), 86400.0
+            rconn.execute("INSERT INTO requests (turn, conversation, client, source, text, at, state, tools, answer, draft, updated) "
+                          "VALUES ('r0', 'c', 'desktop', 'spoken', 'ancient', ?, 'closed', '', 'old', 0, ?)", (rnow - 9 * rday, rnow - 9 * rday))
+            rconn.execute("INSERT INTO requests (turn, conversation, client, source, text, at, state, tools, answer, draft, updated) "
+                          "VALUES ('r1', 'c', 'desktop', 'spoken', ?, ?, 'closed', 'exec,exec', 'Mail is open.', 0, ?)",
+                          ("open my mail " * 200, rnow - 3600, rnow - 3600))
+            rconn.execute("INSERT INTO requests (turn, conversation, client, source, text, at, state, tools, answer, draft, updated) "
+                          "VALUES ('r2', 'c', 'desktop', 'spoken', 'still talking', ?, 'answered', '', 'Almost.', 0, ?)",
+                          (rnow - 10, rnow - 10))
+            rconn.commit()
+            rconn.close()
+            sdream.ROOK_LOG, sdream.ROOK_DIR = str(rook_db), str(fake_home / "Work")
+            rcwd, rlast, rblocks, rends, _rspan, _ropened, rold, _rbegin = sdream.export_rook(0, rnow - 3 * rday, rnow)
+            assert rcwd == str(fake_home / "Work") and rlast == 2 and rold == 1 and rends == [2, 2], (rcwd, rlast, rold, rends)
+            assert rblocks[0].startswith("USER:\nopen my mail") and rblocks[1] == "AGENT:\nMail is open.\n[tools used: exec]", rblocks
+            # CLI --dry-run picks up mailbox.db automatically beside configured ROOK_TURN_LOG.
+            dry_rook = run_scratch([fake_home / ".agents/bin/dream", "--dry-run"], extra=minimal_path)
+            assert dry_rook.returncode == 0 and str(rook_db) in dry_rook.stdout, dry_rook.stdout
+            # With an existing seq watermark of 0 (simulating an outage > 7 days), the 9-day-old row is skipped and logged.
+            (fake_home / ".agents/dream/state.json").write_text(json.dumps({
+                "files": {str(rook_db): 0}, "last_run": rnow - 10 * rday, "retry": [],
+            }))
+            dry_outage = run_scratch([fake_home / ".agents/bin/dream", "--dry-run"], extra=minimal_path)
+            assert dry_outage.returncode == 0 and str(rook_db) in dry_outage.stdout \
+                and "1 Rook turn(s) skipped as older than 7 days" in dry_outage.stdout, dry_outage.stdout
+            (fake_home / ".agents/dream/state.json").unlink(missing_ok=True)
+            for p in rook_db.parent.glob("mailbox.db*"):
+                p.unlink()
 
             # 5. User-edited memory.conf is preserved on reinstall AND left in place on remove; pre-existing file kept too.
             edited_conf = orig_conf + "# user custom comment\n"

@@ -9,13 +9,16 @@ Models (and an optional nightly run cap) come from memory.conf. Workers are Clau
 
   dream                    sessions changed since the last run, and idle for 30 minutes
   dream --dry-run          show what a run would read, call no model
+  dream --include-subagents  include workers in the usual batch of changed sessions
   dream --session FILE     dream over one whole session file now
   dream --review DIR...    full writer review of the given memory folders now
   dream --reindex DIR...   rewrite only the index lines of the given memory folders now
   dream --baseline         mark every existing session as already dreamed
 """
-import fcntl, glob, hashlib, json, os, re, shutil, subprocess, sys, tarfile, threading, time
+import fcntl, glob, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tarfile, threading, time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 HOME = Path.home()
@@ -35,7 +38,9 @@ REVIEW_DAYS = 30      # an active project gets a full review this often, so stal
 DEFAULT_MAX_RUNS = None  # unlimited by default; set DREAM_MAX_RUNS in memory.conf to cap model runs per night (minimum 2)
 NOISE = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 INJECTED = ("# AGENTS.md instructions", "<environment_context>")  # Codex context blocks, not the user's words
-DELEGATED = re.compile(r"Act as the [\w -]{1,40}sub-?agent\b")    # how a T3 delegate_task brief opens
+T3_DB = HOME / ".t3/userdata/statev2.sqlite"
+ROOK_ENDED = ("closed", "interrupted", "empty")  # Rook's journal.ENDED: a request in these states is done.
+ROOK_DAYS = 7  # After an outage, catch up on at most a week of missed Rook turns.
 STUB = re.compile(r"\s*MOVED TO \[\[[^\]]+\]\]\s*")
 NOTE_PATH = re.compile(r"(/[\w./~-]*?(?:\.agent-memory|\.agents/memory)/[\w.-]+\.md)")
 ANALYZE = ("Please dream over the transcript at {f}: check the memory directory at {mem} against it, and report what "
@@ -79,11 +84,15 @@ def parse_max_runs(raw):
 CONF = load_conf()
 MAX_RUNS = parse_max_runs(CONF.get("DREAM_MAX_RUNS"))
 # Rook, the voice assistant, keeps no session files, so that no screenshot is saved. Its turn log holds text only.
+# Rook cuts turns.jsonl when it grows, so when mailbox.db exists beside it, the dream reads Rook's SQLite journal
+# instead by request seq, falling back to turns.jsonl when no SQLite journal is present.
 _rook_log_cfg = CONF.get("ROOK_TURN_LOG", "")
-if _rook_log_cfg == "~/.local/state/rook/turns.jsonl" and os.environ.get("XDG_STATE_HOME"):
-    ROOK_LOG = str(Path(os.environ["XDG_STATE_HOME"]) / "rook/turns.jsonl")
+if _rook_log_cfg in ("~/.local/state/rook/turns.jsonl", "~/.local/state/rook/mailbox.db") and os.environ.get("XDG_STATE_HOME"):
+    _rook_configured = str(Path(os.environ["XDG_STATE_HOME"]) / "rook" / Path(_rook_log_cfg).name)
 else:
-    ROOK_LOG = os.path.expanduser(_rook_log_cfg)
+    _rook_configured = os.path.expanduser(_rook_log_cfg)
+_rook_db = _rook_configured and str(Path(_rook_configured).with_name("mailbox.db"))
+ROOK_LOG = _rook_db if (_rook_db and (Path(_rook_db).exists() or _rook_configured.endswith((".db", ".sqlite", ".sqlite3")))) else _rook_configured
 ROOK_DIR = os.path.expanduser(CONF.get("ROOK_START_DIR", ""))
 if ROOK_LOG and ROOK_DIR:
     SOURCES.append(ROOK_LOG)
@@ -108,6 +117,11 @@ def resolve_claude():
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return "claude"
+
+
+def is_rook_db(path):
+    """True when path is Rook's SQLite request journal rather than a JSONL turn log."""
+    return bool(path) and path == ROOK_LOG and path.endswith((".db", ".sqlite", ".sqlite3"))
 
 
 def agent_of(path):
@@ -215,23 +229,110 @@ def export(path, start):
     return cwd, n + 1, blocks, ends, span, opened
 
 
-def delegated(path):
-    """True for a sub-agent session that a main agent started through T3. Its parent thread holds the user's words
-    and the outcome, so dreaming both would read the same work twice."""
-    agent = agent_of(path)
-    with open(path, errors="replace") as f:
-        for n, line in enumerate(f):
-            if n > 300:
+def export_rook(start, since, started):
+    """Read Rook's SQLite journal, read-only, after request seq `start`, in seq order. Stop before the first request
+    not yet ended, so a turn in flight is read the next night. No start, or a start past the journal's end (a replaced
+    journal), begins after the last request at or before `since`. A request older than ROOK_DAYS is skipped.
+    Return the same tuple as export(), with last seq read in place of line count, plus (old, start)."""
+    blocks, ends, span, old, oldest = [], [], [], 0, started - ROOK_DAYS * 86400
+    with closing(sqlite3.connect(Path(ROOK_LOG).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+        top = conn.execute("SELECT max(seq) FROM requests").fetchone()[0] or 0
+        if start is None or start > top:
+            start = conn.execute("SELECT max(seq) FROM requests WHERE at <= ?", (since,)).fetchone()[0] or 0
+        last = start
+        for seq, at, source, text, state, tools, answer, draft in conn.execute(
+                "SELECT seq, at, source, text, state, tools, answer, draft FROM requests WHERE seq > ? ORDER BY seq",
+                (start,)):
+            if at >= oldest and state not in ROOK_ENDED:
                 break
-            try:
-                o = json.loads(line)
-            except ValueError:
+            last = seq
+            if at < oldest:  # An old request is passed over even if it never ended, so it cannot hold the place.
+                old += 1
                 continue
-            for label, text in events(agent, o) if isinstance(o, dict) else ():
-                text = NOISE.sub("", text).strip()
-                if label == "USER" and text and not text.startswith(INJECTED):
-                    return bool(DELEGATED.match(text))
-    return False
+            # Only spoken, typed, and side requests are the owner's own words. Anything else reached Rook from
+            # a thread, watcher, restart, or test.
+            said = [("USER" if source in ("spoken", "typed", "side") else f"MESSAGE {source}", text or "")]
+            if answer and not draft and answer.strip() != "PASS":  # PASS: Rook chose silence. A draft never finished.
+                used = ", ".join(dict.fromkeys(t for t in (tools or "").split(",") if t))
+                said.append(("AGENT", answer + (f"\n[tools used: {used}]" if used else "")))
+            for label, words in said:
+                words = NOISE.sub("", words).strip()
+                if words:
+                    blocks.append(f"{label}:\n{cut(words)}")
+                    ends.append(seq)
+                    span.append(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(at)))
+    return ROOK_DIR, last, blocks, ends, span, set(), old, start  # The journal records no folder; Rook uses ROOK_DIR.
+
+
+def t3_lineage(db):
+    """One read-only snapshot. A second owner or a weak binding makes the ID ambiguous."""
+    db = Path(db)
+    if not db.exists():
+        return {}
+    owners = {}
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            for driver, uid, strength, thread, relation, parent in conn.execute("""
+                SELECT json_extract(p.payload_json, '$.nativeThreadRef.driver'),
+                       json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
+                       json_extract(p.payload_json, '$.nativeThreadRef.strength'), p.thread_id,
+                       json_extract(t.payload_json, '$.lineage.relationshipToParent'), r.thread_id
+                FROM orchestration_v2_projection_provider_threads p
+                LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
+                LEFT JOIN orchestration_v2_projection_threads r
+                  ON r.thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+            """):
+                key = (driver, uid)
+                child = strength == "strong" and relation == "subagent" and parent and parent != thread
+                owner = (thread, parent) if child else None
+                if owners.setdefault(key, owner) != owner:
+                    owners[key] = None
+    except sqlite3.Error as error:
+        print(f"T3 lineage unavailable ({error}). Keeping uncertain sessions.", file=sys.stderr)
+        return None
+    return owners
+
+
+def delegated(path, owners):
+    """Return a skip reason only for confirmed children. Never classify by prompt wording."""
+    agent = agent_of(path)
+    if owners is None or agent not in ("claude", "codex"):
+        return None
+    try:
+        with open(path) as f:
+            header = json.loads(f.readline())
+    except (ValueError, OSError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    if agent == "claude":
+        uid = header.get("sessionId")
+        if uid and uid == Path(path).stem and owners.get(("claudeAgent", uid)):
+            return "T3 Claude"
+        return None
+
+    meta = header.get("payload")
+    if header.get("type") != "session_meta" or not isinstance(meta, dict):
+        return None
+    uid = meta.get("id")
+    if not isinstance(uid, str) or not uid or not Path(path).stem.endswith("-" + uid):
+        return None
+    key = ("codex", uid)
+    if key in owners and not owners[key]:  # Explicit T3 roots, forks, and conflicts take precedence.
+        return None
+    source, kind = meta.get("source"), meta.get("thread_source")
+    child = source.get("subagent") if isinstance(source, dict) else None
+    parent = meta.get("parent_thread_id")
+    if isinstance(child, dict) and isinstance(parent, str) and parent and parent != uid:
+        spawn = child.get("thread_spawn")
+        if kind == "subagent" and isinstance(spawn, dict) and spawn.get("parent_thread_id") == parent:
+            return "Codex spawn"
+        if kind == "guardian_review" and child == {"other": "guardian"}:
+            return "Codex guardian"
+    if (owners.get(key) and kind == "subagent" and isinstance(source, str) and source
+            and not meta.get("forked_from_id") and not parent):
+        return "T3 Codex"
+    return None
 
 
 def parts(blocks, ends=None):
@@ -507,6 +608,13 @@ def main():
 
     if "--baseline" in args:
         for p in every:
+            if is_rook_db(p):  # The SQLite journal's place is its highest request seq.
+                try:
+                    with closing(sqlite3.connect(Path(p).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+                        files[p] = conn.execute("SELECT max(seq) FROM requests").fetchone()[0] or 0
+                except sqlite3.Error as error:  # Other sessions are still marked.
+                    print(f"baseline: Rook's journal skipped, it cannot be read: {error}")
+                continue
             with open(p, "rb") as fh:
                 files[p] = sum(1 for _ in fh)
         state.update(last_run=started, retry=[])
@@ -518,27 +626,45 @@ def main():
     flag = "--reindex" if reindex else "--review"
     review = [os.path.abspath(d) for d in args[args.index(flag) + 1:]] if flag in args else None
     manual = bool(one or review is not None)
-    picked = [] if review is not None else [one] if one else [p for p in every if os.path.getmtime(p) > since or p in state.get("retry", [])]
+    picked = [] if review is not None else [one] if one else [
+        p for p in every if is_rook_db(p) or os.path.getmtime(p) > since or p in state.get("retry", [])
+    ]
     dirs = dict(l.rstrip("\n").split("\t") for l in open(SYS / "dirs.tsv")) if (SYS / "dirs.tsv").exists() else {}
     run = CACHE / time.strftime("run-%Y%m%d-%H%M%S")
-    jobs, retry = {mem: [] for mem in review or []}, set()  # jobs: memory folder -> [(ts, session file, line count, [(export, end_line)])]
+    jobs, retry = {mem: [] for mem in review or []}, set()  # jobs: memory folder -> [(ts, session file, first, total, [(export, end)])]
     unused = set()  # projects with sessions but no notes yet: memory is not in use there
-    children = 0    # delegated sub-agent sessions, covered by their parent threads
+    children = Counter()
+    owners = None if manual or "--include-subagents" in args else t3_lineage(T3_DB)
     switched_off = 0  # sessions in folders listed under NO_MEMORY
+    journal, journal_failed = [], 0  # log lines about Rook's journal and skipped workers, plus journal read failures
     for p in picked:
         # Rook's log never goes idle, because Rook is always on. The job reads it up to its current end.
         if not one and p != ROOK_LOG and started - os.path.getmtime(p) < IDLE_SECS:
             retry.add(p)  # still in flight: the next run takes it
             continue
-        done = 0 if one else files.get(p, 0)
-        cwd, total, blocks, ends, span, opened = export(p, done)
-        if total < done:  # the file was rewritten
-            cwd, total, blocks, ends, span, opened = export(p, 0)
+        reason = delegated(p, owners)
+        if reason:
+            children[reason] += 1
+            continue  # Leave the transcript and its read position intact for explicit audits.
+        if is_rook_db(p):
+            # The SQLite journal's file time says little under WAL, so it is checked every night. A journal that
+            # cannot be read keeps its place, and the next run tries again.
+            try:
+                cwd, total, blocks, ends, span, opened, old, begin = export_rook(0 if one else files.get(p), since, started)
+            except Exception as error:
+                journal.append(f"{p} | FAILED to read Rook's journal: {flat(f'{type(error).__name__}: {error}', 300)}")
+                journal_failed += 1
+                continue
+            if not one:  # A first night's start holds even if the night fails, so its turns are read the next night.
+                files[p] = begin
+            if old:
+                journal.append(f"{p} | {old} Rook turn(s) skipped as older than {ROOK_DAYS} days")
+        else:
+            done = 0 if one else files.get(p, 0)
+            cwd, total, blocks, ends, span, opened = export(p, done)
+            if total < done:  # the file was rewritten
+                cwd, total, blocks, ends, span, opened = export(p, 0)
         reads.update({note: today for note in opened if not note.endswith("/MEMORY.md")})
-        if not one and delegated(p):
-            files[p] = total
-            children += 1
-            continue
         mem = memory_dir(cwd, dirs) if cwd else None
         if mem == OFF:
             files[p] = total  # no analyst reads it and no writer runs for it
@@ -567,6 +693,10 @@ def main():
     for sessions in jobs.values():
         sessions.sort()  # by start time, so the writer reads the night in order
 
+    if children:
+        journal.append(f"Skipped {sum(children.values())} worker sessions: " +
+                       ", ".join(f"{k}={v}" for k, v in sorted(children.items())))
+
     deferred, cuts = [], []
     if not manual and jobs and MAX_RUNS is not None:
         jobs, deferred, cuts = cap_jobs(jobs, MAX_RUNS)
@@ -575,6 +705,8 @@ def main():
         jobs = {mem: [(ts, p, total, [f for f, _ in items]) for ts, p, _, total, items in sessions] for mem, sessions in jobs.items()}
 
     if "--dry-run" in args:
+        for line in journal:
+            print(line)
         for mem, sessions in jobs.items():
             for _, p, total, outs in sessions:
                 print(f"{mem}  <-  {p}  ({len(outs)} part(s), {sum(o.stat().st_size for o in outs) // 1024} KB)")
@@ -584,16 +716,15 @@ def main():
             print(f"{mem}  skipped: no notes yet, so memory is not in use here")
         cap_note = f", {len(deferred)} deferred by {MAX_RUNS}-run cap" if deferred else ""
         print(f"{sum(map(len, jobs.values()))} session(s) to dream, {len(retry) - len(deferred)} still in flight, "
-              f"{children} sub-agent session(s) left to their parent threads, {switched_off} in folders with memory off{cap_note}")
+              f"{sum(children.values())} sub-agent session(s) left to their parent threads, {switched_off} in folders with memory off{cap_note}")
         return shutil.rmtree(run, ignore_errors=True)
 
     def unread(mem):
         return sorted(f.name for f in Path(mem).glob("*.md")
                       if f.name != "MEMORY.md" and reads.get(str(f), state["reads_since"]) < days_ago(UNREAD_DAYS))
 
-    log, cost, failures = [f"{mem} | skipped: no notes yet, so memory is not in use here" for mem in sorted(unused)], (0, 0, 0), 0
-    if children:
-        log.append(f"{children} sub-agent session(s) not dreamed: their parent threads carry the outcome")
+    log, cost, failures = [f"{mem} | skipped: no notes yet, so memory is not in use here" for mem in sorted(unused)], (0, 0, 0), journal_failed
+    log.extend(journal)
     if switched_off:
         log.append(f"{switched_off} session(s) not dreamed: memory is off in their folder")
     log.extend(cuts)
@@ -654,10 +785,14 @@ def main():
                 if not turn_log:
                     continue
                 # The arcs note, for the memory folder the voice assistant's turn log files into, after its writer.
-                ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since, manual)
+                try:
+                    ok, text, spent = write_arcs(mem, turn_parts, run, contexts[mem], since, manual)
+                except Exception as error:  # A fault in this step must not lose the night's state for every project.
+                    ok, text, spent = False, f"{type(error).__name__}: {error}", (0, 0, 0)
                 cost = add(cost, spent)
-                log.append(f"{mem} | arcs {'ok' if ok else 'not rewritten' if spent[0] == 0 else 'FAILED'}: {flat(text, 400)}")
-                if ok or spent[0] == 0:  # The nightly cap refused it: the note waits, and the log moves on.
+                capped_arcs = (not ok) and spent[0] == 0 and text.startswith("Nightly cap of ")
+                log.append(f"{mem} | arcs {'ok' if ok else 'not rewritten' if capped_arcs else 'FAILED'}: {flat(text, 400)}")
+                if ok or capped_arcs:  # The nightly cap refused it: the note waits, and the log moves on.
                     files.update(turn_log)
                 else:  # A failed run: the next run reads tonight's turns again, so no night is lost to the note.
                     retry.add(ROOK_LOG)
