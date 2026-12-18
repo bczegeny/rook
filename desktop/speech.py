@@ -80,9 +80,12 @@ class LevelMeter:
         self.tail = bytearray()
         self.samples = 0
         self.started_at = None
+        self.paused_at = None
+        self.resumed = False
         self.finished = False
         self.done = threading.Event()
         self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     @staticmethod
@@ -105,7 +108,7 @@ class LevelMeter:
             if self.started_at is None:
                 self.started_at = now + self.latency
                 self.thread.start()
-            elif now > self.started_at + total_samples / self.sample_rate:
+            elif self.paused_at is None and now > self.started_at + total_samples / self.sample_rate:
                 # Playback drained during a stall, so new audio plays after latency.
                 self.started_at = now + self.latency - total_samples / self.sample_rate
             buf = self.tail + audio if self.tail else audio
@@ -118,9 +121,31 @@ class LevelMeter:
                 self.samples += len(wave)
             self.tail = bytearray(buf[full:])
 
+    def pause(self, at=None):
+        """Freeze the level clock while playback is paused."""
+        now = time.monotonic() if at is None else at
+        with self.cond:
+            if self.paused_at is None:
+                self.paused_at = now
+                self.cond.notify_all()
+
+    def resume(self, at=None, frame=None):
+        """Restart the level clock from the resumed playback position."""
+        now = time.monotonic() if at is None else at
+        with self.cond:
+            if self.paused_at is not None:
+                if self.started_at is not None:
+                    if frame is not None:
+                        self.started_at = now + self.latency - max(0, int(frame)) / self.sample_rate
+                    else:
+                        self.started_at += now - self.paused_at
+                self.paused_at = None
+                self.resumed = True
+                self.cond.notify_all()
+
     def finish(self):
         """Flush any trailing partial block once all audio is written."""
-        with self.lock:
+        with self.cond:
             even = len(self.tail) - (len(self.tail) % 2)
             if even:
                 with memoryview(bytes(self.tail[:even])).cast("h") as wave:
@@ -128,20 +153,30 @@ class LevelMeter:
                     self.samples += len(wave)
             self.tail.clear()
             self.finished = True
+            self.cond.notify_all()
 
     def close(self):
         """Stop emitting levels and wait for the timer thread."""
         self.done.set()
+        with self.cond:
+            self.cond.notify_all()
         if self.thread.is_alive():
             self.thread.join(timeout=0.5)
 
     def _run(self):
         last_idx = -1
         while not self.done.is_set() and not self.stop.is_set():
-            with self.lock:
+            with self.cond:
+                while self.paused_at is not None and not self.done.is_set() and not self.stop.is_set():
+                    self.cond.wait(0.25)
+                if self.done.is_set() or self.stop.is_set():
+                    return
                 started_at = self.started_at
                 now = time.monotonic()
                 idx = math.floor((now - started_at) / self.step)
+                if self.resumed:
+                    self.resumed = False
+                    last_idx = min(last_idx, max(-1, idx - 1))
                 if idx <= last_idx:
                     wait = started_at + (last_idx + 1) * self.step - now
                     level = None
@@ -158,8 +193,10 @@ class LevelMeter:
                 if self.done.is_set() or self.stop.is_set():
                     return
                 self.emit({"event": "level", "id": self.item_id, "level": round(level, 4)})
-            if wait > 0 and self.done.wait(wait):
-                return
+            if wait > 0:
+                with self.cond:
+                    if not self.done.is_set() and not self.stop.is_set() and self.paused_at is None:
+                        self.cond.wait(wait)
 
 
 # Words the voice reads wrong, respelled for speech only. Captions keep the original text.
@@ -1440,7 +1477,8 @@ def check_warm():
         small_seen.append(text)
         yield b"\x00\x00" * 240
 
-    def fake_play(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+    def fake_play(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None,
+                  pause_ctrl=None):
         b"".join(generate(text, stop))
         on_start()
         plays.append(text)
@@ -1557,7 +1595,131 @@ def check_warm():
         assert pcm == [b"\x00\x00"] and small_out == ["Handover test."] and not loads_seen
     finally:
         hold_srv.shutdown()
+    check_pause_worker()
     print("Medium voice warm-up: all checks passed.")
+
+
+def check_pause_worker():
+    """Self-check LevelMeter pause/resume and speech.py main() pause, alarm bypass, render while parked, and stop."""
+    global load
+    import io
+    import tempfile
+
+    # 1. LevelMeter freezes while paused and shifts clock on resume.
+    lm_events = []
+    lm_stop = threading.Event()
+    lm = LevelMeter("lm1", 24000, lm_stop, emit=lm_events.append, latency=0.0, step=0.02)
+    loud = struct.pack("<h", 16000) * 2400  # 0.1 s
+    lm.push(loud)
+    time.sleep(0.03)
+    lm.pause()
+    count_paused = len(lm_events)
+    time.sleep(0.06)
+    assert len(lm_events) == count_paused, f"LevelMeter emitted while paused: {lm_events[count_paused:]}"
+    lm.resume(frame=960)
+    lm.finish()
+    time.sleep(0.08)
+    lm.close()
+    assert len(lm_events) > count_paused, "LevelMeter did not resume emitting"
+
+    # 2. Worker main(): pause -> park -> alarm speaks through -> render succeeds while parked -> unknown ignored -> resume completes.
+    class Lines(io.TextIOBase):
+        def __init__(self, sink):
+            self.sink, self.part = sink, ""
+
+        def write(self, text):
+            self.part += text
+            *done, self.part = self.part.split("\n")
+            for line in done:
+                self.sink(line)
+            return len(text)
+
+    out_q = queue.Queue()
+    parked_ref = [None]
+    alarms_played = []
+
+    def stub_gen(text, stop, voices=None):
+        yield struct.pack("<h", 4000) * 1200
+
+    def fake_play(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None,
+                  muted=None, pause_ctrl=None):
+        b"".join(generate(text, stop))
+        on_start()
+        on_length(1.0)
+        played[:] = [24000, 1, 24000]
+        if pause_ctrl is None:
+            alarms_played.append(text)
+            return None
+        # Wait briefly for pause command from test.
+        with pause_ctrl.cond:
+            pause_ctrl.cond.wait_for(lambda: pause_ctrl.paused or stop.is_set(), timeout=2.0)
+        if pause_ctrl.paused and not stop.is_set():
+            pause_ctrl.ack_paused(12000, sample_rate, time.monotonic())
+            pause_ctrl.parked = {"rate": sample_rate}
+            parked_ref[0] = pause_ctrl.parked
+            return desk.PLAYBACK_PARKED
+        return None
+
+    def fake_resume(parked_data, stop, pause_ctrl):
+        assert parked_data is parked_ref[0] and parked_data is pause_ctrl.parked
+        parked_ref[0] = None
+        pause_ctrl.ack_resumed(12000, parked_data["rate"], time.monotonic())
+        return None
+
+    def fake_close(parked_data):
+        parked_ref[0] = None
+
+    read_fd, write_fd = os.pipe()
+    saved = (load, desk.play_pcm, desk.resume_parked, desk.close_parked, sys.argv, sys.stdin, sys.stdout)
+    load = lambda _args: (24000, stub_gen)
+    desk.play_pcm, desk.resume_parked, desk.close_parked = fake_play, fake_resume, fake_close
+    sys.argv = ["speech.py"]
+    sys.stdin, sys.stdout = os.fdopen(read_fd), Lines(out_q.put)
+    worker = threading.Thread(target=main, daemon=True)
+    worker.start()
+    writer = os.fdopen(write_fd, "w")
+
+    def tell(**msg):
+        writer.write(json.dumps(msg) + "\n")
+        writer.flush()
+
+    def expect(pred, timeout=15.0):
+        end = time.monotonic() + timeout
+        while (left := end - time.monotonic()) > 0:
+            row = json.loads(out_q.get(timeout=left))
+            if pred(row):
+                return row
+        raise AssertionError("timed out waiting for speech worker event")
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            render_path = os.path.join(td, "phone.bin")
+            tell(type="speak", id="sp1", text="Long paused answer.")
+            expect(lambda r: r.get("id") == "sp1" and r.get("event") == "start")
+            tell(type="pause", id="sp1", seq=1)
+            p_ack = expect(lambda r: r.get("event") == "paused" and r.get("id") == "sp1")
+            assert p_ack["seq"] == 1 and p_ack["frame"] == 12000, p_ack
+            # Unknown command must be ignored (must NOT stop parked speech).
+            tell(type="unknown_future_cmd", foo=1)
+            # Plain alarm plays right through parked speech.
+            tell(type="speak", id="al1", text="Timer is up.", alarm=True)
+            al_done = expect(lambda r: r.get("id") == "al1" and "event" not in r)
+            assert al_done.get("alarm") is True and alarms_played == ["Timer is up."], (al_done, alarms_played)
+            # Phone render completes while desk speech is parked.
+            tell(type="render", id="r1", text="Phone reply.", path=render_path)
+            r_done = expect(lambda r: r.get("type") == "render" and r.get("id") == "r1")
+            assert r_done.get("error") is None and os.path.isfile(render_path), r_done
+            # Resume finishes sp1 cleanly.
+            tell(type="resume", id="sp1", seq=2)
+            r_ack = expect(lambda r: r.get("event") == "resumed" and r.get("id") == "sp1")
+            assert r_ack["seq"] == 2, r_ack
+            sp_done = expect(lambda r: r.get("id") == "sp1" and "event" not in r)
+            assert sp_done.get("error") is None, sp_done
+        writer.close()
+        worker.join(5)
+        assert not worker.is_alive()
+    finally:
+        load, desk.play_pcm, desk.resume_parked, desk.close_parked, sys.argv, sys.stdin, sys.stdout = saved
 
 
 def check_cloud():
@@ -1759,13 +1921,17 @@ def main():
     sample_rate, generate = load(args)
     lock = threading.Condition()
     speaks = collections.deque()
+    alarm_speaks = collections.deque()
     renders = collections.deque()
     render_stops = {}
     active_render_id = None
     active_render_stop = None
+    active_pause = None
+    parked = None
     eof = False
     busy = False  # The model loop is speaking or rendering an item.
     current = threading.Event()
+    alarm_stop = threading.Event()
     muted = threading.Event()
     stdout_lock = threading.Lock()
     encoders = ThreadPoolExecutor(max_workers=2, thread_name_prefix="speech-encode")
@@ -1774,18 +1940,55 @@ def main():
         with stdout_lock:
             print(json.dumps(payload), flush=True)
 
+    def emit_done(message, volume, error, played, item_mute, problem, is_alarm=False):
+        emit({
+            "id": message["id"],
+            "volume": volume,
+            "error": error,
+            "seconds": 0 if item_mute.is_set() else round(max(0, played[2] - played[1]) / sample_rate, 2),
+            **({"alarm": True} if is_alarm else {}),
+            **({"muted": True} if item_mute.is_set() else {}),
+            **({"medium_voice": problem} if problem else {}),
+        })
+
     def commands():
         # Desk speak items share the stop event of their generation, so one desk stop skips only queued desk speech.
         # Renders each carry their own stop event, so desk stop never cancels a render and cancel_render never stops speech.
-        nonlocal current, muted, eof
+        nonlocal current, alarm_stop, muted, eof
         for line in sys.stdin:
             message = json.loads(line)
             kind = message.get("type")
+            reack = None
+            warm_now = False
             with lock:
                 if kind == "speak":
-                    speaks.append((message, current))
-                    if active_render_stop is not None:
-                        active_render_stop.set()
+                    if message.get("alarm"):
+                        alarm_speaks.append((message, alarm_stop))
+                        if active_render_stop is not None:
+                            active_render_stop.set()
+                    else:
+                        speaks.append((message, current))
+                        if active_render_stop is not None and parked is None:
+                            active_render_stop.set()
+                elif kind == "pause":
+                    req_id = message.get("id")
+                    seq = int(message.get("seq") or 0)
+                    if active_pause is not None and (req_id is None or active_pause["id"] == req_id):
+                        ctrl = active_pause["ctrl"]
+                        if parked is not None and parked["ctrl"] is ctrl and ctrl.acked_paused:
+                            reack = {"event": "paused", "id": active_pause["id"], "seq": seq,
+                                     "frame": ctrl.frame, "rate": ctrl.rate or sample_rate, "at": time.monotonic()}
+                        else:
+                            ctrl.request_pause(seq)
+                elif kind == "resume":
+                    req_id = message.get("id")
+                    seq = int(message.get("seq") or 0)
+                    if active_pause is not None and (req_id is None or active_pause["id"] == req_id):
+                        active_pause["ctrl"].request_resume(seq)
+                        if active_render_stop is not None:
+                            active_render_stop.set()
+                        if speaks and not muted.is_set() and hasattr(generate, "warm"):
+                            warm_now = True
                 elif kind == "render":
                     stop = threading.Event()
                     render_stops[message["id"]] = stop
@@ -1796,21 +1999,33 @@ def main():
                     elif muted.is_set():
                         muted = threading.Event()  # The playing item keeps its mute even after a quick unmute.
                 elif kind == "warm":  # The owner opened the mic. Only an idle medium voice warms up.
-                    if not (muted.is_set() or speaks or renders or busy) and hasattr(generate, "warm"):
-                        generate.warm(emit)
+                    if not (muted.is_set() or speaks or alarm_speaks or renders or busy or parked is not None) \
+                            and hasattr(generate, "warm"):
+                        warm_now = True
                 elif kind == "cancel_render":
                     rid = message.get("id")
                     if stop := render_stops.get(rid):
                         stop.set()
                         if active_render_stop is not None and active_render_id == rid:
                             active_render_stop.set()
-                else:
+                elif kind == "stop":
                     current.set()
                     current = threading.Event()
+                    alarm_stop.set()
+                    alarm_stop = threading.Event()
+                    if active_pause is not None:
+                        active_pause["ctrl"].cancel()
                 lock.notify()
+            if reack is not None:
+                emit(reack)
+            if warm_now:
+                generate.warm(emit)
         with lock:
             eof = True
             current.set()
+            alarm_stop.set()
+            if active_pause is not None:
+                active_pause["ctrl"].cancel()
             lock.notify()
 
     def finish_render(rid, pcm, dest_path, seconds, stop, problem=None):
@@ -1828,23 +2043,94 @@ def main():
             with lock:
                 render_stops.pop(rid, None)
 
+    def wait_muted(read, started_at, stop, pause_ctrl):
+        """Wait out muted caption reading time, freezing its clock when paused."""
+        elapsed = max(0.0, time.monotonic() - started_at)
+        last = time.monotonic()
+        while not stop.is_set() and elapsed < read:
+            if pause_ctrl is not None and pause_ctrl.paused:
+                now = time.monotonic()
+                pause_ctrl.ack_paused(int(elapsed * sample_rate), sample_rate, now)
+                with pause_ctrl.cond:
+                    while pause_ctrl.paused and not stop.is_set():
+                        pause_ctrl.cond.wait(0.05)
+                if stop.is_set():
+                    return
+                last = time.monotonic()
+                pause_ctrl.ack_resumed(int(elapsed * sample_rate), sample_rate, last)
+                continue
+            rem = read - elapsed
+            if rem <= 0:
+                break
+            stop.wait(min(rem, 0.05))
+            now = time.monotonic()
+            elapsed += max(0.0, now - last)
+            last = now
+
     threading.Thread(target=commands, daemon=True).start()
     while True:
         pcm = audio = None  # Release the previous clip before the worker waits for another request.
         with lock:
             busy = False
-            while not speaks and not renders and not eof:
+            while True:
+                can_stop_parked = parked is not None and (parked["stop"].is_set() or eof)
+                can_resume_parked = parked is not None and not parked["ctrl"].paused
+                if can_stop_parked or alarm_speaks or renders or can_resume_parked or (parked is None and speaks) or eof:
+                    break
                 lock.wait()
             busy = True
-            if speaks:
-                kind = "speak"
-                message, stop = speaks.popleft()
+            if parked is not None and (parked["stop"].is_set() or eof):
+                kind = "drop_parked"
+                item = parked
+                parked = None
+                active_pause = None
+            elif alarm_speaks:
+                kind = "alarm"
+                message, stop = alarm_speaks.popleft()
                 item_mute = muted
             elif renders:
                 kind = "render"
                 message, stop = renders.popleft()
+            elif parked is not None and not parked["ctrl"].paused:
+                kind = "resume_parked"
+                item = parked
+                parked = None
+            elif parked is None and speaks:
+                kind = "speak"
+                message, stop = speaks.popleft()
+                item_mute = muted
             else:
                 break
+        if kind == "drop_parked":
+            desk.close_parked(item["ctrl"].parked)
+            item["ctrl"].parked = None
+            emit_done(item["message"], item["volume"], None, item["played"], item["item_mute"], item["problem"])
+            continue
+        if kind == "resume_parked":
+            error = None
+            try:
+                error = desk.resume_parked(item["ctrl"].parked, item["stop"], item["ctrl"])
+            except Exception as exc:
+                error = str(exc)
+            if error == desk.PLAYBACK_PARKED:
+                drop_now = False
+                with lock:
+                    if item["stop"].is_set() or eof:
+                        active_pause = None
+                        drop_now = True
+                    else:
+                        parked = item
+                if drop_now:
+                    desk.close_parked(item["ctrl"].parked)
+                    item["ctrl"].parked = None
+                    emit_done(item["message"], item["volume"], None, item["played"], item["item_mute"], item["problem"])
+                continue
+            item["ctrl"].parked = None
+            with lock:
+                if active_pause is not None and active_pause["ctrl"] is item["ctrl"]:
+                    active_pause = None
+            emit_done(item["message"], item["volume"], error, item["played"], item["item_mute"], item["problem"])
+            continue
         if kind == "render":
             rid = message["id"]
             if stop.is_set():
@@ -1854,7 +2140,7 @@ def main():
                 continue
             run_stop = threading.Event()
             with lock:
-                if speaks:
+                if alarm_speaks or (parked is None and speaks) or (parked is not None and not parked["ctrl"].paused):
                     renders.appendleft((message, stop))
                     continue
                 active_render_id = rid
@@ -1869,7 +2155,7 @@ def main():
                     if stop.is_set():
                         break
                     with lock:
-                        if speaks:
+                        if alarm_speaks or (parked is None and speaks) or (parked is not None and not parked["ctrl"].paused):
                             preempted = True
                             run_stop.set()
                             break
@@ -1902,27 +2188,42 @@ def main():
             # Encode off the model loop so a desk speak request queued meanwhile starts immediately.
             encoders.submit(finish_render, rid, pcm, message["path"], seconds, stop, problem)
             continue
+        is_alarm = (kind == "alarm")
         error = None
         played = [0, 0, 0]
         started = None
+        item_id = message["id"]
+        pause_ctrl = None
+        if not is_alarm:
+            pause_ctrl = desk.PlaybackPause(
+                on_paused=lambda seq, frame, rate, at, iid=item_id: emit(
+                    {"event": "paused", "id": iid, "seq": seq, "frame": frame, "rate": rate, "at": at}
+                ),
+                on_resumed=lambda seq, frame, rate, at, iid=item_id: emit(
+                    {"event": "resumed", "id": iid, "seq": seq, "frame": frame, "rate": rate, "at": at}
+                ),
+            )
+            with lock:
+                active_pause = {"id": item_id, "ctrl": pause_ctrl, "stop": stop}
 
         def start():
             nonlocal started
             started = time.monotonic()
-            emit({"id": message["id"], "event": "start"})
+            emit({"id": item_id, "event": "start", **({"alarm": True} if is_alarm else {})})
 
         def length(seconds):
-            emit({"id": message["id"], "event": "length", "seconds": seconds})
+            emit({"id": item_id, "event": "length", "seconds": seconds, **({"alarm": True} if is_alarm else {})})
 
         volume = message.get("volume", args.volume)
         try:
             if not stop.is_set() and volume > 0 and not item_mute.is_set():
-                levels = LevelMeter(message["id"], sample_rate, stop, emit=emit)
+                levels = LevelMeter(item_id, sample_rate, stop, emit=emit)
                 error = desk.play_pcm(
                     # An item's own voices, such as an audition line's, reach generate with it.
                     sample_rate, volume, lambda text, stop: generate(text, stop, {**(message.get("voices") or {}), "packed": True}
                                                                      if message.get("packed") else message.get("voices")),
                     message["text"], stop, voiced, start, length, played, levels=levels, muted=item_mute,
+                    pause_ctrl=pause_ctrl,
                 )
             # A mute stops playback only. Keep the caption until its reading time ends or the owner interrupts.
             if item_mute.is_set() and not stop.is_set() and message.get("volume") != 0:
@@ -1930,14 +2231,40 @@ def main():
                 if started is None:
                     start()
                 length(read)
-                stop.wait(max(0.0, read - (time.monotonic() - started)))
+                wait_muted(read, started, stop, pause_ctrl)
         except Exception as exc:
             error = str(exc)
         problem, generate.__dict__["problem"] = getattr(generate, "problem", None), None
-        emit({"id": message["id"], "volume": volume, "error": error,
-              "seconds": 0 if item_mute.is_set() else round(max(0, played[2] - played[1]) / sample_rate, 2),
-              **({"muted": True} if item_mute.is_set() else {}),
-              **({"medium_voice": problem} if problem else {})})
+        if not is_alarm and error == desk.PLAYBACK_PARKED:
+            park_item = {
+                "message": message,
+                "stop": stop,
+                "item_mute": item_mute,
+                "played": played,
+                "ctrl": pause_ctrl,
+                "volume": volume,
+                "problem": problem,
+            }
+            drop_now = False
+            with lock:
+                if stop.is_set() or eof:
+                    active_pause = None
+                    drop_now = True
+                else:
+                    parked = park_item
+            if drop_now:
+                desk.close_parked(pause_ctrl.parked)
+                pause_ctrl.parked = None
+                emit_done(message, volume, None, played, item_mute, problem)
+            continue
+        if not is_alarm:
+            with lock:
+                if active_pause is not None and active_pause["ctrl"] is pause_ctrl:
+                    active_pause = None
+        emit_done(message, volume, error, played, item_mute, problem, is_alarm=is_alarm)
+    if parked is not None:
+        desk.close_parked(parked["ctrl"].parked)
+        parked["ctrl"].parked = None
     encoders.shutdown(wait=True)
 
 

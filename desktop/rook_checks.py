@@ -6119,7 +6119,7 @@ def check_speech():
     def generate(text, stop, voices):
         synthesized.append(text)
 
-    def play(rate, volume, generate, text, stop, voiced, start, length, played, levels, muted):
+    def play(rate, volume, generate, text, stop, voiced, start, length, played, levels, muted, pause_ctrl=None):
         generate(text, stop)
         start()
         assert muted.wait(2) and not stop.is_set()
@@ -8379,6 +8379,136 @@ def check_speech():
         assert c_th.turn_spoken == ["The build is clean."], c_th.turn_spoken
         assert c_th.last_reply["spoken"] == "The build is clean." and c_th.last_reply["details"] == "The build is clean.", c_th.last_reply
         assert any(ev == "thought" for ev, _ in rows_th), rows_th
+
+        # Speech pause state machine: delivery policy, frozen cut clock, alarm isolation, catch-up batch,
+        # dark_off/dark_on independence, and restart settlement.
+        import types
+        assert delivery("alarm", paused=True, hold=True) == ("deliver", None)
+        assert delivery("timer", paused=True, hold=True) == ("hold", "dark")
+        assert delivery("inbox", paused=True, hold=True) == ("hold", "dark")
+        assert delivery("nudge", paused=True, hold=True) == ("drop", "dark")
+        assert delivery("timer", paused=False, hold=True) == ("deliver", None)
+
+        sp_c = object.__new__(Companion)
+        sp_c.loop = asyncio.get_running_loop()
+        sp_c.voice = types.SimpleNamespace(returncode=None, stdin=types.SimpleNamespace(write=lambda _b: None, drain=lambda: None))
+        sp_sent, sp_shown, sp_logs = [], [], []
+        sp_c.playing = {"p1"}
+        sp_c.playing_item = "p1"
+        sp_c.voice_id = "p1"
+        sp_c.voice_texts = {"p1": "First sentence here. Second sentence later."}
+        sp_c.reply_said = {"p1": ["First sentence here. Second sentence later.", None]}
+        sp_c.speech_started = ("p1", time.time() - 10.0, time.monotonic() - 10.0)
+        sp_c.speech_length = ("p1", 4.0)
+        sp_c.speech_rate = 0.08
+        sp_c.recording = False
+        sp_c.recording_task = None
+        sp_c.talking = lambda: False
+        sp_c.overlay_last = {"state": "speaking"}
+        sp_c.overlay = None
+        sp_c.phone = None
+        sp_c.dark = None
+        sp_c.dark_held = [(time.time() - 5.0, ("inbox", "Build finished."))]
+        sp_c.shows_held = []
+        sp_c.stamp = None
+        sp_c.deliver_head = None
+        sp_c.delivering = False
+        sp_c.hold_seen = {}
+        sp_c.morning_ids = frozenset()
+        sp_c.timers = []
+        sp_c.latest_turn = "t-pause"
+        sp_c.pending_turns = set()
+        sp_c.replay_task = None
+        sp_c.replay_items = frozenset()
+        sp_c.thought_items = set()
+        sp_c.side_items = frozenset()
+        sp_c.answer_items = frozenset()
+        sp_c.owed_speech = frozenset()
+        sp_c.wake_wait = None
+        sp_c.auditions = {}
+        sp_c.media_ducker = None
+        sp_c.media_recovered = False
+        sp_c.hush_paused = []
+        sp_c.hush_hold = False
+        sp_c.listen_end = None
+        sp_c.duck_wanted = False
+        sp_c.duck_release_handle = None
+        sp_c.voice_muted = "off"
+        sp_c.voice_settings = {"voice_volume": 0.7}
+        sp_c.last_key = 0.0
+        sp_c.last_request = 0.0
+        sp_c.presence_saved = 0.0
+        sp_c.exit = threading.Event()
+        sp_c.cut_note = None
+        sp_c.cut_news_notes = None
+        sp_c.spoke_at = None
+        sp_c.asked = False
+        sp_c.answered = None
+        sp_c.last_reply = {"details": "First sentence here. Second sentence later."}
+        sp_c.inbox = types.SimpleNamespace(requeue_first=lambda rows: sp_sent.append(("requeue", rows)), entries=lambda: [])
+        sp_c.log = lambda ev, **kw: sp_logs.append((ev, kw))
+        sp_c.show = lambda st, **kw: (sp_shown.append((st, kw)), sp_c.overlay_last.update(kw))
+        sp_c.save_presence = lambda force=False: None
+        sp_c.end_steps = lambda: None
+        sp_c.clear_thought_state = lambda: None
+        sp_c.flush_pending_timing = lambda: None
+        sp_c.restore_media_duck = lambda: sp_logs.append(("restore_duck", {}))
+        sp_c.dark_screen = lambda _d: None
+        sp_c.journal = None
+        sp_c.restart_wait = None
+        sp_c.restart_grant = None
+        sp_c.restart_cancelled = set()
+        sp_c.reload_lock = asyncio.Lock()
+        sp_c.overlay_reload = False
+        sp_c.permission = None
+        sp_c.staged = None
+        sp_c.scene_showing = lambda: False
+        sp_c.busy_with = lambda quiet=True: ["speech"] if sp_c.voice_id else []
+        sp_c.turn_lock = asyncio.Lock()
+        sp_c.silent_too_long = lambda: False
+
+        with patch.dict(globals(), {"send": lambda _p, m: sp_sent.append(("voice", m))}):
+            p_ans = sp_c.pause_speech()
+            assert p_ans["ok"] and p_ans["phase"] == "pausing", p_ans
+            # Simulate worker pause ack at 1.0 s (frame 24000 / 24000) -> only first sentence is middle/unheard, NOT 100% heard!
+            sp_c.speech_pause.update(phase="paused", frame=24000, rate=24000, paused_mono=time.monotonic() - 60.0)
+            heard, mid, unheard = sp_c.split_piece("p1", "First sentence here. Second sentence later.")
+            assert unheard == "Second sentence later." and mid == "First sentence here.", (heard, mid, unheard)
+            held_now = sp_c.held_items()
+            assert len(held_now) == 1 and held_now[0]["reason"] == "paused", held_now
+            # dark_off() while paused clears dark only and preserves dark_held.
+            sp_c.dark = {"since": time.time() - 30.0, "until": None, "hold": True}
+            off_ans = await sp_c.dark_off()
+            assert off_ans["ok"] and off_ans.get("speech_paused") is True and sp_c.dark is None and len(sp_c.dark_held) == 1, off_ans
+            # Resume and finish releases dark_held with pause_catchup and zero speech_gap (while preserving question gap).
+            r_ans = sp_c.resume_speech()
+            assert r_ans["ok"] and r_ans["phase"] == "resuming", r_ans
+            sp_c.speech_pause["phase"] = "resumed"
+            sp_c.speech_pause["total_paused"] = 12.0
+            sp_c.playing.clear()
+            sp_c.playing_item = None
+            sp_c.voice_texts.clear()
+            sp_c.voice_id = None
+            sp_c.spoke_at = time.time()
+            sp_c.asked = False
+            sp_c._finish_speech_pause(finished_text="First sentence here. Second sentence later.")
+            assert sp_c.speech_pause is None and sp_c.pause_catchup is not None and sp_c.speech_gap() == 0.0
+            sp_c.asked = True
+            assert sp_c.speech_gap() > 10.0, "Question gap must be preserved even during pause catch-up"
+            # Pause + restart ask settles paused speech cleanly via stop_voice() and grants immediately.
+            sp_c.playing = {"p2"}
+            sp_c.playing_item = "p2"
+            sp_c.voice_id = "p2"
+            sp_c.voice_texts = {"p2": "Hold on. Almost done."}
+            sp_c.reply_said = {"p2": ["Hold on. Almost done.", None]}
+            sp_c.speech_started = ("p2", time.time() - 1.0, time.monotonic() - 1.0)
+            sp_c.speech_length = ("p2", 4.0)
+            assert sp_c.pause_speech()["ok"]
+            sp_c.speech_pause.update(phase="paused", frame=12000, rate=24000)
+            grant = sp_c.restart_request("ask", json.dumps({"who": "deploy", "reason": "test"}))
+            assert grant["ok"] and grant["granted"] is True and sp_c.speech_pause is None and sp_c.cut_note is not None, grant
+            cut_text = sp_c.cut_lines(sp_c.cut_note)
+            assert "paused your speech" in cut_text, cut_text
 
     asyncio.run(run())
     print(f"Streaming speech: all checks passed ({len(answers)} answers x 5 chunkings + 18 flow cases).")

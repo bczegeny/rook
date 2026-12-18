@@ -1591,7 +1591,8 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
         emitJSON(@{@"event": action, @"allow": body[@"allow"], @"card": card, @"answers": answers});
     } else if ([action isEqual:@"panel_close"] && [body[@"mode"] isEqual:@"overlay"]) {
         emitJSON(@{@"event": action, @"mode": @"overlay"});
-    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"panel_close"]) {
+    } else if ([action isEqualToString:@"interrupt"] || [action isEqualToString:@"pause"]
+               || [action isEqualToString:@"resume"] || [action isEqualToString:@"panel_close"]) {
         emitJSON(@{@"event": action});
     } else if ([action isEqualToString:@"debug_replay"]) {
         if (body[@"shift"] && (!isJSONBool(body[@"shift"]) || ![body[@"shift"] boolValue])) return;

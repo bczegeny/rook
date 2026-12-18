@@ -768,7 +768,8 @@ HELD_ITEM_VISIBLE_SECONDS = 5 * 60
 SHORT_TIMER_SECONDS = 120
 SHORT_TIMER_STALE_SECONDS = 5 * 60
 HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone": "on a call", "video": "a video is playing",
-                "plugin": "a plugin's hold", "dark": "dark or holding updates", "focus": "a focus lock",
+                "plugin": "a plugin's hold", "dark": "dark or holding updates", "paused": "speech is paused",
+                "focus": "a focus lock",
                 "report": f"the morning report {OWNER} has not heard yet",
                 "queue": "behind another update that waits",
                 "along": f"told in a turn {OWNER} has not heard to its end yet"}
@@ -778,6 +779,7 @@ HOLD_REASONS = {"away": f"{OWNER} is away", "busy": "Rook is busy", "microphone"
 HOLD_MARKS = {"away": ("WAITING FOR YOU", " until you're back"), "busy": ("FINISHING FIRST", " until I finish this"),
               "microphone": ("WAITING FOR YOUR CALL", " until your call ends"),
               "video": ("WAITING FOR YOUR VIDEO", " until your video ends"),
+              "paused": ("PAUSED", " while speech is paused"),
               "focus": ("WAITING FOR YOUR FOCUS", " until your focus hold ends")}
 
 
@@ -797,7 +799,7 @@ def call_key(caller):
 
 def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False, busy=False, gap=False, plugin=False,
              plugin_age=0.0, call=False, kept=False, video=False, released=False, focus=False, related=True,
-             owner=False, needs_read=False, back=False, handsoff=False, report=False):
+             owner=False, needs_read=False, back=False, handsoff=False, report=False, paused=False):
     """The one rule for what happens now to an unprompted turn, from plain values. It answers ("deliver", None),
     ("hold", reason), ("along", None) or ("drop", reason); a reason is a HOLD_REASONS key, or "gap" for the pause after
     Rook's speech. Every gate asks it: deliver() and deliver_one's loop, the re-checks under the turn lock and before a
@@ -825,6 +827,8 @@ def delivery(kind, urgent=False, stale=False, dark=False, hold=False, away=False
         return "drop", "dark"
     if (dark or hold) and kind not in ("timer", "alarm") and not night:  # A task timer runs while dark; a nudge comes
         return ("drop", "dark") if kind == "nudge" else ("hold", "dark")  # back after it.
+    if paused and kind == "timer" and not night:  # Only plain alarms speak through paused speech; task timers wait.
+        return "hold", "dark"
     if report and kind not in ("timer", "alarm", "back", "startup") and not night:  # The report is told first.
         return ("drop", "report") if kind == "nudge" else ("hold", "report")
     away = away and not night and kind != "alarm"  # A plain alarm rings whether the owner is there or not.
@@ -3437,6 +3441,13 @@ class Companion:
     turn_reply = None
     block_text = ""  # The current top-level text block's words so far, spoken or not.
     answer_block = None  # The first complete answer block of this turn, preserved across later text blocks.
+    playing_item = None
+    alarm_items = frozenset()
+    speech_pause = None
+    speech_pause_seq = 0
+    speech_pause_check_at = 0.0
+    resume_held = None
+    pause_catchup = None
 
     def __init__(self, args):
         self.args = args
@@ -3589,6 +3600,13 @@ class Companion:
         self.started = time.time()  # First value of timer_tick_at; timers due before this missed while Rook was down.
         self.timer_tick_at = self.started
         self.playing = set()  # Speech items the worker is playing now.
+        self.playing_item = None  # Active non-alarm speech item currently playing, for speech pause.
+        self.alarm_items = frozenset()  # Plain alarm speech items playing through pause without touching turn state.
+        self.speech_pause = None  # Active pause state dict while speech is pausing, paused, resuming, or draining.
+        self.speech_pause_seq = 0  # Monotonic sequence number for pause/resume ack validation.
+        self.speech_pause_check_at = 0.0  # Last screen-lock probe while paused.
+        self.resume_held = None  # Pending resume command waiting for video pause in _sync_media_duck.
+        self.pause_catchup = None  # Summary of a completed pause window for the immediate catch-up batch.
         self.speech_level_at = 0.0  # Last time a speech level reached the overlay.
         self.speech_gap_handle = None  # Timer that keeps zero levels flowing in speaking gaps.
         self.spoke_at = None  # When Rook's voice last finished playing, on the wall clock.
@@ -3981,11 +3999,165 @@ class Companion:
         """Send zero levels in speaking gaps so the overlay skips its sine fallback."""
         self.speech_gap_handle = None
         if (self.overlay_last.get("state") != "speaking" or self.recording or self.talking()
+                or self.speech_paused_ui()
                 or not (self.overlay and self.overlay.returncode is None)):
             return
         if time.monotonic() - self.speech_level_at >= 0.15:
             self.show(None, level=0.0)
         self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
+
+    def speech_paused_ui(self):
+        """Whether speech is actively pausing or paused in the UI."""
+        sp = getattr(self, "speech_pause", None)
+        return isinstance(sp, dict) and sp.get("phase") in ("pausing", "paused")
+
+    def speech_pause_status(self):
+        """Plain status dict for relay.py speech status and status summaries."""
+        sp = getattr(self, "speech_pause", None)
+        phase = sp.get("phase") if isinstance(sp, dict) else None
+        paused_s = 0.0
+        if isinstance(sp, dict):
+            paused_s = float(sp.get("total_paused") or 0.0)
+            if phase in ("pausing", "paused") and sp.get("paused_mono") is not None:
+                paused_s += max(0.0, time.monotonic() - sp["paused_mono"])
+        return {
+            "supported": _desk.supports_speech_pause(),
+            "paused": phase == "paused",
+            "phase": phase,
+            "can_pause": self.can_pause_speech(),
+            "item": sp.get("item") if isinstance(sp, dict) else getattr(self, "playing_item", None),
+            "paused_seconds": round(paused_s, 1),
+            "held": len(getattr(self, "dark_held", ())),
+        }
+
+    def can_pause_speech(self):
+        """Whether the running Rook can pause active speech right now."""
+        if not _desk.supports_speech_pause():
+            return False
+        if not (self.voice and self.voice.returncode is None):
+            return False
+        if self.recording or self.talking():
+            return False
+        sp = getattr(self, "speech_pause", None)
+        if isinstance(sp, dict) and sp.get("phase") in ("pausing", "paused", "resuming"):
+            return True
+        item = getattr(self, "playing_item", None)
+        return bool(item and item in self.playing and item in self.voice_texts
+                    and item not in getattr(self, "alarm_items", ()))
+
+    def pause_speech(self):
+        """Request a clean mid-sentence pause of active desk speech."""
+        if not _desk.supports_speech_pause():
+            return {"ok": False, "error": "Speech pause is not supported on this platform."}
+        if not (self.voice and self.voice.returncode is None):
+            return {"ok": False, "error": "The speech worker is not running."}
+        if self.recording or self.talking():
+            return {"ok": False, "error": "Cannot pause speech while recording."}
+        sp = getattr(self, "speech_pause", None)
+        prev_total = 0.0
+        prev_first = None
+        if isinstance(sp, dict):
+            if sp.get("phase") in ("pausing", "paused"):
+                return {"ok": True, "paused": True, "phase": sp["phase"], "id": sp["item"], "seq": sp["seq"]}
+            prev_total = float(sp.get("total_paused") or 0.0)
+            prev_first = sp.get("first_paused_at") or sp.get("paused_at")
+            item = sp.get("item") if sp.get("item") in self.playing else getattr(self, "playing_item", None)
+        else:
+            item = getattr(self, "playing_item", None)
+        if not item or item not in self.playing or item not in self.voice_texts or item in getattr(self, "alarm_items", ()):
+            return {"ok": False, "error": "Rook is not speaking right now."}
+        self.resume_held = None
+        self.speech_pause_seq += 1
+        seq = self.speech_pause_seq
+        now_wall, now_mono = time.time(), time.monotonic()
+        caption_s = (self.speech_length[1] if self.speech_length and self.speech_length[0] == item
+                     else round(len(self.voice_texts.get(item, "")) * self.speech_rate, 2))
+        self.speech_pause = {
+            "item": item,
+            "seq": seq,
+            "phase": "pausing",
+            "paused_at": now_wall,
+            "paused_mono": now_mono,
+            "first_paused_at": prev_first or now_wall,
+            "resumed_at": None,
+            "frame": None,
+            "rate": None,
+            "caption_seconds": caption_s,
+            "total_paused": prev_total,
+            "away_logged": False,
+        }
+        send(self.voice, {"type": "pause", "id": item, "seq": seq})
+        return {"ok": True, "paused": True, "phase": "pausing", "id": item, "seq": seq}
+
+    def resume_speech(self):
+        """Resume paused desk speech from the exact paused position."""
+        sp = getattr(self, "speech_pause", None)
+        if not isinstance(sp, dict) or sp.get("phase") not in ("pausing", "paused", "resuming"):
+            return {"ok": False, "error": "Speech is not paused."}
+        if not (self.voice and self.voice.returncode is None):
+            self.speech_pause = None
+            return {"ok": False, "error": "The speech worker is not running."}
+        if sp.get("phase") == "resuming":
+            return {"ok": True, "paused": False, "phase": "resuming", "id": sp["item"], "seq": sp["seq"]}
+        # Clicking Play proves the owner is right at the desk.
+        self.last_key = time.monotonic()
+        self.save_presence()
+        self.speech_pause_seq += 1
+        seq = self.speech_pause_seq
+        sp["seq"] = seq
+        sp["phase"] = "resuming"
+        cmd = {"type": "resume", "id": sp["item"], "seq": seq}
+        if (self.voice_muted == "off" and _desk.has_media() and self.media_ducker is not None
+                and self.media_recovered and hasattr(self, "loop")
+                and (self.voice_settings or {}).get("voice_volume") != 0):
+            self.resume_held = cmd
+            self.begin_media_duck()
+        else:
+            send(self.voice, cmd)
+        return {"ok": True, "paused": False, "phase": "resuming", "id": sp["item"], "seq": seq}
+
+    def toggle_speech_pause(self):
+        """Toggle speech pause/resume for desk UI or CLI."""
+        sp = getattr(self, "speech_pause", None)
+        if isinstance(sp, dict) and sp.get("phase") in ("pausing", "paused"):
+            return self.resume_speech()
+        return self.pause_speech()
+
+    def _release_dark_held(self):
+        """Put turns held in dark_held back at the front of the inbox without synthesizing a dark 'back' turn."""
+        if not getattr(self, "dark_held", None):
+            return 0
+        held, self.dark_held = self.dark_held, []
+        self.inbox.requeue_first(held)
+        return len(held)
+
+    def _finish_speech_pause(self, finished_text=None, cut=False):
+        """Finish an active speech pause window once the resumed answer completes (or is cleared)."""
+        sp = getattr(self, "speech_pause", None)
+        if sp is None:
+            return
+        self.speech_pause = None
+        self.resume_held = None
+        if getattr(self, "overlay_last", None) and self.overlay_last.get("paused"):
+            self.show(None, paused=False)
+        if getattr(self, "phone", None):
+            self.phone.live("state", {"paused": False})
+        if self.dark or self.exit.is_set():
+            return
+        if not self.dark_held:
+            return
+        if not cut:
+            now = time.time()
+            total_paused = float(sp.get("total_paused") or 0.0)
+            if sp.get("phase") in ("pausing", "paused") and sp.get("paused_mono") is not None:
+                total_paused += max(0.0, time.monotonic() - sp["paused_mono"])
+            self.pause_catchup = {
+                "paused_at": sp.get("first_paused_at") or sp.get("paused_at") or now,
+                "resumed_at": sp.get("resumed_at") or now,
+                "paused_seconds": max(1.0, round(total_paused, 1)),
+                "finished_text": (finished_text or "")[:400],
+            }
+        self._release_dark_held()
 
     @staticmethod
     def _is_talk_key_guide(guide):
@@ -4066,8 +4238,10 @@ class Companion:
                 self.speech_gap_handle = None
         if state:
             self.overlay_last = {"state": state, **fields}
+            if state != "speaking":
+                self.overlay_last.pop("paused", None)
         elif self.overlay_last:
-            for key in ("activity", "retrying"):
+            for key in ("activity", "retrying", "paused"):
                 if key in fields:
                     self.overlay_last[key] = fields[key]
         if self.overlay and self.overlay.returncode is None:
@@ -5389,13 +5563,15 @@ class Companion:
         if source in ("spoken", "typed") and "mail" not in seen:
             seen["mail"] = None
             with contextlib.suppress(TimeoutError):
-                seen["mail"] = await asyncio.wait_for(self.mail(held_mail, time.time(), bool(self.dark) and not client),
-                                                      MAILBOX_SECONDS)
+                seen["mail"] = await asyncio.wait_for(
+                    self.mail(held_mail, time.time(), (bool(self.dark) or self.speech_pause is not None) and not client),
+                    MAILBOX_SECONDS)
         if seen.get("mail") and not seen["mail"][0]:  # The focus ended, maybe outside Rook: its mark goes.
             self.clear_held_notice("focus")
         warm_ms = await self.wait_agent_ready()
         owed_read = None
-        if self.held_note is not None and source in ("spoken", "typed") and not self.dark and not client:
+        if (self.held_note is not None and source in ("spoken", "typed")
+                and not self.dark and self.speech_pause is None and not client):
             owed_read = await self.owed()  # Before the report is taken: no await may come between the two.
         prefs_before = self.prefs_stamp
         if self.prefs_stamp is not None and (stamp := prefs_stat()) != self.prefs_stamp:
@@ -5417,7 +5593,7 @@ class Companion:
         # along names its work entries, also one that came in during the awaits above. Only while news can go along.
         seen["work"] = {}
         if ("call" in seen and (seen["call"] or seen["call"] is None) and self.voice and self.voice.returncode is None
-                and not self.dark):
+                and not self.dark and self.speech_pause is None):
             seen["work"] = await asyncio.to_thread(self.unheard_by_thread)
         if self.switching or not self.agent or self.agent.returncode is not None or self.warming:
             # Item 10: a live switch or agent close happened during the reads above; wait until ready and warmed.
@@ -5432,7 +5608,8 @@ class Companion:
             act()
         # Take the held report only after every await succeeds, with no await before registration and send.
         owed = None
-        if self.held_note is not None and source in ("spoken", "typed") and not self.dark and not client:
+        if (self.held_note is not None and source in ("spoken", "typed")
+                and not self.dark and self.speech_pause is None and not client):
             report, self.held_note = self.held_note, None
             mail = self.startup_mail()  # Never waits: a refresh still running follows later as its own note.
             owed = owed_read if owed_read is not None or not self.journal else NO_NOTICES
@@ -5442,7 +5619,8 @@ class Companion:
         # turn to its end, and goes back to the queue otherwise. Unread, a focus lock counts as set.
         # With no voice running, the turn cannot be heard, so nothing goes along to come straight back.
         riding = (self.take_along(seen["call"], not seen.get("mail") or bool(seen["mail"][0]))
-                  if source in ("spoken", "typed") and not self.dark and not client and "call" in seen
+                  if source in ("spoken", "typed") and not self.dark and self.speech_pause is None
+                  and not client and "call" in seen
                   and self.voice and self.voice.returncode is None else [])
         along_told, along_work = [], []  # Each finish names its finished work entries, read above, once.
         for at, event, item_text, extra in riding:
@@ -5457,7 +5635,8 @@ class Companion:
         # hears this turn to its end, and back to the queue otherwise. Taken with no await, as above: from the queue,
         # and from the stamp of the run he joins, which may tell it now.
         noted, took_news = [], False
-        if (self.cut_note and self.cut_note.get("entries") and source in ("spoken", "typed") and not self.dark
+        if (self.cut_note and self.cut_note.get("entries") and source in ("spoken", "typed")
+                and not self.dark and self.speech_pause is None
                 and self.cut_note.get("take", True) and not client and self.voice and self.voice.returncode is None):
             # A message deliver_one holds mid-hand-over is not taken: it comes back through the queue.
             keys, head = set(self.cut_note["entries"]), self.deliver_head
@@ -6886,13 +7065,18 @@ class Companion:
         for done in self.auditions.values():  # A stopped audition line was heard only as far as it went.
             done.done() or done.set_result({"stopped": True})
         self.auditions.clear()
-        if (self.voice_id or self.voice_texts) and self.voice and self.voice.returncode is None:
+        if (self.voice_id or self.voice_texts or self.speech_pause) and self.voice and self.voice.returncode is None:
             self.voice_id = None
             send(self.voice, {"type": "stop"})
         if self.voice_texts:
             self.voice_texts.clear()
             self.show(None, caption="")
+        self.playing_item = None
+        self.alarm_items = frozenset()
         self.side_items = frozenset()
+        self.pause_catchup = None
+        if self.speech_pause is not None:
+            self._finish_speech_pause(cut=True)
         self.restore_media_duck()
 
     def unmark(self, said=True):
@@ -7893,6 +8077,9 @@ class Companion:
         if self.latest_turn not in self.pending_turns and self.replay_task is None:
             if heard:
                 self.show("result", details=self.last_reply.get("details"))
+            if self.speech_pause is not None and not self.voice_texts and self.voice_id is None:
+                finished_text = " ".join(piece[0] for piece in self.reply_said.values() if piece and piece[0])
+                self._finish_speech_pause(finished_text=finished_text, cut=bool(message.get("error") or not heard))
             answered, self.answered = self.answered, None
             if heard and not message.get("error") and not opened_video and answered and answered == self.latest_turn \
                     and self.listen_after_wanted():
@@ -7991,23 +8178,71 @@ class Companion:
                 if (isinstance(level, (int, float)) and not isinstance(level, bool) and math.isfinite(level)
                         and message.get("id") in self.playing
                         and self.overlay_last.get("state") == "speaking"
+                        and not self.speech_paused_ui()
                         and not self.recording and not self.talking()):
                     scaled = 0.0 if level < SPEECH_SILENCE_RMS else min(1.0, float(level) * SPEECH_LEVEL_GAIN)
                     self.speech_level_at = time.monotonic()
                     self.show(None, level=round(scaled, 4))
                 continue
+            if message.get("event") == "paused":
+                sp = self.speech_pause
+                if (isinstance(sp, dict) and sp.get("item") == message.get("id")
+                        and sp.get("seq") == message.get("seq")
+                        and message.get("id") in self.playing):
+                    sp["phase"] = "paused"
+                    sp["frame"] = message.get("frame")
+                    sp["rate"] = message.get("rate")
+                    sp["paused_mono"] = message.get("at") or time.monotonic()
+                    sp["paused_at"] = time.time()
+                    self.restore_media_duck()
+                    self.show(None, paused=True, level=0.0)
+                    if self.phone:
+                        self.phone.live("state", {"paused": True})
+                    self.log("speech_paused", item=sp["item"], frame=sp["frame"], rate=sp["rate"])
+                continue
+            if message.get("event") == "resumed":
+                sp = self.speech_pause
+                if (isinstance(sp, dict) and sp.get("item") == message.get("id")
+                        and sp.get("seq") == message.get("seq")):
+                    now_mono = message.get("at") or time.monotonic()
+                    now_wall = time.time()
+                    sp["total_paused"] = float(sp.get("total_paused") or 0.0) + max(
+                        0.0, now_mono - float(sp.get("paused_mono") or now_mono))
+                    sp["resumed_at"] = now_wall
+                    sp["phase"] = "resumed"
+                    frame = message.get("frame")
+                    rate = message.get("rate") or 24000
+                    sp["frame"] = frame
+                    sp["rate"] = rate
+                    played_s = max(0.0, frame / rate) if frame is not None and rate > 0 else 0.0
+                    self.speech_started = (sp["item"], now_wall - played_s, now_mono - played_s)
+                    item_text = self.voice_texts.get(sp["item"], "")
+                    total_s = (self.speech_length[1] if self.speech_length and self.speech_length[0] == sp["item"]
+                               else sp.get("caption_seconds") or len(item_text) * self.speech_rate)
+                    left_s = max(0.1, round(total_s - played_s, 2))
+                    self.show(None, paused=False, seconds=round(total_s, 2), seconds_left=left_s)
+                    if hasattr(self, "loop") and getattr(self, "speech_gap_handle", None) is None:
+                        self.speech_gap_handle = self.loop.call_later(0.15, self.keep_speaking_level)
+                    if self.phone:
+                        self.phone.live("state", {"paused": False})
+                    self.log("speech_resumed", item=sp["item"], paused_seconds=round(sp["total_paused"], 1), frame=frame)
+                continue
             if problem := message.get("medium_voice"):  # A fallback to the small voice, or a medium stream that broke.
                 self.medium_problems = (self.medium_problems[0] + 1, problem)
                 self.log("medium_voice", problem=problem, count=self.medium_problems[0])
-            text = self.voice_texts.get(message.get("id"))
+            item_id = message.get("id")
+            is_alarm = bool(message.get("alarm")) or item_id in self.alarm_items
+            text = self.voice_texts.get(item_id)
             # A Shift+left-click replay's speech is no turn's either: no journal row, and it asks the owner nothing.
-            is_thought = (message.get("id") in self.thought_items or message.get("id") in self.replay_items
-                          or message.get("id") in self.side_items)  # A side answer's speech is no turn's either.
+            is_thought = (item_id in self.thought_items or item_id in self.replay_items
+                          or item_id in self.side_items or is_alarm)  # A side answer or alarm is no turn's either.
             if message.get("event") == "length":  # The item's real length, known long before its end.
+                if is_alarm:
+                    continue
                 started = self.speech_started
                 if text:
-                    self.speech_length = (message.get("id"), message["seconds"])
-                if text and started and started[0] == message.get("id") and message.get("id") in self.playing:
+                    self.speech_length = (item_id, message["seconds"])
+                if text and started and started[0] == item_id and item_id in self.playing and not self.speech_paused_ui():
                     # The caption follows the voice from here, so it ends with the voice.
                     self.show(None, seconds=message["seconds"],
                               seconds_left=round(message["seconds"] - (time.time() - started[1]), 2))
@@ -8015,33 +8250,38 @@ class Companion:
             if message.get("event") == "start":
                 if text is None:  # A late start of a piece a cut dropped: it never plays, and marks no turn as speaking.
                     continue
-                self.playing.add(message.get("id"))
+                self.playing.add(item_id)
+                if is_alarm:
+                    if text and not self.speech_paused_ui():
+                        self.show(None, caption=text, seconds=round(len(text) * self.speech_rate, 2))
+                    continue
+                self.playing_item = item_id
                 rt_items = getattr(self, "_rt_voice_items", None)
-                if isinstance(rt_items, dict) and (rt_item := rt_items.pop(message.get("id"), None)) is not None:
+                if isinstance(rt_items, dict) and (rt_item := rt_items.pop(item_id, None)) is not None:
                     rt_seq, rt_began = rt_item
                     play_ms = round((time.monotonic() - rt_began) * 1000)
                     if rt_seq == getattr(self, "_rt_turn_seq", 0) and getattr(self, "_rt_first_audio_play_ms", None) is None:
                         self._rt_first_audio_play_ms = play_ms
                     if rt_seq <= getattr(self, "_rt_turn_logged_seq", 0):
                         self.log("realtime_audio_start", turn_seq=rt_seq, first_audio_play_ms=play_ms)
-                if self.stamp and message.get("id") in self.stamp.get("said", ()):
+                if self.stamp and item_id in self.stamp.get("said", ()):
                     self.stamp.setdefault("began", True)  # The owner begins to hear it, unless a give-back came first.
-                self.speech_started = (message.get("id"), time.time(), time.monotonic())
+                self.speech_started = (item_id, time.time(), time.monotonic())
                 if not is_thought and self.latest_turn is not None and self.speech_turn != self.latest_turn:
                     self.speech_turn = self.latest_turn
                     self.journal_write("speech", self.latest_turn, "started")
                     if self.stamp and self.stamp.get("notices") and self.stamp["turn"] == self.latest_turn:
                         self.journal_write("partly", self.stamp["notices"])  # The owner may hear part, if it ends early.
-                self.note_speech_event(message.get("id"), started=True)
-                if message.get("id") in self.auditions and (shown := self.audition_guides.pop(message["id"], None)):
+                self.note_speech_event(item_id, started=True)
+                if item_id in self.auditions and (shown := self.audition_guides.pop(item_id, None)):
                     self.guide(shown)
-                if self.staged_item is not None and message.get("id") == self.staged_item:
+                if self.staged_item is not None and item_id == self.staged_item:
                     self.reveal_scene(self.staged)
-                if (slide := self.voice_shows.get(message.get("id"))) is not None:
-                    self.voice_shows = {k: v for k, v in self.voice_shows.items() if k != message.get("id")}
+                if (slide := self.voice_shows.get(item_id)) is not None:
+                    self.voice_shows = {k: v for k, v in self.voice_shows.items() if k != item_id}
                     self.stop_loop()  # The names still waiting light on the slide they belong to, before it moves on.
                     self.show_slide(slide)
-                if (step := self.voice_steps.pop(message.get("id"), None)) is not None:
+                if (step := self.voice_steps.pop(item_id, None)) is not None:
                     self.stop_loop()  # A mark wins over the loop.
                     if isinstance(step, tuple):  # Several names in one sentence: each lights as the voice says it.
                         self.step_left = list(step)
@@ -8049,43 +8289,67 @@ class Companion:
                             self.light_in_turn(len(text or "") * self.speech_rate))
                     else:
                         self.light_step(step)
-                elif self.step_loop and self.step_loop[0] == message.get("id"):
+                elif self.step_loop and self.step_loop[0] == item_id:
                     self.step_task = self.loop.create_task(self.loop_steps(self.step_loop[1]))
                     self.step_loop = None
                 if text:
                     self.show(None, caption=text, seconds=round(len(text) * self.speech_rate, 2))
                 continue
+            if is_alarm:
+                self.alarm_items = self.alarm_items - {item_id}
+                self.playing.discard(item_id)
+                if text is not None:
+                    del self.voice_texts[item_id]
+                    if not self.voice_texts and not self.speech_paused_ui():
+                        self.show(None, caption="")
+                if not self.speech_paused_ui():
+                    self.maybe_restore_media_duck(after_speech=True)
+                continue
             if is_thought and isinstance(self.thought_items, set):
-                self.thought_items.discard(message.get("id"))
-            self.side_items = self.side_items - {message.get("id")}
-            if self.staged_item is not None and message.get("id") == self.staged_item:  # It ended with no start.
+                self.thought_items.discard(item_id)
+            self.side_items = self.side_items - {item_id}
+            if self.staged_item is not None and item_id == self.staged_item:  # It ended with no start.
                 self.reveal_scene(self.staged, fallback=True)
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
-                self.take_cut_note("failed", message.get("id"))
-                if self.stamp and message.get("id") in self.stamp.get("said", ()) and any(
+                self.take_cut_note("failed", item_id)
+                if self.stamp and item_id in self.stamp.get("said", ()) and any(
                         entry[1] in BATCHED for entry in (*self.stamp.get("along", ()), *self.stamp.get("news", ()))):
                     self.stamp["speech_failed"] = True
                 self.unmark(said=False)
-            was_playing = message.get("id") in self.playing
+            was_playing = item_id in self.playing
             if was_playing:  # Playback of this item ended, finished or stopped.
-                self.playing.discard(message["id"])
+                self.playing.discard(item_id)
+                if self.playing_item == item_id:
+                    self.playing_item = None
                 self.spoke_at = time.time()
                 if not is_thought:
                     self.asked = bool(text) and asks(text)
-            if (heard := self.auditions.pop(message.get("id"), None)) and not heard.done():
+            if (heard := self.auditions.pop(item_id, None)) and not heard.done():
                 heard.set_result(message)
             if text is not None:
-                del self.voice_texts[message["id"]]
-                self.note_speech_event(message.get("id"), started=False)
+                del self.voice_texts[item_id]
+                self.note_speech_event(item_id, started=False)
                 # An item the fallback voice spoke, or one cut short, says nothing of this voice's pace.
                 if message.get("seconds") and not message.get("error") and not problem:
                     self.speech_rate += (message["seconds"] / len(text) - self.speech_rate) * 0.3
-                if not message.get("error") and (piece := self.reply_said.get(message["id"])) and piece[1] is None:
+                if not message.get("error") and (piece := self.reply_said.get(item_id)) and piece[1] is None:
                     piece[1] = (text, "", "")  # Played to its end.
                 if not self.voice_texts:
                     if not self.flush_pending_thought():
                         self.show(None, caption="")
-            if self.voice_id is not None and message.get("id") == self.voice_id:
+            if (isinstance(self.speech_pause, dict) and self.speech_pause.get("item") == item_id
+                    and self.speech_pause.get("phase") in ("pausing", "paused", "resuming")):
+                # Item finished or errored before a pause/resume ack settled: completion wins over late pause.
+                if not self.voice_texts and self.voice_id in (None, item_id):
+                    finished_text = " ".join(piece[0] for piece in self.reply_said.values() if piece and piece[0])
+                    self._finish_speech_pause(finished_text=finished_text, cut=bool(message.get("error")))
+                else:
+                    self.speech_pause["phase"] = "resumed"
+                    if self.overlay_last.get("paused"):
+                        self.show(None, paused=False)
+                    if self.phone:
+                        self.phone.live("state", {"paused": False})
+            if self.voice_id is not None and item_id == self.voice_id:
                 self.voice_id = None
                 if self.stream_prefix is not None:
                     if self.latest_turn not in self.pending_turns:
@@ -8691,6 +8955,17 @@ class Companion:
             return {**self.dark_request("status", ""), **await self.held_answer()}
         if verb == "dark":
             return await self.dark_off() if arg.strip() == "off" else self.dark_request(arg.strip(), body.strip())
+        if verb == "speech":
+            action = arg.strip()
+            if action == "pause":
+                return self.pause_speech()
+            if action == "resume":
+                return self.resume_speech()
+            if action == "toggle":
+                return self.toggle_speech_pause()
+            if action == "status":
+                return {"ok": True, **self.speech_pause_status()}
+            return {"ok": False, "error": f"Unknown speech action {action!r}."}
         if verb == "idle":  # relay.py daily-restart restarts Rook only when idle says so.
             # A turn held only because the owner is away does not count: the next Rook keeps its text.
             # relay.py restart waits only until busy is empty: no recording, turn, warm-up or speech.
@@ -9239,9 +9514,10 @@ class Companion:
         return None if answer == "deliver" else "dark" if reason in ("dark", "report") else True
 
     def dark_states(self):
-        """Dark, an explicit hold on updates, hands-off mode and an owed morning report, as delivery() takes them."""
-        return {"dark": self.gone_dark(), "hold": bool(self.dark) and bool(self.dark.get("hold")),
-                "handsoff": self.handsoff(), "report": bool(self.morning_ids)}
+        """Dark, an explicit hold on updates, hands-off mode, an owed morning report, and speech pause, as delivery() takes them."""
+        paused = getattr(self, "speech_pause", None) is not None
+        return {"dark": self.gone_dark(), "hold": (bool(self.dark) and bool(self.dark.get("hold"))) or paused,
+                "handsoff": self.handsoff(), "report": bool(self.morning_ids), "paused": paused}
 
     def own_hold(self, at, item, plugin_age=0.0, **more):
         """What holds a waiting turn, by delivery() and the latest values delivery read, other than a busy Rook or the
@@ -9268,14 +9544,17 @@ class Companion:
         queue = ([head] if head else []) + (inbox.entries() if inbox is not None and (
             head or getattr(self, "delivering", False)) else [])
         head_held = False
+        held_reason = "paused" if not self.dark and getattr(self, "speech_pause", None) is not None else "dark"
         for n, (at, item) in enumerate(queue):
             first = n == 0 and head is not None
             reason = self.own_hold(at, item, time.monotonic() - self.deliver_started if first else 0.0,
                                    **({"away": False} if present else {}))
+            if reason == "dark":
+                reason = held_reason
             head_held = head_held or first and bool(reason)
             if reason or not first and head_held:
                 entries.append((at, item, reason or "queue"))
-        entries += [(at, item, "dark") for at, item in getattr(self, "dark_held", ())]
+        entries += [(at, item, held_reason) for at, item in getattr(self, "dark_held", ())]
         entries += [(at, item, "focus") for at, item in self.shows_held]
         stamp = self.stamp if isinstance(self.stamp, dict) else {}  # Taken along by a turn he has not heard yet.
         entries += [(at, (event, text, *extra), "along") for at, event, text, extra in stamp.get("along", ())]
@@ -9578,6 +9857,9 @@ class Companion:
                 self.handsoff_wake_at = time.time() + HANDSOFF_WAKE_SECONDS
                 self.handsoff_key_from = time.monotonic() + HANDSOFF_KEY_GRACE_SECONDS
         self.dark = {"since": since, "until": until, "hold": command == "hold", **mode}
+        if command in ("on", "handsoff") and getattr(self, "speech_pause", None) is not None:
+            # Set self.dark first so stop_voice() keeps dark_held held instead of releasing it.
+            self.stop_voice()
         if self.phone:
             self.phone.live("state", {"dark": self.gone_dark()})
         write_private(STATE / "dark.json", self.dark)
@@ -9675,6 +9957,9 @@ class Companion:
         self.log("dark_off", reason=reason, seconds=round(ended - since), held=len(self.dark_held), hold=hold,
                  brief=brief)
         self.dark_screen(False)
+        if getattr(self, "speech_pause", None) is not None and not brief:
+            # Speech pause still holds updates until resumed speech finishes; keep dark_held in place.
+            return
         held, self.dark_held = self.dark_held, []
         if brief:
             # News still queued, such as behind a task timer that runs now, is told too. Timers stay queued.
@@ -9767,6 +10052,9 @@ class Companion:
             if not self.end_handsoff("owner"):
                 return {"ok": False, "error": "The morning report could not be written, so hands-off mode goes on."}
             return {"ok": True, "was": was}
+        if getattr(self, "speech_pause", None) is not None:
+            self.end_dark("owner")
+            return {"ok": True, "was": was, "speech_paused": True}
         call = self.dark_call
         if call not in self.pending_turns:
             self.end_dark("owner")
@@ -9836,6 +10124,15 @@ class Companion:
             self.fire_repeats(now)
             prev_tick = self.timer_tick_at or self.started
             gap = now - prev_tick > RESUME_GAP_THRESHOLD
+            sp = getattr(self, "speech_pause", None)
+            if isinstance(sp, dict) and sp.get("phase") == "paused":
+                mono = time.monotonic()
+                if gap or mono - self.speech_pause_check_at >= 10.0:
+                    self.speech_pause_check_at = mono
+                    locked = await self.screen_locked()
+                    if (locked or gap) and not sp.get("away_logged"):
+                        sp["away_logged"] = True
+                        self.log("speech_paused_away", locked=bool(locked), gap=bool(gap))
             due = sorted((timer for timer in self.timers if timer["due"] <= now), key=lambda timer: timer["due"])
             for timer in due:
                 if timer["due"] < self.started or (gap and prev_tick < timer["due"] <= now):
@@ -9905,7 +10202,7 @@ class Companion:
                 self.timers.append(timer)
                 self.log("timer_repeat", repeat=repeat["id"], timer=timer["id"])
 
-    def _speak_timer_line(self, line):
+    def _speak_timer_line(self, line, alarm=True):
         """Speak one timer announcement line, or show it as a caption when the voice is off. Return spoken bool."""
         away_routed = bool(self.phone and self.phone.is_away_routed())
         spoken = bool(self.voice) and self.voice.returncode is None and not away_routed
@@ -9913,8 +10210,10 @@ class Companion:
             # Its own id, not voice_id, so the line queues behind any speech and leaves the turn's state alone.
             item = str(uuid4())
             self.voice_texts[item] = line
-            self.send_speech({"type": "speak", "id": item, "text": line})
-        else:
+            if alarm:
+                self.alarm_items = self.alarm_items | {item}
+            self.send_speech({"type": "speak", "id": item, "text": line, **({"alarm": True} if alarm else {})})
+        elif not self.speech_paused_ui():
             self.show(None, caption=line, seconds=round(len(line) * self.speech_rate, 2))
             self.loop.call_later(15, lambda: None if self.voice_texts else self.show(None, caption=""))
         return spoken and self.voice_muted == "off"
@@ -9928,7 +10227,7 @@ class Companion:
             if is_short_timer(timer) and late >= self.short_timer_stale_seconds and not away:
                 reason = "you were on a call" if timer.get("call") else "I was busy"
                 line = stale_timer_line(timer, late, reason)
-                spoken = self._speak_timer_line(line)
+                spoken = self._speak_timer_line(line, alarm=False)
                 self.timers.remove(timer)
                 if self.journal and (deleted := self.journal_write("delete_timer", timer["id"])):
                     self.write_late(deleted, "delete_timer", (timer["id"],))
@@ -10366,6 +10665,16 @@ class Companion:
                 return {"ok": True, "granted": False, "waiting": True,
                         "busy": self.restart_blockers(for_id=pending["id"]) or ["another restart"]}
             busy = self.restart_blockers(for_id=token)
+            if (kind == "restart" and getattr(self, "speech_pause", None) is not None
+                    and self.speech_pause.get("phase") in ("pausing", "paused")
+                    and not [b for b in busy if b != "speech"]):
+                # Settle paused speech into a clean cut so a deploy restart never hangs silently.
+                paused_item = self.speech_pause.get("item")
+                self.log("speech_pause_cut_for_restart", who=who, reason=reason)
+                self.stop_voice()
+                if paused_item is not None:
+                    self.playing.discard(paused_item)
+                busy = self.restart_blockers(for_id=token)
             if kind == "daily" and not busy:
                 if not (self.holding or self.inbox.empty() and not self.delivering):
                     busy.append("a queued message")
@@ -11948,6 +12257,10 @@ class Companion:
                     self.loop.create_task(self.quick_type_request("toggle"))
             case "interrupt":
                 self.silence_or_stop()
+            case "pause":
+                self.pause_speech()
+            case "resume":
+                self.resume_speech()
             case "debug_replay":
                 if message.get("shift", helper) or self.shift_held():
                     self.toggle_replay()
@@ -12815,11 +13128,11 @@ class Companion:
         if self.slide_held is not None:
             self.slide_held.append(message)
             return
-        if self.voice_muted == "off":
+        if self.voice_muted == "off" and not self.speech_paused_ui() and not message.get("alarm"):
             self.begin_media_duck()
         text = message["text"]
         message = {**message, "text": speech.unstale(text), "read": round(max(0.4, len(text) * self.speech_rate), 2)}
-        if self.speech_held is not None:
+        if self.speech_held is not None and not message.get("alarm"):
             self.speech_held.append(message)
         else:
             send(self.voice, message)
@@ -12830,6 +13143,13 @@ class Companion:
         for message in held or ():
             if message.get("id") in self.voice_texts and self.voice and self.voice.returncode is None:
                 send(self.voice, message)
+        if self.resume_held is not None:
+            cmd, self.resume_held = self.resume_held, None
+            sp = getattr(self, "speech_pause", None)
+            if (isinstance(sp, dict) and sp.get("phase") == "resuming"
+                    and sp.get("item") == cmd.get("id") and sp.get("seq") == cmd.get("seq")
+                    and self.voice and self.voice.returncode is None):
+                send(self.voice, cmd)
 
     def begin_media_duck(self):
         """Pause a playing video and smoothly duck music when desk speech begins, only after crash recovery."""
@@ -14801,7 +15121,8 @@ class Companion:
                         else:
                             others = batch[1:]
                             if event == "back" or others or event in BATCHED and (
-                                    time.time() - arrived > BATCH_AFTER_SECONDS or self.dark_ended):
+                                    time.time() - arrived > BATCH_AFTER_SECONDS or self.dark_ended
+                                    or self.pause_catchup):
                                 return await self.hand_over_batch([(arrived, (event, text, *extra))] + others, away,
                                                                   listed)
                             try:
@@ -14840,6 +15161,14 @@ class Companion:
         for item, piece in dropped:
             piece[1] = self.split_piece(item, piece[0])
         self.cut_note = {"at": time.time(), "turn": self.latest_turn, "why": why, "said": self.reply_said}
+        sp = getattr(self, "speech_pause", None)
+        if isinstance(sp, dict) and sp.get("item") in self.reply_said:
+            total_p = float(sp.get("total_paused") or 0.0)
+            if sp.get("phase") in ("pausing", "paused") and sp.get("paused_mono") is not None:
+                total_p += max(0.0, time.monotonic() - sp["paused_mono"])
+            if total_p >= 0.5 or sp.get("phase") in ("pausing", "paused"):
+                self.cut_note.update(paused_at=sp.get("first_paused_at") or sp.get("paused_at") or self.cut_note["at"],
+                                     paused_seconds=max(1.0, round(total_p, 1)))
         stamp = self.stamp
         if why == "cut" and stamp and self.latest_turn in stamp.get("turns", ()):
             along, news = stamp.get("along", ()), stamp.get("news", ())
@@ -14857,7 +15186,16 @@ class Companion:
             return "", "", text
         length = (self.speech_length[1] if self.speech_length and self.speech_length[0] == item
                   else len(text) * self.speech_rate)
-        place = len(text) * (time.monotonic() - started[2]) / length if length > 0 else 0
+        sp = getattr(self, "speech_pause", None)
+        if (isinstance(sp, dict) and sp.get("item") == item
+                and sp.get("phase") in ("pausing", "paused", "resuming")):
+            if sp.get("frame") is not None and sp.get("rate"):
+                elapsed = max(0.0, sp["frame"] / sp["rate"])
+            else:
+                elapsed = max(0.0, float(sp.get("paused_mono") or time.monotonic()) - started[2])
+        else:
+            elapsed = max(0.0, time.monotonic() - started[2])
+        place = len(text) * elapsed / length if length > 0 else 0
         sentences, end = re.split(r"(?<=[.!?])\s+", text), 0
         for index, sentence in enumerate(sentences):
             end += len(sentence)
@@ -14956,6 +15294,11 @@ class Companion:
                          + f'"{middle}"')
         if unheard:
             lines.append(render(f"{OWNER_START} did not hear: ") + f'"{unheard}"')
+        if cut.get("paused_seconds"):
+            lines.append(render(
+                f"{OWNER_START} had paused your speech at {relay.time_of_day(cut['paused_at'], seconds=True)} "
+                f"(paused for {relay.span(cut['paused_seconds'])}) before cutting it off."
+            ))
         if cut.get("news") and cut.get("taken"):
             lines.append(render(f"That answer carried messages that waited. They count as told once {OWNER} hears "
                                 f"this answer to its end. Tell {pn('him')} only the part {pn('he')} missed, if it still "
@@ -14974,7 +15317,17 @@ class Companion:
         if items:
             (first, text), rest = items[0], [text for _, text in items[1:]]
             started = self.speech_started if self.speech_started and self.speech_started[0] == first else None
-            played = time.time() - started[1] if started else 0
+            sp = getattr(self, "speech_pause", None)
+            if (isinstance(sp, dict) and sp.get("item") == first
+                    and sp.get("phase") in ("pausing", "paused", "resuming")):
+                if sp.get("frame") is not None and sp.get("rate"):
+                    played = max(0.0, sp["frame"] / sp["rate"])
+                elif started:
+                    played = max(0.0, float(sp.get("paused_mono") or time.monotonic()) - started[2])
+                else:
+                    played = 0
+            else:
+                played = time.time() - started[1] if started else 0
             sentences, heard = re.split(r"(?<=[.!?])\s+", text), 0
             while heard < len(sentences) and len(" ".join(sentences[:heard + 1])) * self.speech_rate <= played:
                 heard += 1
@@ -14989,6 +15342,8 @@ class Companion:
             return SPEECH_GAP_SECONDS
         if not self.spoke_at:
             return 0
+        if getattr(self, "pause_catchup", None) and not self.asked:
+            return 0.0
         return max(0.0, (QUESTION_GAP_SECONDS if self.asked else SPEECH_GAP_SECONDS) - (time.time() - self.spoke_at))
 
     async def hand_over_batch(self, batch, away=0.0, listed=LIST_UNREAD):
@@ -15000,8 +15355,11 @@ class Companion:
         deliver() so."""
         rest = batch[1:]
         back = self.dark_ended if any(item[0] == "back" for _, item in batch) else None
+        catchup = None if back else getattr(self, "pause_catchup", None)
         if back:  # Dark counts as time away, so news it held is not old news.
             away = max(away, time.time() - back[0])
+        elif catchup:
+            away = max(away, float(catchup.get("paused_seconds") or 0.0))
         items = await self.news_items(batch, away)
         if items is None:
             self.inbox.requeue_first(rest)
@@ -15013,7 +15371,8 @@ class Companion:
             items[at], work_ids, read = (arrived, event, told, extra), [*work_ids, *(ids or ())], read or ids is not None
         if items or back:
             text, told, owed = await self.news_turn(items, back, has_cut=bool(
-                self.cut_news_notes and any((a, e, t) in self.cut_news_notes for a, e, t, _ in news)))
+                self.cut_news_notes and any((a, e, t) in self.cut_news_notes for a, e, t, _ in news)),
+                catchup=catchup)
         # Every read above awaited: the owner may have come in, or dark or a hold begun. Then nothing is handed over. A
         # turn that ends dark or a hold read the notices it is owed (news_turn), so it counts as a read too.
         if self.handing_over(batch[0][1][0], read=read or bool(back)) is not None:
@@ -15037,6 +15396,10 @@ class Companion:
                                                              for arrived, event, _, _ in items], back=bool(back))
             if back:
                 self.dark_ended = None
+            if catchup:
+                self.pause_catchup = None
+        elif catchup:
+            self.pause_catchup = None
         for arrived, item in batch:  # deliver() forgets the first again, which changes nothing.
             self.inbox.done(arrived, item[0], item[1])
         return False
@@ -15069,7 +15432,7 @@ class Companion:
                 items.append((arrived, event, text, extra))
         return items
 
-    async def news_turn(self, items, back, has_cut=False):
+    async def news_turn(self, items, back, has_cut=False, catchup=None):
         """Return (text, told, owed) for messages that waited: the words that say how to tell them, then each message as
         it came; the report the owner is still owed, when Rook comes back; and its notices. back is (since, ended, hold)
         when dark or a hold on updates ended, else None. A startup report among the items becomes the startup turn's
@@ -15104,6 +15467,14 @@ class Companion:
                     + ("Your report after a restart is part of this brief: give it in this one summary, never as a "
                        "second answer. " if reports else "")
                     + f"When none still matters, say in a few words that {ok} needs {pn('him')}.")
+        elif catchup:
+            span = (f"for {relay.span(catchup['paused_seconds'])} "
+                    f"(from {relay.time_of_day(catchup['paused_at'])} to {relay.time_of_day(catchup['resumed_at'])})")
+            finished = f'\nWhat you just finished saying: "{catchup["finished_text"]}"' if catchup.get("finished_text") else ""
+            lead = (f"{OWNER_START} paused your speech {span}, then resumed and heard the rest of your answer. "
+                    f"{relay.words(count).capitalize()} message{'s' if count != 1 else ''} arrived while your speech "
+                    f"was paused, what needs {OWNER} first, then oldest first. Give {OWNER} one short catch-up about "
+                    f"what still matters, or answer PASS if none does.{finished}")
         elif all(now - arrived <= BATCH_AFTER_SECONDS for arrived, *_ in items):  # Fresh news that came together.
             lead = (f"{relay.words(count).capitalize()} messages came in together just now, what needs {OWNER} first. "
                     f"Give {OWNER} one answer about all of them: first what needs {pn('him')}, then the updates.")
@@ -15855,7 +16226,7 @@ class Companion:
                     router.handle({**event, "type": kind})
                 elif kind in ("mode_session", "mode_commit", "companion_changed", "panel_applied", "panel_close",
                               "panel_request", "peek_parked", "peek_applied", "quick_key_armed", "quick_key_refused", "quick_key",
-                              "permission", "interrupt", "debug_replay", "loop_click", "answer_closed",
+                              "permission", "interrupt", "pause", "resume", "debug_replay", "loop_click", "answer_closed",
                               "shown", "closed", "show_error", "open_media", "rendered"):
                     self.panel_event({**event, "event": kind}, helper=True)
         finally:

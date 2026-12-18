@@ -11,6 +11,7 @@ This one guide covers speech, UI copy, technical writing, and marketing copy. Th
 ## The voice
 
 - Out loud, the same voice holds: plain words, a named actor, specific facts, and none of the banned patterns below. Contractions and short spoken sentences are fine.
+- When a catch-up turn says the user paused your speech, treat the pause naturally and give one brief summary of what arrived while paused without repeating the answer you just finished. If a cut note says they paused your speech before cutting it off, trust the heard and unheard split and answer only what they asked next.
 - Talk, do not announce. "Using code, we build the list of actions. The model picks one from that list." Not "Code builds the list. The model only picks from it."
 - Keep the articles. "The model", "a receipt", "the list". Dropping them turns a sentence into a headline, and headline voice is the main tell.
 - Name the actor. "The server rejects it" beats "it is rejected". "I built this" beats "this was built".

@@ -3015,6 +3015,13 @@ def _term_css():
                         color: {_hex(PALE_GOLD)}; font-family: {family}; font-size: 13px; font-weight: 600; }}
     button.stop-pill:hover {{ background-color: rgba({amber}, 0.18); border-color: {_hex(PALE_GOLD)}; }}
     button.stop-pill:active {{ opacity: 0.78; }}
+    button.pause-icon {{ background: none; border: none; box-shadow: none; padding: 0;
+                         min-width: 56px; min-height: 56px; border-radius: 28px;
+                         opacity: 1.0; transition: opacity 120ms ease-out; }}
+    button.pause-icon.is-paused {{ opacity: 0.6; }}
+    button.pause-icon.is-paused:hover {{ opacity: 1.0; }}
+    button.pause-icon:active {{ opacity: 0.78; }}
+    button.pause-icon:focus-visible {{ outline: 2px solid {_hex(PALE_GOLD)}; outline-offset: -2px; }}
     """
 
 
@@ -3039,6 +3046,13 @@ def _rail_css():
     .rail button.stop-pill { background-color: rgba(24, 24, 29, 0.96); border: 1px solid rgba(242, 178, 71, 0.65);
                              border-radius: 10px; padding: 4px 12px; color: #ffe9b4; font-size: 13px; font-weight: 600; }
     .rail button.stop-pill:hover { background-color: #2c261d; border-color: #ffe9b4; color: #ffe9b4; }
+    .rail button.pause-icon { background: none; border: none; box-shadow: none; padding: 0;
+                              min-width: 56px; min-height: 56px; border-radius: 28px;
+                              opacity: 1.0; transition: opacity 120ms ease-out; }
+    .rail button.pause-icon:hover { background-color: transparent; }
+    .rail button.pause-icon.is-paused { opacity: 0.6; }
+    .rail button.pause-icon.is-paused:hover { opacity: 1.0; }
+    .rail button.pause-icon:active { background-color: transparent; opacity: 0.78; }
     .rail-horizon { background-color: transparent; min-height: 1px; opacity: 0.45; transition: opacity 160ms ease-out;
                     background-image: linear-gradient(to right, transparent, #866333 26%, #ffdc94, #866333 74%, transparent); }
     .rail-horizon.needs { opacity: 1; }
@@ -5769,6 +5783,7 @@ class Scene:
     def __init__(self, now):
         self.state = "hidden"
         self.dark = False
+        self.paused = False
         self.state_at = now
         self.last = now
         self.moved_at = now  # When the grains last moved; see step.
@@ -6031,6 +6046,11 @@ class Scene:
         """The dust engine's extra grains: the flights, the dispatch fan's strands, and the lettering's reveal grains."""
         t = self.last if now is None else now
         reveal = self.reveal_gl_rows(t)
+        if self.state == "speaking" and self.paused:
+            # Keep level 0 fresh every frame so both the GPU engine and Python particles stay calm while paused.
+            self.pending = 0.0
+            self.said = 0.0
+            self.level_at = now
         if self.flights is not None:
             try:
                 if flights := self.flights.gl_rows(t, self.flights_y_offset()):
@@ -6560,6 +6580,7 @@ class Scene:
                 self.activity = self.activity_detail = ""
                 if state != "speaking":
                     self.retrying = False
+                    self.paused = False
             if state == "listening":
                 self.level = 0.0
                 self.heard[:] = [0.0] * len(self.heard)
@@ -6678,6 +6699,12 @@ class Scene:
             self.activity_detail = " ".join(msg["activity_detail"].split())
         if isinstance(msg.get("retrying"), bool):
             self.retrying = msg["retrying"]
+        if isinstance(msg.get("paused"), bool):
+            self.paused = msg["paused"] and self.state == "speaking"
+            if self.paused:
+                self.pending = 0.0
+                self.said = 0.0
+                self.level_at = now
         waiting = msg.get("waiting")
         if isinstance(waiting, str):
             self.waiting = waiting.strip()
@@ -6726,6 +6753,11 @@ class Scene:
         self.retheme()
         for c in self.captions:
             c.relayout()
+        if self.state == "speaking" and self.paused:
+            # Keep level 0 fresh every frame so both the GPU engine and Python particles stay calm while paused.
+            self.pending = 0.0
+            self.said = 0.0
+            self.level_at = now
         if self.flights is not None:
             self.flights.measured = False  # Its names are measured again in the new font as the view shows.
             for line in self.flights.flock.landed.values() if self.flights.flock is not None else ():
@@ -6794,6 +6826,8 @@ class Scene:
         if self.state == "thinking" and self.activity and not (
                 ACTIVITY_FORMS.get(self.activity) in devs_pack.SEND_FORMS and self.fanned_at == self.activity_at):
             return ACTIVITY_LABELS.get(self.shown_activity(now), "THINKING")  # After its fan, a send thinks on.
+        if self.state == "speaking" and self.paused:
+            return "PAUSED"
         return LABELS.get(self.state, "")
 
     def shown_activity(self, now):
@@ -6823,6 +6857,11 @@ class Scene:
         if self.orbit_fit and engine and engine.layout and not engine.supports("orbit_fit2"):
             engine = None  # An older library can still draw the Python model's fitted rows.
         self.engine = engine if engine and self.native_points() else None
+        if self.state == "speaking" and self.paused:
+            # Keep level 0 fresh every frame so both the GPU engine and Python particles stay calm while paused.
+            self.pending = 0.0
+            self.said = 0.0
+            self.level_at = now
         if self.flights is not None:
             self._step_flights(now)
         if self.engine is not None:
@@ -6866,7 +6905,9 @@ class Scene:
         for w in self.waves:
             if now - w[0] < 0.2:
                 w[1] = max(w[1], self.env)
-        if s == "speaking":
+        if s == "speaking" and self.paused:
+            voice = 0.0
+        elif s == "speaking":
             voice = self.level if now - self.level_at < 0.3 else (
                 0.5 + 0.28 * math.sin(t * 5.3) + 0.22 * math.sin(t * 2.1 + 1.3))
         else:
@@ -7066,12 +7107,13 @@ class Scene:
             if abs(hint - self.caption_hint_mix) < 0.01:
                 self.caption_hint_mix = hint
 
-        for c in self.captions:
-            c.step(now, dt)
-        if self.captions:
-            self.captions = [c for c in self.captions if not c.gone(now)]
-            if not self.captions:
-                self.caption_gone_at = now
+        if not (self.state == "speaking" and self.paused):
+            for c in self.captions:
+                c.step(now, dt)
+            if self.captions:
+                self.captions = [c for c in self.captions if not c.gone(now)]
+                if not self.captions:
+                    self.caption_gone_at = now
 
     def _targets(self, name, now):
         """Where each grain belongs in a form right now: x and y lists, and a brightness factor list, fitted to the
@@ -13354,6 +13396,11 @@ class Overlay(Gtk.Application):
         self.stop_btn.set_valign(Gtk.Align.START)
         self.stop_btn.set_visible(False)
         self.area_wrap.add_overlay(self.stop_btn)
+        self.pause_btn, self._pause_glyph = self._make_pause_button()
+        self.pause_btn.set_halign(Gtk.Align.START)
+        self.pause_btn.set_valign(Gtk.Align.START)
+        self.pause_btn.set_visible(False)
+        self.area_wrap.add_overlay(self.pause_btn)
         column.append(self.area_wrap)
 
         # The card and the answer panel (in its default place) cover the caption area; the captions dim under them.
@@ -13864,6 +13911,8 @@ class Overlay(Gtk.Application):
                         scene.flights.clear_hover()
         if hasattr(self, "stop_btn"):
             self._place_stop()
+        if hasattr(self, "pause_btn"):
+            self._place_pause()
 
     def _rail_spot(self, monitor, elsewhere=False):
         """Docked: Rook's (monitor, left, top, lift, rest pad), its presence at the top left of the header, on
@@ -14244,6 +14293,9 @@ class Overlay(Gtk.Application):
         scene = self._rail_live or self.scene
         if self.rail_demo:
             self.rail_status.set_label(f"demo · {self.rail_demo}")
+            return
+        if scene.state == "speaking" and getattr(scene, "paused", False):
+            self.rail_status.set_label("Paused")
             return
         says = RAIL_SAYS.get(scene.state, scene.state)
         self.rail_status.set_label("Ready" if says == "resting" else says.capitalize())
@@ -14834,6 +14886,12 @@ class Overlay(Gtk.Application):
         self.rail_stop_btn.set_margin_top(RAIL_TOP + RAIL_LIFT + ORB - 28)
         self.rail_stop_btn.set_visible(False)
         hero.add_overlay(self.rail_stop_btn)
+        self.rail_pause_btn, self._rail_pause_glyph = self._make_pause_button()
+        self.rail_pause_btn.set_halign(Gtk.Align.CENTER)
+        self.rail_pause_btn.set_valign(Gtk.Align.START)
+        self.rail_pause_btn.set_margin_top(round(RAIL_TOP + RAIL_LIFT + ORB / 2 - 28))
+        self.rail_pause_btn.set_visible(False)
+        hero.add_overlay(self.rail_pause_btn)
         body.append(hero)
         # The desktop captions normally float below the dust. Here their own row ends before the feed starts.
         self.rail_speech = Gtk.DrawingArea(content_height=RAIL_SPEECH, overflow=Gtk.Overflow.HIDDEN)
@@ -16978,6 +17036,7 @@ class Overlay(Gtk.Application):
         home = self.scene.is_home(time.monotonic(), self._held())
         self.card.set_visible(not home and s in ("permission", "error"))
         self._place_stop(home)
+        self._place_pause(home)
         if getattr(self, "_peek", None):
             self._peek_card_place()
         if getattr(self, "companion_stage", None) is not None and self._stage_box is not None:
@@ -17040,6 +17099,128 @@ class Overlay(Gtk.Application):
             self.stop_btn.set_margin_start(mx)
         if getattr(self.stop_btn, "get_margin_top", lambda: None)() != my:
             self.stop_btn.set_margin_top(my)
+
+    def _make_pause_button(self):
+        """Create a borderless 56x56 Pause/Play glyph button with a soft radial scrim."""
+        btn = Gtk.Button()
+        btn.set_focusable(False)
+        btn.set_size_request(56, 56)
+        btn.add_css_class("pause-icon")
+        btn.set_tooltip_text("Pause speech")
+        glyph = Gtk.DrawingArea(content_width=56, content_height=56)
+        glyph.set_draw_func(self._draw_pause_glyph)
+        btn.set_child(glyph)
+        btn.connect("clicked", self._toggle_pause)
+        return btn, glyph
+
+    def _draw_pause_glyph(self, _area, cr, w, h):
+        cx, cy = w / 2.0, h / 2.0
+        # Soft radial dark scrim so the icon reads over bright particle frames.
+        pat = cairo.RadialGradient(cx, cy, 3.0, cx, cy, min(w, h) * 0.48)
+        pat.add_color_stop_rgba(0.0, 0.055, 0.059, 0.075, 0.44)
+        pat.add_color_stop_rgba(0.65, 0.055, 0.059, 0.075, 0.22)
+        pat.add_color_stop_rgba(1.0, 0.055, 0.059, 0.075, 0.0)
+        cr.set_source(pat)
+        cr.arc(cx, cy, min(w, h) * 0.48, 0, 2 * math.pi)
+        cr.fill()
+        cr.set_source_rgba(*PALE_GOLD, 0.96)
+        if getattr(self.scene, "paused", False):
+            # Optically centered rounded Play triangle.
+            pts = [(cx - 6.0, cy - 10.0), (cx + 10.5, cy), (cx - 6.0, cy + 10.0)]
+            r = 2.0
+            cr.new_path()
+            for i in range(3):
+                p0, p1, p2 = pts[(i - 1) % 3], pts[i], pts[(i + 1) % 3]
+                v1x, v1y = p0[0] - p1[0], p0[1] - p1[1]
+                v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+                l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                a = (p1[0] + v1x / l1 * r, p1[1] + v1y / l1 * r)
+                b = (p1[0] + v2x / l2 * r, p1[1] + v2y / l2 * r)
+                if i == 0:
+                    cr.move_to(*a)
+                else:
+                    cr.line_to(*a)
+                cr.curve_to(p1[0], p1[1], p1[0], p1[1], *b)
+            cr.close_path()
+            cr.fill()
+        else:
+            # Two crisp rounded Pause bars.
+            bw, bh, gap, rr = 5.5, 20.0, 5.5, 2.0
+            for x0 in (cx - gap / 2.0 - bw, cx + gap / 2.0):
+                y0 = cy - bh / 2.0
+                cr.new_sub_path()
+                cr.arc(x0 + bw - rr, y0 + rr, rr, -math.pi / 2, 0)
+                cr.arc(x0 + bw - rr, y0 + bh - rr, rr, 0, math.pi / 2)
+                cr.arc(x0 + rr, y0 + bh - rr, rr, math.pi / 2, math.pi)
+                cr.arc(x0 + rr, y0 + rr, rr, math.pi, 3 * math.pi / 2)
+                cr.close_path()
+                cr.fill()
+
+    def _place_pause(self, home=None):
+        """Centre the 56x56 Pause/Play glyph over the speaking swarm across Overlay, Peek, Companion, and Panel."""
+        pause_btn = getattr(self, "pause_btn", None)
+        if pause_btn is None:
+            return
+        if home is None:
+            home = self.scene.is_home(time.monotonic(), self._held())
+        paused = bool(getattr(self.scene, "paused", False))
+        speaking = not home and self.scene.view is None and self.scene.state == "speaking"
+        show = speaking and (paused or self._hover_card())
+        docked = getattr(self, "rail_open", False) and getattr(self, "companion_stage", None) is None
+        rail_pause = getattr(self, "rail_pause_btn", None)
+        for btn, glyph in ((pause_btn, getattr(self, "_pause_glyph", None)),
+                           (rail_pause, getattr(self, "_rail_pause_glyph", None))):
+            if btn is None:
+                continue
+            if hasattr(btn, "has_css_class"):
+                if paused != btn.has_css_class("is-paused"):
+                    (btn.add_css_class if paused else btn.remove_css_class)("is-paused")
+                    if glyph is not None and hasattr(glyph, "queue_draw"):
+                        glyph.queue_draw()
+            if hasattr(btn, "set_tooltip_text"):
+                tip = "Resume speech" if paused else "Pause speech"
+                if getattr(btn, "get_tooltip_text", lambda: None)() != tip:
+                    btn.set_tooltip_text(tip)
+        if docked:
+            pause_btn.set_visible(False)
+            if rail_pause is not None:
+                rail_top = round(RAIL_TOP + RAIL_LIFT + ORB / 2 - 28)
+                if getattr(rail_pause, "get_margin_top", lambda: None)() != rail_top:
+                    rail_pause.set_margin_top(rail_top)
+                rail_pause.set_visible(show)
+            return
+        if rail_pause is not None:
+            rail_pause.set_visible(False)
+        pause_btn.set_visible(show)
+        if not show:
+            return
+        ax = ay = 0.0
+        if (wrap := getattr(self, "area_wrap", None)) is not None and hasattr(self.area, "compute_bounds"):
+            try:
+                ok, bounds = self.area.compute_bounds(wrap)
+                if ok:
+                    ax, ay = bounds.get_x(), bounds.get_y()
+            except Exception:
+                pass
+        if getattr(self, "companion_stage", None) is not None:
+            cx, cy = self.companion_stage.centre(self.scene.last)
+            mx = max(0, round(ax + cx - 28))
+            my = max(0, round(ay + cy - 28))
+        else:
+            w = self.area.get_width() or self.area.get_content_width() or ORB_W
+            cx_a = self._canvas_cx(w)
+            mx = max(0, round(ax + cx_a - 28))
+            my = max(0, round(ay + self.scene.lift + ORB / 2 - 28))
+        if getattr(pause_btn, "get_margin_start", lambda: None)() != mx:
+            pause_btn.set_margin_start(mx)
+        if getattr(pause_btn, "get_margin_top", lambda: None)() != my:
+            pause_btn.set_margin_top(my)
+
+    def _toggle_pause(self, *_):
+        if getattr(self.scene, "paused", False):
+            self._emit({"event": "resume"})
+        else:
+            self._emit({"event": "pause"})
 
     def _stop(self, *_):
         self.scene.clear_captions(time.monotonic())
@@ -18640,9 +18821,13 @@ class Overlay(Gtk.Application):
             self._step_home(now)
         if self.stop_btn.get_visible():
             self._place_stop(home)
+        if getattr(self, "pause_btn", None) is not None and (
+                self.pause_btn.get_visible() or (self.scene.state == "speaking" and getattr(self.scene, "paused", False))):
+            self._place_pause(home)
         # A settled native loop keeps its input region until its allocation or contents change.
         idle = (self.scene.engine and home and stage is None and not self.scene.captions
                 and not self.scene.guide_shown and not self.card.get_visible() and not self.stop_btn.get_visible()
+                and not (getattr(self, "pause_btn", None) is not None and self.pause_btn.get_visible())
                 and not (self.scene.flights and self.scene.flights.visible()))
         geometry = (self.area.get_width(), self.area.get_height(), self.column.get_width(),
                     self.scene.rest_pad, self._dispatch_cx) if idle else None
@@ -18936,6 +19121,8 @@ class Overlay(Gtk.Application):
                 rects.append(guide_box)
         if (stop := getattr(self, "stop_btn", None)) is not None and stop.get_visible() and (stop_box := origin(stop)):
             rects.append(stop_box)
+        if (pause := getattr(self, "pause_btn", None)) is not None and pause.get_visible() and (pause_box := origin(pause)):
+            rects.append(pause_box)
         if self.card.get_visible() and (card := origin(self._peek_card if parked else self.card)):
             fall = CARD_FALL if self._devs_card() else 0  # The room the dust falls through takes no pointer.
             rects.append((card[0], card[1] + fall, card[2], max(0, card[3] - fall)))
@@ -22404,6 +22591,48 @@ def _check_answer_while_busy():
     ov_stop.scene.quiet = True
     Overlay._place_stop(ov_stop, home=False)
     assert not stop_state["vis"], stop_state
+    # Speech pause UI: Scene holds level 0, freezes captions, reports PAUSED, and centres the 56x56 Play/Pause button.
+    ov_stop.scene.quiet = False
+    ov_stop.scene.handle({"state": "speaking", "caption": "First sentence. Second sentence.", "seconds": 4.0}, 1.0)
+    ov_stop.scene.step(1.2, held=False)
+    clock_before = ov_stop.scene.captions[-1].clock
+    ov_stop.scene.handle({"paused": True}, 1.2)
+    assert ov_stop.scene.paused and ov_stop.scene.label_text(1.3) == "PAUSED", ov_stop.scene.label_text(1.3)
+    for step_t in (1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
+        ov_stop.scene.step(step_t, held=False)
+    assert ov_stop.scene.captions[-1].clock == clock_before, "Paused captions must stay frozen"
+    assert ov_stop.scene.said == 0.0 and ov_stop.scene.voice < 0.01, (ov_stop.scene.said, ov_stop.scene.voice)
+    pause_state = {"vis": False, "ms": 0, "mt": 0, "classes": set(), "tip": ""}
+    pause_stub = types.SimpleNamespace(
+        set_visible=lambda v: pause_state.__setitem__("vis", bool(v)),
+        get_visible=lambda: pause_state["vis"],
+        get_margin_start=lambda: pause_state["ms"],
+        get_margin_top=lambda: pause_state["mt"],
+        set_margin_start=lambda v: pause_state.__setitem__("ms", int(v)),
+        set_margin_top=lambda v: pause_state.__setitem__("mt", int(v)),
+        has_css_class=lambda c: c in pause_state["classes"],
+        add_css_class=lambda c: pause_state["classes"].add(c),
+        remove_css_class=lambda c: pause_state["classes"].discard(c),
+        get_tooltip_text=lambda: pause_state["tip"],
+        set_tooltip_text=lambda t: pause_state.__setitem__("tip", t),
+    )
+    ov_stop.pause_btn = pause_stub
+    ov_stop.hovered = False
+    Overlay._place_pause(ov_stop, home=False)
+    assert pause_state["vis"] and "is-paused" in pause_state["classes"], pause_state
+    assert pause_state["ms"] == round(WIDTH / 2 - 28) and pause_state["mt"] == round(20 + ORB / 2 - 28), pause_state
+    emitted_pause = []
+    ov_stop._emit = emitted_pause.append
+    Overlay._toggle_pause(ov_stop)
+    assert emitted_pause == [{"event": "resume"}], emitted_pause
+    ov_stop.scene.handle({"paused": False}, 2.1)
+    Overlay._place_pause(ov_stop, home=False)
+    assert not pause_state["vis"] and "is-paused" not in pause_state["classes"], pause_state
+    ov_stop.hovered = True
+    Overlay._place_pause(ov_stop, home=False)
+    assert pause_state["vis"], pause_state
+    Overlay._toggle_pause(ov_stop)
+    assert emitted_pause[-1] == {"event": "pause"}, emitted_pause
     # Hovering a dismissed error at rest (scene.home == True) must not hold/reopen the error card.
     ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.quiet = True, "error", False
     assert not Overlay._held(ov_stop)

@@ -173,12 +173,78 @@ class _PlaybackStop(threading.Event):
 # Trailing silence written to pw-play before EOF so downstream PipeWire filter chains and ALSA buffers finish playing
 # voices that end right after the final phoneme (such as Qwen3-TTS) without clipping the last syllable.
 LINUX_TAIL_PAD_SECONDS = 0.30
+# Linux pausable playback slices PCM into short chunks so Pause cuts cleanly within ~20 ms, with a small
+# conservative overlap on Resume so no syllable boundary is lost across the stream restart.
+LINUX_SLICE_SECONDS = 0.02
+LINUX_PACE_LEAD_SECONDS = 0.06
+LINUX_RESUME_OVERLAP_SECONDS = 0.04
+PLAYBACK_PARKED = "__parked__"
+
+
+class PlaybackPause:
+    """Coordinate pause, resume, parking, and frame acks between speech.py and platform play_pcm()."""
+
+    def __init__(self, on_paused=None, on_resumed=None):
+        self.cond = threading.Condition()
+        self.paused = False
+        self.acked_paused = False
+        self.pause_seq = None
+        self.resume_seq = None
+        self.frame = 0
+        self.rate = 0
+        self.parked = None
+        self._on_paused = on_paused
+        self._on_resumed = on_resumed
+
+    def request_pause(self, seq):
+        with self.cond:
+            self.paused = True
+            self.pause_seq = seq
+            self.cond.notify_all()
+
+    def request_resume(self, seq):
+        with self.cond:
+            self.paused = False
+            self.resume_seq = seq
+            self.cond.notify_all()
+
+    def cancel(self):
+        with self.cond:
+            self.paused = False
+            self.cond.notify_all()
+
+    def ack_paused(self, frame, rate, at):
+        cb = None
+        seq = None
+        with self.cond:
+            self.frame = max(0, int(frame))
+            self.rate = int(rate)
+            if not self.acked_paused:
+                self.acked_paused = True
+                seq = self.pause_seq
+                cb = self._on_paused
+        if cb is not None:
+            cb(seq, self.frame, self.rate, at)
+
+    def ack_resumed(self, frame, rate, at):
+        cb = None
+        seq = None
+        with self.cond:
+            self.frame = max(0, int(frame))
+            self.rate = int(rate)
+            if self.acked_paused:
+                self.acked_paused = False
+                seq = self.resume_seq
+                cb = self._on_resumed
+        if cb is not None:
+            cb(seq, self.frame, self.rate, at)
 
 
 class _Linux:
     supports_overlay = True
     supports_capture = True
     supports_hyprland = True
+    supports_speech_pause = True
     media_key_enabled = True
 
     def runtime_dir(self):
@@ -719,94 +785,349 @@ class _Linux:
             return None
         return "light" if "prefer-light" in scheme else "dark" if scheme.strip() else None
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None, pause_ctrl=None):
         import queue
         import subprocess
         import threading
+        import time
         if muted is not None:
             stop = _PlaybackStop(stop, muted)
             if stop.is_set():
                 return None
-        error = None
-        with subprocess.Popen(
-            ["pw-play", "--raw", "--rate", str(sample_rate),
-             "--channels", "1", "--format", "s16", "--latency", "40ms",
-             "--volume", str(volume), "-"],
-            stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ) as player:
-            def stop_player():
-                while player.poll() is None:
-                    if stop.wait(0.01) or stop.is_set():
-                        player.terminate()
-                        return
-
-            threading.Thread(target=stop_player, daemon=True).start()
-            # Generation runs ahead of playback: Phonon at about 14x real time, Qwen at about 5x. So the
-            # item's real length is known long before it ends, and the caption re-times to it.
-            chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
-
-            def produce():
-                try:
-                    for audio in generate(text, stop):
-                        if stop.is_set() or halt.is_set():
+        if pause_ctrl is None:
+            error = None
+            with subprocess.Popen(
+                ["pw-play", "--raw", "--rate", str(sample_rate),
+                 "--channels", "1", "--format", "s16", "--latency", "40ms",
+                 "--volume", str(volume), "-"],
+                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            ) as player:
+                def stop_player():
+                    while player.poll() is None:
+                        if stop.wait(0.01) or stop.is_set():
+                            player.terminate()
                             return
-                        voiced(made, audio)
-                        chunks.put(audio)
-                    finished.set()
-                except Exception as exc:
-                    chunks.put(exc)
-                finally:
-                    chunks.put(None)
 
-            producer = threading.Thread(target=produce, daemon=True)
-            producer.start()
-            told = False
-            try:
-                while (audio := chunks.get()) is not None:
-                    if isinstance(audio, Exception):
-                        raise audio
-                    if stop.is_set():
-                        break
-                    if not played[0]:
-                        on_start()
-                    if levels is not None:
-                        levels.push(audio)
-                    if stop.is_set():
-                        break
-                    player.stdin.write(audio)
-                    player.stdin.flush()
-                    if stop.is_set():
-                        break
-                    voiced(played, audio)
-                    if finished.is_set() and not told:
+                threading.Thread(target=stop_player, daemon=True).start()
+                # Generation runs ahead of playback: Phonon at about 14x real time, Qwen at about 5x. So the
+                # item's real length is known long before it ends, and the caption re-times to it.
+                chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
+
+                def produce():
+                    try:
+                        for audio in generate(text, stop):
+                            if stop.is_set() or halt.is_set():
+                                return
+                            voiced(made, audio)
+                            chunks.put(audio)
+                        finished.set()
+                    except Exception as exc:
+                        chunks.put(exc)
+                    finally:
+                        chunks.put(None)
+
+                producer = threading.Thread(target=produce, daemon=True)
+                producer.start()
+                told = False
+                try:
+                    while (audio := chunks.get()) is not None:
+                        if isinstance(audio, Exception):
+                            raise audio
+                        if stop.is_set():
+                            break
+                        if not played[0]:
+                            on_start()
+                        if levels is not None:
+                            levels.push(audio)
+                        if stop.is_set():
+                            break
+                        player.stdin.write(audio)
+                        player.stdin.flush()
+                        if stop.is_set():
+                            break
+                        voiced(played, audio)
+                        if finished.is_set() and not told:
+                            told = True
+                            on_length(round(made[2] / sample_rate, 2))
+                    if finished.is_set() and not told and not stop.is_set():
                         told = True
                         on_length(round(made[2] / sample_rate, 2))
-                if finished.is_set() and not told and not stop.is_set():
+                    if levels is not None:
+                        levels.finish()
+                    if played[0] and not stop.is_set():
+                        tail = b"\x00\x00" * max(1, int(sample_rate * LINUX_TAIL_PAD_SECONDS))
+                        player.stdin.write(tail)
+                        player.stdin.flush()
+                    player.stdin.close()
+                    if player.wait() and not stop.is_set():
+                        error = "PipeWire could not play the reply."
+                except BrokenPipeError:
+                    # A terminated player can also reject the buffered writer's final flush.
+                    try:
+                        player.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                    if not stop.is_set():
+                        error = "PipeWire closed the audio stream."
+                finally:
+                    if levels is not None:
+                        levels.close()
+                    halt.set()
+                    producer.join()  # One item generates at a time, and its problem is read after playback.
+            return error
+
+        # Pausable Linux path: producer streams uninterrupted into chunks while consumer paces 20 ms slices
+        # into pw-play, drops the 300 ms EOF tail pad on Pause, and parks once generation finishes.
+        chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
+        producer_done = threading.Event()
+
+        def produce():
+            try:
+                for audio in generate(text, stop):
+                    if stop.is_set() or halt.is_set():
+                        return
+                    voiced(made, audio)
+                    chunks.put(audio)
+                finished.set()
+            except Exception as exc:
+                chunks.put(exc)
+            finally:
+                producer_done.set()
+                chunks.put(None)
+
+        producer = threading.Thread(target=produce, daemon=True)
+        producer.start()
+        return self._play_linux_pausable(
+            sample_rate, volume, stop, voiced, on_start, on_length, played, levels, pause_ctrl,
+            chunks=chunks, made=made, finished=finished, halt=halt, producer=producer,
+            pending=bytearray(), base_frames=0, told=False,
+        )
+
+    def _play_linux_pausable(self, sample_rate, volume, stop, voiced, on_start, on_length, played, levels,
+                             pause_ctrl, *, chunks=None, made=None, finished=None, halt=None, producer=None,
+                             pending=None, base_frames=0, told=False):
+        import queue
+        import subprocess
+        import threading
+        import time
+
+        error = None
+        parked = False
+        pending = bytearray() if pending is None else pending
+        slice_bytes = max(2, int(sample_rate * LINUX_SLICE_SECONDS) * 2)
+        lead_frames = max(1, int(sample_rate * LINUX_PACE_LEAD_SECONDS))
+        overlap_frames = max(0, int(sample_rate * LINUX_RESUME_OVERLAP_SECONDS))
+        history_cap = max(slice_bytes * 4, int(sample_rate * 0.4) * 2)
+        history = bytearray()
+        player = None
+        player_stop = None
+        stream_start = None
+        written_frames = base_frames
+        eof_chunks = chunks is None
+
+        def close_player(*, drain_tail):
+            nonlocal player, player_stop
+            proc, player = player, None
+            if player_stop is not None:
+                player_stop.set()
+                player_stop = None
+            if proc is None:
+                return None
+            rc_err = None
+            try:
+                if drain_tail and proc.stdin and not proc.stdin.closed:
+                    tail = b"\x00\x00" * max(1, int(sample_rate * LINUX_TAIL_PAD_SECONDS))
+                    proc.stdin.write(tail)
+                    proc.stdin.flush()
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+                if not drain_tail and proc.poll() is None:
+                    proc.terminate()
+                rc = proc.wait()
+                if drain_tail and rc and not stop.is_set():
+                    rc_err = "PipeWire could not play the reply."
+            except BrokenPipeError:
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                if drain_tail and not stop.is_set():
+                    rc_err = "PipeWire closed the audio stream."
+            return rc_err
+
+        def open_player():
+            nonlocal player, player_stop, stream_start
+            proc = subprocess.Popen(
+                ["pw-play", "--raw", "--rate", str(sample_rate),
+                 "--channels", "1", "--format", "s16", "--latency", "40ms",
+                 "--volume", str(volume), "-"],
+                stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            ev = threading.Event()
+            player, player_stop, stream_start = proc, ev, time.monotonic()
+
+            def watch_stop():
+                while proc.poll() is None and not ev.is_set():
+                    if stop.wait(0.01) or stop.is_set():
+                        proc.terminate()
+                        return
+
+            threading.Thread(target=watch_stop, daemon=True).start()
+
+        def drain_ready_chunks(block=False):
+            nonlocal eof_chunks, told
+            if eof_chunks:
+                return
+            while True:
+                try:
+                    item = chunks.get(timeout=0.05) if (block and not pending) else chunks.get_nowait()
+                except queue.Empty:
+                    return
+                if item is None:
+                    eof_chunks = True
+                    if finished is not None and finished.is_set() and not told and not stop.is_set():
+                        told = True
+                        on_length(round(made[2] / sample_rate, 2))
+                    return
+                if isinstance(item, Exception):
+                    raise item
+                pending.extend(item)
+                block = False
+                if finished is not None and finished.is_set() and not told and not stop.is_set():
+                    told = True
+                    on_length(round(made[2] / sample_rate, 2))
+
+        try:
+            while not stop.is_set():
+                drain_ready_chunks(block=not pending and not eof_chunks and not pause_ctrl.paused)
+                if stop.is_set():
+                    break
+                if pause_ctrl.paused:
+                    now = time.monotonic()
+                    if player is not None:
+                        est = max(base_frames, min(written_frames, base_frames + int((now - stream_start) * sample_rate)))
+                        close_player(drain_tail=False)
+                        unplayed = max(0, written_frames - est)
+                        rewind_frames = min(len(history) // 2, unplayed + overlap_frames)
+                        if rewind_frames > 0:
+                            rewind_bytes = bytes(history[-(rewind_frames * 2):])
+                            pending[:0] = rewind_bytes
+                        base_frames = max(0, written_frames - rewind_frames)
+                        written_frames = base_frames
+                        history.clear()
+                    else:
+                        est = base_frames
+                    if levels is not None:
+                        levels.pause(now)
+                    pause_ctrl.ack_paused(est, sample_rate, time.time())
+                    # Keep draining producer chunks until either resumed, stopped, or generation finishes (then park).
+                    while pause_ctrl.paused and not stop.is_set():
+                        drain_ready_chunks(block=False)
+                        if eof_chunks:
+                            pause_ctrl.parked = {
+                                "backend": "linux",
+                                "remaining": pending,
+                                "sample_rate": sample_rate,
+                                "volume": volume,
+                                "base_frames": base_frames,
+                                "frame": est,
+                                "played": played,
+                                "levels": levels,
+                                "voiced": voiced,
+                                "on_start": on_start,
+                                "on_length": on_length,
+                                "told": told,
+                            }
+                            parked = True
+                            return PLAYBACK_PARKED
+                        with pause_ctrl.cond:
+                            if pause_ctrl.paused and not stop.is_set():
+                                pause_ctrl.cond.wait(0.02)
+                    if stop.is_set():
+                        break
+                    resume_now = time.monotonic()
+                    if levels is not None:
+                        levels.resume(resume_now, frame=base_frames)
+                    pause_ctrl.ack_resumed(est, sample_rate, time.time())
+                    continue
+
+                if not pending:
+                    if eof_chunks:
+                        break
+                    continue
+
+                if not played[0]:
+                    on_start()
+                if player is None:
+                    open_player()
+
+                # Pace writes slightly ahead of real time so Pause stops cleanly with minimal buffered audio.
+                while not stop.is_set() and not pause_ctrl.paused:
+                    now = time.monotonic()
+                    est_played = base_frames + int((now - stream_start) * sample_rate)
+                    if written_frames - est_played <= lead_frames:
+                        break
+                    with pause_ctrl.cond:
+                        if not pause_ctrl.paused and not stop.is_set():
+                            pause_ctrl.cond.wait(0.01)
+                if stop.is_set() or pause_ctrl.paused:
+                    continue
+
+                chunk = bytes(pending[:slice_bytes])
+                del pending[:len(chunk)]
+                if levels is not None:
+                    levels.push(chunk)
+                try:
+                    player.stdin.write(chunk)
+                    player.stdin.flush()
+                except BrokenPipeError:
+                    if pause_ctrl.paused or stop.is_set():
+                        continue
+                    error = "PipeWire closed the audio stream."
+                    break
+                voiced(played, chunk)
+                written_frames += len(chunk) // 2
+                history.extend(chunk)
+                if len(history) > history_cap:
+                    del history[:len(history) - history_cap]
+
+            if not parked:
+                if finished is not None and finished.is_set() and not told and not stop.is_set():
                     told = True
                     on_length(round(made[2] / sample_rate, 2))
                 if levels is not None:
                     levels.finish()
-                if played[0] and not stop.is_set():
-                    tail = b"\x00\x00" * max(1, int(sample_rate * LINUX_TAIL_PAD_SECONDS))
-                    player.stdin.write(tail)
-                    player.stdin.flush()
-                player.stdin.close()
-                if player.wait() and not stop.is_set():
-                    error = "PipeWire could not play the reply."
-            except BrokenPipeError:
-                # A terminated player can also reject the buffered writer's final flush.
-                try:
-                    player.stdin.close()
-                except BrokenPipeError:
-                    pass
-                if not stop.is_set():
-                    error = "PipeWire closed the audio stream."
-            finally:
+                tail_err = close_player(drain_tail=bool(played[0]) and not stop.is_set() and error is None)
+                error = error or tail_err
+        except Exception as exc:
+            if not stop.is_set():
+                error = f"PipeWire could not play the reply: {exc}"
+        finally:
+            if not parked:
+                close_player(drain_tail=False)
                 if levels is not None:
                     levels.close()
-                halt.set()
-                producer.join()  # One item generates at a time, and its problem is read after playback.
+                if halt is not None:
+                    halt.set()
+            if producer is not None:
+                producer.join()
         return error
+
+    def resume_parked(self, parked, stop, pause_ctrl):
+        import time
+        levels = parked.get("levels")
+        base_frames = parked["base_frames"]
+        frame = parked["frame"]
+        sample_rate = parked["sample_rate"]
+        if levels is not None:
+            levels.resume(time.monotonic(), frame=base_frames)
+        pause_ctrl.ack_resumed(frame, sample_rate, time.time())
+        return self._play_linux_pausable(
+            sample_rate, parked["volume"], stop, parked["voiced"], parked["on_start"], parked["on_length"],
+            parked["played"], levels, pause_ctrl,
+            pending=parked["remaining"], base_frames=base_frames, told=parked.get("told", True),
+        )
 
     def copy_clipboard(self, text):
         import subprocess
@@ -896,7 +1217,24 @@ def _mac_queue_types():
             ("mPacketDescriptionCount", ctypes.c_uint32),
         ]
 
-    return _ASBD, _AQBuf
+    class _SMPTETime(ctypes.Structure):
+        _fields_ = [
+            ("mSubframes", ctypes.c_int16), ("mSubframeDivisor", ctypes.c_int16),
+            ("mCounter", ctypes.c_uint32), ("mType", ctypes.c_uint32),
+            ("mFlags", ctypes.c_uint32), ("mHours", ctypes.c_int16),
+            ("mMinutes", ctypes.c_int16), ("mSeconds", ctypes.c_int16),
+            ("mFrames", ctypes.c_int16),
+        ]
+
+    class _AudioTimeStamp(ctypes.Structure):
+        _fields_ = [
+            ("mSampleTime", ctypes.c_double), ("mHostTime", ctypes.c_uint64),
+            ("mRateScalar", ctypes.c_double), ("mWordClockTime", ctypes.c_uint64),
+            ("mSMPTETime", _SMPTETime), ("mFlags", ctypes.c_uint32),
+            ("mReserved", ctypes.c_uint32),
+        ]
+
+    return _ASBD, _AQBuf, _AudioTimeStamp
 
 
 def _mac_load_libs():
@@ -1450,17 +1788,23 @@ class _HelperDesktop(_Linux):
         return arr.tobytes()
 
     @staticmethod
-    def _play_queued(sink, backend, sample_rate, generate, text, stop, voiced, on_start, on_length, played, levels):
+    def _play_queued(sink, backend, sample_rate, generate, text, stop, voiced, on_start, on_length, played, levels,
+                     pause_ctrl=None):
         import queue
+        import time
         error = None
+        parked = False
         chunks, made, finished, halt = queue.Queue(), [0, 0, 0], threading.Event(), threading.Event()
         done_playing = threading.Event()
+        pending = []
 
         def stop_player():
             while not done_playing.is_set():
                 if stop.wait(0.01) or stop.is_set():
                     sink.abort()
                     chunks.put(None)
+                    if pause_ctrl is not None:
+                        pause_ctrl.cancel()
                     return
 
         stopper = threading.Thread(target=stop_player, daemon=True)
@@ -1482,10 +1826,78 @@ class _HelperDesktop(_Linux):
         producer = threading.Thread(target=produce, daemon=True)
         producer.start()
         told = False
+        eof_chunks = False
+
+        def handle_pause_if_requested():
+            nonlocal eof_chunks, told, parked
+            if pause_ctrl is None or not pause_ctrl.paused or stop.is_set():
+                return False
+            frame = sink.pause() if hasattr(sink, "pause") else 0
+            if levels is not None:
+                levels.pause(time.monotonic())
+            pause_ctrl.ack_paused(frame, sample_rate, time.time())
+            while pause_ctrl.paused and not stop.is_set():
+                while not eof_chunks:
+                    try:
+                        nxt = chunks.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        eof_chunks = True
+                        if finished.is_set() and not told and not stop.is_set():
+                            told = True
+                            on_length(round(made[2] / sample_rate, 2))
+                    elif isinstance(nxt, Exception):
+                        raise nxt
+                    else:
+                        pending.append(nxt)
+                if eof_chunks:
+                    pause_ctrl.parked = {
+                        "backend": backend,
+                        "sink": sink,
+                        "remaining": pending,
+                        "sample_rate": sample_rate,
+                        "frame": frame,
+                        "played": played,
+                        "levels": levels,
+                        "voiced": voiced,
+                        "on_start": on_start,
+                        "on_length": on_length,
+                        "told": told,
+                    }
+                    parked = True
+                    return True
+                with pause_ctrl.cond:
+                    if pause_ctrl.paused and not stop.is_set():
+                        pause_ctrl.cond.wait(0.02)
+            if stop.is_set():
+                return False
+            resumed_frame = sink.resume() if hasattr(sink, "resume") else frame
+            if levels is not None:
+                levels.resume(time.monotonic(), frame=resumed_frame)
+            pause_ctrl.ack_resumed(resumed_frame, sample_rate, time.time())
+            return False
+
         try:
-            while (audio := chunks.get()) is not None:
-                if isinstance(audio, Exception):
-                    raise audio
+            while not stop.is_set():
+                if handle_pause_if_requested():
+                    return PLAYBACK_PARKED
+                if stop.is_set():
+                    break
+                if pending:
+                    audio = pending.pop(0)
+                elif eof_chunks:
+                    break
+                else:
+                    try:
+                        audio = chunks.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if audio is None:
+                        eof_chunks = True
+                        break
+                    if isinstance(audio, Exception):
+                        raise audio
                 if stop.is_set():
                     break
                 if not played[0]:
@@ -1501,26 +1913,106 @@ class _HelperDesktop(_Linux):
                 if finished.is_set() and not told:
                     told = True
                     on_length(round(made[2] / sample_rate, 2))
-            if finished.is_set() and not told and not stop.is_set():
-                told = True
-                on_length(round(made[2] / sample_rate, 2))
+            if not parked:
+                if finished.is_set() and not told and not stop.is_set():
+                    told = True
+                    on_length(round(made[2] / sample_rate, 2))
+                while not stop.is_set():
+                    if handle_pause_if_requested():
+                        return PLAYBACK_PARKED
+                    if not hasattr(sink, "drain_step") or pause_ctrl is None:
+                        if not stop.is_set():
+                            sink.drain(stop)
+                        break
+                    if sink.drain_step(stop, pause_ctrl):
+                        break
+                if not parked and levels is not None:
+                    levels.finish()
+        except Exception as exc:
             if not stop.is_set():
-                sink.drain(stop)
+                error = f"{backend} could not play the reply: {exc}"
+        finally:
+            done_playing.set()
+            stopper.join()
+            if not parked:
+                halt.set()
+                if stop.is_set() or error:
+                    sink.abort()
+                sink.close()
+                if levels is not None:
+                    levels.close()
+            producer.join()  # The next item shares the same voice model.
+        return error
+
+    def resume_parked(self, parked, stop, pause_ctrl):
+        import time
+        sink = parked["sink"]
+        backend = parked["backend"]
+        sample_rate = parked["sample_rate"]
+        levels = parked.get("levels")
+        voiced = parked["voiced"]
+        played = parked["played"]
+        pending = parked["remaining"]
+        error = None
+        re_parked = False
+        done_playing = threading.Event()
+
+        def stop_player():
+            while not done_playing.is_set():
+                if stop.wait(0.01) or stop.is_set():
+                    sink.abort()
+                    if pause_ctrl is not None:
+                        pause_ctrl.cancel()
+                    return
+
+        stopper = threading.Thread(target=stop_player, daemon=True)
+        stopper.start()
+        try:
+            resumed_frame = sink.resume() if hasattr(sink, "resume") else parked["frame"]
             if levels is not None:
+                levels.resume(time.monotonic(), frame=resumed_frame)
+            pause_ctrl.ack_resumed(resumed_frame, sample_rate, time.time())
+            while not stop.is_set():
+                if pause_ctrl.paused:
+                    frame = sink.pause() if hasattr(sink, "pause") else resumed_frame
+                    if levels is not None:
+                        levels.pause(time.monotonic())
+                    pause_ctrl.ack_paused(frame, sample_rate, time.time())
+                    parked["frame"] = frame
+                    pause_ctrl.parked = parked
+                    re_parked = True
+                    return PLAYBACK_PARKED
+                if pending:
+                    audio = pending.pop(0)
+                    if not played[0]:
+                        parked["on_start"]()
+                    if levels is not None:
+                        levels.push(audio)
+                    sink.write(audio, stop)
+                    if stop.is_set():
+                        break
+                    voiced(played, audio)
+                else:
+                    if hasattr(sink, "drain_step"):
+                        if sink.drain_step(stop, pause_ctrl):
+                            break
+                    else:
+                        sink.drain(stop)
+                        break
+            if not re_parked and levels is not None:
                 levels.finish()
         except Exception as exc:
             if not stop.is_set():
                 error = f"{backend} could not play the reply: {exc}"
         finally:
-            halt.set()
             done_playing.set()
             stopper.join()
-            if stop.is_set() or error:
-                sink.abort()
-            sink.close()
-            if levels is not None:
-                levels.close()
-            producer.join()  # The next item shares the same voice model.
+            if not re_parked:
+                if stop.is_set() or error:
+                    sink.abort()
+                sink.close()
+                if levels is not None:
+                    levels.close()
         return error
 
 
@@ -1543,6 +2035,7 @@ class _Mac(_HelperDesktop):
     supports_overlay = False
     supports_capture = False
     supports_hyprland = False
+    supports_speech_pause = True
 
     def runtime_dir(self):
         if env_rt := os.environ.get("XDG_RUNTIME_DIR"):
@@ -2050,7 +2543,7 @@ class _Mac(_HelperDesktop):
                 return dev["uid"]
         return hardware[0]["uid"] if hardware else None
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None, pause_ctrl=None):
         import ctypes
         import time
         import wave
@@ -2066,6 +2559,7 @@ class _Mac(_HelperDesktop):
                 self._wav = None
                 self._raw = None
                 self._closed = False
+                self._frames = 0
                 if sink_spec == "null":
                     return
                 path = Path(sink_spec)
@@ -2083,13 +2577,23 @@ class _Mac(_HelperDesktop):
                 if self._closed or not data:
                     return
                 scaled = _HelperDesktop.scale_pcm(data, volume)
+                self._frames += len(data) // 2
                 if self._wav is not None:
                     self._wav.writeframes(scaled)
                 elif self._raw is not None:
                     self._raw.write(scaled)
 
+            def pause(self):
+                return self._frames
+
+            def resume(self):
+                return self._frames
+
             def drain(self, _stop):
                 return
+
+            def drain_step(self, _stop, _pause_ctrl):
+                return True
 
             def abort(self):
                 self._closed = True
@@ -2112,7 +2616,8 @@ class _Mac(_HelperDesktop):
                 self._at = ctypes.CDLL("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
                 self._cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 
-                _ASBD, _AQBuf = _mac_queue_types()
+                _ASBD, _AQBuf, _AudioTimeStamp = _mac_queue_types()
+                self._ts_type = _AudioTimeStamp
                 aq_ref = ctypes.c_void_p
                 buf_ptr = ctypes.POINTER(_AQBuf)
                 cb_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, aq_ref, buf_ptr)
@@ -2134,6 +2639,12 @@ class _Mac(_HelperDesktop):
                 at.AudioQueueFreeBuffer.restype = ctypes.c_int32
                 at.AudioQueueStart.argtypes = [aq_ref, ctypes.c_void_p]
                 at.AudioQueueStart.restype = ctypes.c_int32
+                at.AudioQueuePause.argtypes = [aq_ref]
+                at.AudioQueuePause.restype = ctypes.c_int32
+                at.AudioQueueGetCurrentTime.argtypes = [
+                    aq_ref, ctypes.c_void_p, ctypes.POINTER(_AudioTimeStamp), ctypes.POINTER(ctypes.c_uint8),
+                ]
+                at.AudioQueueGetCurrentTime.restype = ctypes.c_int32
                 at.AudioQueueStop.argtypes = [aq_ref, ctypes.c_uint8]
                 at.AudioQueueStop.restype = ctypes.c_int32
                 at.AudioQueueDispose.argtypes = [aq_ref, ctypes.c_uint8]
@@ -2147,11 +2658,14 @@ class _Mac(_HelperDesktop):
                 self._cond = threading.Condition()
                 self._pending = 0
                 self._queued_bytes = 0
+                self._consumed_bytes = 0
                 self._returned = []
                 self._started = False
+                self._paused = False
                 self._aborted = False
                 self._closed = False
                 self._start_hung = False
+                self._gain = max(0.0, min(1.0, float(volume)))
                 self._q = aq_ref()
 
                 @cb_type
@@ -2160,6 +2674,7 @@ class _Mac(_HelperDesktop):
                     with self._cond:
                         self._pending = max(0, self._pending - 1)
                         self._queued_bytes = max(0, self._queued_bytes - nbytes)
+                        self._consumed_bytes += nbytes
                         if buf:
                             self._returned.append(buf)
                         self._cond.notify_all()
@@ -2181,13 +2696,55 @@ class _Mac(_HelperDesktop):
                         ptr = ctypes.c_void_p(cf_uid)
                         at.AudioQueueSetProperty(self._q, 0x61716364, ctypes.byref(ptr), ctypes.sizeof(ptr))
                         cf.CFRelease(cf_uid)
-                at.AudioQueueSetParameter(self._q, 1, ctypes.c_float(max(0.0, min(1.0, float(volume)))))
+                at.AudioQueueSetParameter(self._q, 1, ctypes.c_float(self._gain))
 
             def _free_returned_locked(self):
                 with self._cond:
                     stale, self._returned = self._returned, []
                 for buf in stale:
                     self._at.AudioQueueFreeBuffer(self._q, buf)
+
+            def _current_frame_locked(self):
+                if self._q.value and self._started:
+                    ts = self._ts_type()
+                    st = self._at.AudioQueueGetCurrentTime(self._q, None, ctypes.byref(ts), None)
+                    if st == 0 and (ts.mFlags & 1) and ts.mSampleTime >= 0:
+                        return int(round(ts.mSampleTime))
+                with self._cond:
+                    return self._consumed_bytes // 2
+
+            def pause(self):
+                with self._cond:
+                    self._paused = True
+                    self._cond.notify_all()
+                ramped = False
+                with self._op_lock:
+                    if self._q.value and self._started and not self._closed and not self._aborted and not self._start_hung:
+                        # Parameter 4 = kAudioQueueParam_VolumeRampTime (15 ms soft fade to avoid click).
+                        self._at.AudioQueueSetParameter(self._q, 4, ctypes.c_float(0.015))
+                        self._at.AudioQueueSetParameter(self._q, 1, ctypes.c_float(0.0))
+                        ramped = True
+                if ramped and not stop.is_set():
+                    time.sleep(0.016)
+                with self._op_lock:
+                    if self._q.value and self._started and not self._closed and not self._aborted and not self._start_hung:
+                        self._at.AudioQueuePause(self._q)
+                    return self._current_frame_locked()
+
+            def resume(self):
+                with self._op_lock:
+                    frame = self._current_frame_locked()
+                    if self._q.value and self._started and not self._closed and not self._aborted and not self._start_hung:
+                        self._at.AudioQueueSetParameter(self._q, 4, ctypes.c_float(0.015))
+                        self._at.AudioQueueSetParameter(self._q, 1, ctypes.c_float(self._gain))
+                        st = self._at.AudioQueueStart(self._q, None)
+                        if st != 0:
+                            raise OSError(f"AudioQueueStart failed ({st})")
+                        frame = self._current_frame_locked()
+                with self._cond:
+                    self._paused = False
+                    self._cond.notify_all()
+                return frame
 
             def _start_bounded(self, timeout=3.0):
                 result = [None]
@@ -2213,6 +2770,10 @@ class _Mac(_HelperDesktop):
                     deadline = time.monotonic() + 5.0
                     while (self._pending >= 2 and self._queued_bytes >= max_queued
                            and not self._aborted and not self._closed and not stop_ev.is_set()):
+                        if self._paused:
+                            self._cond.wait(0.1)
+                            deadline = time.monotonic() + 5.0
+                            continue
                         rem = deadline - time.monotonic()
                         if rem <= 0:
                             raise TimeoutError("CoreAudio stalled during playback.")
@@ -2253,14 +2814,32 @@ class _Mac(_HelperDesktop):
                     wait_budget = max(5.0, (self._queued_bytes / max(1, sample_rate * 2)) + 5.0)
                     deadline = time.monotonic() + wait_budget
                     while self._pending > 0 and not self._aborted and not self._closed and not stop_ev.is_set():
+                        if self._paused:
+                            self._cond.wait(0.1)
+                            deadline = time.monotonic() + wait_budget
+                            continue
                         rem = deadline - time.monotonic()
                         if rem <= 0:
                             raise TimeoutError("CoreAudio timed out finishing playback.")
                         self._cond.wait(min(rem, 0.1))
 
+            def drain_step(self, stop_ev, pause_ctrl):
+                with self._cond:
+                    wait_budget = max(5.0, (self._queued_bytes / max(1, sample_rate * 2)) + 5.0)
+                    deadline = time.monotonic() + wait_budget
+                    while self._pending > 0 and not self._aborted and not self._closed and not stop_ev.is_set():
+                        if pause_ctrl is not None and pause_ctrl.paused:
+                            return False
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError("CoreAudio timed out finishing playback.")
+                        self._cond.wait(min(rem, 0.05))
+                return True
+
             def abort(self):
                 with self._cond:
                     self._aborted = True
+                    self._paused = False
                     self._cond.notify_all()
                 with self._op_lock:
                     if self._q.value and self._started and not self._closed and not self._start_hung:
@@ -2269,6 +2848,7 @@ class _Mac(_HelperDesktop):
             def close(self):
                 with self._cond:
                     self._closed = True
+                    self._paused = False
                     self._cond.notify_all()
                 with self._op_lock:
                     q, self._q = self._q, ctypes.c_void_p()
@@ -2282,7 +2862,7 @@ class _Mac(_HelperDesktop):
         except Exception as exc:
             return None if stop.is_set() else f"CoreAudio could not play the reply: {exc}"
         return self._play_queued(sink, "CoreAudio", sample_rate, generate, text, stop, voiced, on_start,
-                                 on_length, played, levels)
+                                 on_length, played, levels, pause_ctrl=pause_ctrl)
 
     def _clipboard_commands(self):
         return ["/usr/bin/pbcopy"], ["/usr/bin/pbpaste"]
@@ -2329,7 +2909,7 @@ class _Mac(_HelperDesktop):
 
 
 class _Windows(_HelperDesktop):
-    supports_overlay = supports_capture = supports_hyprland = False
+    supports_overlay = supports_capture = supports_hyprland = supports_speech_pause = False
 
     def runtime_dir(self):
         return self.cache_dir() / "rook/run"
@@ -2538,7 +3118,8 @@ class _Windows(_HelperDesktop):
     def service_health(self, timeout=5.0):
         return {"active": self.service_state("rook.service") == "active", "restarts": None}
 
-    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+    def play_pcm(self, sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None,
+                 muted=None, pause_ctrl=None):
         if muted is not None:
             stop = _PlaybackStop(stop, muted)
         if stop.is_set():
@@ -3738,9 +4319,34 @@ def talk_cue(kind, name):
         return cue.readframes(cue.getnframes())
 
 
-def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None):
+def supports_speech_pause():
+    return bool(getattr(PLATFORM, "supports_speech_pause", False))
+
+
+def play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played, levels=None, muted=None,
+             pause_ctrl=None):
+    kwargs = {"levels": levels, "muted": muted}
+    if pause_ctrl is not None:
+        kwargs["pause_ctrl"] = pause_ctrl
     return PLATFORM.play_pcm(sample_rate, volume, generate, text, stop, voiced, on_start, on_length, played,
-                             levels=levels, muted=muted)
+                             **kwargs)
+
+
+def resume_parked(parked, stop, pause_ctrl):
+    return PLATFORM.resume_parked(parked, stop, pause_ctrl)
+
+
+def close_parked(parked):
+    """Release any live sink or level meter held by a parked playback record on stop or shutdown."""
+    if not parked:
+        return
+    if sink := parked.get("sink"):
+        try:
+            sink.abort()
+        finally:
+            sink.close()
+    if levels := parked.get("levels"):
+        levels.close()
 
 
 def copy_clipboard(text):
@@ -4067,6 +4673,62 @@ elif args not in (["audio", "set-volume", "9", "32768"], ["media", "pause", "org
                                  lambda: l_started.append(1), l_lengths.append, l_played) is None
         expected_pad = b"\x00\x00" * int(24000 * LINUX_TAIL_PAD_SECONDS)
         assert written_lin == [pcm, expected_pad] and l_played[0] == 1200 and l_lengths == [0.05], (written_lin, l_played, l_lengths)
+
+    # Linux pausable play_pcm: pause drops tail pad, parks once producer finishes, and resume_parked() replays with overlap + EOF pad.
+    written_p, terminated_p = [], []
+
+    class FakePausablePwPlayer:
+        def __init__(self, *_a, **_k):
+            self.stdin = Mock()
+            self.stdin.closed = False
+            self.stdin.write.side_effect = written_p.append
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+        def terminate(self):
+            terminated_p.append(1)
+            self._rc = -15
+
+        def kill(self):
+            terminated_p.append(2)
+            self._rc = -9
+
+    with patch("subprocess.Popen", FakePausablePwPlayer):
+        lin = _Linux()
+        p_events = []
+        p_ctrl = PlaybackPause(
+            on_paused=lambda seq, frame, rate, at: p_events.append(("paused", seq, frame, rate)),
+            on_resumed=lambda seq, frame, rate, at: p_events.append(("resumed", seq, frame, rate)),
+        )
+        p_stop, p_played, p_began = threading.Event(), [0, 0, 0], threading.Event()
+        # 0.2 s of non-zero PCM (4800 frames = 9600 bytes) in 5 chunks so pause hits cleanly mid-stream.
+        big_pcm = b"\x00\x04" * 960
+
+        def gen_pause(_text, _stop):
+            for idx in range(5):
+                yield big_pcm
+                if idx == 1:
+                    p_began.wait(1.0)
+                    time.sleep(0.03)
+                    p_ctrl.request_pause(1)
+
+        res = lin.play_pcm(24000, 0.5, gen_pause, "Pause me", p_stop, voiced, p_began.set, lambda _l: None,
+                           p_played, pause_ctrl=p_ctrl)
+        assert res == PLAYBACK_PARKED and p_ctrl.acked_paused and p_events == [("paused", 1, p_ctrl.frame, 24000)], (res, p_events)
+        assert expected_pad not in written_p, "Pause must drop the 300ms EOF tail pad"
+        assert terminated_p, "Pause must terminate the active pw-play process"
+        p_ctrl.request_resume(2)
+        res2 = lin.resume_parked(p_ctrl.parked, p_stop, p_ctrl)
+        assert res2 is None and not p_ctrl.acked_paused, (res2, p_ctrl.acked_paused)
+        assert p_events[-1][0] == "resumed" and p_events[-1][1] == 2, p_events
+        assert written_p[-1] == expected_pad, "Normal EOF after resume must restore the 300ms tail pad"
+        close_parked(p_ctrl.parked)
 
     async def inbox_check(path):
         received = []
@@ -4868,6 +5530,32 @@ def _check():
                 fake_voiced, played_first.set, lambda _l: None, stopped_span,
             )
             assert err2 is None and stopped_span[0] == 1200, (err2, stopped_span)
+
+            # Verify macOS pause -> park -> resume_parked() on _FileSink with frame clock tracking.
+            os.environ["ROOK_AUDIO_OUT"] = "null"
+            mac_events = []
+            mac_ctrl = PlaybackPause(
+                on_paused=lambda seq, frame, rate, at: mac_events.append(("paused", seq, frame, rate)),
+                on_resumed=lambda seq, frame, rate, at: mac_events.append(("resumed", seq, frame, rate)),
+            )
+            mac_span = [0, 0, 0]
+            mac_stop = threading.Event()
+
+            def mac_pause_gen(_t, _ev):
+                yield pcm
+                mac_ctrl.request_pause(11)
+                yield pcm
+
+            err3 = mac.play_pcm(
+                24000, 0.5, mac_pause_gen, "Mac pause", mac_stop,
+                fake_voiced, lambda: None, lambda _l: None, mac_span, pause_ctrl=mac_ctrl,
+            )
+            assert err3 == PLAYBACK_PARKED and mac_ctrl.acked_paused and mac_events == [("paused", 11, mac_ctrl.frame, 24000)], (err3, mac_events)
+            mac_ctrl.request_resume(12)
+            err4 = mac.resume_parked(mac_ctrl.parked, mac_stop, mac_ctrl)
+            assert err4 is None and not mac_ctrl.acked_paused and mac_events[-1][:2] == ("resumed", 12), (err4, mac_events)
+            assert mac_span[0] == 2400, mac_span
+            close_parked(mac_ctrl.parked)
         finally:
             for k, v in saved_env.items():
                 if v is None:

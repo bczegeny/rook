@@ -2609,6 +2609,8 @@ def status_command(argv):
     utter(status_lines(data, items, roster, set(watch.load()), set(active_build_threads().values()), held, now))
     if (dark := ask_rook("dark status", wait=5)) and dark.get("ok") and dark.get("dark"):
         utter(dark_line(dark["dark"]))
+    if (sp := ask_rook("speech status", wait=5)) and sp.get("ok") and sp.get("paused"):
+        utter(f"Speech is paused ({span(sp.get('paused_seconds') or 0)}).")
     if roster is None:
         utter("The thread roster lives in the running Rook, so no thread status shows now.")
     import jobs
@@ -3054,6 +3056,12 @@ def dark_command(argv):
         utter(("Rook was not dark." if not was else
                f"Rook ended hands-off mode after {span(time.time() - was['since'])}. Its morning report follows."
                if was.get("mode") == "handsoff" else
+               (f"Rook stopped holding updates after {span(time.time() - was['since'])}, but speech is still paused so "
+                "updates stay held until playback resumes and finishes.")
+               if answer.get("speech_paused") and was.get("hold") else
+               (f"Rook is back online after {span(time.time() - was['since'])} dark, and speech is still paused so "
+                "updates stay held until playback resumes and finishes.")
+               if answer.get("speech_paused") else
                f"Rook released the updates it held for {span(time.time() - was['since'])}." if was.get("hold") else
                f"Rook is back online after {span(time.time() - was['since'])} dark.")
               + (f"\n\n{answer['brief']}" if answer.get("brief") else ""))
@@ -3061,6 +3069,31 @@ def dark_command(argv):
         utter(dark_line(answer["dark"]))
         if "held" in answer:  # What waits to be told, from Rook's own list. An older Rook does not say.
             utter(held_lines(answer, time.time()))
+
+
+def speech_command(argv):
+    """relay.py speech pause|resume|toggle|status: control or inspect mid-sentence speech pause."""
+    if len(argv) != 1 or argv[0] not in ("pause", "resume", "toggle", "status"):
+        leave("Usage: relay.py speech pause|resume|toggle|status")
+    action = argv[0]
+    answer = ask_rook(f"speech {action}", wait=5)
+    if answer is None:
+        leave(f"Rook is not running: nothing answers at {INBOX}.")
+    if not answer.get("ok"):
+        leave(answer.get("error") or "Rook could not do that.")
+    if action == "status":
+        if not answer.get("supported"):
+            utter("Speech pause is not supported on this platform.")
+        elif answer.get("paused"):
+            utter(f"Speech is paused ({span(answer.get('paused_seconds') or 0)}, {answer.get('held', 0)} held).")
+        elif answer.get("phase"):
+            utter(f"Speech pause state: {answer['phase']}.")
+        else:
+            utter("Speech is not paused.")
+    elif answer.get("paused"):
+        utter("Speech paused.")
+    else:
+        utter("Speech resumed.")
 
 
 def decisions_command(argv):
@@ -5243,6 +5276,8 @@ def main():
         return daily_restart()
     if len(sys.argv) >= 2 and sys.argv[1] == "dark":
         return dark_command(sys.argv[2:])
+    if len(sys.argv) >= 2 and sys.argv[1] == "speech":
+        return speech_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "decisions":
         return decisions_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "call":

@@ -47,12 +47,16 @@
   let debugReplay = false;
   let guide = null;
   let guideTimer;
+  let pauseLevelTimer = 0;
   const banner = document.getElementById("guide");
   const guideCode = document.getElementById("guide-code");
   const guideText = document.getElementById("guide-text");
   const guideDismiss = document.getElementById("guide-dismiss");
   const permission = document.getElementById("permission");
+  const pauseBtn = document.getElementById("pause");
   const stop = document.getElementById("stop");
+  const PAUSE_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4.5" height="16" rx="1.6" fill="currentColor"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.6" fill="currentColor"/></svg>';
+  const PLAY_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 4.8c0-1.1 1.2-1.8 2.2-1.2l10.2 6.2c.9.5.9 1.9 0 2.4l-10.2 6.2c-1 .6-2.2-.1-2.2-1.2V4.8Z" fill="currentColor"/></svg>';
   const form = document.getElementById("presence-form");
   const viewer = document.getElementById("viewer");
   const content = document.getElementById("viewer-content");
@@ -213,6 +217,7 @@
     // A click on the resting loop opens the panel, with no answer yet too, so the owner can type to Rook. A hover opens
     // the threads in flight.
     hits.push(box(document.getElementById("swarm-hit")));
+    if (pauseBtn && !pauseBtn.hidden) hits.push(box(pauseBtn));
     if (!stop.hidden) hits.push(box(stop));
     if (docked) hits.push(box(dock));
     else if (companion) {
@@ -949,6 +954,8 @@
         : send ? STATE_LABELS.thinking : state.activity?.label || STATE_LABELS.thinking;
       text = text.replace(/\.$/, "");
       detail = send ? "" : state.activity?.detail || "";
+    } else if (state.rook === "speaking" && state.paused) {
+      text = "PAUSED";
     } else {
       text = STATE_LABELS[state.rook] || "";
     }
@@ -1095,32 +1102,35 @@
     const now = ms / 1000;
     const dt = frameAt === null ? 0 : Math.min(0.1, now - frameAt);
     frameAt = now;
-    for (const c of captions) {
-      let speed = c.speed;
-      if (c.voice !== null) {
-        c.voice += dt * speed;
-        speed = Math.max(0, speed + (c.voice - c.clock) / CATCH_UP);
-      }
-      c.clock += dt * (c.ended ? FINISH_SPEED : speed);
-      if (c.ended && c.clock >= c.reveal && c.fadeAt === Infinity) c.fadeAt = now + HOLD;
-      const alpha = now < c.fadeAt ? 1 : easeAway((now - c.fadeAt) / c.fadeFor);
-      for (const page of c.pages) {
-        const out = c.clock < page.first ? 0 : easeAway((c.clock - page.fadeAt) / page.fadeFor);
-        if (out * alpha !== page.opacity) page.el.style.opacity = page.opacity = out * alpha;
-        if (!page.opacity) continue;  // Unseen: not started yet, or faded out. Its words wait.
-        for (const word of page.words) {
-          if (word.done) continue;
-          const e = easeOut((c.clock - word.at) / WORD_IN);
-          if (e <= 0) break;
-          if (word.span.parentNode !== word.said) word.said.append(...(word.said.firstChild ? [" "] : []), word.span);
-          word.span.style.opacity = e;
-          word.span.style.top = `${WORD_RISE * (1 - e)}px`;
-          word.done = e >= 1;
+    const frozen = state.rook === "speaking" && Boolean(state.paused);
+    if (!frozen) {
+      for (const c of captions) {
+        let speed = c.speed;
+        if (c.voice !== null) {
+          c.voice += dt * speed;
+          speed = Math.max(0, speed + (c.voice - c.clock) / CATCH_UP);
+        }
+        c.clock += dt * (c.ended ? FINISH_SPEED : speed);
+        if (c.ended && c.clock >= c.reveal && c.fadeAt === Infinity) c.fadeAt = now + HOLD;
+        const alpha = now < c.fadeAt ? 1 : easeAway((now - c.fadeAt) / c.fadeFor);
+        for (const page of c.pages) {
+          const out = c.clock < page.first ? 0 : easeAway((c.clock - page.fadeAt) / page.fadeFor);
+          if (out * alpha !== page.opacity) page.el.style.opacity = page.opacity = out * alpha;
+          if (!page.opacity) continue;  // Unseen: not started yet, or faded out. Its words wait.
+          for (const word of page.words) {
+            if (word.done) continue;
+            const e = easeOut((c.clock - word.at) / WORD_IN);
+            if (e <= 0) break;
+            if (word.span.parentNode !== word.said) word.said.append(...(word.said.firstChild ? [" "] : []), word.span);
+            word.span.style.opacity = e;
+            word.span.style.top = `${WORD_RISE * (1 - e)}px`;
+            word.done = e >= 1;
+          }
         }
       }
+      for (const c of captions) if (now >= c.fadeAt + c.fadeFor) for (const page of c.pages) page.el.remove();
+      captions = captions.filter((c) => now < c.fadeAt + c.fadeFor);
     }
-    for (const c of captions) if (now >= c.fadeAt + c.fadeFor) for (const page of c.pages) page.el.remove();
-    captions = captions.filter((c) => now < c.fadeAt + c.fadeFor);
     frameAt = captions.length ? frameAt : null;
     if (captions.length) requestAnimationFrame(drawCaptions);
     else {
@@ -1406,7 +1416,11 @@
 
   function updateState(data) {
     if (typeof data.dark === "boolean") state.dark = data.dark;
-    if (typeof data.state !== "string" || data.state === state.rook) return;
+    if (typeof data.paused === "boolean") state.paused = data.paused;
+    if (typeof data.state !== "string" || data.state === state.rook) {
+      if (state.rook !== "speaking") state.paused = false;
+      return;
+    }
     captionState(data.state);
     if (guide?.heard) showGuide(null);
     else if (guide?.until === "listening" && data.state === "listening") {
@@ -1415,6 +1429,7 @@
       guideText.textContent = "Let go, or tap again, when you're done";
     }
     state.rook = data.state;
+    if (state.rook !== "speaking") state.paused = false;
     if (state.rook !== "thinking") state.quiet = false;
     if (state.rook !== "permission") permission.hidden = true;
     if (state.rook !== "thinking") {
@@ -1450,21 +1465,42 @@
     if (quickOpen) placePanel();
     drawLabel();
     banner.hidden = !guide || state.dark || state.rook === "hidden";
+    const paused = state.rook === "speaking" && Boolean(state.paused);
+    if (pauseBtn) {
+      const showPause = demo === "live" && !state.quiet && state.rook === "speaking" && (paused || hoverLoop);
+      pauseBtn.hidden = !showPause;
+      pauseBtn.classList.toggle("is-paused", paused);
+      const wantSvg = paused ? PLAY_SVG : PAUSE_SVG;
+      if (pauseBtn.innerHTML !== wantSvg) pauseBtn.innerHTML = wantSvg;
+      pauseBtn.setAttribute("aria-label", paused ? "Resume speech" : "Pause speech");
+      pauseBtn.title = paused ? "Resume speech" : "Pause speech";
+    }
     stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
     if (docked) {
       const mood = moodAndKind()[0];
-      const status = mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
+      const status = paused ? "Paused" : mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
       document.getElementById("panel-status").textContent = demo === "live" ? status : `Demo · ${demo}`;
     }
     reportHits();
+    if (paused && !pauseLevelTimer) {
+      pauseLevelTimer = setInterval(() => {
+        if (state.rook === "speaking" && state.paused) level(0);
+        else { clearInterval(pauseLevelTimer); pauseLevelTimer = 0; }
+      }, 150);
+    } else if (!paused && pauseLevelTimer) {
+      clearInterval(pauseLevelTimer);
+      pauseLevelTimer = 0;
+    }
     if (!presence) return;
+    if (paused) level(0);
     if (flights && presence.stats?.metalV2) syncMetalFlights();
     else syncForm();
   }
 
   function level(value) {
-    if (presence?.stats?.metalV2 && moodAndKind()[0] === "speaking") presence.setSpeech(value);
-    else presence?.setLevel(value);
+    const v = state.rook === "speaking" && state.paused ? 0 : value;
+    if (presence?.stats?.metalV2 && moodAndKind()[0] === "speaking") presence.setSpeech(v);
+    else presence?.setLevel(v);
   }
 
   async function selectPack(name, manifest) {
@@ -2229,6 +2265,14 @@
       e.preventDefault();
       if (e.shiftKey && atRest()) postNative({ action: "debug_replay", shift: true });
     });
+    if (pauseBtn) {
+      pauseBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      pauseBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (pauseBtn.hidden) return;
+        postNative({ action: state.paused ? "resume" : "pause" });
+      });
+    }
     stop.addEventListener("click", () => {
       if (stop.hidden) return;
       for (const c of captions) fadeCaption(c, performance.now() / 1000, QUICK_OUT);

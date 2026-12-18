@@ -925,8 +925,10 @@ class PhoneSession:
             self.marks = await asyncio.to_thread(list_marks, self.c.journal.file)  # Before the lists are read.
         durable = await asyncio.to_thread(journal.read_snapshot, self.c.journal.file, self.c.journal.client)
         dark = bool(self.c.dark) and not self.c.dark.get("hold")  # Holding updates keeps the swarm: it is not dark.
+        sp = getattr(self.c, "speech_pause", None)
         live = {"state": "dark" if dark and self.c.overlay_last.get("state") in (None, "ready", "hidden", "result")
                 else self.c.overlay_last.get("state") or "ready",
+                "paused": isinstance(sp, dict) and sp.get("phase") == "paused",
                 "card": self.card(), "dark": dark, "restart": self.restart(),
                 "held": getattr(self.c, "held_waiting", None)}
         listed, mail, focus = await asyncio.gather(

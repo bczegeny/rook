@@ -697,7 +697,7 @@ def panel_event(body):
         if (isinstance(card, str) and card and type(allow) is bool and isinstance(answers, dict)
                 and all(isinstance(k, str) and isinstance(v, str) for k, v in answers.items())):
             return {"event": action, "allow": allow, "card": card, "answers": answers}
-    if action == "interrupt":
+    if action in ("interrupt", "pause", "resume"):
         return {"event": action}
     if action == "debug_replay" and body.get("shift", True) is True:
         return {"event": action, "shift": True}
@@ -2036,6 +2036,8 @@ def self_check():
     assert panel_event(close) == close
     assert panel_event({"action": "panel_close", "mode": "overlay"}) == {"event": "panel_close", "mode": "overlay"}
     assert panel_event({"action": "panel_close", "mode": "peek"}) == {"event": "panel_close"}
+    assert panel_event({"action": "pause"}) == {"event": "pause"}
+    assert panel_event({"action": "resume"}) == {"event": "resume"}
     dust = metal.MetalDust(None)
     dust.set_peek(True)
     assert dust.surface_tier(256, 200) == (256, 200)
