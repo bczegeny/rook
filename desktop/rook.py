@@ -3798,6 +3798,9 @@ class Companion:
                 personality_upgrade=upgrade_starter_personality,
                 status_cb=lambda: {
                     "agent": self.agent_name, "model": self.harness.model,
+                    "realtime_mode": True,
+                    "realtime_model": front["model"],
+                    "realtime_endpoint": front["url"],
                     "pending_handoffs": len(self.backend_silent_turns) if self.turn_source != "realtime_audit" else 0,
                     "voice_muted": self.voice_muted,
                     "started_at": relay.time_of_day(self.started, seconds=True),
@@ -3807,6 +3810,7 @@ class Companion:
                                                "url": c.get("url", ""), "scope": c.get("scope", "")}
                                     if c else {"paired": False})(t3_bridge.load_mcp_credential()),
                     "vision_sidecar": bool(self.vision_sidecar is not None),
+                    "vision_url": front.get("vision_url", ""),
                     "front_tools": [t["name"] for t in active_plugin_tools],
                 })
         self.call_hold = relay.settings.call_hold_in_force(saved_settings)[0]

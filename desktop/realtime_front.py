@@ -466,8 +466,10 @@ def build_seed_history(entries: list[dict], *, limit: int = SEED_TURNS_LIMIT, no
         return []
     lines = [
         f"[Recent conversation timeline before this restart (last {len(picked)} turns from both voice and main Rook, "
-        "chronological). Background context only. Never mimic send receipts or claim a send without calling "
-        "send_to_t3_thread or handoff_to_rook in the current turn.]"
+        "chronological). Historical background only from before Rook restarted into this live realtime session. "
+        "Realtime mode is already active right now. Never treat pre-restart promises about pending deploys or "
+        "switching to realtime as still pending, and call get_rook_status for live deploy or service state. "
+        "Never mimic send receipts or claim a send without calling send_to_t3_thread or handoff_to_rook in the current turn.]"
     ]
     for item in picked:
         stamp = _format_seed_time(float(item.get("at") or 0.0), now=now)
@@ -2553,6 +2555,9 @@ async def _check():
     assert "already started work or file edits" in audit and "move the work to the right thread" in audit
     assert "merges to main" in audit and "production deploys" in audit and "data deletion" in audit
     assert "Never use em dashes" in prompt and "## Completion updates" in prompt
+    assert "already running live in realtime mode" in prompt
+    assert "Never repeat or restate an explanation you just spoke in the previous turn." in prompt
+    assert "Never guess or invent a machine name" in prompt
     assert "T3 roster." in prompt and "get_model_roster" in prompt
     assert "## Live T3 model table" not in prompt and "--- Live model table ---" not in prompt
     assert "## Model preferences" not in prompt
@@ -2572,6 +2577,7 @@ async def _check():
     seed_history = build_seed_history(voice_rows + main_rows, limit=25, now=now)
     assert len(seed_history) == 2 and seed_history[0]["role"] == "user" and seed_history[1]["role"] == "assistant"
     assert "last 25 turns" in seed_history[0]["content"]
+    assert "Realtime mode is already active right now." in seed_history[0]["content"]
     assert "Voice Q 14" in seed_history[0]["content"] and "Main Q 14" in seed_history[0]["content"]
     assert "delivery: started" not in seed_history[0]["content"] and "**Sent" not in seed_history[0]["content"]
 
