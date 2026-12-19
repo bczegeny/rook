@@ -1,93 +1,90 @@
-//! Option B Moonlit Caustic Field listening koi with voice-reactive refracted water veins,
-//! end-of-listening caustic swirl around the fish into the downward transcribing dive,
-//! and L3 banked pond current for active tool work.
+//! Slender hovering 3D water drop for Listening / Transcribing (with bottom-to-tip
+//! traveling voice shimmer waves and gravity-fall 9-flute crown splash exit), plus
+//! L3 banked pond current for active tool work.
 use super::common::*;
 use super::idle::{depth_cell, freeze, front_depth};
 use std::sync::OnceLock;
 
-pub const L1_BODY_COUNT: usize = 1280;
-const CAUSTIC_COUNT: usize = COUNT - L1_BODY_COUNT;
+pub const DROP_BODY: usize = 1520;
+const DROP_SURFACE: usize = 1320;
+const DROP_GA: f64 = 2.399_963_229_728_653;
+const DROP_WATER: f64 = 38.0;
+const DROP_HEIGHT: f64 = 66.0;
+const DROP_FALL_END: f64 = 0.38;
+const DROP_SPLASH_SPAN: f64 = 0.40;
+const DROP_EXIT_END: f64 = 0.78;
+const DROP_EXIT_TICKS: u32 = 47;
+
 const L3_BODY_COUNT: usize = 1120;
-const CURRENT_N: usize = 600;
 const CURRENT_ROLL: f64 = -0.145;
 const CURRENT_EXIT_PINCH: f64 = 0.58;
 const CURRENT_EXIT_END: f64 = 0.66;
 const CURRENT_EXIT_TICKS: u32 = 40;
-const TRANSCRIBE_RATE: f64 = 1.45;
-const TRANSCRIBE_HOLD_DT: f64 = 1.15;
-const TRANSCRIBE_CAP_DT: f64 = 1.38;
-const DIVE_RATE: f64 = 2.65;
-const DIVE_END_DT: f64 = 2.48;
-const DIVE_MAX_DT: f64 = 3.85;
 
 fn rand1(i: usize) -> f64 {
     noise_hash(i as u32 + 11041)
 }
 
-fn jitter(i: usize) -> f64 {
-    rand1(i) - 0.5
+fn drop_rand01(i: usize, k: usize) -> f64 {
+    noise_hash((i + 2897 * k + 50239) as u32)
+}
+
+fn bell(u: f64) -> f64 {
+    (-u * u).exp()
+}
+
+fn drop_profile(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    49.0 * u
+        * (0.33 + 0.67 * u + 0.10 * bell((u - 0.67) / 0.25))
+        * (1.0 - u).sqrt()
 }
 
 fn eye_angle(p: V) -> f64 {
     (p.y + 3.6).atan2(p.x + 40.0)
 }
 
-fn sample_l1() -> [usize; L1_BODY_COUNT] {
-    use Part::*;
-    let fish = &base_sculpture().fish;
-    let mut slots = [0; L1_BODY_COUNT];
-    let mut n = 0;
-    for (part, count) in [
-        (Body, 560),
-        (Arch, 100),
-        (Eye, 38),
-        (Lip, 18),
-        (Barbel, 30),
-        (Tail, 268),
-        (Dorsal, 88),
-        (Fan, 142),
-        (Pelvic, 36),
-    ] {
-        let src: Vec<_> = (0..COUNT).filter(|&i| fish[i].part == part).collect();
-        if part == Eye {
-            for side in [1.0, -1.0] {
-                let mut rim = Vec::new();
-                for &i in &src {
-                    if fish[i].v == side {
-                        if fish[i].u == 1.0 {
-                            slots[n] = i;
-                            n += 1;
-                        } else {
-                            rim.push(i);
-                        }
-                    }
-                }
-                rim.sort_by(|&a, &b| eye_angle(fish[a].p).total_cmp(&eye_angle(fish[b].p)));
-                for j in 0..18 {
-                    slots[n] = rim[j * rim.len() / 18];
-                    n += 1;
-                }
-            }
-        } else {
-            for j in 0..count {
-                slots[n] = src[(2 * j + 1) * src.len() / (2 * count)];
-                n += 1;
-            }
+#[derive(Clone, Copy)]
+struct DropSeed {
+    u: f64,
+    a: f64,
+    k: f64,
+}
+
+fn drop_seeds() -> &'static [DropSeed; DROP_BODY] {
+    static SEEDS: OnceLock<[DropSeed; DROP_BODY]> = OnceLock::new();
+    SEEDS.get_or_init(|| {
+        // Integrate skin area along the meridian; a little extra light gathers near the tip.
+        const N: usize = 8192;
+        let mut area = vec![0.0_f64; N + 1];
+        for j in 1..=N {
+            let r = drop_profile(j as f64 / N as f64);
+            let r_prev = drop_profile((j - 1) as f64 / N as f64);
+            area[j] = area[j - 1]
+                + (r + 1.55) * (DROP_HEIGHT / N as f64).hypot(r - r_prev);
         }
-    }
-    debug_assert_eq!(n, L1_BODY_COUNT);
-    let mut donor = 1;
-    for j in 0..L1_BODY_COUNT {
-        let g = fish[slots[j]];
-        if matches!(g.part, Eye | Barbel) || (matches!(g.part, Tail | Fan) && g.u > 0.92) {
-            while sparkle(donor) || salt(donor) > 0.39 {
-                donor += 1;
+        let total = area[N];
+        let mut out = [DropSeed {
+            u: 0.0,
+            a: 0.0,
+            k: 1.0,
+        }; DROP_BODY];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let mut u = {
+                let target = (i as f64 + 0.5) * total / DROP_SURFACE as f64;
+                let pos = area[..N].partition_point(|&val| val < target);
+                ((pos as f64 - 0.5) / N as f64).clamp(0.0, 1.0)
+            };
+            let a = i as f64 * DROP_GA + 0.45 * (drop_rand01(i, 1) - 0.5);
+            let mut k = 1.0 + 0.015 * (drop_rand01(i, 2) - 0.5);
+            if i >= DROP_SURFACE {
+                u = 0.15 + 0.84 * drop_rand01(i, 3).sqrt();
+                k = 0.94 * drop_rand01(i, 4).sqrt();
             }
-            slots.swap(j, donor as usize);
-            donor += 1;
+            *slot = DropSeed { u, a, k };
         }
-    }
-    slots
+        out
+    })
 }
 
 // Carry the original sculpture indices through both the sampling and the donor swaps.
@@ -155,149 +152,6 @@ fn sample<const N: usize>(k: usize) -> [usize; N] {
     slots
 }
 
-/// Best-candidate disk scatter from Designer's Option B (Moonlit Caustic Field) study.
-/// Avoids both regular lattices and tight clumps across the 612 caustic water grains.
-fn build_caustic_disk() -> [V; CAUSTIC_COUNT] {
-    let mut disk = [V::default(); CAUSTIC_COUNT];
-    for j in 0..CAUSTIC_COUNT {
-        let mut best = -1.0_f64;
-        for m in 0..24 {
-            let seed = 30000 + 24 * j + m;
-            let a = TAU * rand1(seed);
-            let r = 62.0 * rand1(seed + 20000).sqrt();
-            let p = V::new(r * a.cos(), 0.0, r * a.sin());
-            let mut d = 1e6_f64;
-            for b in 0..j {
-                d = d.min(sq(p.x - disk[b].x) + sq(p.z - disk[b].z));
-            }
-            if d > best {
-                best = d;
-                disk[j] = p;
-            }
-        }
-    }
-    disk
-}
-
-#[derive(Clone, Copy)]
-struct Station {
-    p: V,
-    yaw: f64,
-    pitch: f64,
-}
-
-/// Arc-length parameterized inward spiral and downward dive path (`Current(1)` in Option B).
-struct CausticPath {
-    lens: [f64; CURRENT_N + 1],
-    start: f64,
-    sweep: f64,
-    radius: f64,
-}
-
-impl CausticPath {
-    fn new() -> Self {
-        let start = -1.16;
-        let sweep = 4.88;
-        let radius = 42.0;
-        let mut path = Self {
-            lens: [0.0; CURRENT_N + 1],
-            start,
-            sweep,
-            radius,
-        };
-        for j in 1..=CURRENT_N {
-            let a = path.at(j as f64 / CURRENT_N as f64).p;
-            let b = path.at((j - 1) as f64 / CURRENT_N as f64).p;
-            path.lens[j] = path.lens[j - 1] + (a.x - b.x).hypot(a.z - b.z);
-        }
-        path
-    }
-
-    #[inline]
-    fn at(&self, u: f64) -> Station {
-        let a = self.start + self.sweep * u;
-        let r = self.radius * (1.0 - u * u);
-        Station {
-            p: V::new(-r * a.cos(), 0.0, -r * a.sin()),
-            yaw: a + TAU * 0.25 + (2.0 * u).atan2(self.sweep * (1.0 - u * u)),
-            pitch: 0.0,
-        }
-    }
-
-    #[inline]
-    fn total_len(&self) -> f64 {
-        self.lens[CURRENT_N]
-    }
-
-    fn station(&self, s: f64) -> Station {
-        if s <= 0.0 {
-            let b = self.at(0.0);
-            let h = b.yaw;
-            let p = b.p.add(V::new(-h.cos(), 0.0, -h.sin()).scale(s));
-            return Station { p, yaw: h, pitch: 0.0 };
-        }
-        let total = self.lens[CURRENT_N];
-        if s >= total {
-            let b = self.at(1.0);
-            let d = s - total;
-            let a = (d / 23.0).min(1.1);
-            let trail = (d - 23.0 * 1.1).max(0.0);
-            let run = 23.0 * a.sin() + 7.0 * (trail * a.cos() / 7.0).tanh();
-            let depth = 23.0 * (1.0 - a.cos()) + trail * a.sin();
-            return Station {
-                p: V::new(-run * b.yaw.cos(), depth, -run * b.yaw.sin()),
-                yaw: b.yaw,
-                pitch: a,
-            };
-        }
-        let j = self.lens.partition_point(|&l| l < s).clamp(1, CURRENT_N);
-        let span = (self.lens[j] - self.lens[j - 1]).max(1e-12);
-        let u = ((j - 1) as f64 + (s - self.lens[j - 1]) / span) / CURRENT_N as f64;
-        self.at(u)
-    }
-}
-
-struct L1Model {
-    slot: [usize; COUNT],
-    keep: [bool; COUNT],
-    disk: [V; CAUSTIC_COUNT],
-    path: CausticPath,
-}
-
-fn l1_model() -> &'static L1Model {
-    static MODEL: OnceLock<L1Model> = OnceLock::new();
-    MODEL.get_or_init(|| {
-        let fish = &base_sculpture().fish;
-        let mut slot = [0; COUNT];
-        let mut keep = [false; COUNT];
-        slot[..L1_BODY_COUNT].copy_from_slice(&sample_l1());
-        for &i in &slot[..L1_BODY_COUNT] {
-            debug_assert!(!keep[i]);
-            keep[i] = true;
-        }
-        let disk = build_caustic_disk();
-        // Match shed outer scales to caustic disk positions by horizontal side so Rest <-> Listen glides cleanly.
-        let mut scales: Vec<_> = (0..COUNT).filter(|&i| !keep[i]).collect();
-        let mut disk_idx: Vec<_> = (0..CAUSTIC_COUNT).collect();
-        debug_assert_eq!(scales.len(), disk_idx.len());
-        scales.sort_by(|&a, &b| fish[a].p.x.total_cmp(&fish[b].p.x));
-        disk_idx.sort_by(|&a, &b| disk[a].x.total_cmp(&disk[b].x));
-        for (k, i) in disk_idx.into_iter().zip(scales) {
-            slot[L1_BODY_COUNT + k] = i;
-        }
-        L1Model {
-            slot,
-            keep,
-            disk,
-            path: CausticPath::new(),
-        }
-    })
-}
-
-pub fn is_l1_body_slot(i: usize) -> bool {
-    i < COUNT && l1_model().keep[i]
-}
-
 fn current_model() -> &'static [usize; L3_BODY_COUNT] {
     static MODEL: OnceLock<[usize; L3_BODY_COUNT]> = OnceLock::new();
     MODEL.get_or_init(|| sample(2))
@@ -309,343 +163,106 @@ fn view(mut p: V) -> V {
     p
 }
 
-fn integral(t: f64, duration: f64) -> f64 {
-    let u = sat(t / duration);
-    duration * u * u * u * (1.0 - 0.5 * u) + (t - duration).max(0.0)
+fn wave_radius(t: f64) -> f64 {
+    6.0 + 54.0 * t * (2.0 - t)
 }
 
-/// Option B (Moonlit Caustic Field) koi pose and swim-to-dive kinematics.
-struct CausticScene<'a> {
-    path: &'a CausticPath,
-    t: f64,
-    exit_dt: f64,
-    f: f64,
-    w: f64,
-    scale: f64,
-    tilt: f64,
-    turn: f64,
-    travel: f64,
-    bank: f64,
-    camera: V,
-    origin: V,
-    shade: [V; 22],
-}
-
-impl<'a> CausticScene<'a> {
-    fn new(path: &'a CausticPath, t: f64, exit_dt: f64) -> Self {
-        let f = t * 1.35;
-        let turn = ease(exit_dt / 0.62);
-        // Keep full idle Rookfish size and lush side-3/4 silhouette while listening,
-        // smoothly gliding into the Option B dive scale and bank only as the swirl/dive begins.
-        let scale = mix(1.0, 0.82, turn);
-        let tilt = mix(0.16, 0.52, turn);
-        let cruise = path.total_len() / 1.29;
-        let travel = cruise * integral(exit_dt, 0.62)
-            + (111.0 - cruise) * integral(exit_dt - 1.60, 0.38);
-        let w = 2.6 * t + 0.32 * f.sin() + 0.061 * travel;
-        let bank = 0.05 + 0.062 * f.sin() + 0.075 * turn * (0.047 * travel).sin();
-        let mid = path.station(travel - 54.0 * scale).p;
-        let camera = mid.scale(1.0 - ramp(travel, 3.0, 86.0));
-        let mut scene = Self {
-            path,
-            t,
-            exit_dt,
-            f,
-            w,
-            scale,
-            tilt,
-            turn,
-            travel,
-            bank,
-            camera,
-            origin: V::default(),
-            shade: [V::default(); 22],
+/// Apply the 9-flute 3D crown splash and vanish into the center (`drop.cpp:214-266`).
+fn apply_splash(state: &mut [KoiState; COUNT], t: f64, rate: f64) {
+    let t = sat(t);
+    let seeds = drop_seeds();
+    let wave = wave_radius(t);
+    let foam = ramp(t, 0.38, 0.96);
+    for (i, p) in state.iter_mut().enumerate() {
+        let j = drop_rand01(i, 12);
+        let q = drop_rand01(i, 13);
+        let m = drop_rand01(i, 14);
+        let mut a = (p.z * 55.0).atan2(p.x);
+        let u = if i < DROP_BODY { seeds[i].u } else { 0.92 };
+        let delay = 0.24 * (1.0 - u).powf(0.83);
+        let h = sat((t - delay) / (1.0 - delay));
+        let (x, y, z, d, w) = if i >= DROP_BODY || (i % 8 == 1 && i < DROP_SURFACE) {
+            // Shallow advancing front with backwash and a textured reflected edge.
+            a = DROP_GA * i as f64 + 0.17 * j;
+            let r = wave * (0.97 - 0.39 * m.powi(4))
+                + 0.9 * (6.0 * a).sin()
+                + 0.83 * (3.0 * a).sin()
+                + 1.7 * (j - 0.5);
+            let x = r * a.cos();
+            let z = r * a.sin();
+            let y = DROP_WATER + 0.243 * z + 2.8 * (q - 0.5) - 1.1 * (9.0 * m).sin();
+            let d = (0.12 + 0.46 * j)
+                * (0.68 + 0.43 * a.sin())
+                * (0.6 + 0.4 * (4.0 * a + t * 7.0).cos());
+            let w = ramp(t, 0.0, if i >= DROP_BODY { 0.20 } else { 0.30 });
+            (x, y, z, d, w)
+        } else {
+            // Short capillary ridges divide the rim into 9 fluted jets; each crest sheds a spray.
+            let lobes = 9.0 * a + 0.58 * (3.0 * a).sin() + 0.36 * (5.0 * a).sin();
+            let tine = (0.5 + 0.5 * lobes.cos()).powf(3.3);
+            let bead = i % 6 == 0;
+            let lip = if bead {
+                1.03 + 0.35 * m
+            } else if i % 3 == 0 {
+                0.955 + 0.055 * j
+            } else {
+                0.08 + 0.9 * j.powf(0.82)
+            };
+            let head = 16.0 + 28.0 * tine + 4.8 * (3.0 * a + 0.7).sin() - 5.2 * a.sin();
+            let height = head * lip;
+            let life = 0.83 + 0.14 * q;
+            let flight = h / life;
+            let arc = (4.0 * flight * (1.0 - flight)).max(0.0);
+            let spread = h * (2.0 - h);
+            let mut r = 5.0
+                + (15.0 + 15.0 * lip + 5.0 * tine + 4.0 * q) * spread
+                + (5.0 * tine + 7.0) * lip * arc * 0.42;
+            r += 1.5 * (4.0 * a + 3.0 * h).sin()
+                + 1.5 * (m - 0.5)
+                + foam * 8.0 * (q - 0.5);
+            if bead {
+                r += 5.0 * spread * j;
+            }
+            a += 0.09 * h + 0.025 * (q - 0.5) + 0.17 * foam * (m - 0.5);
+            let x = r * a.cos();
+            let z = r * a.sin();
+            let y = DROP_WATER + z * 0.29 - height * arc + (q - 0.5) * (2.0 + foam * 17.0);
+            let mut d = (0.155 + 0.23 * q + 0.51 * lip.min(1.0).powi(4) + 0.32 * tine)
+                * (0.86 + 0.23 * a.sin());
+            if bead {
+                d *= 0.73 + 0.75 * m;
+            }
+            let w = ramp(t, delay * 0.43, 0.165 + delay * 0.88);
+            (x, y, z, d, w)
         };
-        for i in 0..22 {
-            scene.shade[i] = scene.swim(V::new(-51.0 + i as f64 * 5.0, 0.0, 0.0));
+        let plunge = 1.0 - (-rate * t - 8.0 * t * t).exp();
+        p.y = mix(mix(p.y, DROP_WATER, plunge), y, w);
+        p.x = mix(p.x * (1.0 - 0.41 * plunge), x, w);
+        p.z = mix(p.z, z / 69.0, w);
+        p.vy = mix(p.vy, 0.0, w);
+        p.d = mix(
+            p.d * (1.0 - 0.16 * plunge),
+            d * if sparkle(i as u32) { 0.43 } else { 1.0 },
+            w,
+        );
+        let death = 0.54 + 0.46 * drop_rand01(i, 18);
+        p.d *= 1.0 - ease((t - (death - 0.23)) / 0.23);
+        if w > 0.5 {
+            p.tone = if j > 0.48 || i % 6 == 0 { 2 } else { 1 };
         }
-        scene.origin = scene.swim(V::new(-2.0, 0.0, 0.0));
-        scene
-    }
-
-    #[inline]
-    fn station(&self, x: f64) -> Station {
-        self.path.station(self.travel - (x + 52.0) * self.scale)
-    }
-
-    #[inline]
-    fn axis(&self, mut p: V, x: f64) -> V {
-        let b = self.station(x);
-        rotate(&mut p.y, &mut p.z, self.bank);
-        rotate(&mut p.x, &mut p.y, -b.pitch);
-        rotate(&mut p.x, &mut p.z, b.yaw);
-        rotate(&mut p.y, &mut p.z, -self.tilt);
-        p
-    }
-
-    #[inline]
-    fn swim(&self, mut p: V) -> V {
-        let x = p.x;
-        let r = sq(sat((x + 24.0) / 84.0));
-        let beat = self.w - 0.072 * x;
-        let b = self.station(x);
-        p.z += r * (7.0 + 3.0 * self.turn) * beat.sin()
-            + 0.62 * (self.w + 0.6).sin() * sat((-x - 14.0) / 38.0);
-        p.y += r * (2.4 + 1.6 * self.turn) * (beat + 0.73).sin() + 0.18 * beat.sin();
-        p.x = 0.0;
-        let mut center = b.p.add(self.camera.scale(-1.0));
-        rotate(&mut center.y, &mut center.z, -self.tilt);
-        let pos = center.add(self.axis(p.scale(self.scale), x));
-        let lens = 660.0 / (660.0 - pos.z);
-        V::new(pos.x * lens, pos.y * lens, pos.z)
-    }
-
-    fn render(
-        &self,
-        model: &L1Model,
-        level_at: impl Fn(f64) -> f64,
-        state: &mut [KoiState; COUNT],
-    ) {
-        use Part::*;
-        let fish = &base_sculpture().fish;
-        let body = &model.slot[..L1_BODY_COUNT];
-
-        // 1. Koi body (1,360 grains, full idle Rookfish silhouette with subtle alert ripple,
-        // smooth fin tuck and submersion fade into the exact Option B swirl-to-dive).
-        let alert = 1.0 - self.turn;
-        let facing = self.axis(V::new(0.0, 0.0, 1.0), -40.0).z;
-        let head = self.station(-40.0);
-        let pitch = head.pitch;
-        let mut eyes = [V::default(); 2];
-        let mut eye_scale = [1.0_f64; 2];
-        let mut eye_light = [0.0_f64; 2];
-        for side in [-1.0_f64, 1.0_f64] {
-            let j = usize::from(side > 0.0);
-            eyes[j] = self.swim(V::new(-40.0, -4.3, side * (7.3 - 2.5 * ease(pitch))));
-            eye_scale[j] = self.scale * 660.0 / (660.0 - eyes[j].z) * pitch.cos().max(0.0).sqrt();
-            eye_light[j] = ease((side * facing + 0.22 - 0.45 * pitch) / 0.56);
-        }
-
-        let mut depth_grid = [-100.0_f64; 4096];
-        for &source in body {
-            let Grain {
-                mut p,
-                part,
-                power,
-                u,
-                v,
-                tone,
-            } = fish[source];
-            let x = p.x;
-            let beat = self.w - 0.077 * x;
-            match part {
-                Tail => {
-                    p.y += (p.y - 1.0)
-                        * u
-                        * (0.105 * (beat - 0.7).sin() + 0.08 * (2.0 * self.f - u).sin());
-                    p.z += u * u * 4.8 * (beat - 1.2 * u).sin();
-                    rotate(&mut p.y, &mut p.z, u * (0.19 * beat.sin() + 0.22 * self.turn));
-                }
-                Fan | Pelvic => {
-                    let side = if p.z > 0.0 { 1.0 } else { -1.0 };
-                    let e = self.w - 0.85 * u + side * 0.45;
-                    p.y += u * 2.6 * e.sin();
-                    p.x += u * 3.1 * e.cos();
-                    p.z += side * u * 4.0 * e.cos();
-                    let tuck = 0.72 * self.turn;
-                    let (wall, root) = if part == Fan {
-                        (8.5, -28.0)
-                    } else {
-                        (4.5, 0.0)
-                    };
-                    p.z = side * (wall + (side * p.z - wall).max(0.0) * (1.0 - 0.8 * tuck));
-                    p.y = 5.0 + (p.y - 5.0) * (1.0 - 0.45 * tuck);
-                    p.x += 7.0 * u * tuck - root;
-                    p.y -= 5.0;
-                    rotate(&mut p.x, &mut p.y, -0.47 * tuck);
-                    p.x += root;
-                    p.y += 5.0;
-                }
-                Dorsal => {
-                    p.y += (p.y + 11.0) * 0.12 * beat.sin();
-                    p.z += 2.2 * u * (beat - 0.6).sin();
-                }
-                Barbel => {
-                    let a = self.w - 2.0 * u + v;
-                    p.y += u * (1.32 * a.sin() + 0.66 * (self.f - u).cos());
-                    p.x += u * 0.9 * a.cos();
-                }
-                _ => {}
-            }
-            let voice_body = level_at(0.0028 * (x + 55.0).max(0.0));
-            if alert > 0.0 && !matches!(part, Eye | Lip) {
-                let ripple_phase = 0.14 * x - 7.2 * self.t;
-                let ripple_amp = alert * (0.26 + 0.90 * voice_body);
-                p.z += 0.75 * ripple_amp * ripple_phase.sin();
-                p.y += 0.35 * ripple_amp * (ripple_phase + 0.8).sin();
-            }
-            let mut pos = self.swim(p);
-            let front = self.axis(V::new(0.0, p.y, p.z), x).z;
-            let mut d = power * (0.41 + 0.85 * ease((front + 7.0) / 14.0));
-            if part == Fan {
-                d *= 1.08 - 0.32 * u * self.turn;
-            } else if part == Tail {
-                d = power * (0.59 + 0.5 * u);
-            }
-            if alert > 0.0 && !matches!(part, Eye) {
-                let sheen = sq(0.5 + 0.5 * (0.12 * x - 6.6 * self.t).cos());
-                d *= 1.0 + alert * (0.14 + 0.38 * voice_body) * sheen;
-            }
-            if matches!(part, Dorsal | Arch) {
-                d *= 1.0 + 0.34 * voice_body;
-            }
-            d *= if sparkle(source as u32) {
-                0.59
-            } else {
-                1.13 - 0.25 * salt(source as u32)
-            };
-            if part == Eye {
-                let side_idx = usize::from(v > 0.0);
-                let c = eyes[side_idx];
-                let a = eye_angle(p);
-                let slant = 0.55 + 0.45 * facing.abs();
-                pos = if u == 1.0 {
-                    c.add(V::new(-0.73, -0.87, 2.0).scale(eye_scale[side_idx]))
-                } else {
-                    c.add(
-                        V::new(4.45 * slant * a.cos(), 4.14 * a.sin(), 0.0)
-                            .scale(eye_scale[side_idx]),
-                    )
-                };
-                d = (if u == 1.0 { 5.4 } else { 0.29 }) * eye_light[side_idx];
-            }
-            let sub_depth = match part {
-                Eye => head.p.y,
-                Barbel => self.station(-48.0).p.y,
-                _ => self.station(x).p.y,
-            };
-            d *= (-sub_depth * 0.067).exp()
-                * ramp(sub_depth, 37.0, 20.0)
-                * ramp(self.exit_dt, 2.77, 2.48);
-            let sy = 52.0 * (pos.y / 52.0).tanh();
-            let cell = depth_cell(pos.x, sy);
-            depth_grid[cell] = depth_grid[cell].max(pos.z);
-            state[source] = KoiState::simple(pos.x, sy, 0.0, 0.0, d, pos.z, tone);
-        }
-
-        // 2. Moonlit Caustic Field + end-of-listening swirl around the fish + dive entry crest (612 grains).
-        let follow = ramp(self.exit_dt, 0.74, -0.08);
-        let whisper_env = ramp(self.exit_dt, 0.40, -0.10);
-        let eddy = ramp(self.exit_dt, 0.0, 0.45) * ramp(self.exit_dt, 0.94, 0.45);
-        let curl = ramp(self.exit_dt, 0.0, 2.04);
-        let gather = ramp(self.exit_dt, 1.71, 2.44);
-        let age = self.exit_dt - 2.59;
-        let spread = 1.0 - (-(age.max(0.0)) * 1.96).exp();
-
-        for j in 0..CAUSTIC_COUNT {
-            let slot_idx = model.slot[L1_BODY_COUNT + j];
-            let p = model.disk[j];
-            let a_rand = TAU * rand1(j + 1700);
-            let seed = rand1(j + 2700);
-            let h = jitter(j + 700) + jitter(j + 3700);
-            let lace = (3.0 * a_rand + self.f).sin()
-                + 0.6 * (6.0 * a_rand - 1.3 * self.f).sin()
-                + 0.28 * (13.0 * a_rand + 0.8 * self.f).sin();
-            let whisper = 0.008 * sq((4.0 * a_rand + self.f).sin()) * seed * whisper_env;
-
-            let mut x = p.x;
-            let mut z = p.z;
-            let a1 = 0.16 * x + 0.8 * (0.13 * z + self.f).sin() + self.f * 0.54;
-            let a2 = 0.14 * z + (0.13 * x - self.f * 0.72).sin() - self.f * 0.6;
-            let vein = a1.sin() + a2.cos() + 0.44 * (a1 + a2 + 0.7).sin();
-            let focus = (-sq(vein / 0.40)).exp();
-            let refraction = 2.7 * (vein * 1.7).tanh();
-            x -= refraction * (a1.cos() + 0.44 * (a1 + a2 + 0.7).cos());
-            z -= refraction * (-a2.sin() + 0.44 * (a1 + a2 + 0.7).cos());
-            let mut a = z.atan2(x);
-            let mut r = x.hypot(z);
-
-            let lag = (0.0029 * (r - 14.0) - 0.028 * vein).max(0.0);
-            let wave = level_at(lag);
-            // Organic caustic swell + exact Option B end-of-listening swirl around the fish.
-            a += curl * (2.25 - 0.03 * r);
-            r = (r + 1.25 * (a1 - a2).sin() + 3.2 * wave * (0.35 + 0.65 * focus))
-                * (1.0 - 0.62 * curl);
-            let thread = (0.5 + 0.5 * (3.0 * a + 0.19 * r - 6.0 * self.t).cos()).powi(3);
-            let y = -wave * (1.4 + 3.4 * focus) + 1.4 * a2.sin();
-            // Quiet moonlit whisper at rest; bright refracted caustic network on live voice;
-            // luminous 3-arm spiral swirl around the koi as Listening ends into the dive.
-            let mut d = 1.15
-                * (whisper * 0.33
-                    + (0.024 + 1.27 * focus)
-                        * (0.055 * (1.0 - curl) + wave)
-                        * (0.32 + 0.68 * seed)
-                    + eddy * (0.032 + 0.34 * thread));
-
-            let cx = self.origin.x * follow * (1.0 - curl);
-            let cy = self.origin.y * follow * (1.0 - curl);
-            let mut sx = cx + r * a.cos();
-            let mut sy = cy + 0.62 * r * a.sin() + y + 1.8 * h;
-
-            // Single delicate surface entry crest ring where the tail submerges.
-            let a_disk = p.z.atan2(p.x);
-            let rim = 5.0 + 49.0 * spread + (0.64 + 1.5 * spread) * h + lace * (0.35 + spread);
-            sx = mix(sx, rim * a_disk.cos(), gather);
-            sy = mix(sy, rim * 0.36 * a_disk.sin() + h * 0.59, gather);
-
-            // Keep a crisp dark silhouette around the koi body.
-            let mut clearance = 100.0_f64;
-            for b in 0..22 {
-                let width = if b < 15 {
-                    3.0 + self.scale * koi_radius((1.0 + 5.0 * b as f64) / 76.0)
-                } else {
-                    4.0
-                };
-                clearance = clearance.min((sx - self.shade[b].x).hypot(sy - self.shade[b].y) - width);
-            }
-            d *= ease((clearance - 3.0) / 7.0) * (1.0 - gather);
-            d += ramp(age, 0.04, 0.24)
-                * ramp(age, 1.16, 0.37)
-                * (0.022 + 0.115 * sq((2.0 * a_disk + 0.7 * lace + self.f).sin()))
-                * (0.4 + 0.6 * seed)
-                * (0.72 + 0.28 * a_disk.sin());
-            d *= (if sparkle(slot_idx as u32) { 0.35 } else { 1.52 })
-                / (1.0 + 1.22 * salt(slot_idx as u32));
-
-            let tone = if (L1_BODY_COUNT + j) % 4 == 1 { 1 } else { 2 };
-            state[slot_idx] = KoiState::simple(sx, sy, 0.0, 0.0, d, -26.0, tone);
-        }
-
-        // 3. Shared depth occlusion, eye clearance, depth mapping, and micro-shimmer (`pond.cpp:440-463`).
-        for (idx, &slot_idx) in model.slot.iter().enumerate() {
-            let p = &mut state[slot_idx];
-            let is_body = idx < L1_BODY_COUNT;
-            let is_eye = is_body && fish[slot_idx].part == Eye;
-            if !is_eye {
-                let front = front_depth(&depth_grid, depth_cell(p.x, p.y));
-                p.d *= 1.0 - 0.85 * ease((front - p.z - 3.0) / 11.0);
-                for side_idx in 0..2 {
-                    let e = eyes[side_idx];
-                    let ey = 52.0 * (e.y / 52.0).tanh();
-                    let dist = (e.x - p.x).hypot(ey - p.y) / eye_scale[side_idx].max(1e-3);
-                    p.d *= 1.0 - eye_light[side_idx] * ease((5.45 - dist) / 1.4);
-                }
-            }
-            p.z = (p.z / 146.0 - 0.37).min(0.12);
-            if is_body {
-                let sub = self.station(fish[slot_idx].p.x).p.y;
-                p.z -= 0.86 * ease(sub / 22.0);
-            }
-            let a = TAU * salt(slot_idx as u32) + self.f;
-            p.x += 0.14 * a.cos();
-            p.y += 0.14 * a.sin();
-            let h = (slot_idx as u32).wrapping_mul(2_654_435_761);
-            p.d *= if h % 100 < 14 {
-                let freq = if h & 256 != 0 { 2.0 } else { 1.0 };
-                0.9 + 0.52 * (freq * self.f + TAU * salt(slot_idx as u32) * 0.25).sin()
-            } else {
-                0.95
-            };
+        // Only dark grains return to the vanished center for the incoming scatter.
+        let ret = ramp(t, death, 1.0);
+        p.x *= 1.0 - ret;
+        p.y *= 1.0 - ret;
+        p.z *= 1.0 - ret;
+        p.vy *= 1.0 - ret;
+        if t >= 1.0 {
+            p.x = 0.0;
+            p.y = 0.0;
+            p.z = 0.0;
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.d = 0.0;
         }
     }
 }
@@ -688,22 +305,26 @@ impl Frames {
 
 pub struct ListenState {
     t_sec: f64,
-    exit_dt: f64,
+    exit_clock: f64,
+    exit_tick: u32,
     diving: bool,
     levels: [f64; 64],
+    pulses: [f64; 64],
+    slow_level: f64,
     tick: usize,
-    frames: Option<Frames>,
 }
 
 impl ListenState {
     pub fn new() -> Self {
         Self {
             t_sec: 0.0,
-            exit_dt: 0.0,
+            exit_clock: 0.0,
+            exit_tick: 0,
             diving: false,
             levels: [0.0; 64],
+            pulses: [0.0; 64],
+            slow_level: 0.0,
             tick: 0,
-            frames: None,
         }
     }
 
@@ -711,37 +332,53 @@ impl ListenState {
         *self = Self::new();
     }
 
-    /// Prepare a fresh poised Listening session when entering from a non-listening mode.
+    /// Prepare a fresh poised hovering drop when entering Listening or Transcribing.
     pub fn enter_listening(&mut self) {
-        self.exit_dt = 0.0;
         self.diving = false;
+        self.exit_tick = 0;
+        self.exit_clock = self.t_sec;
         self.levels = [0.0; 64];
-        self.frames = None;
+        self.pulses = [0.0; 64];
+        self.slow_level = 0.0;
     }
 
-    /// Begin or continue the Option B swirl-to-dive sequence from the live pose.
+    /// Begin the gravity-fall + 9-flute 3D crown splash vanish from the live drop pose.
     pub fn start_dive(&mut self) {
-        if self.frames.is_none() {
-            return;
-        }
         self.diving = true;
+        self.exit_tick = 0;
+        self.exit_clock = self.t_sec;
     }
 
     pub fn cancel_dive(&mut self) {
         self.diving = false;
+        self.exit_tick = 0;
     }
 
     pub fn step_dive(&mut self, reduced_motion: bool, state: &mut [KoiState; COUNT]) -> bool {
         if reduced_motion {
             self.still(state);
+            self.diving = false;
             return true;
         }
         if !self.diving {
             return true;
         }
-        self.exit_dt = (self.exit_dt + DT * DIVE_RATE).min(DIVE_MAX_DT);
-        self.advance(0.0, state);
-        self.exit_dt >= DIVE_END_DT
+        self.exit_tick = (self.exit_tick + 1).min(DROP_EXIT_TICKS);
+        let e = (f64::from(self.exit_tick) * DT).min(DROP_EXIT_END);
+        let rate = self.render_drop(self.exit_clock, e.min(DROP_FALL_END), state);
+        if e > DROP_FALL_END {
+            let splash_t = if self.exit_tick >= DROP_EXIT_TICKS {
+                1.0
+            } else {
+                sat((e - DROP_FALL_END) / DROP_SPLASH_SPAN)
+            };
+            apply_splash(state, splash_t, rate);
+        }
+        let done = self.exit_tick >= DROP_EXIT_TICKS;
+        if done {
+            self.diving = false;
+        }
+        done
     }
 
     pub fn step(
@@ -756,61 +393,197 @@ impl ListenState {
             return;
         }
         self.diving = false;
-        if self.frames.is_none() {
-            self.render(state);
-            self.frames = Some(Frames::new(state));
-        }
-        if transcribing {
-            // Start the swirl around the fish immediately when Listening ends, and gently hold
-            // just before the downward plunge if transcription takes longer than 1.15 s.
-            if self.exit_dt < TRANSCRIBE_HOLD_DT {
-                self.exit_dt = (self.exit_dt + DT * TRANSCRIBE_RATE).min(TRANSCRIBE_HOLD_DT);
-            } else {
-                self.exit_dt += (TRANSCRIBE_CAP_DT - self.exit_dt) * (1.0 - (-DT * 1.4).exp());
-            }
-        } else if self.exit_dt > 0.0 {
-            self.exit_dt = (self.exit_dt - DT * 2.2).max(0.0);
-        }
-        self.advance(if transcribing { 0.0 } else { mic_level }, state);
-    }
-
-    fn still(&mut self, state: &mut [KoiState; COUNT]) {
-        self.reset();
-        self.render(state);
-        freeze(state);
-    }
-
-    fn advance(&mut self, mic_level: f64, state: &mut [KoiState; COUNT]) {
-        let prev = self.levels[self.tick % 64];
-        let level = if mic_level.is_finite() {
-            sat(mic_level)
-        } else {
-            0.0
-        };
-        // Fast attack and snappy release keep every spoken syllable crisp on the caustic web.
-        let tau = if level > prev { 0.022 } else { 0.065 };
-        self.tick = (self.tick + 1) % 1920;
-        self.levels[self.tick % 64] = mix(prev, level, 1.0 - (-DT / tau).exp());
+        self.exit_tick = 0;
+        self.push_audio(if transcribing { 0.0 } else { mic_level });
         self.t_sec += DT;
         if self.t_sec > 3600.0 {
             self.t_sec -= 3600.0;
         }
-        self.render(state);
-        if let Some(frames) = &mut self.frames {
-            frames.present(state, true);
+        let _ = self.render_drop(self.t_sec, 0.0, state);
+    }
+
+    fn still(&mut self, state: &mut [KoiState; COUNT]) {
+        self.reset();
+        let _ = self.render_drop(0.0, 0.0, state);
+        freeze(state);
+    }
+
+    fn push_audio(&mut self, mic_level: f64) {
+        let prev = self.levels[self.tick % 64];
+        let raw = if mic_level.is_finite() {
+            mic_level.max(0.0)
+        } else {
+            0.0
+        };
+        let shaped = if raw > 0.004 {
+            sat((raw * 3.8).powf(0.75))
+        } else {
+            0.0
+        };
+        let tau = if shaped > prev { 0.022 } else { 0.090 };
+        let next_lvl = mix(prev, shaped, 1.0 - (-DT / tau).exp());
+        self.slow_level = mix(self.slow_level, next_lvl, 1.0 - (-DT / 0.16).exp());
+        let onset = (next_lvl - self.slow_level).max(0.0);
+        let next_pulse = sat(next_lvl * 0.58 + onset * 2.6);
+        self.tick = (self.tick + 1) % 4096;
+        let slot = self.tick % 64;
+        self.levels[slot] = next_lvl;
+        self.pulses[slot] = next_pulse;
+    }
+
+    fn sample_ring(buf: &[f64; 64], tick: usize, lag_secs: f64) -> f64 {
+        let lag = (lag_secs * 60.0).clamp(0.0, 62.0);
+        let i = (tick + 64 - lag as usize) % 64;
+        mix(buf[i], buf[(i + 63) % 64], fract(lag))
+    }
+
+    fn voice_at(&self, lag_secs: f64) -> f64 {
+        Self::sample_ring(&self.levels, self.tick, lag_secs)
+    }
+
+    fn pulse_at(&self, lag_secs: f64) -> f64 {
+        Self::sample_ring(&self.pulses, self.tick, lag_secs)
+    }
+
+    /// Render the slender hovering 3D water drop and its pool reflection (`drop.cpp:119-212`).
+    /// Returns the impact velocity scaling rate for the 9-flute crown splash.
+    fn render_drop(&self, clock: f64, exit_time: f64, state: &mut [KoiState; COUNT]) -> f64 {
+        let seeds = drop_seeds();
+        let f = clock * TAU / 6.0;
+        let v = self.voice_at(0.0);
+        let rise = ramp(exit_time, 0.0, 0.12);
+        let fall = sat((exit_time - 0.12) / 0.26);
+        let lev = 1.2 * (f + 0.38).sin();
+        let stretch = 0.083 * rise + 0.067 * fall * fall;
+        let mut avg = 0.0_f64;
+        let mut lower = -100.0_f64;
+
+        for (i, seed) in seeds.iter().enumerate() {
+            let u = seed.u;
+            let k = seed.k;
+            let mut a =
+                seed.a + 0.17 * (f + u * 3.0).sin() + 0.065 * (2.0 * f - 4.0 * u).sin();
+            let h = 1.0 - u;
+            let lag = 0.30 * h + 0.045 * (a - 2.4 * h).sin();
+            let wave_up = self.voice_at(lag);
+            let wrap_band = 0.5 + 0.5 * (14.0 * h - 12.0 * f + 2.0 * a).sin();
+            let ribbon = bell((3.5 * h - 2.6 * f + a).sin() / 0.42);
+            let crest = wave_up * self.pulse_at(lag);
+            let glide = wave_up * (0.4 + 0.6 * wrap_band);
+            a += 0.24 * glide;
+
+            let slope = (drop_profile((u + 0.0001).min(1.0))
+                - drop_profile((u - 0.0001).max(0.0)))
+                / (0.0002 * DROP_HEIGHT);
+            let normal = 1.0 / 1.0_f64.hypot(slope);
+            // A local pressure crest and its trailing trough move along the local surface normal
+            // without any whole-drop scale pumping.
+            let mobile = ramp(u, 0.0, 0.17) * (0.12 + 0.88 * sq(a.sin()));
+            let trail = self.voice_at(lag + 0.075) * self.pulse_at(lag + 0.075);
+            let dr = 1.72 * mobile * (crest - 0.58 * trail);
+            let slip = 0.95 * mobile * glide;
+            let r = drop_profile(u) * k + (dr - slip * slope) * normal;
+            let y_raw = -57.0 + DROP_HEIGHT * u + lev - (dr * slope + slip) * normal;
+            let z = r * a.sin();
+            let mut x = r * a.cos();
+            let persp = 320.0 / (320.0 - z);
+            x *= persp;
+            let y = (y_raw - 1.0) * persp + 1.0;
+
+            let nz = a.sin() / 1.0_f64.hypot(slope);
+            let edge = (1.0 - nz.abs()).max(0.0).powf(3.3);
+            let front = ease((a.sin() + 0.05) * 4.0);
+            let glint = front
+                * bell((a.cos() + 0.53 + 0.17 * ((u - 0.51) * 11.0 + 0.18 * f.sin()).cos()) / 0.124)
+                * bell((u - 0.476) / 0.10);
+            let caustic =
+                bell((u - 0.857 + 0.062 * a.cos() + 0.032 * (3.0 * a + 2.0 * f).sin()) / 0.095);
+            let lens = bell((u - 0.92 + 0.035 * (3.0 * a + f).sin()) / 0.043)
+                * (0.5 + 0.5 * (2.0 * a + f).cos());
+            let flick = 0.8 + 0.2 * (2.0 * f + 8.0 * u + 3.0 * a).sin() + 0.12 * (4.0 * f + 9.0 * a).sin();
+            let depth = 0.35 + 0.65 * front;
+            let mut d = (0.007 + 0.024 * front) * depth * (0.55 + 0.45 * bell((u - 0.74) / 0.27))
+                + 0.41 * edge
+                + 1.35 * glint
+                + (0.09 * caustic + 0.23 * lens) * flick;
+            d *= 0.60 + 0.79 * drop_rand01(i, 7);
+            let mut tone: u8 = if edge > 0.35 || glint > 0.14 || lens > 0.61 {
+                2
+            } else if caustic > 0.48 || edge > 0.105 {
+                1
+            } else {
+                0
+            };
+            if i >= DROP_SURFACE {
+                d = (0.024 + 0.22 * caustic + 0.09 * lens) * depth * flick;
+                tone = if caustic > 0.65 { 1 } else { 0 };
+            }
+            if sparkle(i as u32) {
+                d *= 0.26 + 0.52 * glint + 0.16 * edge;
+            }
+            let mut shimmer =
+                (0.010 + crest) * sq(wave_up) * depth * (0.25 + 0.75 * drop_rand01(i, 11));
+            shimmer *= 0.06 + 1.5 * sq(wrap_band) + 2.1 * ribbon + 0.6 * bell(u / 0.09);
+            if i >= DROP_SURFACE {
+                shimmer *= 0.35;
+            }
+            d += shimmer * if sparkle(i as u32) { 0.34 } else { 1.0 };
+            if shimmer > 0.09 {
+                tone = 2;
+            }
+            state[i] = KoiState::simple(x, y, 0.0, 0.0, d, z / 55.0, tone);
+            avg += y / DROP_BODY as f64;
+            lower = lower.max(y);
         }
-    }
 
-    fn swell_at(&self, lag_secs: f64) -> f64 {
-        let lag = (lag_secs * 60.0).clamp(0.0, 63.0);
-        let i = (self.tick + 64 - lag as usize) % 64;
-        mix(self.levels[i], self.levels[(i + 63) % 64], fract(lag))
-    }
+        let travel = DROP_WATER - lower + 2.3 - 0.15 * (lower - avg);
+        let inv_sq = 1.0 / (1.0 + stretch).sqrt();
+        for p in &mut state[..DROP_BODY] {
+            p.x *= inv_sq;
+            p.y += -2.3 * rise + travel * fall * fall + (p.y - avg) * stretch;
+            p.vy = fall * 0.48 * 2.0 * (travel + 0.067 * (p.y - avg)) / 0.26;
+            p.d *= 1.0 - 0.16 * fall;
+        }
 
-    fn render(&self, state: &mut [KoiState; COUNT]) {
-        let model = l1_model();
-        let scene = CausticScene::new(&model.path, self.t_sec, self.exit_dt);
-        scene.render(model, |lag| self.swell_at(lag), state);
+        let gap = (DROP_WATER - lower) + 2.3 * rise - travel * fall * fall - (lower - avg) * stretch;
+        for i in DROP_BODY..COUNT {
+            let a = i as f64 * DROP_GA + 0.19 * drop_rand01(i, 1) + 0.06 * (f + i as f64).sin();
+            let j = drop_rand01(i, 2);
+            let m = drop_rand01(i, 6);
+            let ripple = sq(self.voice_at(0.27 * j));
+            let r = 13.0 + 29.0 * j + 2.2 * (3.0 * a + f).sin() + 1.6 * ripple;
+            let mut x = r * a.cos();
+            let mut z = r * a.sin();
+            let mut y = DROP_WATER + 0.165 * z + 1.14 * (5.0 * a + f).sin() + 0.9 * (m - 0.5);
+            let mut d = (0.042 + 0.20 * sq((2.0 * a + 2.0 * f + 4.0 * j).cos()) + 0.32 * ripple)
+                * (0.75 + 0.42 * a.sin())
+                * (0.45 + 0.85 * m);
+            if i < DROP_BODY + 118 {
+                let ref_idx = (((0.59 + 0.40 * j) * DROP_SURFACE as f64) as usize)
+                    .min(DROP_SURFACE - 1);
+                let ref_p = state[ref_idx];
+                x = ref_p.x * (0.42 + 0.36 * m) + 1.7 * (3.0 * f + i as f64).sin();
+                y = DROP_WATER + 0.23 * gap + 0.26 * (DROP_WATER - gap - ref_p.y) + 3.1 * (m - 0.5);
+                d = (0.079 + 0.32 * j)
+                    * (0.56 + 0.42 * (i as f64 + 3.0 * f).sin())
+                    * (1.0 + 0.75 * v + 1.2 * fall);
+                z = -8.0;
+            }
+            let tone = if m > 0.58 { 2 } else { 1 };
+            state[i] = KoiState::simple(
+                x,
+                y,
+                0.0,
+                0.0,
+                d * if sparkle(i as u32) { 0.36 } else { 1.0 },
+                z / 88.0,
+                tone,
+            );
+        }
+
+        // Match the centroid speed at contact. Splash time spans 0.4 seconds.
+        let impact_y = avg - 2.3 + travel;
+        0.4 * (2.0 * travel / 0.26) / (DROP_WATER - impact_y).max(1.0)
     }
 }
 

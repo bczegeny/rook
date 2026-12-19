@@ -97,6 +97,7 @@ impl V {
     pub fn len2(self) -> f64 {
         self.x.hypot(self.y)
     }
+    #[allow(dead_code)]
     #[inline]
     pub fn unit3(self) -> Self {
         self.scale(1.0 / self.len3().max(1e-10))
@@ -106,6 +107,7 @@ impl V {
         let l = self.len2().max(1e-3);
         Self::new(self.x / l, self.y / l, 0.0)
     }
+    #[allow(dead_code)]
     #[inline]
     pub fn cross(self, b: Self) -> Self {
         Self::new(

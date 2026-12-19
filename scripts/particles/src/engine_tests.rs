@@ -2432,39 +2432,40 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     let idle_px = render(&mut h, 256, 192);
     assert!(lit_pixels(&idle_px) > 400, "koi idle must draw visible koi");
 
-    // 2. Listening (with live mic) & Transcribing
+    // 2. Listening (Slender Water Drop with live mic) & Transcribing
+    // Allow Idle koi's 45-tick dive-exit + Disperse particle spawn to settle into the drop.
     h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
-    for _ in 0..20 {
+    for _ in 0..105 {
         h.command(br#"{"cmd":"mic_rms","value":0.35}"#).unwrap();
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
     let listen_px = render(&mut h, 256, 192);
-    assert!(lit_pixels(&listen_px) > 400, "koi listening must draw visible pond");
+    assert!(lit_pixels(&listen_px) > 350, "koi listening drop must draw visible particles");
 
     h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
     for _ in 0..25 {
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
     let trans_px = render(&mut h, 256, 192);
-    assert!(lit_pixels(&trans_px) > 400, "koi transcribing must draw visible pond");
+    assert!(lit_pixels(&trans_px) > 350, "koi transcribing drop must draw visible particles");
 
-    // 3. Speaking Lotus: live speech energy vs calm level-0 Speech Pause
-    // Allow transcribing's 40-tick inward dive finale to finish, then warm up loud Speaking Lotus.
+    // 3. Speaking Water Sphere: live speech currents vs calm level-0 Speech Pause
+    // Allow Listening drop's 47-tick fall+splash vanish + Disperse spawn to settle into the orb.
     h.command(br#"{"cmd":"state","state":"speaking"}"#).unwrap();
-    for _ in 0..80 {
+    for _ in 0..110 {
         h.command(br#"{"cmd":"speech_level","value":0.85}"#).unwrap();
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
     let speak_loud = render(&mut h, 256, 192);
-    assert!(lit_pixels(&speak_loud) > 400, "koi speaking lotus must draw");
+    assert!(lit_pixels(&speak_loud) > 400, "koi speaking orb must draw");
 
-    // Speech Pause feeds explicit 0.0 every frame -> settles cleanly to calm level-0 lotus.
+    // Speech Pause feeds explicit 0.0 every frame -> settles cleanly to calm level-0 orb.
     for _ in 0..90 {
         h.command(br#"{"cmd":"speech_level","value":0.0}"#).unwrap();
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
     let speak_paused = render(&mut h, 256, 192);
-    assert!(lit_pixels(&speak_paused) > 300, "paused lotus stays calmly visible");
+    assert!(lit_pixels(&speak_paused) > 300, "paused orb stays calmly visible");
     let sum_luma = |px: &[u8]| -> u64 {
         px.chunks_exact(4)
             .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
@@ -2472,14 +2473,14 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     };
     assert!(
         sum_luma(&speak_paused) < sum_luma(&speak_loud),
-        "paused level-0 lotus should be calmer than loud speech ({} vs {})",
+        "paused level-0 orb should be calmer than loud speech ({} vs {})",
         sum_luma(&speak_paused),
         sum_luma(&speak_loud)
     );
 
-    // 4. Finish / Result (Raindrops)
+    // 4. Finish / Result (Raindrops) — allow Speaking's 45-tick whirlpool-mist vanish + Disperse.
     h.command(br#"{"cmd":"form","form":"cloud"}"#).unwrap();
-    for _ in 0..45 {
+    for _ in 0..105 {
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
     let result_px = render(&mut h, 256, 192);
@@ -2696,9 +2697,9 @@ fn koi_pond_always_on_stability_entrance_listen_dive_and_twins_first() {
         );
     }
 
-    // 4. Seamless listening -> transcribing -> inward dive -> Twin Koi Current always first.
+    // 4. Seamless listening -> transcribing -> drop splash -> Twin Koi Current always first.
     h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
-    for _ in 0..35 {
+    for _ in 0..105 {
         h.command(br#"{"cmd":"mic_rms","value":0.30}"#).unwrap();
         assert!(h.tick(DT, None, 1., 384., 224.));
     }
@@ -2792,21 +2793,21 @@ fn koi_pond_smooth_transitions_and_speaking_handoffs() {
 
     // 1. Verify EVERY major Koi Pond state transition morphs smoothly with zero frame-1 teleport.
     let transitions: &[(&str, &[u8], usize)] = &[
-        ("idle->listening", br#"{"cmd":"state","state":"listening"}"#, 45),
+        ("idle->listening", br#"{"cmd":"state","state":"listening"}"#, 105),
         ("listening->transcribing", br#"{"cmd":"state","state":"transcribing"}"#, 25),
-        ("transcribing->thinking_twins", br#"{"cmd":"state","state":"thinking"}"#, 90),
-        ("twins->pagoda", br#"{"cmd":"form","form":"lattice"}"#, 45),
-        ("pagoda->paper_orb", br#"{"cmd":"form","form":"astrolabe"}"#, 45),
-        ("paper_orb->current", br#"{"cmd":"state","state":"search"}"#, 45),
-        ("current->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
-        ("speaking->result", br#"{"cmd":"form","form":"cloud"}"#, 45),
-        ("result->waiting", br#"{"cmd":"state","state":"waiting"}"#, 45),
-        ("waiting->error", br#"{"cmd":"state","state":"error"}"#, 45),
-        ("error->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
-        ("idle->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
-        ("speaking->listening_interrupt", br#"{"cmd":"state","state":"listening"}"#, 65),
-        ("listening->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
-        ("speaking->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
+        ("transcribing->thinking_twins", br#"{"cmd":"state","state":"thinking"}"#, 105),
+        ("twins->pagoda", br#"{"cmd":"form","form":"lattice"}"#, 100),
+        ("pagoda->paper_orb", br#"{"cmd":"form","form":"astrolabe"}"#, 65),
+        ("paper_orb->current", br#"{"cmd":"state","state":"search"}"#, 65),
+        ("current->speaking", br#"{"cmd":"state","state":"speaking"}"#, 100),
+        ("speaking->result", br#"{"cmd":"form","form":"cloud"}"#, 105),
+        ("result->waiting", br#"{"cmd":"state","state":"waiting"}"#, 65),
+        ("waiting->error", br#"{"cmd":"state","state":"error"}"#, 65),
+        ("error->idle", br#"{"cmd":"state","state":"rest"}"#, 65),
+        ("idle->speaking", br#"{"cmd":"state","state":"speaking"}"#, 65),
+        ("speaking->listening_interrupt", br#"{"cmd":"state","state":"listening"}"#, 105),
+        ("listening->speaking", br#"{"cmd":"state","state":"speaking"}"#, 105),
+        ("speaking->idle", br#"{"cmd":"state","state":"rest"}"#, 105),
     ];
     for &(label, cmd, settle_ticks) in transitions {
         let before = hero_xy(&h);
@@ -3030,155 +3031,296 @@ fn devs_inbound_report_comet_preserves_planet_in_overlay_and_peek() {
 }
 
 #[test]
-fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
+fn koi_pond_listening_drop_and_speaking_orb_particle_first_invariants() {
     let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    use crate::koi::common::{KoiState, COUNT};
+    use crate::koi::listen::{ListenState, DROP_BODY};
+    use crate::koi::speaking::{SpeakingState, ORB_SHELL};
+
+    // ---- A. Listening Slender Water Drop: direct geometry & voice invariants ----
+    let mut drop_sim = ListenState::new();
+    let mut pose = [KoiState::default(); COUNT];
+    let body_stats = |state: &[KoiState; COUNT]| -> (f64, f64, f64, f64) {
+        let mut cy = 0.0;
+        for p in &state[..DROP_BODY] {
+            cy += p.y;
+        }
+        cy /= DROP_BODY as f64;
+        let mut mean_r = 0.0;
+        let mut energy = 0.0;
+        let mut upper_energy = 0.0;
+        for p in &state[..DROP_BODY] {
+            mean_r += p.x.hypot(p.y - cy);
+            energy += p.d;
+            if p.y < cy {
+                upper_energy += p.d;
+            }
+        }
+        (cy, mean_r / DROP_BODY as f64, energy, upper_energy)
+    };
+
+    // 1. Calm levitation poise over 3 seconds of silence.
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for _ in 0..180 {
+        drop_sim.step(false, 0.0, false, &mut pose);
+        let (cy, _, _, _) = body_stats(&pose);
+        min_y = min_y.min(cy);
+        max_y = max_y.max(cy);
+    }
+    let lev_span = max_y - min_y;
+    assert!(
+        lev_span < 3.5,
+        "listening drop levitation must stay calm and poised (span={lev_span:.2} px)"
+    );
+    let (_, quiet_r, quiet_energy, quiet_upper) = body_stats(&pose);
+
+    // 2. Live voice drives bottom-to-tip shimmer with ZERO whole-drop scale-pumping (< 3% radius drift).
+    for _ in 0..32 {
+        drop_sim.step(false, 0.25, false, &mut pose);
+    }
+    let (_, loud_r, loud_energy, loud_upper) = body_stats(&pose);
+    let drop_scale_drift = ((loud_r - quiet_r) / quiet_r.max(1e-3)).abs();
+    assert!(
+        drop_scale_drift < 0.03,
+        "listening drop must NOT scale-pump with voice (quiet_r={quiet_r:.2}, loud_r={loud_r:.2}, drift={:.2}%)",
+        drop_scale_drift * 100.0
+    );
+    assert!(
+        loud_energy > quiet_energy * 1.45 && loud_upper > quiet_upper * 1.35,
+        "live voice must visibly illuminate the drop with upward shimmer (quiet={quiet_energy:.1}/{quiet_upper:.1}, loud={loud_energy:.1}/{loud_upper:.1})"
+    );
+
+    // 3. Gravity fall + 9-flute crown splash exit vanishes cleanly to zero energy at center.
+    let start_cy = body_stats(&pose).0;
+    drop_sim.start_dive();
+    let mut max_fall_y = start_cy;
+    let mut peak_splash_r = 0.0_f64;
+    let mut finished = false;
+    for tick in 1..=50 {
+        finished = drop_sim.step_dive(false, &mut pose);
+        if tick <= 24 {
+            max_fall_y = max_fall_y.max(body_stats(&pose).0);
+        } else if tick <= 40 {
+            let max_r = pose.iter().map(|p| p.x.hypot(p.y)).fold(0.0_f64, f64::max);
+            peak_splash_r = peak_splash_r.max(max_r);
+        }
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "listening drop fall+splash exit must finish within 50 ticks");
+    assert!(
+        max_fall_y > start_cy + 18.0,
+        "listening drop must accelerate downward into the pool before splash (start_cy={start_cy:.1}, max_fall_y={max_fall_y:.1})"
+    );
+    assert!(
+        peak_splash_r > 40.0,
+        "listening drop splash must fan out into a 9-flute crown + wave (peak_r={peak_splash_r:.1})"
+    );
+    let drop_vanish_energy: f64 = pose.iter().map(|p| p.d).sum();
+    let drop_vanish_r: f64 = pose.iter().map(|p| p.x.hypot(p.y)).sum::<f64>() / COUNT as f64;
+    assert!(
+        drop_vanish_energy < 1e-6 && drop_vanish_r < 1e-6,
+        "listening drop splash must vanish cleanly to center before particle spawn (energy={drop_vanish_energy:.4}, mean_r={drop_vanish_r:.4})"
+    );
+
+    // ---- B. Speaking Minimal Water Sphere: zero scale-pumping, zero outer spin, living currents ----
+    let mut orb_sim = SpeakingState::new();
+    let mut orb_quiet = [KoiState::default(); COUNT];
+    let mut orb_quiet_next = [KoiState::default(); COUNT];
+    for _ in 0..80 {
+        orb_sim.step(Some(0.0), false, &mut orb_quiet);
+    }
+    orb_sim.step(Some(0.0), false, &mut orb_quiet_next);
+
+    let shell_radius = |state: &[KoiState; COUNT]| -> f64 {
+        state[..ORB_SHELL].iter().map(|p| p.x.hypot(p.y)).sum::<f64>() / ORB_SHELL as f64
+    };
+    let inner_energy = |state: &[KoiState; COUNT]| -> f64 {
+        state[ORB_SHELL..].iter().map(|p| p.d).sum()
+    };
+    let shell_dtheta = |a: &[KoiState; COUNT], b: &[KoiState; COUNT]| -> f64 {
+        let (mut sum, mut n) = (0.0_f64, 0.0_f64);
+        for (p, q) in a[..ORB_SHELL].iter().zip(&b[..ORB_SHELL]) {
+            if p.x.hypot(p.y) > 4.0 && q.x.hypot(q.y) > 4.0 {
+                let cross = p.x * q.y - p.y * q.x;
+                let dot = p.x * q.x + p.y * q.y;
+                sum += cross.atan2(dot);
+                n += 1.0;
+            }
+        }
+        sum / n.max(1.0)
+    };
+
+    let orb_quiet_r = shell_radius(&orb_quiet);
+    let orb_quiet_inner = inner_energy(&orb_quiet);
+    let quiet_spin = shell_dtheta(&orb_quiet, &orb_quiet_next).abs();
+    assert!(
+        quiet_spin < 0.002,
+        "speaking orb outer shell must NOT rigidly spin (quiet |dtheta|={quiet_spin:.5})"
+    );
+
+    let mut orb_loud = [KoiState::default(); COUNT];
+    let mut orb_loud_next = [KoiState::default(); COUNT];
+    for _ in 0..60 {
+        orb_sim.step(Some(0.90), false, &mut orb_loud);
+    }
+    orb_sim.step(Some(0.90), false, &mut orb_loud_next);
+    let orb_loud_r = shell_radius(&orb_loud);
+    let orb_loud_inner = inner_energy(&orb_loud);
+    let loud_spin = shell_dtheta(&orb_loud, &orb_loud_next).abs();
+    let orb_scale_drift = ((orb_loud_r - orb_quiet_r) / orb_quiet_r.max(1e-3)).abs();
+    assert!(
+        orb_scale_drift < 0.03,
+        "speaking orb outer shell must NOT scale-pump with speech (quiet_r={orb_quiet_r:.2}, loud_r={orb_loud_r:.2}, drift={:.2}%)",
+        orb_scale_drift * 100.0
+    );
+    assert!(
+        loud_spin < 0.002,
+        "speaking orb outer shell must NOT spin during loud speech (loud |dtheta|={loud_spin:.5})"
+    );
+    assert!(
+        orb_loud_inner > orb_quiet_inner * 1.45,
+        "speech amplitude must visibly energize internal water currents (quiet={orb_quiet_inner:.1}, loud={orb_loud_inner:.1})"
+    );
+
+    // 4. Fixed-tilt 3D whirlpool + caustic micro-mist exit vanishes cleanly before Disperse spawn.
+    let id_perm: [usize; COUNT] = std::array::from_fn(|i| i);
+    orb_sim.start_exit(&orb_loud_next, &id_perm);
+    let mut exit_pose = orb_loud_next;
+    let mut exit_done = false;
+    let mut min_pinch_r = f64::INFINITY;
+    let mut max_mist_r = 0.0_f64;
+    for tick in 1..=50 {
+        exit_done = orb_sim.step_exit(false, &mut exit_pose);
+        let mean_r = exit_pose.iter().map(|p| p.x.hypot(p.y)).sum::<f64>() / COUNT as f64;
+        if (15..=32).contains(&tick) {
+            min_pinch_r = min_pinch_r.min(mean_r);
+        }
+        if (18..=40).contains(&tick) {
+            let max_r = exit_pose.iter().map(|p| p.x.hypot(p.y)).fold(0.0_f64, f64::max);
+            max_mist_r = max_mist_r.max(max_r);
+        }
+        if exit_done {
+            break;
+        }
+    }
+    assert!(exit_done, "speaking orb whirlpool-mist exit must finish within 50 ticks");
+    assert!(
+        min_pinch_r < 22.0 && max_mist_r > 28.0,
+        "speaking orb exit must tighten into whirlpool and peel into caustic micro-mist ring (min_pinch_r={min_pinch_r:.1}, max_mist_r={max_mist_r:.1})"
+    );
+    let orb_vanish_energy: f64 = exit_pose.iter().map(|p| p.d).sum();
+    let orb_vanish_r: f64 = exit_pose.iter().map(|p| p.x.hypot(p.y)).sum::<f64>() / COUNT as f64;
+    assert!(
+        orb_vanish_energy < 1e-6 && orb_vanish_r < 1e-6,
+        "speaking orb whirlpool-mist exit must vanish cleanly to center (energy={orb_vanish_energy:.4}, mean_r={orb_vanish_r:.4})"
+    );
+
+    // ---- C. End-to-end EngineHandle lifecycle: Idle -> DiveExit -> Drop -> Splash -> Dual Koi -> Speaking Orb -> WhirlpoolExit -> Idle ----
     let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
     let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
     let hero_rows = |h: &EngineHandle| -> Vec<[f32; 12]> {
         let raw = read(&h.gpu, &h.gpu.rows);
-        bytemuck::cast_slice::<_, [f32; 12]>(&raw)[..crate::koi::common::COUNT].to_vec()
+        bytemuck::cast_slice::<_, [f32; 12]>(&raw)[..COUNT].to_vec()
     };
 
-    // Enter Listening and settle out of Rest->Listen morph.
+    // Idle -> Listening triggers IdleDiveExit (45 ticks, vanishes cleanly) -> 3-frame lead Disperse -> Drop.
+    for _ in 0..20 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let before_idle_dive = hero_rows(&h);
     h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
-    for _ in 0..55 {
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let idle_dive_f1 = hero_rows(&h);
+    let step1 = before_idle_dive
+        .iter()
+        .zip(&idle_dive_f1)
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .fold(0.0_f32, f32::max);
+    assert!(step1 < 12.0, "Idle->IdleDiveExit snapped on frame 1 (step1={step1:.2} px)");
+
+    let mut min_idle_dive_energy = f32::INFINITY;
+    for _ in 1..=48 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let e: f32 = hero_rows(&h).iter().map(|r| r[2]).sum();
+        min_idle_dive_energy = min_idle_dive_energy.min(e);
+    }
+    assert!(
+        min_idle_dive_energy < 1.0,
+        "IdleDiveExit must vanish cleanly before Disperse spawns Listening drop (min_e={min_idle_dive_energy:.3})"
+    );
+    // Settle Disperse into Listening drop, then feed live voice (including 2-tick steps).
+    for _ in 0..60 {
         assert!(h.tick(DT, None, 1., 384., 224.));
     }
-
-    // 1. Calm poise (no excessive vertical bobbing) over 3 seconds (180 ticks).
-    let mut min_body_y = f32::INFINITY;
-    let mut max_body_y = f32::NEG_INFINITY;
-    for _ in 0..180 {
-        assert!(h.tick(DT, None, 1., 384., 224.));
-        let rows = hero_rows(&h);
-        let (mut sum_y, mut n) = (0.0_f32, 0.0_f32);
-        for (i, r) in rows.iter().enumerate() {
-            if crate::koi::listen::is_l1_body_slot(i) && r[2] > 0.02 {
-                sum_y += r[1];
-                n += 1.0;
-            }
-        }
-        let cy = sum_y / n.max(1.0);
-        min_body_y = min_body_y.min(cy);
-        max_body_y = max_body_y.max(cy);
-    }
-    let bob_span = max_body_y - min_body_y;
-    assert!(
-        bob_span < 5.5,
-        "listening koi vertical bobbing must stay calm and poised (span={bob_span:.2} px)"
-    );
-
-    // 2. Measure silent baseline ripples (centered on koi, both left & right sides lit).
-    let silent = hero_rows(&h);
-    let measure = |rows: &[[f32; 12]]| -> (f32, f32, f32, f32, f32, f32, usize, usize) {
-        let (mut bx, mut by, mut bn) = (0.0_f32, 0.0_f32, 0.0_f32);
-        let (mut rx, mut ry, mut rw, mut rr, mut rn) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-        let (mut left_lit, mut right_lit) = (0usize, 0usize);
-        for (i, r) in rows.iter().enumerate() {
-            if crate::koi::listen::is_l1_body_slot(i) {
-                if r[2] > 0.02 {
-                    bx += r[0];
-                    by += r[1];
-                    bn += 1.0;
-                }
-            } else {
-                rx += r[0] * r[2];
-                ry += r[1] * r[2];
-                rw += r[2];
-                rr += r[0].hypot(r[1]);
-                rn += 1.0;
-                if r[2] > 0.02 {
-                    if r[0] < -10.0 {
-                        left_lit += 1;
-                    } else if r[0] > 10.0 {
-                        right_lit += 1;
-                    }
-                }
-            }
-        }
-        let bcx = bx / bn.max(1.0);
-        let bcy = by / bn.max(1.0);
-        let rcx = rx / rw.max(1e-4);
-        let rcy = ry / rw.max(1e-4);
-        (bcx, bcy, rcx, rcy, rw, rr / rn.max(1.0), left_lit, right_lit)
-    };
-    let (bcx, bcy, rcx, rcy, silent_energy, silent_r, left_lit, right_lit) = measure(&silent);
-    assert!(
-        (rcx - bcx).abs() < 8.0 && (rcy - bcy).abs() < 8.0,
-        "Option B caustic field must stay centered on the koi (koi=({bcx:.1},{bcy:.1}), caustics=({rcx:.1},{rcy:.1}))"
-    );
-    assert!(
-        left_lit >= 10 && right_lit >= 10,
-        "Option B moonlit caustic baseline must softly balance both sides of the koi (left={left_lit}, right={right_lit})"
-    );
-
-    // 3. Live voice amplitude (including 2-tick frames!) must unmistakably light up the caustic network on both sides.
+    let drop_quiet_energy: f32 = hero_rows(&h).iter().map(|r| r[2]).sum();
     for k in 0..24 {
         if k % 2 == 0 {
-            h.command(br#"{"cmd":"mic_rms","value":0.14}"#).unwrap();
+            h.command(br#"{"cmd":"mic_rms","value":0.22}"#).unwrap();
         }
-        // Step with 2*DT occasionally to verify multi-step frames never drop mic samples.
         let step_dt = if k % 3 == 0 { DT * 2.0 } else { DT };
         assert!(h.tick(step_dt, None, 1., 384., 224.));
     }
-    let loud = hero_rows(&h);
-    let (_, _, _, _, loud_energy, loud_r, loud_left, loud_right) = measure(&loud);
+    let drop_loud_energy: f32 = hero_rows(&h).iter().map(|r| r[2]).sum();
     assert!(
-        loud_energy > silent_energy * 4.0,
-        "Option B caustic field must visibly brighten with voice (silent={silent_energy:.1}, loud={loud_energy:.1})"
-    );
-    assert!(
-        loud_left > 80 && loud_right > 80,
-        "voice must illuminate refracted caustic veins across both sides (left={loud_left}, right={loud_right})"
-    );
-    assert!(
-        loud_r > silent_r + 1.0,
-        "voice must visibly swell the caustic field outward (silent_r={silent_r:.2}, loud_r={loud_r:.2})"
+        drop_loud_energy > drop_quiet_energy * 1.35,
+        "engine Listening drop must visibly brighten on live mic_rms (quiet={drop_quiet_energy:.1}, loud={drop_loud_energy:.1})"
     );
 
-    // 4. End-of-listening caustic swirl around the fish during Transcribing -> seamless downward dive.
-    h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
-    let mut peak_swirl_energy = 0.0_f32;
-    for _ in 0..28 {
-        assert!(h.tick(DT, None, 1., 384., 224.));
-        let (_, _, _, _, w_energy, _, _, _) = measure(&hero_rows(&h));
-        peak_swirl_energy = peak_swirl_energy.max(w_energy);
-    }
-    assert!(
-        peak_swirl_energy > silent_energy * 2.0,
-        "ending Listening into Transcribing must bloom the Option B caustic swirl around the fish (peak={peak_swirl_energy:.1}, silent={silent_energy:.1})"
-    );
+    // Listening -> Thinking triggers Drop fall+splash vanish -> Disperse into Dual Koi.
     h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
-    let mut peak_center_crest = 0.0_f32;
-    let mut min_dive_dist = f32::INFINITY;
-    let mut min_body_energy = f32::INFINITY;
-    for _ in 0..64 {
+    let mut min_splash_energy = f32::INFINITY;
+    for _ in 0..52 {
         assert!(h.tick(DT, None, 1., 384., 224.));
-        let rows = hero_rows(&h);
-        let (mut bx, mut by, mut bn) = (0.0_f32, 0.0_f32, 0.0_f32);
-        let mut center_ring = 0.0_f32;
-        for (i, r) in rows.iter().enumerate() {
-            if crate::koi::listen::is_l1_body_slot(i) {
-                bx += r[0] * r[2];
-                by += r[1] * r[2];
-                bn += r[2];
-            } else if r[0].hypot(r[1]) < 32.0 {
-                center_ring += r[2];
-            }
-        }
-        min_body_energy = min_body_energy.min(bn);
-        if bn > 1.0 {
-            min_dive_dist = min_dive_dist.min((bx / bn).hypot(by / bn));
-        }
-        peak_center_crest = peak_center_crest.max(center_ring);
+        let e: f32 = hero_rows(&h).iter().map(|r| r[2]).sum();
+        min_splash_energy = min_splash_energy.min(e);
     }
     assert!(
-        min_dive_dist < 14.0,
-        "koi must swim cleanly into the center during the Option B downward dive (min_dist={min_dive_dist:.2})"
+        min_splash_energy < 1.0,
+        "Listening drop splash must vanish cleanly before Disperse spawns Dual Koi (min_e={min_splash_energy:.3})"
     );
+    for _ in 0..65 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
     assert!(
-        peak_center_crest > 8.0,
-        "Option B downward dive must produce the spiral swirl and entry crest (peak={peak_center_crest:.1})"
+        hero_rows(&h).iter().filter(|r| r[2] > 0.04).count() > 600,
+        "Dual Koi must reform brightly after Listening drop splash"
+    );
+
+    // Thinking -> Speaking -> SpeakingExit (whirlpool-mist vanish) -> Disperse -> Idle.
+    h.command(br#"{"cmd":"state","state":"speaking"}"#).unwrap();
+    for _ in 0..105 {
+        h.command(br#"{"cmd":"speech_level","value":0.85}"#).unwrap();
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let before_orb_exit = hero_rows(&h);
+    h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let orb_exit_f1 = hero_rows(&h);
+    let orb_step1 = before_orb_exit
+        .iter()
+        .zip(&orb_exit_f1)
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .fold(0.0_f32, f32::max);
+    assert!(orb_step1 < 12.0, "Speaking->SpeakingExit snapped on frame 1 (step1={orb_step1:.2} px)");
+    let mut min_orb_exit_energy = f32::INFINITY;
+    for _ in 1..=48 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let e: f32 = hero_rows(&h).iter().map(|r| r[2]).sum();
+        min_orb_exit_energy = min_orb_exit_energy.min(e);
+    }
+    assert!(
+        min_orb_exit_energy < 1.0,
+        "SpeakingExit whirlpool-mist must vanish cleanly before Disperse spawns Idle (min_e={min_orb_exit_energy:.3})"
+    );
+    for _ in 0..65 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    assert!(
+        hero_rows(&h).iter().filter(|r| r[2] > 0.04).count() > 600,
+        "Idle koi must reform brightly after SpeakingExit"
     );
 }
 

@@ -481,9 +481,31 @@ pub(super) fn freeze(state: &mut [KoiState; COUNT]) {
     }
 }
 
+const IDLE_DIVE_TICKS: u32 = 45;
+
+#[derive(Clone, Copy, Default)]
+struct IdleDiveGrain {
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    d: f64,
+    aft: f64,
+    tone: u8,
+    rad_scale: f32,
+    shade: f32,
+    salt_override: f32,
+    is_wake: bool,
+    src_idx: usize,
+}
+
 pub struct IdleState {
     tick: usize,
     wake_birth: Wake,
+    dive_grains: Vec<IdleDiveGrain>,
+    dive_tick: u32,
+    dive_active: bool,
 }
 
 impl IdleState {
@@ -491,12 +513,115 @@ impl IdleState {
         Self {
             tick: 0,
             wake_birth: EMPTY_WAKE,
+            dive_grains: Vec::new(),
+            dive_tick: 0,
+            dive_active: false,
         }
     }
 
     #[allow(dead_code)]
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Snapshot live Idle koi slots for the smooth head-first dive-exit into dark water
+    /// (drop.cpp:69-96) before Disperse spawns the Listening water drop.
+    pub fn start_dive_exit(&mut self, hero: &[KoiState; COUNT], to_perm: &[usize; COUNT]) {
+        let fish = &base_sculpture().fish;
+        if self.dive_grains.len() != COUNT {
+            self.dive_grains.resize(COUNT, IdleDiveGrain::default());
+        }
+        for i in 0..COUNT {
+            let s = hero[i];
+            let src_idx = to_perm[i];
+            let aft = sat((fish[src_idx.min(COUNT - 1)].p.x + 54.0) / 116.0);
+            let salt_val = if s.salt_override >= 0.0 {
+                s.salt_override
+            } else {
+                salt(src_idx as u32) as f32
+            };
+            self.dive_grains[i] = IdleDiveGrain {
+                x: s.x,
+                y: s.y,
+                z: s.z,
+                vx: s.vx,
+                vy: s.vy,
+                d: s.d,
+                aft,
+                tone: s.tone,
+                rad_scale: s.rad_scale,
+                shade: s.shade,
+                salt_override: salt_val,
+                is_wake: (src_idx % 8 == 3) || src_idx >= COUNT - AURA,
+                src_idx,
+            };
+        }
+        self.dive_tick = 0;
+        self.dive_active = true;
+    }
+
+    pub fn cancel_dive_exit(&mut self) {
+        self.dive_active = false;
+        self.dive_tick = 0;
+    }
+
+    /// Step the 45-tick Idle koi dive-exit into dark water with elliptical surface wake.
+    /// Returns `true` on the final vanished frame `(0, 0, 0), d == 0`.
+    pub fn step_dive_exit(&mut self, reduced_motion: bool, out: &mut [KoiState; COUNT]) -> bool {
+        if reduced_motion || !self.dive_active || self.dive_grains.len() != COUNT {
+            self.dive_active = false;
+            return true;
+        }
+        self.dive_tick = (self.dive_tick + 1).min(IDLE_DIVE_TICKS);
+        let t = f64::from(self.dive_tick) / f64::from(IDLE_DIVE_TICKS);
+        let ga = 2.399_963_229_728_653_f64;
+        let vanish = ramp(t, 0.96, 1.0);
+        let d_fade = 1.0 - ramp(t, 0.84, 0.96);
+        let wake_fade = 1.0 - ramp(t, 0.69, 1.0);
+        let shrink_t = 0.04 * ease(t * 4.0);
+
+        for (i, dst) in out.iter_mut().enumerate() {
+            let g = self.dive_grains[i];
+            let q = ramp(t, 0.32 * g.aft, 0.69 + 0.28 * g.aft);
+            let a = ga * (g.src_idx as f64);
+            let r = 7.0
+                + 24.0 * t
+                + 9.0 * noise_hash(g.src_idx as u32 + 2 * 2897 + 50239)
+                + 1.5 * (3.0 * a).sin();
+            let wake = ramp(t, 0.24 + 0.18 * g.aft, 0.51 + 0.35 * g.aft);
+            let mut x = g.x;
+            let mut y = g.y;
+            rotate(&mut x, &mut y, -0.80 * q);
+            let mut px = x * (1.0 - 0.78 * q - shrink_t) - 13.0 * (q * TAU * 0.5).sin() - 5.0 * q;
+            let mut py = y * (1.0 - 0.71 * q) + 32.0 * q - 4.0 * (TAU * q * 0.5).sin();
+            let mut pz = g.z - 0.46 * q;
+            let mut pd = g.d * (1.0 - ramp(q, 0.34, 0.97));
+            if g.is_wake {
+                let r4 = noise_hash(g.src_idx as u32 + 4 * 2897 + 50239);
+                let r8 = noise_hash(g.src_idx as u32 + 8 * 2897 + 50239);
+                px = mix(px, -12.0 + a.cos() * r, wake);
+                py = mix(py, 29.0 + a.sin() * r * 0.23 + r4 * 2.0, wake);
+                pd += wake * (0.05 + 0.29 * r8) * (0.75 + 0.4 * a.sin()) * wake_fade;
+            }
+            px *= 1.0 - vanish;
+            py *= 1.0 - vanish;
+            pz *= 1.0 - vanish;
+            pd *= d_fade;
+            let vx = g.vx * (1.0 - q);
+            let vy = g.vy * (1.0 - q);
+
+            let mut row = KoiState::simple(px, py, vx, vy, pd, pz, g.tone);
+            row.rad_scale = g.rad_scale;
+            row.shade = g.shade;
+            row.salt_override = g.salt_override;
+            *dst = row;
+        }
+
+        let done = self.dive_tick >= IDLE_DIVE_TICKS;
+        if done {
+            self.dive_active = false;
+        }
+        done
     }
 
     pub fn step(&mut self, quiet: bool, reduced_motion: bool, state: &mut [KoiState; COUNT]) {
