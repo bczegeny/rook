@@ -190,10 +190,11 @@ def resolve_machine_project(project, machine, *, config, local, links, projects_
             matches = focused
         if not matches:
             return _error(f"I could not find the T3 project {project}.")
-        key, pid, title, _, _ = matches[0]
+        key, pid, title, path, _ = matches[0]
         machine_name(key, config, local, links)
         return dict(ok=True, machine=key, environment_id=links.get(key, {}).get("environmentId"),
-                    project=title, project_id=pid, scratch=False, reasons=[f"T3 lists {title} on {key}."])
+                    project=title, project_id=pid, project_path=path, scratch=False,
+                    reasons=[f"T3 lists {title} on {key}."])
     except ValueError as error:
         return _error(str(error))
 
@@ -238,7 +239,7 @@ def resolve_standing_thread(role, explicit_model, new_thread, project, machine, 
     return hits[0] if len(hits) == 1 else None
 
 
-def _pick_selection(chosen, meta, effort, reasons):
+def _pick_selection(chosen, meta, effort, reasons, *, explicit_effort=False):
     provider, slug = chosen["provider"], chosen["id"]
     live = meta["live_options"].get(provider, {}).get(slug)
     effort = effort or chosen["effort"]
@@ -246,6 +247,9 @@ def _pick_selection(chosen, meta, effort, reasons):
     if live:
         chosen["option"] = live["id"]
         if effort not in live["values"]:
+            if explicit_effort:
+                offered = ", ".join(live["values"])
+                raise ValueError(f"{slug} does not support {effort} effort (offered: {offered}).")
             lower = [e for e in levels[:levels.index(effort)] if e in live["values"]]
             if not lower:
                 raise ValueError(f"{slug} has no supported effort at or below {effort}.")
@@ -308,21 +312,23 @@ def resolve_model(spec, *, data, pinned, explicit, target_snapshot, target_machi
         if version := parsed.get("version"):
             label = models._spoken_version(family, version)
         return _error(f"{label} is not available on that machine.")
+    explicit_effort = bool(parsed.get("effort"))
     try:
-        selection = _pick_selection(chosen, meta, parsed.get("effort"), reasons)
+        selection = _pick_selection(chosen, meta, parsed.get("effort"), reasons, explicit_effort=explicit_effort)
     except ValueError as error:
         return _error(str(error))
     reasons.insert(0, f"{role or 'Your request'} selected {models.said(chosen)}.")
     if chosen["fresh_context"]:
         reasons.append("The reviewer needs a fresh context.")
     fallbacks = []
-    if following := chosen.get("next"):
+    if role and (following := chosen.get("next")):
         try:
-            fallbacks.append(_pick_selection(following, meta, parsed.get("effort"), reasons))
+            fallbacks.append(_pick_selection(following, meta, parsed.get("effort"), reasons,
+                                             explicit_effort=explicit_effort))
         except ValueError as error:
             reasons.append(str(error))
     return dict(ok=True, modelSelection=selection, model=models.said(chosen), fresh_context=chosen["fresh_context"],
-                fallbacks=fallbacks, reasons=reasons)
+                explicit_model=not bool(role), fallbacks=fallbacks, reasons=reasons)
 
 
 def resolve_launch(request, facts):
@@ -383,14 +389,124 @@ def preferences():
     return parse_prefs_rows(text, date.today())
 
 
-def format_brief(template_text, *, kind, words, summary="", name="", window="", local="", machine="", relay=""):
+DEFAULT_PROJECT_RULE = '"Deploy" means the project\'s default target, never production, unless ⟦owner⟧ says "production".'
+_LIMITS_HEADING = re.compile(r"^#{1,6}\s+No unapproved token, context or character limits\s*$", re.I | re.M)
+_MISSING_LIMITS_NOTICE = (
+    "Preserve all context. The private project rule source is unavailable, so the "
+    "unapproved token, context, or character limits rule could not be copied verbatim. "
+    "Report the missing source."
+)
+
+
+def _primary_checkout_root(path):
+    """Return the repository root for path, resolving a linked git worktree back to its primary checkout."""
+    if not path:
+        return None
+    root = Path(path).expanduser()
+    git_marker = root / ".git"
+    if git_marker.is_file():
+        try:
+            first = git_marker.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return root
+        if first.lower().startswith("gitdir:"):
+            gitdir = Path(first.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (root / gitdir).resolve()
+            if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                return gitdir.parent.parent.parent
+    return root
+
+
+def _find_agents_md(project_path="", *, fallback_root=None):
+    """Locate private AGENTS.md for project_path, resolving a linked worktree to its primary checkout when needed."""
+    candidates = []
+    for raw in (project_path, fallback_root):
+        if not raw:
+            continue
+        p = Path(raw).expanduser()
+        candidates.append(p / "AGENTS.md")
+        primary = _primary_checkout_root(p)
+        if primary and primary != p:
+            candidates.append(primary / "AGENTS.md")
+    seen = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if cand.is_file():
+            return cand
+    return None
+
+
+def extract_limits_paragraph(agents_text):
+    """Return the exact verbatim paragraph beginning 'Never add, lower or change' under the limits heading, or None."""
+    match = _LIMITS_HEADING.search(agents_text or "")
+    if not match:
+        return None
+    rest = agents_text[match.end():]
+    next_heading = re.search(r"^#{1,6}\s+", rest, re.M)
+    section = rest[:next_heading.start()] if next_heading else rest
+    for block in re.split(r"\r?\n\s*\r?\n", section):
+        para = block.strip()
+        if para.startswith("Never add, lower or change"):
+            return para
+    return None
+
+
+def is_rook_project(project="", *, project_path="", rook_root=None):
+    """Return True only when the selected project identity itself is Rook (never infer from message keywords)."""
+    norm = _norm(project)
+    if norm == "rook" or norm.startswith("rook on "):
+        return True
+    if project_path:
+        cand = _primary_checkout_root(project_path)
+        if cand is not None:
+            if cand.name.casefold() == "rook":
+                return True
+            if rook_root is not None:
+                try:
+                    if cand.resolve() == _primary_checkout_root(rook_root).resolve():
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
+def resolve_project_rules(project="", *, project_path="", rook_root=None, is_rook=None):
+    """Resolve the Project rules block for a selected project identity without leaking private rules across projects."""
+    rook_selected = is_rook if is_rook is not None else is_rook_project(
+        project, project_path=project_path, rook_root=rook_root)
+    lines = [f"Project rules: {DEFAULT_PROJECT_RULE}"]
+    if not rook_selected:
+        return "\n".join(lines)
+    lines.append("Read the project's private AGENTS.md and relevant docs/local/ notes on the target host, including from worktrees.")
+    agents_path = _find_agents_md(project_path, fallback_root=rook_root)
+    para = None
+    if agents_path is not None:
+        try:
+            para = extract_limits_paragraph(agents_path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            para = None
+    lines.append(para if para is not None else _MISSING_LIMITS_NOTICE)
+    return "\n".join(lines)
+
+
+def format_brief(template_text, *, kind, words, summary="", name="", window="", local="", machine="", relay="",
+                 project_rules="", steer_rules=""):
     sections = dict(re.findall(r"^## (\w+)\n(.*?)(?=^## |\Z)", template_text, re.M | re.S))
     frame = sections[kind]
     if kind == "launch":
         frame += sections["local" if machine == local else "remote"] + sections["report"]
-    return settings.render(frame.strip()).format(words=words, summary=summary.strip() or "Follow the request above.",
-                                                  name=name.strip().rstrip(".") or " ".join(words.split()[:6]).rstrip("."),
-                                                  window=window or "Unknown", local=local, machine=machine, relay=relay)
+    rendered_project_rules = settings.render(
+        project_rules.strip() if project_rules else f"Project rules: {DEFAULT_PROJECT_RULE}")
+    rendered_steer_rules = ("\n\n" + settings.render(steer_rules.strip())) if steer_rules and steer_rules.strip() else ""
+    return settings.render(frame.strip()).format(
+        words=words, summary=summary.strip() or "Follow the request above.",
+        name=name.strip().rstrip(".") or " ".join(words.split()[:6]).rstrip("."),
+        window=window or "Unknown", local=local, machine=machine, relay=relay,
+        project_rules=rendered_project_rules, steer_rules=rendered_steer_rules)
 
 
 def check():
@@ -459,6 +575,11 @@ def check():
     facts["prefs_rows"] = [dict(role="build", family="astra", effort="medium")]
     assert plan(project="sample")["modelSelection"]["model"] == data["families"]["astra"]["id"]
     assert plan(project="sample", model="sol")["modelSelection"]["model"] == sol
+    assert plan(project="sample", model="sol")["explicit_model"] is True
+    assert plan(project="sample", model="sol")["fallbacks"] == []
+    # Explicit unsupported effort must fail cleanly without substituting a lower effort.
+    bad_effort = plan(project="sample", model="sol xhigh")
+    assert not bad_effort["ok"] and "does not support xhigh effort" in bad_effort["error"], bad_effort
     facts["prefs_rows"] = []
     pick = plan(project="sample", machine="second", role="checker")
     assert pick["fresh_context"] and pick["modelSelection"]["options"] == {"effort": "medium"}
@@ -485,6 +606,65 @@ def check():
     remote = format_brief(template, kind="launch", words="Do {this}", local="a", machine="b")
     assert "For Rook:" in remote and "Not tested:" in remote and "Do {this}" in remote and "work update" not in remote
     assert "For Rook:" not in format_brief(template, kind="steer", words="Continue")
+
+    # Private rule resolution: synthetic fixture byte-for-byte check across local, remote, worktree, absent, unrelated,
+    # and follow-up (steer) paths.
+    import tempfile
+    synthetic_para = (
+        "Never add, lower or change synthetic token caps or synthetic character limits "
+        "without explicit approval. Preserve all synthetic fixture context byte for byte."
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        rook_repo = base / "rook"
+        (rook_repo / ".git" / "worktrees" / "wt-1").mkdir(parents=True)
+        (rook_repo / "AGENTS.md").write_text(
+            "# Synthetic Rules\n\n## No unapproved token, context or character limits\n\n"
+            "Intro line.\n\n" + synthetic_para + "\n\n## Next section\n\nOther.\n",
+            encoding="utf-8",
+        )
+        worktree = base / "wt-1"
+        worktree.mkdir()
+        (worktree / ".git").write_text(f"gitdir: {rook_repo / '.git' / 'worktrees' / 'wt-1'}\n", encoding="utf-8")
+        empty_rook = base / "empty-rook"
+        empty_rook.mkdir()
+        other_repo = base / "example"
+        other_repo.mkdir()
+
+        # Local and remote Rook launch briefs carry the exact synthetic paragraph byte-for-byte once.
+        rook_rules = resolve_project_rules("rook", project_path=str(rook_repo), rook_root=rook_repo)
+        assert rook_rules.count(synthetic_para) == 1
+        local_brief = format_brief(template, kind="launch", words="Ship fix", local="a", machine="a",
+                                   relay="/usr/bin/python /opt/rook/desktop/relay.py", project_rules=rook_rules)
+        assert local_brief.startswith("New work on Rook's list:")
+        assert local_brief.count(synthetic_para) == 1 and "work update" in local_brief and "Tested:" in local_brief
+        remote_brief = format_brief(template, kind="launch", words="Ship fix", local="a", machine="b",
+                                    project_rules=rook_rules)
+        assert remote_brief.startswith("New work on Rook's list:")
+        assert remote_brief.count(synthetic_para) == 1 and "For Rook:" in remote_brief and "work update" not in remote_brief
+
+        # Isolated worktree with no local AGENTS.md resolves back to primary checkout's AGENTS.md.
+        wt_rules = resolve_project_rules("rook", project_path=str(worktree), rook_root=empty_rook)
+        assert wt_rules.count(synthetic_para) == 1
+
+        # Absent private instructions preserve full context and report the missing source.
+        missing_rules = resolve_project_rules("rook", project_path=str(empty_rook), rook_root=empty_rook)
+        assert "Preserve all context" in missing_rules and "missing source" in missing_rules
+        assert synthetic_para not in missing_rules
+
+        # Unrelated project never receives Rook's private rules even if user words mention "rook".
+        other_rules = resolve_project_rules("Example", project_path=str(other_repo), rook_root=rook_repo)
+        other_brief = format_brief(template, kind="launch", words="Compare with rook later", local="a", machine="a",
+                                   project_rules=other_rules)
+        assert synthetic_para not in other_brief and "docs/local/" not in other_brief
+        assert '"Deploy" means the project\'s default target' in other_brief
+
+        # Follow-up (steer) carries resolved Rook rules once for Rook, and omits them for unrelated projects.
+        rook_steer = format_brief(template, kind="steer", words="Start a new Rook plan",
+                                  project_rules=rook_rules, steer_rules=rook_rules)
+        assert rook_steer.count(synthetic_para) == 1
+        other_steer = format_brief(template, kind="steer", words="Continue rook mention in example")
+        assert synthetic_para not in other_steer
     print("Launch resolver: all checks passed.")
 
 

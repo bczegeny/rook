@@ -2471,9 +2471,16 @@ async def _check_companion():
     assert attempts[0]["runtime_mode"] == "auto" and attempts[1]["runtime_mode"] == "approval-required"
     assert attempts[2]["model_selection"] == retry["_audit"]["fallbacks"][0] and "approval" in retry["notice"]
     assert bridge.orchestrator_capabilities.call_args.kwargs["environment_id"] == "env-1"
+    # Explicit model rejection must NOT substitute or launch an alternate fallback model.
+    bridge.launch_thread.reset_mock()
+    bridge.launch_thread.side_effect = [{"ok": False, "error": "model_not_found"}]
+    rejected_explicit = await launch("demo-research", words, model="sol", machine="local")
+    assert not rejected_explicit["ok"] and "model_not_found" in rejected_explicit["error"]
+    assert bridge.launch_thread.call_count == 1
+    bridge.launch_thread.reset_mock()
     bridge.launch_thread.side_effect = t3_bridge.McpHttpError("Timeout", uncertain=True)
     assert (await launch("demo-research", words, machine="workstation-pc", role="research"))["uncertain"]
-    assert bridge.launch_thread.call_count == 4 and bridge.launch_thread.call_args.kwargs["runtime_mode"] == "approval-required"
+    assert bridge.launch_thread.call_count == 1 and bridge.launch_thread.call_args.kwargs["runtime_mode"] == "approval-required"
     c._upsert_roster_row("local", "standing", title="demo-research", project="demo-research", status="idle")
     bridge.read_thread.return_value = {"ok": True, "title": "demo-research", "settled": False, "pending_requests": 1,
                                        "thread": {"projectId": "p1", "threadId": "standing", "settled": False,
@@ -2488,7 +2495,7 @@ async def _check_companion():
     bridge.send_thread.return_value = {"ok": True, "delivery": "steered"}
     redirected = await launch("demo-research", words, machine="local")
     assert redirected["redirected"] and redirected["ok"] and redirected["_audit"]["reasons"]
-    assert bridge.launch_thread.call_count == 4 and "New work" not in bridge.send_thread.call_args.args[1]
+    assert bridge.launch_thread.call_count == 1 and "New work" not in bridge.send_thread.call_args.args[1]
     assert (await env["realtime_launch_t3_thread"](c, "demo-research", "Merge and deploy to main."))["use_handoff"]
     assert not (await env["realtime_launch_t3_thread"](c, "demo-research", "Test", role="nonexistent_model_xyz", machine="local"))["ok"]
     settled = await env["realtime_organize_t3_thread"](c, "t-launched", "settle")

@@ -12,7 +12,7 @@ T3 Code runs ⟦owner⟧'s coding agents in projects and threads, on this machin
 
 ⟦Owner⟧'s own setup is in ⟦his⟧ `workspace` skill: each machine with its T3 environment id and its role, the projects with their spoken names and ids, which machine gets which work, the research project, and the rules for each project. Load it in the same turn as your first T3 call or tool search for a hand-off, never in a turn of its own. When no `workspace` skill exists, there is one machine, this one: find projects with `t3_project_list`, leave out `environmentId`, and use only the default project rule from brief.md.
 
-Keep `~/.config/rook/skills/workspace/SKILL.md` lean, within a soft budget of about 14,000 characters (3,500 tokens). Edit entries in place, prune inactive items, and put repo coding, branch, and test workflows in each repo's `AGENTS.md` instead.
+Keep the workspace character count and the 14,000-character reference. Size alone gives no permission to suggest or make cuts. Report stale facts separately. For an exact duplicate, show both read sites and wait for the owner's explicit approval of each change. Keep project development rules in the project's private instructions.
 
 ## Answer or delegate
 

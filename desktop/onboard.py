@@ -87,7 +87,9 @@ NO_ORCHESTRATOR = (
     "Then go on as with no tool.")
 BUILD_BRIEF = ("You are Rook's build thread, set up during onboarding. Rook is {owner}'s voice assistant. Its code is "
                "the repository at {root}. Rook hands you requests by voice, such as \"add this ability\", and you "
-               "build, test and ship them. Rook never changes or restarts itself. Follow these rules on this computer. "
+               "build, test and ship them. Rook never changes or restarts itself. Read {root}/AGENTS.md and relevant "
+               "notes under {root}/docs/local/ when present (including from the primary checkout if working in a "
+               "worktree) before planning or building. Follow these rules on this computer. "
                "On Linux, run every test, check, benchmark or render under {root}/scripts/capped, which holds a job to "
                "half the processor cores and a quarter of the memory, and run one heavy job at a time. Ask {owner} "
                "before a job that may run over a minute or load the graphics card. Keep tests headless: open no "

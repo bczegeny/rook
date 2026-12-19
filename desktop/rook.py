@@ -3267,10 +3267,14 @@ def _build_threads_prompt_section():
         # duplicate after a lost result is visible in the thread.
         f"them, what you think {pn('he means', 'they mean')}, and anything you saw or know that the builders need. Send "
         "it with t3_thread_send in auto mode to that build thread's id from your thread directory, with no "
-        "clientRequestId. Begin the brief with \"New work on Rook's list: <a name of three to six words>.\" and end it "
+        "clientRequestId. Begin the brief with \"New work on Rook's list: <a name of three to six words>.\" "
+        "Carry Rook's resolved project rules from its private AGENTS.md (including from the primary checkout when in a "
+        "worktree) and copy the paragraph beginning \"Never add, lower or change\" under \"No unapproved token, "
+        "context or character limits\" verbatim once into every Rook plan, build, or review brief, or preserve all "
+        "context and report the missing source if unavailable. End the brief "
         f"with this line: \"Report back as {ROOT}/docs/build-thread.md says, with {relay_py}.\" Rook adds "
         f"the work entry from the send. When the T3 tools fail, run {relay_py} handoff with {flags}, and the same "
-        "brief on stdin. The settings that the "
+        "brief (with the same resolved project rules) on stdin. The settings that the "
         "rook:rook skill lists, such as your voice and its pace, are the one exception: change "
         "those with that skill, and send everything else to a build thread.\n\n"
     )
@@ -11673,11 +11677,16 @@ class Companion:
                 "pending_requests": thread.get("pendingRequestCount") or 0,
                 "messages": messages}
 
-    def _realtime_brief(self, machine, words, summary, name, context, *, launch=False):
+    def _realtime_brief(self, machine, words, summary, name, context, *, launch=False, project="", project_path=""):
+        kind = "launch" if launch or name.strip() else "steer"
+        is_rook = launch_resolver.is_rook_project(project, project_path=project_path, rook_root=ROOT)
+        rules = launch_resolver.resolve_project_rules(
+            project, project_path=project_path, rook_root=ROOT, is_rook=is_rook)
         return launch_resolver.format_brief(
-            (ROOT / "prompts/realtime-brief.md").read_text(), kind="launch" if launch or name.strip() else "steer",
+            (ROOT / "prompts/realtime-brief.md").read_text(), kind=kind,
             words=words, summary=summary, name=name, window=context.window_label if context else "",
-            machine=machine, local=watch.local_machine(), relay=f"{_desk.python_exe()} {ROOT}/desktop/relay.py")
+            machine=machine, local=watch.local_machine(), relay=f"{_desk.python_exe()} {ROOT}/desktop/relay.py",
+            project_rules=rules, steer_rules=rules if (kind == "steer" and is_rook) else "")
 
     async def realtime_direct_t3_send(self, thread_id, machine, verbatim_words, brief_summary="", new_work_name="",
                                       *, turn_context=None, standing=None) -> dict:
@@ -11754,7 +11763,11 @@ class Companion:
                 return handoff(busy)
 
         title = (row or {}).get("title") or (entry or {}).get("title") or "A thread"
-        brief = self._realtime_brief(machine, verbatim_words, brief_summary, new_work_name, turn_context)
+        proj_name = (row or {}).get("project") or (standing or {}).get("project") or ""
+        proj_path = ((row or {}).get("workspaceRoot") or (row or {}).get("path")
+                     or (standing or {}).get("project_path") or "")
+        brief = self._realtime_brief(machine, verbatim_words, brief_summary, new_work_name, turn_context,
+                                     project=proj_name, project_path=proj_path)
         req_key = journal.handoff_key() if hasattr(journal, "handoff_key") else uuid4().hex
         if self.journal:
             try:
@@ -11931,7 +11944,8 @@ class Companion:
                          fallbacks=plan["fallbacks"])
             return dict(result, redirected=True, project=proj_name, machine=target, thread_id=plan["thread_id"])
 
-        brief = self._realtime_brief(target, verbatim_words, brief_summary, new_work_name, turn_context, launch=True)
+        brief = self._realtime_brief(target, verbatim_words, brief_summary, new_work_name, turn_context, launch=True,
+                                     project=proj_name, project_path=plan.get("project_path", ""))
         audit = {key: plan[key] for key in ("project_id", "project", "machine", "environment_id", "modelSelection",
                                             "runtimeMode", "reasons", "fallbacks")}
         audit["brief"] = brief
@@ -11970,7 +11984,8 @@ class Companion:
                 retried_mode = True
                 self._t3_session_caps[target] = audit["runtimeMode"] = "approval-required"
                 audit["reasons"].append("T3 requires approval. The thread may pause for approval.")
-            elif (not retried_model and plan["fallbacks"] and
+            elif (not retried_model and not plan.get("explicit_model") and not (model or "").strip()
+                  and plan["fallbacks"] and
                   re.search(r"model.*(?:reject|unavailable|unsupported|not (?:found|available|supported)|invalid|unknown)"
                             r"|(?:unknown|invalid|unsupported|unavailable).*model", (code + " " + err_msg).replace("_", " "), re.I)):
                 retried_model = True

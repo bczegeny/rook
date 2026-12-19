@@ -9,7 +9,7 @@ Your context already carries the **Live T3 model table** (reconciled automatical
 - **For a launch,** copy `modelSelection` straight from the injected Live T3 model table. Only run `relay.py models pick <role|family[:effort]>` (or pass `--role` to `relay.py work add`) if a requested model/version is missing from the injected table or you need Herdr / `t3` CLI flags.
 - **A family name,** such as Sol or Fable, means the newest live version in the injected table. When ⟦owner⟧ names an exact version, such as "six point one Sol" or "Fable five one", use that exact slug if it appears in the injected `Live T3 models` line (or substitute that version into the family's slug, e.g. `gpt-6.1-sol` or `claude-fable-5-1`).
 - **A name that matches no family and no live T3 model** starts nothing. Tell ⟦owner⟧ the name you heard and that you could not match it.
-- **When a launch rejects a model,** launch the "next" fallback model from the injected table and tell ⟦owner⟧. Call `orchestrator_capabilities` with the machine's `environmentId` and `search` set to the family name (Rook automatically captures its result to update the live table).
+- **When a launch rejects a requested model or effort,** report the rejection to ⟦owner⟧ without substituting another model or effort. Call `orchestrator_capabilities` with the machine's `environmentId` and `search` set to the family name (Rook automatically captures its result to update the live table), and wait for ⟦owner⟧ to pick another model or effort.
 - **Effort.** Always pass the effort in `modelSelection.options`, because T3's own default for most Codex models is low.
 
 ## Instant launches

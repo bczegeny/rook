@@ -34,28 +34,38 @@ The brief's first line names the request: `New work on Rook's list: <name>.` Use
 
 ## Checks and the 2-minute rule
 
-- All the checks that get a change live must finish in under 2 minutes (120 seconds). This cap is permanent.
+- All the checks that get a change live must finish strictly under 2 minutes (120 seconds). This cap is permanent.
   `scripts/release-checks` fails any run over 120 seconds.
-- A new check that pushes the total past 2 minutes is not added as it is. First prune or speed up older or
-  lower-value checks.
-- During routine `dev` work, compile the changed files, check `git diff --check`, and run only the one or two named
-  checks for the touched module: `scripts/release-checks <name>`. This takes seconds, not minutes.
-- Save a final Neon Reviewer pass for ready changes or merges into `main`. Fix real blockers, not nitpicks, and avoid
-  review loops of many rounds.
-- Run Every State (TLA+) only when you change a risky state machine or concurrency.
-- A trivial change takes the fast track and skips Neon Reviewer. Trivial means data, copy, docs, a phonetic spelling,
-  or a one-line default, with no change to control flow, behavior, timing, concurrency or security. Write
-  `Fast track` in the commit message and the report.
-- The full `scripts/release-checks --no-cache` run, `scripts/parity.py` and the installer suites belong to a merge
-  into `main` only, never to routine `dev` commits.
+- Speed up slow checks first. Preserve unique coverage, report every removal and its verification, never weaken a check
+  to pass, and flag any unresolved overrun.
+- During routine `dev` work, compile the changed files with `py_compile`, check `git diff --check`, and run only the one
+  or two relevant named checks: `scripts/release-checks <name>`. This takes seconds, not minutes.
+- Run Every State (TLA+) only when you change a risky state machine, queue, concurrency, or recovery path.
+- The full `scripts/release-checks --no-cache` run (capped under 2 minutes), `scripts/parity.py`, and the installer
+  suites belong to a merge into `main` only, never to routine `dev` commits.
+
+## Reviews
+
+Read the project's local `AGENTS.md` (when present, including from the primary checkout when working in a worktree) for
+reviewer choices, effort tiers, actual-author rules, and machine details.
+
+- A trivial change takes the fast track and skips the review pass. Trivial means data, copy, docs, a phonetic spelling,
+  or a one-line default, with no change to control flow, logic, state, timing, concurrency, permissions, security, or
+  behavior. Write `Fast track` in the commit message and the report. Treat uncertain cases as non-trivial.
+- Review prompt, context, limit, and model proposals immediately, even for text changes.
+- Honor any owner request for an immediate review of a test or experimental branch. Early reviews do not replace the
+  final merge comparison.
+- For non-trivial work, run one final 4-pass review on `main..dev` immediately before an authorized merge into `main`,
+  following the local effort and actual-author rules. Skip routine review loops during live `dev` testing and fix
+  verified blockers.
 
 ## Branches
 
-- `dev` is the standing shared workbench for day-to-day development. Work directly on `dev` rather than creating separate
-  feature branches, unless the owner explicitly asks for a branch or isolated experiment.
+- `dev` is the standing shared workbench for live testing and day-to-day development. Work directly on `dev` unless the
+  owner explicitly requests an isolated branch or experiment.
 - Before pushing to `dev`, fetch and rebase onto `origin/dev` if another agent pushed commits while you worked.
-- The owner's live desktop always runs `dev`. Once a finished change passes its fast checks and is pushed to
-  `origin/dev`, deploy `dev` live on the desktop without asking first, even when another agent's commit is also on `dev`.
+- Once a finished change passes its fast targeted checks and is pushed to `origin/dev`, deploy the finished tip live
+  on the desktop with `relay.py deploy <commit>` (including peers' commits). Deploy to other machines only on request.
 - `main` is production, and users update from it. Never commit directly to `main`, never force-push `main`, and merge
   `dev` into `main` only on the owner's explicit word.
 - If you do use a feature branch for an isolated experiment, once it is merged into `main`, delete the remote branch

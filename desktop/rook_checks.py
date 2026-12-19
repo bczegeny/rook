@@ -1900,6 +1900,7 @@ def check_restart():
             assert "Fable, Opus, and Neon" in full_sec and "--to fable, --to opus, or --to neon" in full_sec
             assert "mcp:t-" not in full_sec, full_sec  # The names only: the thread directory gives the id.
             assert "New work on Rook's list: <a name" in full_sec and "docs/build-thread.md" in full_sec
+            assert "Never add, lower or change" in full_sec and "private AGENTS.md" in full_sec
         finally:
             watch.socket.gethostname = old_host
             relay.settings.CONFIG = relay.CONFIG = old_cfg

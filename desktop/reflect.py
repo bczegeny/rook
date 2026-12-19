@@ -494,11 +494,12 @@ def _skills(target):
         if kind == "the owner's own" and skill.name == "workspace":
             approx_tokens = round(chars / 4)
             if chars > WORKSPACE_CHAR_BUDGET:
-                budget_note = (f" OVER BUDGET: {chars:,} characters (about {approx_tokens:,} tokens, "
-                               f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters, about 3,500 tokens).")
+                budget_note = (f" Informational size note (size alone gives no permission to suggest or make cuts): "
+                               f"{chars:,} characters (about {approx_tokens:,} tokens, above the "
+                               f"{WORKSPACE_CHAR_BUDGET:,}-character reference, about 3,500 tokens).")
             else:
-                budget_note = (f" Budget check: {chars:,} characters (about {approx_tokens:,} tokens, "
-                               f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters).")
+                budget_note = (f" Informational size note: {chars:,} characters (about {approx_tokens:,} tokens, "
+                               f"{WORKSPACE_CHAR_BUDGET:,}-character reference).")
         index.append(f"- {skill.name} ({kind}): {_description(skill_text)} "
                      f"Source: {skill}. SKILL.md: {skill_md.stat().st_size} bytes, {chars:,} characters.{budget_note} "
                      f"Copy: skills/{copy.name}/, "
@@ -1098,9 +1099,10 @@ def check():
     prompt = PROMPT.read_text()
     assert '"new relay command"' in prompt and "At most three pitches a night" in prompt, "the brief's marks"
     assert "relay.md" in prompt and "skills/extend" in prompt and "build thread" in prompt
-    assert "OVER BUDGET" in prompt and "14,000 characters" in prompt
+    assert "14,000-character reference" in prompt and "Size alone gives no permission to suggest or make cuts" in prompt
+    assert "A size warning alone must never create a proposal." in prompt and "OVER BUDGET" not in prompt
 
-    # Workspace skill budget guard: exact Python character count flags OVER BUDGET only above 14,000 chars.
+    # Workspace skill informational size check: exact Python character and token counts with no cut permission.
     ws_dir = own.parent / "workspace"
     ws_dir.mkdir(parents=True, exist_ok=True)
     ws_md = ws_dir / "SKILL.md"
@@ -1110,14 +1112,20 @@ def check():
         ws_md.write_text(under)
         _skills(ws_out)
         ws_index = (ws_out / "index.md").read_text()
-        assert f"Budget check: {len(under):,} characters" in ws_index and "OVER BUDGET:" not in ws_index, ws_index
+        assert f"Informational size note: {len(under):,} characters" in ws_index
+        assert f"about {round(len(under) / 4):,} tokens" in ws_index
+        assert f"{WORKSPACE_CHAR_BUDGET:,}-character reference" in ws_index
+        assert "OVER BUDGET" not in ws_index and "no permission to suggest or make cuts" not in ws_index, ws_index
         shutil.rmtree(ws_out)
-        over = '---\nname: workspace\ndescription: "Owner workspace."\n---\n\n' + ("x" * (WORKSPACE_CHAR_BUDGET + 250))
+        over = '---\nname: workspace\ndescription: "Owner workspace."\n---\n\n' + ("Valid fact line.\n" * 900)
+        assert len(over) > WORKSPACE_CHAR_BUDGET
         ws_md.write_text(over)
         _skills(ws_out)
         ws_index = (ws_out / "index.md").read_text()
-        assert f"OVER BUDGET: {len(over):,} characters" in ws_index, ws_index
-        assert f"soft budget is {WORKSPACE_CHAR_BUDGET:,} characters" in ws_index, ws_index
+        assert f"Informational size note (size alone gives no permission to suggest or make cuts): {len(over):,} characters" in ws_index, ws_index
+        assert f"about {round(len(over) / 4):,} tokens" in ws_index, ws_index
+        assert f"above the {WORKSPACE_CHAR_BUDGET:,}-character reference" in ws_index, ws_index
+        assert "OVER BUDGET" not in ws_index and "cut or move" not in ws_index, ws_index
     finally:
         shutil.rmtree(ws_out, ignore_errors=True)
         shutil.rmtree(ws_dir, ignore_errors=True)

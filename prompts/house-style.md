@@ -133,7 +133,7 @@ This section applies to the written part of chat replies, and to reports, plans,
 3. Read it aloud. Rewrite anything you would not say to a colleague.
 4. Run the banned table against it. Fix every hit.
 5. Remove the product name and reread. If a stranger can no longer tell what it is about, it is generic. Rewrite from the specifics.
-6. Cut ten percent. Something always goes.
+6. Tighten prose where it helps. Preserve exact quotes, requirements, instructions and evidence. Never target a percentage.
 7. Check every number, file name, and claim against the source. A thin true document beats a full overstated one.
 
 ## Scope
