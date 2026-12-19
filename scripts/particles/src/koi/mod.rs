@@ -31,6 +31,7 @@ enum HeroMode {
     Idle,
     Listening,
     Transcribing,
+    ListenDive,
     Speaking,
     Result,
     Thinking(usize),
@@ -54,13 +55,8 @@ fn mode_for_form(name: &str) -> HeroMode {
         "rook" => HeroMode::Thinking(0),
         "lattice" => HeroMode::Thinking(1),
         "astrolabe" => HeroMode::Thinking(2),
-        other => {
-            // Map any tool activity form cleanly onto one of the 3 locked Koi thinking forms.
-            let hash = other
-                .bytes()
-                .fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b as usize));
-            HeroMode::Thinking(hash % 3)
-        }
+        // Always lead any tool activity or thinking state with Twin Koi Current (0).
+        _ => HeroMode::Thinking(0),
     }
 }
 
@@ -76,6 +72,7 @@ pub struct KoiPond {
     hero_flight: Option<HandoffFlight>,
     transient_flights: Vec<HandoffFlight>,
     pending_births: Vec<String>,
+    handoff_form_triggered: bool,
     hero: Box<[KoiState; COUNT]>,
     from_pose: Box<[KoiState; COUNT]>,
     target_pose: Box<[KoiState; COUNT]>,
@@ -110,6 +107,7 @@ impl KoiPond {
             hero_flight: None,
             transient_flights: Vec::new(),
             pending_births: Vec::new(),
+            handoff_form_triggered: false,
             from_pose: hero.clone(),
             target_pose: hero.clone(),
             idle_base,
@@ -135,7 +133,35 @@ impl KoiPond {
             .retain(|id| specs.iter().any(|s| &s.id == id));
     }
 
+    fn evict_oldest_transient(&mut self) {
+        if self.transient_flights.is_empty() {
+            return;
+        }
+        let dropped = self.transient_flights.remove(0);
+        if dropped.kind() == HandoffKind::Launch {
+            if let Some(tid) = dropped.target_id() {
+                self.pending_births.retain(|b| b != tid);
+                let pos = self
+                    .agents
+                    .target_state(tid)
+                    .map(|(p, _)| p)
+                    .or_else(|| {
+                        self.last_bounds
+                            .map(|b| self.agents.preview_birth_pos(tid, &b))
+                    })
+                    .unwrap_or_default();
+                self.agents.trigger_birth(tid, pos);
+            }
+        }
+    }
+
     pub fn trigger_launch(&mut self, id: String, bounds: PondBounds) {
+        self.handoff_form_triggered = true;
+        // Never hide or re-birth an agent koi that is already visibly swimming in the pond.
+        if self.agents.is_established(&id) {
+            self.trigger_send(id, bounds);
+            return;
+        }
         let pos = self.agents.preview_birth_pos(&id, &bounds);
         let hero_y = bounds.hero_y;
         // If a generic hero launch flight started moments before its thread ID arrived, bind it.
@@ -158,7 +184,7 @@ impl KoiPond {
         let flight = HandoffFlight::new(HandoffKind::Launch, Some(id.clone()), pos, hero_y);
         if hero_busy {
             if self.transient_flights.len() >= MAX_TRANSIENT_FLIGHTS {
-                self.transient_flights.remove(0);
+                self.evict_oldest_transient();
             }
             self.transient_flights.push(flight);
         } else {
@@ -170,6 +196,7 @@ impl KoiPond {
     }
 
     pub fn trigger_send(&mut self, id: String, bounds: PondBounds) {
+        self.handoff_form_triggered = true;
         let pos = self
             .agents
             .target_state(&id)
@@ -181,7 +208,7 @@ impl KoiPond {
         let flight = HandoffFlight::new(HandoffKind::Send, Some(id), pos, hero_y);
         if hero_busy {
             if self.transient_flights.len() >= MAX_TRANSIENT_FLIGHTS {
-                self.transient_flights.remove(0);
+                self.evict_oldest_transient();
             }
             self.transient_flights.push(flight);
         } else {
@@ -275,6 +302,9 @@ impl KoiPond {
     ) -> &[[f32; 12]] {
         self.last_bounds = Some(bounds);
         let requested = mode_for_form(form_name);
+        if requested != HeroMode::Handoff {
+            self.handoff_form_triggered = false;
+        }
 
         // If a hero handoff flight is running and Rook has moved to an active non-idle state
         // (such as Speaking Lotus), hand the in-flight skipping stone off to a transient cloud
@@ -284,14 +314,19 @@ impl KoiPond {
         {
             if let Some(flight) = self.hero_flight.take() {
                 if self.transient_flights.len() >= MAX_TRANSIENT_FLIGHTS {
-                    self.transient_flights.remove(0);
+                    self.evict_oldest_transient();
                 }
                 self.transient_flights.push(flight);
             }
         }
 
-        // Start a generic hero launch flight if Rook enters send_genesis/breath with no flight active.
-        if requested == HeroMode::Handoff && self.hero_flight.is_none() {
+        // Start a generic hero launch flight only once on explicit send_genesis (never on
+        // pre-send breath or again after a flight finishes while form stays send_genesis).
+        if form_name == "send_genesis"
+            && self.hero_flight.is_none()
+            && self.transient_flights.is_empty()
+            && !self.handoff_form_triggered
+        {
             let default_target = V::new(
                 (bounds.left + bounds.center_x) * 0.55,
                 bounds.hero_y + 18.0,
@@ -303,10 +338,35 @@ impl KoiPond {
                 default_target,
                 f64::from(rest_y),
             ));
+            self.handoff_form_triggered = true;
         }
 
+        // Seamless Listening -> Transcribing -> Inward Dive finale:
+        // When leaving Listening or Transcribing toward a calm/next state, let the live koi
+        // spiral smoothly inward and plunge before blooming into the next form.
+        let dive_friendly_target = matches!(
+            requested,
+            HeroMode::Thinking(_) | HeroMode::Speaking | HeroMode::Idle | HeroMode::Result
+        );
         let effective = if self.hero_flight.is_some() {
+            self.listen.cancel_dive();
             HeroMode::Handoff
+        } else if self.mode == HeroMode::ListenDive {
+            if matches!(requested, HeroMode::Listening | HeroMode::Transcribing) {
+                self.listen.cancel_dive();
+                requested
+            } else if dive_friendly_target && !reduced_motion {
+                HeroMode::ListenDive
+            } else {
+                self.listen.cancel_dive();
+                requested
+            }
+        } else if matches!(self.mode, HeroMode::Listening | HeroMode::Transcribing)
+            && dive_friendly_target
+            && !reduced_motion
+        {
+            self.listen.start_dive();
+            HeroMode::ListenDive
         } else {
             requested
         };
@@ -317,21 +377,17 @@ impl KoiPond {
                 (self.mode, effective),
                 (HeroMode::Listening, HeroMode::Transcribing)
                     | (HeroMode::Transcribing, HeroMode::Listening)
+                    | (HeroMode::Listening, HeroMode::ListenDive)
+                    | (HeroMode::Transcribing, HeroMode::ListenDive)
+                    | (HeroMode::ListenDive, HeroMode::Listening)
+                    | (HeroMode::ListenDive, HeroMode::Transcribing)
                     | (HeroMode::Idle, HeroMode::Handoff)
                     | (HeroMode::Handoff, HeroMode::Idle)
             );
             if !seamless_pair {
                 self.from_pose.copy_from_slice(self.hero.as_slice());
                 self.trans_ticks = 0;
-                match effective {
-                    HeroMode::Idle => self.idle.reset(),
-                    HeroMode::Listening | HeroMode::Transcribing => self.listen.reset(),
-                    HeroMode::Speaking => self.speaking.reset(),
-                    HeroMode::Result => self.raindrops.reset(),
-                    HeroMode::Thinking(_) => self.thinking.reset(),
-                    HeroMode::Waiting | HeroMode::Error => self.waiting_error.reset(),
-                    HeroMode::Handoff | HeroMode::Passthrough => {}
-                }
+                self.reset_state_for(effective);
             }
             self.mode = effective;
         }
@@ -378,6 +434,15 @@ impl KoiPond {
             HeroMode::Transcribing => {
                 self.listen
                     .step(true, f64::from(mic_level), reduced_motion, &mut self.hero);
+            }
+            HeroMode::ListenDive => {
+                let done = self.listen.step_dive(reduced_motion, &mut self.hero);
+                if done {
+                    self.from_pose.copy_from_slice(self.hero.as_slice());
+                    self.trans_ticks = 0;
+                    self.reset_state_for(requested);
+                    self.mode = requested;
+                }
             }
             HeroMode::Speaking => {
                 self.speaking.step(
@@ -434,6 +499,11 @@ impl KoiPond {
                         }
                     }
                     if ev.finished {
+                        if flight.kind() == HandoffKind::Launch {
+                            if let Some(tid) = flight.target_id() {
+                                self.pending_births.retain(|b| b != tid);
+                            }
+                        }
                         self.hero_flight = None;
                         self.mode = HeroMode::Idle;
                         // Convert hero back to local coordinates for seamless next Idle tick.
@@ -560,7 +630,12 @@ impl KoiPond {
                     self.gpu_rows.push(row.to_gpu_row(slot, 0.0, 0.0));
                 }
                 if ev.finished {
-                    self.transient_flights.remove(idx);
+                    let finished = self.transient_flights.remove(idx);
+                    if finished.kind() == HandoffKind::Launch {
+                        if let Some(tid) = finished.target_id() {
+                            self.pending_births.retain(|b| b != tid);
+                        }
+                    }
                 } else {
                     idx += 1;
                 }
@@ -579,6 +654,19 @@ impl KoiPond {
         }
 
         &self.gpu_rows
+    }
+
+    fn reset_state_for(&mut self, mode: HeroMode) {
+        match mode {
+            HeroMode::Idle => self.idle.reset(),
+            HeroMode::Listening | HeroMode::Transcribing => self.listen.reset(),
+            HeroMode::ListenDive => {}
+            HeroMode::Speaking => self.speaking.reset(),
+            HeroMode::Result => self.raindrops.reset(),
+            HeroMode::Thinking(_) => self.thinking.reset(),
+            HeroMode::Waiting | HeroMode::Error => self.waiting_error.reset(),
+            HeroMode::Handoff | HeroMode::Passthrough => {}
+        }
     }
 
     fn blend_direct_target(&mut self) {

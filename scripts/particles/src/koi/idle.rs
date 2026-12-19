@@ -499,7 +499,7 @@ impl IdleState {
     }
 
     pub fn step(&mut self, quiet: bool, reduced_motion: bool, state: &mut [KoiState; COUNT]) {
-        if reduced_motion || self.tick == 0 {
+        if reduced_motion || (self.tick == 0 && state.iter().all(|r| r.d == 0.0)) {
             state.copy_from_slice(&settled()[11]);
             if reduced_motion {
                 freeze(state);

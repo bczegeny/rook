@@ -2449,8 +2449,9 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     assert!(lit_pixels(&trans_px) > 400, "koi transcribing must draw visible pond");
 
     // 3. Speaking Lotus: live speech energy vs calm level-0 Speech Pause
+    // Allow transcribing's 40-tick inward dive finale to finish, then warm up loud Speaking Lotus.
     h.command(br#"{"cmd":"state","state":"speaking"}"#).unwrap();
-    for _ in 0..35 {
+    for _ in 0..80 {
         h.command(br#"{"cmd":"speech_level","value":0.85}"#).unwrap();
         assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
     }
@@ -2584,4 +2585,177 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     }
     let back_devs = render(&mut h, 192, 112);
     assert!(lit_pixels(&back_devs) > 200, "switching back to Devs must draw cleanly");
+}
+
+#[test]
+fn koi_pond_always_on_stability_entrance_listen_dive_and_twins_first() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
+    let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
+
+    // 1. Zero abrupt pop-in: syncing 3 brand-new threads into an already-open pond
+    // fades them in organically instead of popping at full brightness on tick 1.
+    h.command(br#"{"cmd":"rest_y","value":-120}"#).unwrap();
+    h.command(br#"{"cmd":"orbit_y","value":-120}"#).unwrap();
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"overlay","threads":[],"orrery":{"want_open":true,"crescent":false}}"#)
+        .unwrap();
+    for _ in 0..50 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    assert_eq!(h.gpu.time.open(), 1.0);
+
+    let batch3 = r#"{"cmd":"snapshot","revision":2,"mode":"overlay","threads":[
+        {"id":"a","size":1.0,"family":1,"seed":11,"moons":[0.21],"name_half":32.0,"status":"working"},
+        {"id":"b","size":1.0,"family":2,"seed":22,"moons":[0.21],"name_half":32.0,"status":"working"},
+        {"id":"c","size":1.0,"family":3,"seed":33,"moons":[0.21],"name_half":32.0,"status":"working"}
+    ],"orrery":{"want_open":true,"crescent":false}}"#;
+    h.command(batch3.as_bytes()).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let early_rows = read(&h.gpu, &h.gpu.rows);
+    let early_agents = &bytemuck::cast_slice::<_, [f32; 12]>(&early_rows)[1920..];
+    let early_max_d = early_agents
+        .iter()
+        .map(|r| r[2])
+        .fold(0.0_f32, f32::max);
+    assert!(
+        early_max_d < 0.25,
+        "newly synced agent koi popped in too bright on tick 1: max_d={early_max_d}"
+    );
+
+    // After ~55 ticks all 3 swimmers have smoothly emerged to full brightness.
+    for _ in 0..55 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let settled_rows = read(&h.gpu, &h.gpu.rows);
+    let settled_agents = &bytemuck::cast_slice::<_, [f32; 12]>(&settled_rows)[1920..];
+    let settled_max_d = settled_agents
+        .iter()
+        .map(|r| r[2])
+        .fold(0.0_f32, f32::max);
+    assert!(
+        settled_max_d > 0.5,
+        "emerged agent koi should reach full brightness: settled_max_d={settled_max_d}"
+    );
+
+    // 2. Always-on stability: toggling crescent (hover/unhover in flights_view=always)
+    // and changing hero states (rest -> speaking -> thinking -> rest) must NEVER fold
+    // open < 1.0, fade out active koi, or teleport swimmers.
+    let mut prev_pos: HashMap<String, (f32, f32)> = HashMap::new();
+    let mut rev = 3u64;
+    let states = ["rest", "speaking", "thinking", "rest"];
+    for (step_idx, &st) in states.iter().enumerate() {
+        h.command(format!(r#"{{"cmd":"state","state":"{st}"}}"#).as_bytes())
+            .unwrap();
+        let crescent = step_idx % 2 == 1;
+        let snap = format!(
+            r#"{{"cmd":"snapshot","revision":{rev},"mode":"overlay","threads":[
+                {{"id":"a","size":1.0,"family":1,"seed":11,"moons":[0.21],"name_half":32.0,"status":"working"}},
+                {{"id":"b","size":1.0,"family":2,"seed":22,"moons":[0.21],"name_half":32.0,"status":"working"}},
+                {{"id":"c","size":1.0,"family":3,"seed":33,"moons":[0.21],"name_half":32.0,"status":"working"}}
+            ],"orrery":{{"want_open":true,"crescent":{crescent}}}}}"#
+        );
+        rev += 1;
+        h.command(snap.as_bytes()).unwrap();
+        for _ in 0..25 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+            assert_eq!(
+                h.gpu.time.open(),
+                1.0,
+                "always-on Koi Pond must never fold open < 1.0 during state={st} crescent={crescent}"
+            );
+            assert!(!h.gpu.time.closing, "always-on Koi Pond must never enter closing");
+            let layout = Json::parse(h.layout().as_bytes()).unwrap();
+            let planets = layout["planets"].list().unwrap();
+            assert_eq!(planets.len(), 3, "all 3 always-on koi must remain visible");
+            for p in planets {
+                let id = p["id"].text().unwrap().to_owned();
+                let x = p["x"].number().unwrap();
+                let y = p["y"].number().unwrap();
+                if let Some(&(px, py)) = prev_pos.get(&id) {
+                    let delta = (x - px).hypot(y - py);
+                    assert!(
+                        delta < 12.0,
+                        "swimmer {id} jumped {delta:.2} px during state={st} crescent={crescent}"
+                    );
+                }
+                prev_pos.insert(id, (x, y));
+            }
+        }
+    }
+
+    // 3. Late launch effect on an already-established swimmer must NOT hide it.
+    h.command(br#"{"cmd":"effect","event_id":99,"effect":"launch","thread_id":"a"}"#)
+        .unwrap();
+    for _ in 0..10 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let layout = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(
+            layout["planets"].list().unwrap().len(),
+            3,
+            "established koi must not disappear into pending_births on late launch"
+        );
+    }
+
+    // 4. Seamless listening -> transcribing -> inward dive -> Twin Koi Current always first.
+    h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
+    for _ in 0..35 {
+        h.command(br#"{"cmd":"mic_rms","value":0.30}"#).unwrap();
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let before_trans = read(&h.gpu, &h.gpu.rows);
+    let before_hero: Vec<[f32; 2]> = bytemuck::cast_slice::<_, [f32; 12]>(&before_trans)[..1920]
+        .iter()
+        .map(|r| [r[0], r[1]])
+        .collect();
+
+    h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let after_trans = read(&h.gpu, &h.gpu.rows);
+    let after_hero = &bytemuck::cast_slice::<_, [f32; 12]>(&after_trans)[..1920];
+    let max_step = before_hero
+        .iter()
+        .zip(after_hero)
+        .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_step < 8.0,
+        "listening -> transcribing must continue the exact live koi without snapping (max_step={max_step:.2})"
+    );
+    for _ in 0..24 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+
+    // Transitioning transcribing -> thinking triggers the smooth inward dive and leads on Twin Koi ("rook").
+    h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let l_think1 = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(
+        l_think1["form"].text(),
+        Some("rook"),
+        "first thinking turn must lead with Twin Koi Current (rook)"
+    );
+    // Advance past 6.0 s so thinking cycles to Bamboo Fountain ("lattice").
+    for _ in 0..370 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let l_think_next = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(
+        l_think_next["form"].text(),
+        Some("lattice"),
+        "long think should alternate to Bamboo Fountain (lattice) after Twin Koi"
+    );
+
+    // Return to rest, then start a second thinking turn -> MUST start on Twin Koi ("rook") again!
+    h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+    for _ in 0..10 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let l_think2 = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(
+        l_think2["form"].text(),
+        Some("rook"),
+        "every new thinking turn must start on Twin Koi Current (rook)"
+    );
 }

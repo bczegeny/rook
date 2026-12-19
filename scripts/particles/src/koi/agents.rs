@@ -390,7 +390,9 @@ impl PondBounds {
 
 struct Swimmer {
     spec: AgentSpec,
+    lane_slot: usize,
     lane: Lane,
+    y_base: f64,
     history: Box<[Sample]>,
     head: usize,
     initialized: bool,
@@ -401,6 +403,8 @@ struct Swimmer {
     yaw: f64,
     turn: Option<f64>,
     pace: f64,
+    spawn_age: f64,
+    spawn_delay: f64,
     birth: Option<(V, f64)>,
     hit: Option<f64>,
     returning: Option<f64>,
@@ -409,9 +413,9 @@ struct Swimmer {
 }
 
 impl Swimmer {
-    fn new(spec: AgentSpec, lane: Lane, index: usize) -> Self {
+    fn new(spec: AgentSpec, lane_slot: usize, lane: Lane, spawn_delay: f64) -> Self {
         let phase = TAU * noise_hash(spec.seed.wrapping_add(47));
-        let yaw = if index % 4 < 2 { 0.0 } else { TAU * 0.5 };
+        let yaw = if lane_slot % 4 < 2 { 0.0 } else { TAU * 0.5 };
         let center = V::new(
             mix(lane.left, lane.right, 0.5 + 0.18 * phase.cos()),
             lane.y + lane.rise * phase.sin(),
@@ -429,6 +433,8 @@ impl Swimmer {
         };
         Self {
             spec,
+            lane_slot,
+            y_base: lane.y,
             lane,
             history: vec![sample; HISTORY].into_boxed_slice(),
             head: 0,
@@ -440,6 +446,8 @@ impl Swimmer {
             yaw,
             turn: None,
             pace: 1.0,
+            spawn_age: 0.0,
+            spawn_delay,
             birth: None,
             hit: None,
             returning: None,
@@ -520,11 +528,19 @@ impl Swimmer {
         step.x *= ease(room / 12.0);
         step.z = step.z.signum() * (sq(speed * dt) - sq(step.x) - sq(step.y)).max(0.0).sqrt();
         let mut center = old.add(step);
-        center.x = bounded(center.x, lane.left, lane.right);
-        center.y = lane.y + lane.rise * wave.sin();
+        let clamped_x = bounded(center.x, lane.left, lane.right);
+        center.x = mix(center.x, clamped_x, 0.18);
+        if reduced {
+            self.y_base = lane.y;
+            self.spawn_age = 2.0;
+        } else {
+            self.y_base += (lane.y - self.y_base) * (1.0 - (-2.5 * DT).exp());
+            self.spawn_age = (self.spawn_age + DT).min(2.0);
+        }
+        center.y = self.y_base + lane.rise * wave.sin();
         let shift = center.sub(old).sub(step);
-        if shift.len2() > 0.5 {
-            // A changed window moves the whole trail with its swimmer.
+        if shift.len2() > 4.0 {
+            // A large resize moves the trail smoothly with its swimmer.
             for sample in &mut self.history {
                 sample.center = sample.center.add(shift);
                 sample.notch = sample.notch.add(shift);
@@ -832,11 +848,20 @@ impl AgentPond {
     pub fn sync_roster(&mut self, specs: &[AgentSpec], bounds: &PondBounds) {
         let count = specs.len().min(MAX_AGENTS);
         let mut old = std::mem::take(&mut self.school);
+        let mut used = [false; MAX_AGENTS];
+        // Preserve stable lane_slot for every existing swimmer first so roster churn never teleports koi.
+        for spec in specs.iter().take(count) {
+            if let Some(prev) = old.iter().find(|a| a.spec.id == spec.id) {
+                if prev.lane_slot < MAX_AGENTS {
+                    used[prev.lane_slot] = true;
+                }
+            }
+        }
         self.school.reserve(count);
-        for (i, spec) in specs.iter().take(count).enumerate() {
+        let mut new_batch = 0usize;
+        for spec in specs.iter().take(count) {
             let mut spec = spec.clone();
             spec.children = spec.children.min(CHILDREN);
-            let lane = bounds.lane(i, count);
             let swimmer = if let Some(index) = old.iter().position(|a| a.spec.id == spec.id) {
                 let mut swimmer = old.swap_remove(index);
                 if swimmer.spec.landed && !spec.landed {
@@ -844,19 +869,36 @@ impl AgentPond {
                 }
                 swimmer.bubbles[spec.children..].fill(Bubble::default());
                 swimmer.spec = spec;
-                swimmer.lane = lane;
+                swimmer.lane = bounds.lane(swimmer.lane_slot, count.max(swimmer.lane_slot + 1));
                 swimmer
             } else {
-                Swimmer::new(spec, lane, i)
+                let slot = used
+                    .iter()
+                    .position(|&taken| !taken)
+                    .unwrap_or(self.school.len().min(MAX_AGENTS - 1));
+                used[slot] = true;
+                let lane = bounds.lane(slot, count.max(slot + 1));
+                // Stagger organic entrance slightly when multiple agents arrive in one snapshot.
+                let delay = 0.08 * new_batch as f64;
+                new_batch += 1;
+                Swimmer::new(spec, slot, lane, delay)
             };
             self.school.push(swimmer);
         }
         self.bounds = Some(*bounds);
     }
 
+    pub fn is_established(&self, id: &str) -> bool {
+        self.school
+            .iter()
+            .any(|a| a.spec.id == id && a.returning.is_none() && a.birth.is_none() && a.spawn_age > 0.35)
+    }
+
     pub fn trigger_birth(&mut self, id: &str, plunge_pos: V) {
         if let Some(a) = self.school.iter_mut().find(|a| a.spec.id == id) {
             a.birth = Some((plunge_pos, 0.0));
+            a.spawn_age = 2.0;
+            a.spawn_delay = 0.0;
             a.returning = None;
         }
     }
@@ -1130,7 +1172,7 @@ impl AgentPond {
         let mut labels = [[0.0; 3]; MAX_AGENTS];
         for (i, a) in self.school.iter_mut().enumerate() {
             if self.bounds != Some(*bounds) {
-                a.lane = bounds.lane(i, count);
+                a.lane = bounds.lane(a.lane_slot, count.max(a.lane_slot + 1));
             }
             if reduced_motion {
                 a.birth = None;
@@ -1197,6 +1239,20 @@ impl AgentPond {
                     } else {
                         row.d *= ramp(age, 1.1, 1.65);
                     }
+                } else if a.spawn_age < a.spawn_delay + 0.72 {
+                    // Organic water-emergence rise for newly synced agents (zero abrupt pop-in).
+                    let age = (a.spawn_age - a.spawn_delay).max(0.0);
+                    if j >= SLOTS {
+                        row.d *= ramp(age, 0.22, 0.68);
+                    } else {
+                        let rise = ease(age / 0.62);
+                        let seed = noise_hash(j as u32 + 419);
+                        let swirl = (1.0 - rise) * 4.5 * (0.4 + 0.6 * seed);
+                        let ang = TAU * fract(j as f64 * 0.618034) + age * 2.4;
+                        row.x += swirl * ang.cos();
+                        row.y += swirl * ang.sin() + (1.0 - rise) * 3.0;
+                        row.z -= (1.0 - rise) * 0.35;
+                    }
                 }
                 if (ANATOMY..SLOTS).contains(&j) {
                     let edge = (row.x - bounds.left)
@@ -1207,8 +1263,7 @@ impl AgentPond {
                     row.x = bounded(row.x, bounds.left, bounds.right);
                     row.y = bounded(row.y, bounds.top, bounds.bottom);
                 }
-                row.x *= progress;
-                row.y = mix(bounds.hero_y, row.y, progress);
+                // Fade cleanly into/out of dark water in place rather than rubber-banding into Rook.
                 row.d *= progress;
             }
             if let Some(hit) = &mut a.hit {
@@ -1232,17 +1287,19 @@ impl AgentPond {
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
-        let bounds = self.bounds.as_ref()?;
+        let _bounds = self.bounds.as_ref()?;
         let mut best = f64::INFINITY;
         let mut result = None;
         for (i, a) in self.school.iter().enumerate() {
-            if a.returning.is_some() || self.open < 0.5 || a.birth.is_some_and(|(_, age)| age < 0.8)
+            if a.returning.is_some()
+                || a.visible(self.open) < 0.5
+                || a.birth.is_some_and(|(_, age)| age < 0.8)
             {
                 continue;
             }
             let center = a.history[a.head].center;
-            let dx = x - center.x * self.open;
-            let dy = y - mix(bounds.hero_y, center.y, self.open);
+            let dx = x - center.x;
+            let dy = y - center.y;
             let distance = sq(dx / 32.0) + sq(dy / 18.0);
             if distance <= 1.0 && distance < best {
                 best = distance;
@@ -1272,10 +1329,10 @@ impl AgentPond {
                 AgentPlacement {
                     id: a.spec.id.clone(),
                     index,
-                    x: p.x * k,
-                    y: mix(bounds.hero_y, p.y, k) + offset_y,
+                    x: p.x,
+                    y: p.y + offset_y,
                     depth: (p.z / 75.0).clamp(-1.0, 1.0),
-                    radius: 29.0 * bounds.scale * k,
+                    radius: 29.0 * bounds.scale * k.max(0.01),
                     label_left: x - half,
                     label_right: x + half,
                     label_top: y - 7.0 + offset_y,
@@ -1290,7 +1347,12 @@ impl AgentPond {
 
 impl Swimmer {
     fn visible(&self, open: f64) -> f64 {
-        sat(open) * (1.0 - ease(self.returning.unwrap_or(0.0)))
+        let appear = if self.birth.is_some() {
+            1.0
+        } else {
+            ease((self.spawn_age - self.spawn_delay) / 0.58)
+        };
+        sat(open) * appear * (1.0 - ease(self.returning.unwrap_or(0.0)))
     }
 
     fn label(&self, bounds: &PondBounds) -> [f64; 3] {

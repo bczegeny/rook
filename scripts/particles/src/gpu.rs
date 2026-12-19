@@ -448,18 +448,14 @@ impl Engine {
         self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
         self.atlas.retain(&next);
         self.time.orbit = next;
-        let hero_y = f64::from(if self.presence.name == "loop" {
-            self.rest_y
-        } else {
-            self.form_y
-        });
         let specs = self.time.orbit.koi_specs();
-        let bounds = self.time.orbit.pond_bounds(hero_y);
+        let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
         self.koi.sync_roster(&specs, bounds);
     }
 
     pub(crate) fn pack(&mut self, mut pack: Pack) {
-        pack.look[49][3] = if pack.is_koi() {
+        let is_koi = pack.is_koi();
+        pack.look[49][3] = if is_koi {
             8.
         } else {
             self.devs_loop_style
@@ -467,14 +463,13 @@ impl Engine {
         self.queue
             .write_buffer(&self.raster.look, 0, cast_slice(&pack.look));
         self.presence.pack = pack;
-        if self.presence.pack.is_koi() {
-            let hero_y = f64::from(if self.presence.name == "loop" {
-                self.rest_y
-            } else {
-                self.form_y
-            });
+        self.time.koi_continuous = is_koi;
+        if is_koi {
+            if self.time.orbit.crescent != self.time.want_crescent {
+                self.time.orbit.set_crescent(self.time.want_crescent);
+            }
             let specs = self.time.orbit.koi_specs();
-            let bounds = self.time.orbit.pond_bounds(hero_y);
+            let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
             self.koi.sync_roster(&specs, bounds);
         }
     }
@@ -774,12 +769,8 @@ impl Engine {
         if is_koi {
             wave_age = None;
             if steps > 0 {
-                let hero_y = f64::from(if self.presence.name == "loop" {
-                    self.rest_y
-                } else {
-                    self.presence.form_y
-                });
-                let bounds = self.time.orbit.pond_bounds(hero_y);
+                // Keep the agent pond anchored steadily to rest_y so hero form_y shifts never jolt swimmers.
+                let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
                 let hover_id = self.time.hover.and_then(|i| match self.time.orbit.id(i) {
                     orbit::PlanetId::Thread(s) => Some(s.as_str()),
                     orbit::PlanetId::Legacy(_) => None,

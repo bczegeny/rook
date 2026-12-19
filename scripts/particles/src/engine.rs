@@ -554,6 +554,9 @@ impl EngineHandle {
         t.orbit.y = scene.orbit_y;
         t.opened = scene.want_open;
         t.want_crescent = scene.crescent;
+        if t.koi_continuous && t.orbit.crescent != t.want_crescent {
+            t.orbit.set_crescent(t.want_crescent);
+        }
         t.hover = scene
             .hovered_thread_id
             .and_then(|id| t.orbit.thread_index(id));
@@ -720,6 +723,9 @@ impl EngineHandle {
                 let open = key != "close" && cmd["open"].flag().or(value.flag())?;
                 if key == "orrery" && cmd["crescent"] != Json::Null {
                     g.time.want_crescent = cmd["crescent"].flag()?;
+                    if g.time.koi_continuous && g.time.orbit.crescent != g.time.want_crescent {
+                        g.time.orbit.set_crescent(g.time.want_crescent);
+                    }
                 }
                 g.time.opened = open && g.scene_mode != SceneMode::Panel as u32;
                 if !open {

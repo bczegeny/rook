@@ -37,6 +37,7 @@ pub struct Timeline {
     pub want_crescent: bool,
     pub closing: bool,
     pub family: bool,
+    pub koi_continuous: bool,
     pub hover: Option<usize>,
     pub envelope: f32,
     progress: f32,
@@ -54,6 +55,7 @@ impl Timeline {
             opened,
             want_crescent: false,
             family,
+            koi_continuous: false,
             closing: false,
             hover: None,
             envelope: 0.,
@@ -98,10 +100,18 @@ impl Timeline {
         };
         let tau = if target > self.envelope { 0.04 } else { 0.12 };
         self.envelope += (target - self.envelope) * (1. - (-DT / tau).exp());
-        if self.progress == 0. && self.orbit.crescent != self.want_crescent {
+        if self.koi_continuous {
+            if self.orbit.crescent != self.want_crescent {
+                self.orbit.set_crescent(self.want_crescent);
+            }
+        } else if self.progress == 0. && self.orbit.crescent != self.want_crescent {
             self.orbit.set_crescent(self.want_crescent);
         }
-        let want_open = self.opened && self.orbit.crescent == self.want_crescent;
+        let want_open = if self.koi_continuous {
+            self.opened
+        } else {
+            self.opened && self.orbit.crescent == self.want_crescent
+        };
         let close_secs = if self.orbit.crescent { 0.7 } else { 2. };
         let was_visible = self.progress > 0.;
         self.progress = if want_open {
@@ -120,7 +130,8 @@ impl Timeline {
             }
         }
         // Only the full Orrery swirls in on close; the resting crescent fades out cleanly in place.
-        self.closing = !self.orbit.crescent
+        self.closing = !self.koi_continuous
+            && !self.orbit.crescent
             && self.progress > 0.
             && self.progress < 1.
             && (!want_open || self.closing);
