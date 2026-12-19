@@ -182,9 +182,10 @@ impl Pack {
             .max(1.) as u64;
         let turn = (ticks / period) as usize;
         if self.koi {
-            // Each turn starts with Dual Koi Current ("rook"), followed by
-            // N3 Pagoda Lantern ("lattice") and N1 Paper Orb ("astrolabe").
-            const KOI_THINK: [&str; 3] = ["rook", "lattice", "astrolabe"];
+            // Every thinking turn starts with Dual Koi Current ("rook") and interleaves it
+            // between N3 Pagoda Lantern ("lattice") and N1 Paper Orb ("astrolabe") so two
+            // lanterns never transition directly into each other.
+            const KOI_THINK: [&str; 4] = ["rook", "lattice", "rook", "astrolabe"];
             return KOI_THINK[turn % KOI_THINK.len()];
         }
         let cycle = crate::thinking::THINK;

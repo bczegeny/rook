@@ -1,4 +1,4 @@
-//! Each thinking turn cycles through Dual Koi Current, Pagoda Lantern and Paper Orb.
+//! Each thinking turn starts with Dual Koi Current and interleaves it between Pagoda Lantern and Paper Orb.
 use super::common::*;
 use std::sync::OnceLock;
 

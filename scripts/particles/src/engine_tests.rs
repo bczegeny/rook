@@ -2734,16 +2734,20 @@ fn koi_pond_always_on_stability_entrance_listen_dive_and_twins_first() {
         Some("rook"),
         "first thinking turn must lead with Twin Koi Current (rook)"
     );
-    // Advance past 6.0 s so thinking cycles to Bamboo Fountain ("lattice").
-    for _ in 0..370 {
-        assert!(h.tick(DT, None, 1., 384., 224.));
+    // Advance through the full interleaved thinking cycle:
+    // Dual Koi ("rook") -> N3 Pagoda ("lattice") -> Dual Koi ("rook") -> N1 Paper Orb ("astrolabe") -> Dual Koi ("rook").
+    // Never transitions directly from one lantern to another.
+    for expected in ["lattice", "rook", "astrolabe", "rook"] {
+        for _ in 0..365 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+        let l_think_next = Json::parse(h.layout().as_bytes()).unwrap();
+        assert_eq!(
+            l_think_next["form"].text(),
+            Some(expected),
+            "interleaved koi thinking cycle must visit {expected} without lantern-to-lantern jumps"
+        );
     }
-    let l_think_next = Json::parse(h.layout().as_bytes()).unwrap();
-    assert_eq!(
-        l_think_next["form"].text(),
-        Some("lattice"),
-        "long think should alternate to Bamboo Fountain (lattice) after Twin Koi"
-    );
 
     // Return to rest, then start a second thinking turn -> MUST start on Twin Koi ("rook") again!
     h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
