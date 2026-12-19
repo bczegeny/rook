@@ -339,6 +339,9 @@ def new_journal_turns(since_seq=None, since_ts=0.0, now=None):
         )
         for seq, at, source, text, state, tools, answer, draft in rows:
             at_val = float(at or 0.0)
+            if source == "realtime_audit":
+                last = seq
+                continue
             if at_val >= oldest and state not in ROOK_JOURNAL_ENDED:
                 break
             last = seq
@@ -1201,6 +1204,8 @@ def run_dream(timeout=DREAM_TIMEOUT):
             turn_lines, max_turn_ts = new_turns_since(last_tidy)
             turn_source = "turns.jsonl"
         if not incoming_items and not turn_lines:
+            if journal_seq is not None and journal_seq != since_seq:
+                _save_dream_state(journal_seq)
             return True, "Skipped dream: nothing new since last tidy."
         saved = settings.read_settings()[0]
         use_agy = False

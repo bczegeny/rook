@@ -216,11 +216,11 @@ def _catch_up(conn, record, folder, now):
         if (next(_read(record, "SELECT max(seq) FROM requests"))[0] or 0) < high:
             raise Stale("the journal was replaced")
         moving = True
-        for seq, at, updated, state, text, answer in _read(
-                record, "SELECT seq, at, updated, state, text, answer FROM requests WHERE seq > ? ORDER BY seq",
+        for seq, at, updated, state, text, answer, source in _read(
+                record, "SELECT seq, at, updated, state, text, answer, source FROM requests WHERE seq > ? ORDER BY seq",
                 (settled,)):
             was = conn.execute("SELECT updated FROM seen WHERE seq = ?", (seq,)).fetchone()
-            keep = state not in ("empty", "hearing")  # No words, or words not yet transcribed.
+            keep = source != "realtime_audit" and state not in ("empty", "hearing")  # No words, or words not yet transcribed.
             if was and (not keep or was[0] != updated):
                 conn.execute("DELETE FROM turns WHERE rowid = ?", (seq,))
                 conn.execute("DELETE FROM seen WHERE seq = ?", (seq,))
@@ -228,7 +228,7 @@ def _catch_up(conn, record, folder, now):
                 conn.execute("INSERT INTO turns (rowid, text, answer) VALUES (?, ?, ?)", (seq, text, answer or ""))
                 conn.execute("INSERT INTO seen (seq, updated, at) VALUES (?, ?, ?)", (seq, updated, at))
             # A row stuck in flight holds settled back only until Rook's next start ends it (journal.settle_start).
-            moving = moving and state in journal.ENDED and updated < now - SETTLE_SECONDS
+            moving = moving and (source == "realtime_audit" or state in journal.ENDED and updated < now - SETTLE_SECONDS)
             settled = seq if moving else settled
     elif high:
         raise Stale("the journal is gone")
@@ -569,6 +569,9 @@ def check():
         record.close(["t3"])
         assert "«kumquat» stand" in found("kumquat") and "zebra" not in found("north")
         assert "Rook: The migration script is «merged»." in found("merged")
+        record.accept("private", "s1", "realtime_audit", "Secret persimmon")
+        record.answer(["private"], "NOTE: Apricots.")
+        assert found("persimmon").startswith("No turn") and found("apricots").startswith("No turn")
         # An edited note is read again, and a deleted one leaves the results.
         (notes / "decisions.md").write_text("The owner chose Postgres, and a kiwi.\n")
         assert "line 1:\n  The owner chose Postgres, and a «kiwi»." in found("kiwi")
@@ -608,7 +611,7 @@ def check():
             finally:
                 conn.close()
         found("walrus")
-        assert settled() == 4, settled()
+        assert settled() == 5, settled()  # The private row advances the cursor without entering the index.
         record.answer(["t5"], "The walrus is fed.")  # Its answer, written later, is still caught.
         assert "The walrus is «fed»." in found("fed")
 
@@ -629,7 +632,7 @@ def check():
             Path(str(db) + suffix).unlink(missing_ok=True)
         record = journal.Journal().open()
         record.accept("n1", "s2", "typed", "A fresh start.", at=now)
-        assert settled() == 4 and found("walrus").startswith("No turn or note matches") and settled() == 0
+        assert settled() == 5 and found("walrus").startswith("No turn or note matches") and settled() == 0
         assert "«fresh»" in found("fresh")
         record.conn.close()
 

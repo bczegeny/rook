@@ -747,7 +747,7 @@ class T3McpBridge:
             args["environmentId"] = environment_id
         if client_request_id:
             args["clientRequestId"] = client_request_id
-        res = self.call_tool("t3_thread_interrupt", args)
+        res = self.call_tool("t3_thread_interrupt", args, request_sent_is_uncertain=True)
         if res.get("ok") is False and "error" in res:
             return res
         return {"ok": True, "thread_id": thread_id, "raw": res}
@@ -764,7 +764,7 @@ class T3McpBridge:
             args["answers"] = answers
         if environment_id:
             args["environmentId"] = environment_id
-        return self.call_tool("t3_pending_request", args)
+        return self.call_tool("t3_pending_request", args, request_sent_is_uncertain=action == "respond")
 
 
 def _check():
@@ -946,6 +946,15 @@ def _check():
                 raise AssertionError("Expected uncertain timeout")
             except McpHttpError as exc:
                 assert exc.uncertain and not exc.fallback_cli
+
+            for action, uncertain in ((lambda: bridge.interrupt_thread("t1"), True),
+                                      (lambda: bridge.pending_request("respond", request_id="q1"), True),
+                                      (lambda: bridge.pending_request("list"), False)):
+                try:
+                    action()
+                    raise AssertionError("Expected timeout")
+                except McpHttpError as exc:
+                    assert exc.uncertain == uncertain
 
             # 5) Shipping and contextual approval guards.
             assert needs_shipping_approval("Merge dev into main")

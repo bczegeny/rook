@@ -243,6 +243,9 @@ def export_rook(start, since, started):
         for seq, at, source, text, state, tools, answer, draft in conn.execute(
                 "SELECT seq, at, source, text, state, tools, answer, draft FROM requests WHERE seq > ? ORDER BY seq",
                 (start,)):
+            if source == "realtime_audit":
+                last = seq
+                continue
             if at >= oldest and state not in ROOK_ENDED:
                 break
             last = seq

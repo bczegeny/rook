@@ -63,7 +63,7 @@ def _turns(since, until):
     try:
         conn.row_factory = sqlite3.Row
         return conn.execute("SELECT turn, at, source, text, tools, state, reason, answer, draft FROM requests "
-                            "WHERE at >= ? AND at < ? ORDER BY at, seq", (since, until)).fetchall()
+                            "WHERE source != 'realtime_audit' AND at >= ? AND at < ? ORDER BY at, seq", (since, until)).fetchall()
     finally:
         conn.close()
 
@@ -80,7 +80,7 @@ def _calls(since, until):
         calls = {}
         for turn, conversation, call, tool, target in conn.execute(
                 "SELECT c.turn, r.conversation, c.call, c.tool, c.target FROM calls c JOIN requests r ON r.turn = c.turn "
-                "WHERE r.at >= ? AND r.at < ? ORDER BY c.seq", (since, until)):
+                "WHERE r.source != 'realtime_audit' AND r.at >= ? AND r.at < ? ORDER BY c.seq", (since, until)):
             calls.setdefault(turn, []).append(((conversation, call), tool, target))
         return calls
     finally:
@@ -729,7 +729,12 @@ def check():
             record.calls(turn, message)
         record.answer([turn], answer)
         record.close([turn], end, reason)
+    record.accept("private", "s1", "realtime_audit", "Private.", at=now - 60)
+    record.calls("private", [("c99", "Bash", "private")])
+    record.answer(["private"], "NOTE: Private.")
     record.conn.close()
+    assert "private" not in _calls(now - DAY, now)
+    assert all(r["turn"] != "private" for r in _turns(now - DAY, now))
     work.save({"next_id": 4, "entries": [
         {"id": 1, "state": "running", "machine": "oak", "thread": "a", "changed": now - 9 * DAY, "wish": "OPEN-WISH",
          "closed": False},

@@ -13115,12 +13115,12 @@ def check_journal():
         released.set()
         await press
 
-    def tool(name, started_only=False):  # Both harnesses name the tool first, then give its whole call.
+    def tool(name, started_only=False, args=None):  # Both harnesses name the tool first, then give its whole call.
         yield {"type": "stream_event", "parent_tool_use_id": None, "event": {
             "type": "content_block_start", "content_block": {"type": "tool_use", "id": "u1", "name": name}}}
         if not started_only:
             yield {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "u1", "name": name,
-                                                                 "input": {"command": "ls"}}]}}
+                                                                 "input": args or {"command": "ls"}}]}}
 
     async def feed(c, *messages, eof=False):  # The voice worker sends these messages; eof: then it closes.
         reader = asyncio.StreamReader()
@@ -13203,7 +13203,7 @@ def check_journal():
     assert asyncio.iscoroutinefunction(Companion.record), "record() must stay the recording coroutine"
 
     async def run():
-        fresh("instant")
+        fresh("instant/rook")
         c = companion()
         front = c.realtime_front = realtime_front.RealtimeFront(
             {}, dispatch_backend=c.submit_backend_handoff, on_speak=c.realtime_speak,
@@ -13258,6 +13258,110 @@ def check_journal():
         c._speak_timer_line("The timer was late.", alarm=False)
         assert [m["content"] for m in front.history[-4::2]] == [
             "[Update from main Rook (alarm)]\nTea is ready.", "[Update from main Rook (timer)]\nThe timer was late."]
+        await voice(c)
+        from unittest.mock import Mock, patch
+        import runpy
+
+        assert parse_audit_outcome(" **PASS** ") == ("PASS", "")
+        assert parse_audit_outcome("```text\nNOTE: Fixed it.  All clear.\n```") == ("NOTE", "Fixed it. All clear.")
+        assert parse_audit_outcome("**ESCALATE:** Which thread?") == ("ESCALATE", "Which thread?")
+        for invalid in ("", "PASS and more", "NOTE:", "NOTE: One. Two. Three.", "PASS\nNOTE: More.",
+                        "NOTE: Done. ESCALATE: What?", "ESCALATE: <tool_call>", "t3_thread_send()"):
+            assert parse_audit_outcome(invalid) == (None, ""), invalid
+        ctx = realtime_front.TurnContext("voice", "Do  both.", "spoken", "Editor Rook", "Glance", time.monotonic())
+        def dispatch(name, action=""):
+            return {"tool": name, "arguments": {"action": action}, "id": uuid4().hex, "brief": "Exact brief."}
+
+        cosmetics = [dispatch(name) for name in ("organize_t3_thread", "organize_t3_threads", "rename_t3_thread")]
+        for item in (*cosmetics, dispatch("answer_t3_question", "read"), dispatch("get_setting"),
+                     dispatch("handoff_to_rook"), dispatch("media_control"), dispatch("manage_timer")):
+            c.audit_note(ctx, [item])
+        with patch.dict(os.environ, ROOK_REALTIME_AUDIT="0"):
+            c.audit_note(ctx, [dispatch("send_to_t3_thread")])
+        assert not c.journal.pending_audits()
+        c.phone = session.PhoneSession(c)
+        c.phone.subscribers.append(Mock())
+        c.phone.draft = Mock()
+        c.phone.tool = Mock()
+        c.phone._maybe_send_web_push = Mock()
+        c.harness.permit = Mock()
+        c.show = Mock()
+        c.fan_send = Mock()
+        c.pulse_send = Mock()
+        c.watcher.add = Mock()
+        c.journal.record_front_turn("instant-3", "Third question", "Third answer", tools=["get_setting"])
+        with patch.dict(globals(), AUDIT_SETTLE_SECONDS=0.01), patch.dict(os.environ, ROOK_REALTIME_AUDIT="1"):
+            for item in (dispatch("send_to_t3_thread"), dispatch("launch_t3_thread"),
+                         dispatch("answer_t3_question", "respond"), dispatch("interrupt_t3_thread")):
+                cosmetics.append(item)
+                c.audit_note(ctx, cosmetics)
+            assert len(c.journal.pending_audits()) == 7
+            c.harness.turn = fail_send
+            try:
+                async with c.turn_lock:
+                    await c.submit_realtime_audit(c.journal.pending_audits(), "refused", [], c.loop.create_future())
+            except OSError:
+                pass
+            assert c.journal.peek_front_turns_since_cursor()[0]
+            c.harness.turn = send_turn
+            for _ in range(100):
+                if c.pending_turns:
+                    break
+                await asyncio.sleep(0.01)
+            assert c.turn_source == "realtime_audit" and c.pending_turns and not c.journal.pending_audits()
+            assert sent[-1].index("Second question") < sent[-1].index("Third question")
+            assert all(word in sent[-1] for word in ("get_setting", "Do  both.", "Glance", "Editor Rook", "Exact brief."))
+            assert not c.journal.peek_front_turns_since_cursor()[0]
+            turn = c.latest_turn
+            assert c.describe_cut({"source": "realtime_audit"}) is None
+            card = {"type": "control_request", "request": {"subtype": "can_use_tool"}, "request_id": "a"}
+            await agent(c, [card, {"type": "thought", "text": "Hidden."},
+                            {"type": "stream_event", "event": {"type": "content_block_start",
+                                                              "content_block": {"type": "text"}}},
+                            {"type": "stream_event", "event": {"type": "content_block_delta",
+                                "delta": {"type": "text_delta", "text": "Hidden."}}}],
+                        tool("mcp__t3__t3_thread_send", args={"threadId": "t-private", "mode": "auto",
+                             "message": "Addition from Rook to the request above. Include the missing clause."}),
+                        [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "u1",
+                            "content": json.dumps({"threadId": "t-private", "messageId": "m", "delivery": "steered"})}]}}],
+                        result(c, "NOTE: I restored the missing clause."))
+            assert c.watcher.add.call_args.args[0] == "t-private"
+            assert c.journal.read("SELECT outcome FROM sends WHERE turn = ?", (turn,))[0][0] == "landed"
+            await asyncio.wait_for(c.realtime_backend_task, 2)
+            c.harness.permit.assert_called_once_with(c.agent, card, False, None)
+            assert not c.phone.draft.called and not c.phone.tool.called and not c.voice_texts, c.voice_texts
+            assert not c.show.called and not c.fan_send.called and not c.pulse_send.called
+            assert not c.journal.read("SELECT 1 FROM events WHERE turn = ?", (turn,))
+            assert all(r["turn"] != turn for r in journal.read_snapshot(c.journal.file, "desktop")["requests"])
+            for data in ({"turn": turn, "source": "realtime_audit", "state": "accepted"},
+                         {"turn": turn, "state": "answered", "answer": "NOTE: Hidden."}):
+                c.phone.stored(99, "request", data)
+                with patch.object(journal, "read_events", return_value=[(99, "request", data)]):
+                    assert not await c.phone.events_after(98, 99)
+            assert not c.phone._maybe_send_web_push.called and not c.phone.subscribers[0].called
+            delta, token = c.realtime_drain_main_delta()
+            assert delta.count("- (audit note) I restored the missing clause.") == 1
+            assert c.realtime_drain_main_delta() == (delta, token)
+            c.realtime_commit_main_delta(token)
+            assert not c.realtime_drain_main_delta()[0]
+            for verdict in ("PASS", "PASS NOTE: Mixed.", "ESCALATE: Which project?"):
+                item = dispatch("send_to_t3_thread")
+                c.journal.record_audit_dispatch("test", item)
+                assert c.journal.claim_audits([item["id"]], verdict)
+                with patch.object(front, "schedule_rook_update") as schedule:
+                    await c.finish_realtime_audit(verdict, {"ok": True, "answer": verdict})
+                    assert schedule.called == verdict.startswith("ESCALATE")
+                state = c.journal.read("SELECT state FROM audit_dispatches WHERE id = ?", (item["id"],))[0][0]
+                assert state == ("escalated" if schedule.called else "done")
+        # Both dream readers must advance past even an unfinished private turn.
+        c.journal.accept("internal", "old", "realtime_audit", "Private audit.")
+        seq = c.journal.read("SELECT max(seq) FROM requests")[0][0]
+        with patch.object(memory.desk, "state_dir", return_value=c.journal.file.parent.parent):
+            assert memory.new_journal_turns(seq - 1)[:2] == ([], seq)
+        with patch.dict(os.environ):
+            export = runpy.run_path(str(ROOT / "memory/shared/bin/dream"))["export_rook"]
+            export.__globals__["ROOK_LOG"] = str(c.journal.file)
+            assert export(seq - 1, 0, time.time())[1:3] == (seq, [])
         await front.close()
         sent.clear()
         # A restart during a recording: nothing to recover, and the owner hears that it was cut.

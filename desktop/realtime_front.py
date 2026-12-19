@@ -916,6 +916,26 @@ class TurnContext:
     started_at: float
 
 
+def dispatch_receipt(outcomes):
+    sent, started, other = [], [], []
+    for name, target, status in outcomes:
+        if status == "handed_off":
+            other.append("Working on that now.")
+        elif status == "uncertain":
+            other.append(f"I couldn't confirm the result for {target}.")
+        elif status == "failed":
+            other.append(f"The request for {target} failed.")
+        elif name == "send_to_t3_thread":
+            sent.append(target)
+        elif name == "launch_t3_thread":
+            started.append(f"I started a new thread in {target}.")
+    receipts = []
+    if sent:
+        titles = " and ".join(sent) if len(sent) <= 2 else ", ".join(sent[:-1]) + " and " + sent[-1]
+        receipts.append(f"I sent that to {titles}.")
+    return " ".join(receipts + started + other)
+
+
 class RealtimeFront:
     def __init__(self, config, *, dispatch_backend, on_speak, on_thought=None, status_cb=None, root=ROOT,
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None,
@@ -925,7 +945,7 @@ class RealtimeFront:
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
                  presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
                  can_speak_cb=None, can_deliver_cb=None, on_status=None, on_event=None,
-                 drain_main_delta_cb=None, commit_main_delta_cb=None,
+                 drain_main_delta_cb=None, commit_main_delta_cb=None, audit_cb=None,
                  vision_cb=None, plugin_tools=(), plugin_tool_cb=None):
         self.config = config
         self.dispatch_backend = dispatch_backend
@@ -934,6 +954,7 @@ class RealtimeFront:
         self.can_speak_cb = can_speak_cb
         self.can_deliver_cb = can_deliver_cb
         self._inflight_dispatches = set()
+        self.audit_cb = audit_cb
         self._playing_update = None
         self.on_status = on_status
         self.on_event = on_event
@@ -1304,6 +1325,26 @@ class RealtimeFront:
             else:
                 asyncio.get_running_loop().call_exception_handler({"message": task.get_name(), "exception": exc})
 
+    async def _dispatch_t3(self, name, args, handoffs, context, manifest):
+        """Finish the journal write inside the shield, even if the owner interrupted the voice turn."""
+        result = dict(await self._call(name, args, handoffs, False, context))
+        details = result.pop("_audit", {})
+        if self.audit_cb and (result.get("uncertain") or
+                              result.get("ok") and not result.get("use_handoff") and not result.get("error")):
+            dispatch = {key: result.get(key, args.get(key)) for key in
+                        ("machine", "environment_id", "project", "thread_id", "title", "delivery", "run_id",
+                         "req_key", "modelSelection", "runtimeMode", "brief")}
+            dispatch.update(id=uuid4().hex, tool=name, arguments=args, uncertain=bool(result.get("uncertain")),
+                            redirected=bool(result.get("redirected")), reasons=[], fallbacks=[])
+            dispatch.update(details)
+            manifest.append(dispatch)
+            try:
+                self.audit_cb(context, manifest)
+            except Exception as exc:
+                if self.on_event:
+                    self.on_event("realtime_audit_failed", error=repr(exc))
+        return result
+
     async def _call(self, name, args, handoffs, followup, turn_context=None):
         if name == "get_local_time":
             return desk.local_date("%A, %B {day}, %Y, %I:%M %p %Z").replace(", 0", ", ")
@@ -1372,8 +1413,10 @@ class RealtimeFront:
             target = str(args.get("target") or "focused").strip()
             result = self.vision_cb(question=question, target=target)
             return await result if inspect.isawaitable(result) else result
-        if followup or handoffs:
+        if followup:
             return {"error": "Action tools are disabled during completion follow-ups."}
+        if name == "handoff_to_rook" and handoffs:
+            return {"error": "Rook already accepted a handoff this turn."}
         if self._closed:
             return {"error": "This tool is unavailable."}
         if name in self._plugin_tools:
@@ -1627,7 +1670,7 @@ class RealtimeFront:
                 parts.append({"type": "input_audio", "input_audio": audio})
                 messages[-1] = {"role": "user", "content": parts}
             used, handoffs, thoughts, chunks = [], [], [], []
-            sent_title = ""
+            outcomes, manifest, seen = [], [], set()
             acted = False
             interrupted = False
             rounds = 0
@@ -1667,7 +1710,7 @@ class RealtimeFront:
             try:
                 for round_no in range(MAX_TOOL_ROUNDS + 1):
                     # Check the thread name before speaking a direct send receipt.
-                    callback = enqueue if self.on_speak_chunk and not sent_title else None
+                    callback = enqueue if self.on_speak_chunk and not outcomes else None
                     round_began = time.monotonic()
                     round_timings = {}
                     rounds += 1
@@ -1692,8 +1735,8 @@ class RealtimeFront:
                     calls = message.get("tool_calls") or xml_calls
                     spoken = clean_spoken(content)
                     if not calls:
-                        if sent_title and sent_title.casefold() not in spoken.casefold():
-                            spoken = f"I sent that to {sent_title}."
+                        if not spoken and any(status in ("failed", "uncertain") for _, _, status in outcomes):
+                            spoken = dispatch_receipt(outcomes)
                         if not spoken and not is_pass(content):
                             raise ValueError("The server returned no answer.")
                         messages.append({"role": "assistant", "content": spoken or "PASS"})
@@ -1702,6 +1745,9 @@ class RealtimeFront:
                         raise ValueError("The voice agent reached its tool limit.")
                     messages.append({"role": "assistant", "content": spoken, "tool_calls": calls})
                     round_terminal_only = bool(calls) and not followup
+                    restricted = followup or bool(handoffs) or any(
+                        name in ("send_to_t3_thread", "launch_t3_thread") or status == "uncertain"
+                        for name, _, status in outcomes)
                     round_had_error = False
                     for call in calls:
                         if self._closed or gen != self._turn_gen:
@@ -1709,7 +1755,7 @@ class RealtimeFront:
                             break
                         function = call["function"]
                         name = function["name"]
-                        if name not in ("send_to_t3_thread", "handoff_to_rook", "read_clipboard"):
+                        if name not in ("send_to_t3_thread", "launch_t3_thread", "handoff_to_rook", "read_clipboard"):
                             round_terminal_only = False
                         self._emit_status("thinking", TOOL_ACTIVITY.get(name, ""))
                         try:
@@ -1719,9 +1765,10 @@ class RealtimeFront:
                         except (TypeError, ValueError) as exc:
                             result = {"error": f"Invalid tool arguments: {exc}"}
                             round_had_error = True
+                            if name in ("send_to_t3_thread", "launch_t3_thread", "handoff_to_rook"):
+                                outcomes.append((name, "that target", "failed"))
                         else:
                             used.append(name)
-                            restricted = followup or bool(sent_title) or bool(handoffs)
                             mutating_t3 = name in ("send_to_t3_thread", "launch_t3_thread", "organize_t3_thread",
                                                    "organize_t3_threads", "rename_t3_thread", "interrupt_t3_thread") or (
                                                    name == "answer_t3_question" and args.get("action") == "respond")
@@ -1731,16 +1778,27 @@ class RealtimeFront:
                             if name == "handoff_to_rook" and shots_cb is not None and call_args.get("include_screenshot"):
                                 call_args["_shots_cb"] = shots_cb
                             tool_began = time.monotonic()
-                            action = self._call(name, call_args, handoffs, restricted, turn_context)
                             if mutating_t3 and not restricted:
-                                task = asyncio.create_task(action, name=name)
-                                self._inflight_dispatches.add(task)
-                                task.add_done_callback(self._dispatch_done)
-                                # Python 3.14 reports late exceptions on a cancelled shield. Only _dispatch_done logs them.
-                                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-                                result = task.result()
+                                target = args.get("thread_id") or args.get("thread_ids") or args.get("project")
+                                words = args.get("verbatim_words") or json.dumps(args, sort_keys=True)
+                                key = (name, str(args.get("machine", "")).strip().casefold(), str(target).strip(),
+                                       " ".join(str(words).casefold().split()))
+                                if key in seen:
+                                    result = {"error": "Duplicate dispatch in this turn."}
+                                else:
+                                    seen.add(key)
+                                    action = self._dispatch_t3(name, call_args, handoffs, turn_context, manifest)
+                                    task = asyncio.create_task(action, name=name)
+                                    self._inflight_dispatches.add(task)
+                                    task.add_done_callback(self._dispatch_done)
+                                    await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+                                    try:
+                                        result = task.result()
+                                    except Exception as exc:
+                                        result = {"error": str(exc) or "The dispatch failed."}
                             else:
-                                result = await action
+                                result = await self._call(name, call_args, handoffs, restricted, turn_context)
+                            original = result
                             tool_ms_total += (time.monotonic() - tool_began) * 1000
                             if (name in self.actions or mutating_t3) and isinstance(result, dict) and result.get("ok"):
                                 self._remember(name, f"{result.get('title', '')} {json.dumps(args, ensure_ascii=False)}")
@@ -1764,22 +1822,14 @@ class RealtimeFront:
                                 }, handoffs, False, turn_context)
                             elif name == "look_at_screen":
                                 round_terminal_only = False
-                            elif name == "send_to_t3_thread" and result.get("uncertain"):
-                                round_had_error = True
-                                round_terminal_only = False
-                            elif name == "send_to_t3_thread" and result.get("use_handoff"):
+                            elif name == "send_to_t3_thread" and result.get("use_handoff") and not result.get("uncertain"):
                                 work_note = f" Work item name: {args['new_work_name']}." if args.get("new_work_name") else ""
                                 context = (f"Use rook:delegate for T3 thread {args['thread_id']} on {args['machine']}. "
                                            f"{result.get('reason', '')}{work_note} {args.get('brief_summary', '')}").strip()
                                 used.append("handoff_to_rook")
                                 result = await self._call("handoff_to_rook", {
                                     "instruction": args["verbatim_words"], "context": context}, handoffs, False, turn_context)
-                            elif name == "send_to_t3_thread" and result.get("ok"):
-                                sent_title = result["title"]
-                            elif name == "launch_t3_thread" and isinstance(result, dict) and result.get("uncertain"):
-                                round_had_error = True
-                                round_terminal_only = False
-                            elif name == "launch_t3_thread" and isinstance(result, dict) and result.get("use_handoff"):
+                            elif name == "launch_t3_thread" and result.get("use_handoff") and not result.get("uncertain"):
                                 role_note = f" Role/model: {args['role']}." if args.get("role") else ""
                                 mach_note = f" on {args['machine']}" if args.get("machine") else ""
                                 context = (f"Use rook:delegate to launch a T3 thread on project {args['project']}{mach_note}."
@@ -1794,14 +1844,28 @@ class RealtimeFront:
                                 used.append("handoff_to_rook")
                                 result = await self._call("handoff_to_rook", {
                                     "instruction": text or f"Complete {name}.", "context": context}, handoffs, False, turn_context)
-                            if isinstance(result, dict) and (result.get("error") or result.get("uncertain")):
+                            if mutating_t3 and result is not original:
+                                result = {**result, "dispatch": original}
                                 round_had_error = True
+                            if isinstance(result, dict):
+                                failed = result.get("error") or result.get("ok") is False or result.get("uncertain")
+                                if failed:
+                                    round_had_error = True
+                                if mutating_t3 or name == "handoff_to_rook" or result.get("accepted"):
+                                    status = ("uncertain" if result.get("uncertain") else "handed_off" if result.get("accepted")
+                                              else "confirmed" if result.get("ok") and not failed else "failed")
+                                    kind = "send_to_t3_thread" if result.get("redirected") else name
+                                    field = "project" if kind == "launch_t3_thread" else "title"
+                                    target = result.get(field) or args.get(field) or args.get("thread_id") or "that target"
+                                    outcomes.append((kind, target, status))
+                                    if status in ("failed", "uncertain"):
+                                        round_had_error = True
                         messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
                     if interrupted:
                         break
                     # Verified deterministic local receipt on confirmed terminal actions (saves a full LLM round).
-                    if round_terminal_only and not round_had_error and (sent_title or handoffs):
-                        spoken = f"I sent that to {sent_title}." if sent_title else "Working on that now."
+                    if round_terminal_only and not round_had_error and outcomes:
+                        spoken = dispatch_receipt(outcomes)
                         messages.append({"role": "assistant", "content": spoken})
                         break
             except asyncio.CancelledError:
@@ -1812,8 +1876,8 @@ class RealtimeFront:
                 # A later failure must never replay an action or a sentence.
                 elif chunks:
                     spoken = " ".join(chunks)
-                elif sent_title:
-                    spoken = f"I sent that to {sent_title}."
+                elif outcomes:
+                    spoken = dispatch_receipt(outcomes) or "I couldn't confirm the result."
                 elif handoffs:
                     spoken = "Working on that now."
                 elif acted:
@@ -1889,7 +1953,7 @@ async def _check_companion():
     tree = ast.parse(path.read_bytes())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
-    methods.update({"queue_realtime_backend", "realtime_backend_loop", "realtime_can_deliver",
+    methods.update({"start_realtime_backend", "queue_realtime_backend", "realtime_backend_loop", "realtime_can_deliver",
                     "realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
                     "_norm_t3_name", "_t3_query_matches", "_upsert_roster_row",
                     "_t3_linked_environments", "_t3_environment_id",
@@ -1924,6 +1988,7 @@ async def _check_companion():
     c.realtime_backend_task = None
     c.realtime_backend_ready = asyncio.Event()
     c.realtime_backend_queue = {source: [] for source in journal.SILENT_FRONT_SOURCES}
+    c.start_realtime_backend = lambda: env["start_realtime_backend"](c)
     c.realtime_backend_loop = lambda: env["realtime_backend_loop"](c)
     c.queue_realtime_backend = lambda *args: env["queue_realtime_backend"](c, *args)
     c.exit.is_set.return_value = False
@@ -2144,6 +2209,7 @@ async def _check_companion():
     c._front_relayed_turns = {"relayed-1"}
     c.journal = Mock()
     now_ts = time.time()
+    c.journal.audit_notes.return_value = []
     c.journal.read_main_turns_since_cursor.return_value = ([
         {"seq": 9, "turn": "startup-0", "source": "startup", "at": now_ts - 3600, "text": "BOOT", "answer": "Old startup greeting."},
         {"seq": 10, "turn": "relayed-1", "source": "batch", "at": now_ts - 3500, "text": "HUGE WRAPPER", "answer": "Already spoken."},
@@ -2269,6 +2335,10 @@ async def _check_companion():
         "nextCursor": None,
     }
     launched = await env["realtime_launch_t3_thread"](c, "demo-research", "Research GPU tuning.", role="research")
+    audit = launched["_audit"]
+    assert audit["project_id"] == "p1" and audit["brief"] == bridge.launch_thread.call_args.kwargs["message"]
+    assert audit["modelSelection"] == bridge.launch_thread.call_args.kwargs["model_selection"]
+    assert audit["req_key"] == bridge.launch_thread.call_args.kwargs["client_request_id"]
     assert launched["ok"] and launched["thread_id"] == "t-launched" and launched["project"] == "demo-research"
     assert bridge.launch_thread.call_args.kwargs["generate_title"] is True
     assert isinstance(bridge.launch_thread.call_args.kwargs["model_selection"], dict)
@@ -2295,6 +2365,10 @@ async def _check_companion():
     assert interrupted["ok"]
     pending = await env["realtime_t3_pending_request"](c, action="list", thread_id="t-launched")
     assert pending["ok"] and pending["requestIds"] == ["q-1"]
+    bridge.interrupt_thread.side_effect = bridge.pending_request.side_effect = t3_bridge.McpHttpError("Timeout", uncertain=True)
+    for response in (await env["realtime_interrupt_t3_thread"](c, "t-launched"),
+                     await env["realtime_t3_pending_request"](c, "respond", "t-launched", request_id="q-1")):
+        assert response["uncertain"] and not response.get("use_handoff") and response["_audit"]["req_key"]
     c._t3_mcp_bridge.return_value = None
 
 
@@ -2571,6 +2645,33 @@ async def _check():
                                           turn_context=ctx)
             assert not dispatched and result["tools"] == ["send_to_t3_thread"]
             assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "I sent that to Build."
+            other = call("send_to_t3_thread", thread_id="art", machine="local", verbatim_words=words)
+            launch = call("launch_t3_thread", project="Rook", verbatim_words=words)
+            front.t3_launch_cb = AsyncMock(return_value={"ok": True, "project": "Rook", "thread_id": "new"})
+            confirmed = send.return_value
+            audited = []
+            front.audit_cb = lambda ctx, items: audited.append((ctx.raw_text, items[-1]["tool"]))
+            for calls, expected in (([direct, other], "I sent that to Build and Designer."),
+                                    ([direct, launch], "I sent that to Build. I started a new thread in Rook."),
+                                    ([launch], "I started a new thread in Rook.")):
+                send.side_effect = [confirmed, {"ok": True, "title": "Designer"}]
+                replies.append({"tool_calls": calls})
+                result = await front.handle_turn(words)
+                assert result["telemetry"]["rounds"] == 1 and result["spoken"] == expected, result
+            assert len(audited) == 5 and audited[-1] == (words, "launch_t3_thread")
+            duplicate = call("send_to_t3_thread", **target, verbatim_words="  " + words.upper())
+            for second, failure in ((other, {"ok": False, "error": "No thread."}),
+                                    (other, {"ok": False, "uncertain": True, "error": "Timeout."}),
+                                    (duplicate, {"error": "Duplicate dispatch in this turn."})):
+                before = len(audited)
+                send.side_effect = [confirmed, failure]
+                explanation = "I sent the first request. I could not confirm the second."
+                replies.extend([{"tool_calls": [direct, second]}, {"content": explanation}])
+                result = await front.handle_turn(words)
+                assert result["telemetry"]["rounds"] == 2 and result["spoken"] == explanation
+                assert [json.loads(m["content"]) for m in requests[-1]["messages"][-2:]] == [confirmed, failure]
+                assert len(audited) == before + 1 + bool(failure.get("uncertain"))
+            send.side_effect = None
             # Uncertain send timeout must NOT escalate to handoff_to_rook (zero auto-resend).
             send.return_value = {"ok": False, "uncertain": True, "title": "Build", "error": "Timed out."}
             replies.extend([{"tool_calls": [direct]}, {"content": "I could not confirm delivery to Build yet."}])
@@ -2578,14 +2679,30 @@ async def _check():
             assert not dispatched and r_uncertain["tools"] == ["send_to_t3_thread"]
             assert "confirm delivery" in speech[-1][0]
             send.return_value = {"ok": False, "use_handoff": True, "reason": "Busy."}
-            replies.extend([{"tool_calls": [direct]}, {"content": "PASS"}])
+            replies.extend([{"tool_calls": [direct]}, {"content": "Working on that now."}, {"content": "PASS"}])
             result = await front.handle_turn(words)
             assert result["tools"] == ["send_to_t3_thread", "handoff_to_rook"]
-            assert result["telemetry"]["rounds"] == 1 and speech[-1][0] == "Working on that now."
+            assert result["telemetry"]["rounds"] == 2 and speech[-1][0] == "Working on that now."
             ready.set()
             await asyncio.gather(*front.active_handoffs)
             assert dispatched == [(words, result["handoffs"][0])]
 
+            assert len(audited) == 10
+            front.audit_cb = None
+            ready.clear()
+            send.return_value = confirmed
+            hand = call("handoff_to_rook", instruction="Run checks.")
+            replies.extend([{"tool_calls": [hand, direct]}, {"content": "PASS"}])
+            result = await front.handle_turn(words)
+            assert result["telemetry"]["rounds"] == 1 and "Build" in result["spoken"] and len(result["handoffs"]) == 1
+            ready.set()
+            await asyncio.gather(*front.active_handoffs)
+            ready.clear()
+            replies.extend([{"tool_calls": [hand, hand]}, {"content": "One request is running."}, {"content": "PASS"}])
+            result = await front.handle_turn(words)
+            assert result["telemetry"]["rounds"] == 2 and len(result["handoffs"]) == 1
+            ready.set()
+            await asyncio.gather(*front.active_handoffs)
             for update in ("<think>Done</think>Checks passed.", " PASS. "):
                 ready.clear()
                 replies.extend([{"tool_calls": [call("handoff_to_rook", instruction="Run checks.")]},

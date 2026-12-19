@@ -156,6 +156,13 @@ CALL_TARGETS = {
 # told is the outcome a notice already gave, so a notice is given once.
 SEND_TABLES = (
     """
+    CREATE TABLE IF NOT EXISTS audit_dispatches (
+        id TEXT PRIMARY KEY, turn_id TEXT, at REAL, state TEXT, audit_turn TEXT, payload_json TEXT,
+        front_note TEXT, front_note_delivered INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS audit_state ON audit_dispatches (state, at)",
+    """
     CREATE TABLE IF NOT EXISTS sends (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         client TEXT NOT NULL,
@@ -486,6 +493,8 @@ class Journal:
             # brain names the Rook that owns a request, which recovers it at a restart; client is who sent it.
             if "brain" not in {row[1] for row in conn.execute("PRAGMA table_info(requests)")}:
                 conn.execute("ALTER TABLE requests ADD COLUMN brain TEXT")
+            conn.execute("UPDATE sends SET tool = 't3_thread_launch', project = thread, thread = NULL "
+                         "WHERE tool = 'realtime_t3_launch' AND outcome IS NULL")
             high = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
             self.high = high[0] if high else 0
             conn.execute("COMMIT")
@@ -498,6 +507,9 @@ class Journal:
 
     def event(self, kind, data, turn=None, client=None):
         """Store an event in the open transaction. The caller holds the lock; the commit publishes it."""
+        if turn and self.conn.execute("SELECT 1 FROM requests WHERE turn = ? AND source = 'realtime_audit'",
+                                      (turn,)).fetchone():
+            return
         cur = self.conn.execute(
             "INSERT INTO events (at, conversation, kind, turn, client, body) VALUES (?, coalesce((SELECT conversation "
             "FROM requests WHERE turn = ?), ''), ?, ?, ?, ?)",
@@ -1341,6 +1353,61 @@ class Journal:
             if int(seq) > (self._get_cursor(key) or 0):
                 self._set_cursor(key, int(seq))
 
+    def record_audit_dispatch(self, turn_id, payload):
+        self.write("INSERT INTO audit_dispatches (id, turn_id, at, state, payload_json) VALUES (?, ?, ?, 'pending', ?)",
+                   (payload["id"], turn_id, time.time(), json.dumps(payload, ensure_ascii=False)))
+
+    def pending_audits(self):
+        return self.read("SELECT * FROM audit_dispatches WHERE state = 'pending' ORDER BY at, rowid")
+
+    def claim_audits(self, ids, turn):
+        with self.lock, self.transaction():
+            if not ids or any(not self.conn.execute(
+                    "SELECT 1 FROM audit_dispatches WHERE id = ? AND state = 'pending'", (key,)).fetchone()
+                    for key in ids):
+                return False
+            self.conn.executemany("UPDATE audit_dispatches SET state = 'running', audit_turn = ? WHERE id = ?",
+                                  [(turn, key) for key in ids])
+            return True
+
+    def finish_audits(self, turn, escalated=False, front_note=None):
+        with self.lock, self.transaction():
+            changed = self.conn.execute("UPDATE audit_dispatches SET state = ? WHERE audit_turn = ? AND state = 'running'",
+                                        ("escalated" if escalated else "done", turn)).rowcount
+            if changed and front_note:
+                self.conn.execute("UPDATE audit_dispatches SET front_note = ? WHERE rowid = "
+                                  "(SELECT min(rowid) FROM audit_dispatches WHERE audit_turn = ?)", (front_note, turn))
+            return bool(changed)
+
+    def audit_notes(self):
+        return self.read("SELECT id, front_note FROM audit_dispatches WHERE front_note IS NOT NULL "
+                         "AND front_note_delivered = 0 ORDER BY at, rowid")
+
+    def deliver_audit_notes(self, ids):
+        with self.lock, self.transaction():
+            self.conn.executemany("UPDATE audit_dispatches SET front_note_delivered = 1 WHERE id = ?",
+                                  [(key,) for key in ids])
+
+    def recover_audits(self):
+        """Only run while the backend is idle. One landed correction cannot prove the entire batch finished."""
+        with self.lock, self.transaction():
+            for row in self.conn.execute("SELECT * FROM audit_dispatches WHERE state = 'running'").fetchall():
+                turn = (row["audit_turn"],)
+                sends = [dict(r) for r in self.conn.execute(
+                    "SELECT key, tool, machine, project, thread, outcome, result FROM sends WHERE turn = ?", turn)]
+                calls = [dict(r) for r in self.conn.execute(
+                    "SELECT tool, target FROM calls WHERE turn = ? ORDER BY seq", turn)]
+                answer = self.conn.execute("SELECT answer FROM requests WHERE turn = ? AND draft = 0 "
+                                           "AND state IN ('answered', 'closed')", turn).fetchone()
+                if answer and (answer[0] or "").strip() == "PASS" and all(s["outcome"] == "landed" for s in sends):
+                    self.conn.execute("UPDATE audit_dispatches SET state = 'done' WHERE id = ?", (row["id"],))
+                    continue
+                payload = json.loads(row["payload_json"])
+                if sends or calls:
+                    payload.setdefault("prior_actions", []).append({"audit_turn": turn[0], "sends": sends, "calls": calls})
+                self.conn.execute("UPDATE audit_dispatches SET state = 'pending', audit_turn = NULL, payload_json = ? "
+                                  "WHERE id = ?", (json.dumps(payload, ensure_ascii=False), row["id"]))
+
     def send_intent(self, key, tool, machine, thread, conversation, turn, description="", text=None, project=None,
                     work=None):
         """A send to a T3 thread, seen as its tool call starts, with the work entry Rook linked it to. A row relay.py
@@ -1477,9 +1544,9 @@ def read_snapshot(file, brain):
         conn.execute("BEGIN")
         high = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
         rows = conn.execute(
-            f"SELECT * FROM requests WHERE coalesce(brain, client) = ? AND state != 'empty' AND (state IN {IN_FLIGHT} "
+            f"SELECT * FROM requests WHERE coalesce(brain, client) = ? AND source != 'realtime_audit' AND state != 'empty' AND (state IN {IN_FLIGHT} "
             f"OR seq IN (SELECT seq FROM requests WHERE coalesce(brain, client) = ? AND state NOT IN {IN_FLIGHT} "
-            "AND state != 'empty' ORDER BY seq DESC LIMIT ?)) ORDER BY seq",
+            "AND state != 'empty' AND source != 'realtime_audit' ORDER BY seq DESC LIMIT ?)) ORDER BY seq",
             (brain, brain, SNAPSHOT_EXCHANGES)).fetchall()
         notices = conn.execute("SELECT id, kind, at FROM notices WHERE cleared IS NULL AND client = ? ORDER BY at, id",
                                (brain,)).fetchall()
@@ -1504,7 +1571,9 @@ def read_events(file, cursor, upto):
         oldest = conn.execute("SELECT min(seq) FROM events").fetchone()[0]
         if cursor < upto and (oldest is None or cursor < oldest - 1):
             return None
-        rows = conn.execute("SELECT seq, kind, body FROM events WHERE seq > ? AND seq <= ? ORDER BY seq",
+        rows = conn.execute("SELECT seq, kind, body FROM events WHERE seq > ? AND seq <= ? "
+                            "AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.turn = events.turn "
+                            "AND r.source = 'realtime_audit') ORDER BY seq",
                             (cursor, upto)).fetchall()
         conn.execute("COMMIT")
     finally:
@@ -1558,8 +1627,9 @@ def intend(conn, client, key, tool, machine, thread, at=None, conversation="", t
 
 def settle(conn, client, key, outcome, result):
     """The send's outcome: landed, failed, or missing. Its brief goes at once."""
-    conn.execute("UPDATE sends SET outcome = ?, result = ?, settled = ?, brief = NULL WHERE client = ? AND key = ? AND "
-                 "outcome IS NULL", (outcome, result, time.time(), client, key))
+    conn.execute("UPDATE sends SET outcome = ?, result = ?, settled = ?, brief = NULL, "
+                 "thread = CASE WHEN tool = 't3_thread_launch' AND ? = 'landed' THEN ? ELSE thread END "
+                 "WHERE client = ? AND key = ? AND outcome IS NULL", (outcome, result, time.time(), outcome, result, client, key))
 
 
 # The mailbox's file, as mailbox.MAILBOX names it, and the mailbox schema version this code knows, which check()
@@ -1856,6 +1926,40 @@ def check():
         again = Journal(path).open()
         assert len(again.read("SELECT * FROM requests")) == 5 and mailbox.items(path=path)[0]["kind"] == "reminder"
         assert [tuple(row) for row in again.read("SELECT key, state FROM actions")] == [("act-1", "confirmed")]
+        audit = Journal(Path(folder) / "audit/mailbox.db").open()
+        audit.sync_front_cursor_to_latest()
+        for key in ("a", "b"):
+            audit.record_audit_dispatch("voice", {"id": key, "brief": "Exact words."})
+        assert not audit.claim_audits(["a", "missing"], "bad") and len(audit.pending_audits()) == 2
+        assert audit.claim_audits(["a", "b"], "review") and not audit.claim_audits(["a"], "race")
+        audit.accept("review", "s1", "realtime_audit", "Private prompt")
+        audit.calls("review", [("1", "t3_thread_send", "Build")])
+        audit.send_intent("launch", "t3_thread_launch", "oak", None, "s1", "review", project="p1")
+        audit.send_settle("launch", "landed", "tid")
+        audit.write("UPDATE audit_dispatches SET at = 1")
+        audit.conn.close()
+        audit = Journal(audit.file).open()
+        audit.recover_audits()
+        assert len(audit.pending_audits()) == 2
+        prior = json.loads(audit.pending_audits()[0]["payload_json"])["prior_actions"][0]
+        assert prior["calls"][0]["target"] == "Build" and prior["sends"][0]["thread"] == "tid"
+        assert prior["sends"][0]["project"] == "p1" and prior["sends"][0]["outcome"] == "landed"
+        assert audit.claim_audits(["a", "b"], "retry")
+        assert audit.finish_audits("retry", front_note="Build has the change.")
+        audit.conn.close()
+        audit = Journal(audit.file).open()
+        assert len(audit.audit_notes()) == 1 and audit.audit_notes()[0]["front_note"] == "Build has the change."
+        audit.deliver_audit_notes(["a"])
+        assert not audit.audit_notes()
+        audit.record_audit_dispatch("voice", {"id": "c"})
+        assert audit.claim_audits(["c"], "review")
+        audit.answer(["review"], "PASS")
+        audit.close(["review"])
+        audit.recover_audits()
+        assert not audit.pending_audits() and audit.read("SELECT state FROM audit_dispatches WHERE id = 'c'")[0][0] == "done"
+        assert not audit.high and not read_snapshot(audit.file, CLIENT)["requests"]
+        assert not audit.read_main_turns_since_cursor()[0]
+        audit.conn.close()
         # Events: each beside the change it describes, published after the commit in order, two for a turn.
         record = Journal(Path(folder) / "events/mailbox.db").open()
         heard = []

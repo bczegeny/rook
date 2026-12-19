@@ -398,6 +398,10 @@ class PhoneSession:
         push_always = os.environ.get("ROOK_PUSH_ALWAYS", "").strip() == "1"
         if isinstance(data, dict):
             turn = data.get("turn")
+            if data.get("source") == "realtime_audit":
+                self._turn_origin[turn] = {"source": "realtime_audit"}
+            if self._turn_origin.get(turn, {}).get("source") == "realtime_audit":
+                return
             if kind == "speech" and turn and data.get("id"):
                 self._turn_speech[turn] = data["id"]
                 if self.latest_turn_info.get("turn") == turn:
@@ -853,6 +857,9 @@ class PhoneSession:
                     data["turn"],
                     {"client": str(data.get("client") or ""), "source": str(data.get("source") or "")},
                 )
+            if isinstance(data, dict) and (data.get("source") == "realtime_audit" or
+                    self._turn_origin.get(data.get("turn"), {}).get("source") == "realtime_audit"):
+                continue
             out.append(server.Event(kind, self._annotate_route(kind, data, replay=True, seq=seq), seq))
         return out
 
