@@ -14144,12 +14144,17 @@ class Companion:
 
                     def _on_first_audio():
                         if start_cue is not None and lease.sink_target:
-                            threading.Thread(
-                                target=_desk.play_targeted_cue,
-                                args=("start", start_cue[0], lease.sink_target),
-                                kwargs={"volume": start_cue[1]},
-                                daemon=True,
-                            ).start()
+                            def _play_start():
+                                time.sleep(headset.START_CUE_SETTLE_SECONDS)
+                                if released.is_set() or cancel_ev.is_set():
+                                    return
+                                err_cue = _desk.play_targeted_cue(
+                                    "start", start_cue[0], lease.sink_target, volume=start_cue[1]
+                                )
+                                if err_cue:
+                                    self.log("headset_cue_failed", kind="start", error=err_cue, generation=hs_gen)
+
+                            threading.Thread(target=_play_start, daemon=True).start()
 
                     def _on_stream_error(msg):
                         self.log("headset_stream_error", error=msg, generation=hs_gen)
@@ -14168,7 +14173,7 @@ class Companion:
                 # Set up Smart Turn v3.2 end-of-turn detection when available so AirPods in HFP mode
                 # (whose stem press emits HFP tones instead of AVRCP stop keys) stop cleanly after speech.
                 decider = None
-                st_thresh = relay.smart_turn_threshold_in_force(saved)[0]
+                st_thresh = max(relay.smart_turn_threshold_in_force(saved)[0], headset.SMART_TURN_HEADSET_MIN_THRESHOLD)
                 detector, st_status = self.smart_turn_detector()
                 if st_status == "on" and detector is not None and turn_end is not None:
                     if hasattr(detector, "load"):
@@ -14176,11 +14181,12 @@ class Companion:
                     decider = turn_end.TurnDecider(
                         detector,
                         threshold=st_thresh,
-                        initial_pause_s=SMART_TURN_PAUSE_SECONDS,
+                        initial_pause_s=headset.SMART_TURN_HEADSET_PAUSE_SECONDS,
                         recheck_interval_s=None,
                         max_wait_s=headset.POST_SPEECH_SILENCE_SECONDS,
                         min_speech_s=LISTEN_AFTER_RUN_SECONDS,
                     )
+                    decider.tail_text_fn = self.listen_tail_text
 
                 heard_at = first_speech_since = quiet_since = None
                 loud_since = speech_since = None
@@ -14488,6 +14494,12 @@ class Companion:
             while not self.exit.is_set():
                 scan_headset()
                 now = time.monotonic()
+                thinking_now = bool(
+                    self.latest_turn in self.pending_turns
+                    or self.realtime_tasks
+                    or (self.realtime_front is not None and self.realtime_front.busy)
+                )
+                self.headset_engine.note_thinking_active(thinking_now)
                 if self.headset_devices and now - last_call_check >= 2.0:
                     last_call_check = now
                     busy = await asyncio.to_thread(_desk.microphone_busy, 0.3)

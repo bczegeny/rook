@@ -4781,8 +4781,11 @@ def headset_stereo_ready(card_id=None, mac="", saved_profile="", timeout=1.0):
     return ready, card
 
 
-def play_targeted_cue(kind, cue_name, target, volume=0.5, timeout=2.5):
-    """Play one start or end cue directly on a targeted PipeWire sink with dont-reconnect and dont-fallback."""
+def play_targeted_cue(kind, cue_name, target, volume=0.5, timeout=2.5, *, lead_silence_ms=120, trail_silence_ms=120):
+    """Play one start or end cue directly on a targeted PipeWire sink with dont-reconnect and dont-fallback.
+
+    Prepends and appends brief silence so Bluetooth HFP SCO speakers open cleanly without clipping the first or last note.
+    """
     if not IS_LINUX:
         return "Targeted PipeWire cues are supported on Linux only."
     if not target:
@@ -4792,6 +4795,9 @@ def play_targeted_cue(kind, cue_name, target, volume=0.5, timeout=2.5):
         pcm = talk_cue(kind, cue_name)
     except Exception as exc:
         return f"Could not load cue {kind}/{cue_name}: {exc}"
+    lead = b"\x00\x00" * int(TALK_CUE_RATE * max(0, int(lead_silence_ms)) / 1000)
+    trail = b"\x00\x00" * int(TALK_CUE_RATE * max(0, int(trail_silence_ms)) / 1000)
+    payload = lead + pcm + trail
     cmd = [
         "pw-play", "--raw", "--rate", str(TALK_CUE_RATE),
         "--channels", "1", "--format", "s16", "--latency", "40ms",
@@ -4801,7 +4807,7 @@ def play_targeted_cue(kind, cue_name, target, volume=0.5, timeout=2.5):
     proc = None
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        _, stderr = proc.communicate(input=pcm, timeout=timeout)
+        _, stderr = proc.communicate(input=payload, timeout=timeout)
         if proc.returncode != 0:
             err = (stderr or b"").decode("utf-8", errors="replace").strip()
             return err or f"pw-play exited with code {proc.returncode}"

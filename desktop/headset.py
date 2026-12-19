@@ -22,7 +22,10 @@ DEFAULT_DEVICE = "auto"
 
 DEBOUNCE_SECONDS = 0.35
 NO_SPEECH_CANCEL_SECONDS = 12.0
-POST_SPEECH_SILENCE_SECONDS = 3.0
+POST_SPEECH_SILENCE_SECONDS = 6.0
+SMART_TURN_HEADSET_PAUSE_SECONDS = 1.6
+SMART_TURN_HEADSET_MIN_THRESHOLD = 0.85
+START_CUE_SETTLE_SECONDS = 0.25
 STEREO_SETTLE_MARGIN = 0.20
 STEREO_GATE_TIMEOUT = 3.0
 SOURCE_POLL_INTERVAL = 0.10
@@ -657,6 +660,7 @@ class HeadsetEngine:
         self.debounce_s = float(debounce_s)
 
         self.speaking_audible = False
+        self.thinking_active = False
         self.reply_until = 0.0
         self.turn_active = False
         self.output_settling = False
@@ -690,6 +694,9 @@ class HeadsetEngine:
         self.speaking_audible = False
         self.reply_until = max(self.reply_until, float(now) + self.reply_seconds)
 
+    def note_thinking_active(self, active):
+        self.thinking_active = bool(active)
+
     def note_turn_started(self):
         self.turn_active = True
 
@@ -710,7 +717,13 @@ class HeadsetEngine:
             return False
         if self.claim_mode == "always":
             return True
-        return bool(self.speaking_audible or self.turn_active or self.output_settling or float(now) < self.reply_until)
+        return bool(
+            self.speaking_audible
+            or self.thinking_active
+            or self.turn_active
+            or self.output_settling
+            or float(now) < self.reply_until
+        )
 
     def desired_grab_action(self, now):
         """Return 'grab', 'ungrab', or None. Defers transitions while any button is physically held."""
@@ -776,11 +789,15 @@ class HeadsetEngine:
         if is_speaking:
             self.last_trigger_at = now_f
             return "cut_and_start", "barge_in", {**payload, "action": "cut_and_start", "reason": "barge_in"}
-        if is_busy_non_speaking and not listen_after_open:
-            return "ignore", "busy", {**payload, "action": "ignore", "reason": "busy"}
 
         self.last_trigger_at = now_f
-        reason = "listen_after_takeover" if listen_after_open else "reply_window"
+        reason = (
+            "listen_after_takeover"
+            if listen_after_open
+            else "barge_in_thinking"
+            if is_busy_non_speaking
+            else "reply_window"
+        )
         return "start", reason, {**payload, "action": "start", "reason": reason}
 
 
@@ -1106,6 +1123,13 @@ def check():
     # Next/previous track forward while grabbed.
     assert eng.handle_key_event(KEY_NEXTSONG_CODE, 1, 12.5)[:2] == ("media", "next")
     assert eng.handle_key_event(KEY_NEXTSONG_CODE, 0, 12.55)[:2] == ("ignore", "key_up")
+    # Clicking while Rook is thinking barges in cleanly (just like keyboard talk keys),
+    # and thinking_active keeps the headset grabbed even past reply_until.
+    eng.note_thinking_active(True)
+    assert eng.should_grab(250.0) is True
+    assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 1, 250.0, is_busy_non_speaking=True)[:2] == ("start", "barge_in_thinking")
+    assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 0, 250.05)[:2] == ("ignore", "key_up")
+    eng.note_thinking_active(False)
     # SYN_DROPPED clears stuck down_codes so ungrab proceeds when window expires.
     eng.down_codes.add(KEY_PLAYCD_CODE)
     assert eng.desired_grab_action(200.0) is None
