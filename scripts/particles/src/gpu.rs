@@ -149,6 +149,8 @@ pub struct Engine {
     seeds: Buffer,
     templates: Vec<Seed>,
     planets: Vec<[f32; 12]>,
+    pub(crate) koi: crate::koi::KoiPond,
+    devs_loop_style: f32,
     #[cfg(feature = "player")]
     labels: Option<Pass>,
 }
@@ -245,7 +247,7 @@ impl Engine {
         }
         let rows = storage(
             cast_slice(&initial),
-            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
         );
         let uniform = |bytes: &[u8]| storage(bytes, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let viewport = uniform(bytes_of(&ViewportUniform::zeroed()));
@@ -382,6 +384,7 @@ impl Engine {
             );
             Pass(labels, label_group)
         });
+        let devs_loop_style = presence.pack.look[49][3];
         Self {
             device,
             queue,
@@ -422,6 +425,8 @@ impl Engine {
             seeds,
             templates,
             planets,
+            devs_loop_style,
+            koi: crate::koi::KoiPond::new(),
             #[cfg(feature = "player")]
             labels,
         }
@@ -443,19 +448,45 @@ impl Engine {
         self.queue.write_buffer(&self.seeds, 0, cast_slice(&grains));
         self.atlas.retain(&next);
         self.time.orbit = next;
+        let hero_y = f64::from(if self.presence.name == "loop" {
+            self.rest_y
+        } else {
+            self.form_y
+        });
+        let specs = self.time.orbit.koi_specs();
+        let bounds = self.time.orbit.pond_bounds(hero_y);
+        self.koi.sync_roster(&specs, bounds);
     }
 
     pub(crate) fn pack(&mut self, mut pack: Pack) {
-        pack.look[49][3] = self.presence.pack.look[49][3];
+        pack.look[49][3] = if pack.is_koi() {
+            8.
+        } else {
+            self.devs_loop_style
+        };
         self.queue
             .write_buffer(&self.raster.look, 0, cast_slice(&pack.look));
         self.presence.pack = pack;
+        if self.presence.pack.is_koi() {
+            let hero_y = f64::from(if self.presence.name == "loop" {
+                self.rest_y
+            } else {
+                self.form_y
+            });
+            let specs = self.time.orbit.koi_specs();
+            let bounds = self.time.orbit.pond_bounds(hero_y);
+            self.koi.sync_roster(&specs, bounds);
+        }
     }
 
     pub(crate) fn loop_style(&mut self, name: &str) -> Option<()> {
-        self.presence.pack.look[49][3] = crate::pack::loop_style(name)?;
-        let look = self.presence.pack.look;
-        self.queue.write_buffer(&self.raster.look, 0, cast_slice(&look));
+        let style = crate::pack::loop_style(name)?;
+        self.devs_loop_style = style;
+        if !self.presence.pack.is_koi() {
+            self.presence.pack.look[49][3] = style;
+            let look = self.presence.pack.look;
+            self.queue.write_buffer(&self.raster.look, 0, cast_slice(&look));
+        }
         Some(())
     }
 
@@ -544,10 +575,20 @@ impl Engine {
             return;
         }
         let tick = self.time.tick + 1;
+        let is_koi = self.presence.pack.is_koi();
+        let target_id = match self.time.orbit.id(planet) {
+            orbit::PlanetId::Thread(s) => s.clone(),
+            orbit::PlanetId::Legacy(n) => n.to_string(),
+        };
+        let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
         let p = &mut self.presence;
         match key {
             "bang" => {
                 self.time.opened = true;
+                if is_koi {
+                    self.koi.trigger_launch(target_id, bounds);
+                    return;
+                }
                 p.select("genesis", tick);
                 let remaining = (crate::genesis::BIRTH - p.age(tick)).max(0.);
                 self.time.orbit.event(
@@ -558,6 +599,9 @@ impl Engine {
                 );
             }
             "return" => {
+                if is_koi {
+                    self.koi.trigger_complete(&target_id);
+                }
                 let b = self.time.orbit.bodies()[planet];
                 let angle = |j| std::f32::consts::TAU * j as f32 / 96.;
                 let nearest = (0..96)
@@ -581,6 +625,15 @@ impl Engine {
 
     pub fn send(&mut self, target: usize) {
         if self.time.open() == 1. && target < self.time.orbit.len() {
+            if self.presence.pack.is_koi() {
+                let target_id = match self.time.orbit.id(target) {
+                    orbit::PlanetId::Thread(s) => s.clone(),
+                    orbit::PlanetId::Legacy(n) => n.to_string(),
+                };
+                let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
+                self.koi.trigger_send(target_id, bounds);
+                return;
+            }
             if self
                 .throws
                 .last()
@@ -690,10 +743,14 @@ impl Engine {
             self.presence.form_y = self.form_y;
         }
         let carry = self.carry_step(steps, out.is_some());
+        let is_koi = self.presence.pack.is_koi();
         let show_diagram = self.presence.name == "render";
         let busy = self.time.open() > 0. && !show_diagram;
-        let wide = busy || self.presence.wide() || self.still != u32::MAX;
-        let active = self.presence.active();
+        let wide = busy
+            || self.presence.wide()
+            || self.still != u32::MAX
+            || (is_koi && self.koi.has_flight());
+        let active = self.presence.active() || is_koi;
         let align = |n: f32| ((n * scale).ceil() as u32).next_multiple_of(4);
         let (width, height, cy) = if wide {
             (align(768.), align(448.), 128.)
@@ -711,74 +768,130 @@ impl Engine {
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
             .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
-        let p = &self.presence;
-        let mut count = p.count as u32;
-        if p.mode[1] > 0. {
-            self.queue
-                .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
-            self.queue
-                .write_buffer(&self.goals, 0, cast_slice(&p.goals[..p.count]));
-        }
-        if p.mode[2] == 2. || !p.strands.is_empty() && p.name != "helix" {
-            self.queue.write_buffer(
-                &self.goals,
-                (MAX_GRAINS * 16) as u64,
-                cast_slice(&p.held[..640]),
-            );
-        }
-        if !p.strands.is_empty() {
-            self.queue
-                .write_buffer(&self.braid, 0, cast_slice(&p.strands));
-        }
-        let wave_age = p.wave(self.time.tick);
         let mut label_count = 0;
-        if busy {
-            let mut bodies = self.time.orbit.bodies();
-            if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
-                let fold_y = if p.name == "loop" {
+        let mut count;
+        let wave_age;
+        if is_koi {
+            wave_age = None;
+            if steps > 0 {
+                let hero_y = f64::from(if self.presence.name == "loop" {
                     self.rest_y
                 } else {
-                    p.form_y
+                    self.presence.form_y
+                });
+                let bounds = self.time.orbit.pond_bounds(hero_y);
+                let hover_id = self.time.hover.and_then(|i| match self.time.orbit.id(i) {
+                    orbit::PlanetId::Thread(s) => Some(s.as_str()),
+                    orbit::PlanetId::Legacy(_) => None,
+                });
+                let show_agents =
+                    busy && self.scene_mode != crate::engine::SceneMode::Panel as u32;
+                let passthrough = if matches!(self.presence.name, "frame" | "render") {
+                    &self.presence.goals[..self.presence.count]
+                } else {
+                    &[][..]
                 };
-                label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
+                let rows = self.koi.step(
+                    self.presence.name,
+                    self.presence.is_quiet(),
+                    self.reduced_motion,
+                    self.time.raw_level(),
+                    self.presence.voice_level(),
+                    self.rest_y,
+                    self.presence.form_y,
+                    carry,
+                    self.tether,
+                    passthrough,
+                    bounds,
+                    show_agents,
+                    self.time.open(),
+                    self.time.closing,
+                    hover_id,
+                    self.time.family,
+                );
+                count = rows.len() as u32;
+                self.queue.write_buffer(&self.rows, 0, cast_slice(rows));
+                self.presence.mode[3] = self.koi.error_strength();
+            } else {
+                count = self.koi.last_count();
             }
-            let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
-            count = self.count + wave_grains;
-            bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
-                p.extra,
-                self.count as f32,
-                wave_grains as f32,
-            ]);
-            for (id, tick) in &self.throws {
-                let Some(target) = self.time.orbit.index(id) else {
-                    continue;
-                };
-                let age = (self.time.tick - tick) as f32 / 60.;
-                if age < 0.75 {
-                    let mut send = [0.; 12];
-                    send[0] = target as f32;
-                    send[1] = age;
-                    bodies.push(send);
-                    count += 72;
-                    continue;
-                }
-                let t = age - 0.75;
-                let x = (t / 0.12).min(1.);
-                let lift = (1. + 1.2 * x * x * (3. - 2. * x) * (-t / 0.7).exp()).powf(2.2);
-                let first = orbit::PLANETS + orbit::MOONS * target;
-                for i in std::iter::once(target).chain(first..first + orbit::MOONS) {
-                    bodies[i][3] *= lift;
-                }
+            if out.is_some()
+                && busy
+                && self.scene_mode != crate::engine::SceneMode::Panel as u32
+            {
+                label_count = self.atlas.prepare_koi(&self.queue, self.koi.placements());
             }
-            self.queue
-                .write_buffer(&self.bodies, 0, cast_slice(&bodies));
         } else {
-            self.queue.write_buffer(
-                &self.bodies,
-                ((orbit::SYSTEMS - 2) * 48 + 16) as u64,
-                cast_slice(&[p.extra]),
-            );
+            let p = &self.presence;
+            count = p.count as u32;
+            if p.mode[1] > 0. {
+                self.queue
+                    .write_buffer(&self.goals, (MAX_GRAINS * 32) as u64, cast_slice(&p.gates));
+                self.queue
+                    .write_buffer(&self.goals, 0, cast_slice(&p.goals[..p.count]));
+            }
+            if p.mode[2] == 2. || !p.strands.is_empty() && p.name != "helix" {
+                self.queue.write_buffer(
+                    &self.goals,
+                    (MAX_GRAINS * 16) as u64,
+                    cast_slice(&p.held[..640]),
+                );
+            }
+            if !p.strands.is_empty() {
+                self.queue
+                    .write_buffer(&self.braid, 0, cast_slice(&p.strands));
+            }
+            wave_age = p.wave(self.time.tick);
+            if busy {
+                let mut bodies = self.time.orbit.bodies();
+                if out.is_some() && self.scene_mode != crate::engine::SceneMode::Panel as u32 {
+                    let fold_y = if p.name == "loop" {
+                        self.rest_y
+                    } else {
+                        p.form_y
+                    };
+                    label_count = self.atlas.prepare(&self.queue, &self.time, &bodies, fold_y);
+                }
+                let wave_grains = if wave_age.is_some() { WAVE } else { 0 };
+                count = self.count + wave_grains;
+                bodies[orbit::SYSTEMS - 2][4..7].copy_from_slice(&[
+                    p.extra,
+                    self.count as f32,
+                    wave_grains as f32,
+                ]);
+                for (id, tick) in &self.throws {
+                    let Some(target) = self.time.orbit.index(id) else {
+                        continue;
+                    };
+                    let age = (self.time.tick - tick) as f32 / 60.;
+                    if age < 0.75 {
+                        let mut send = [0.; 12];
+                        send[0] = target as f32;
+                        send[1] = age;
+                        bodies.push(send);
+                        count += 72;
+                        continue;
+                    }
+                    let t = age - 0.75;
+                    let x = (t / 0.12).min(1.);
+                    let lift =
+                        (1. + 1.2 * x * x * (3. - 2. * x) * (-t / 0.7).exp()).powf(2.2);
+                    let first = orbit::PLANETS + orbit::MOONS * target;
+                    for i in std::iter::once(target).chain(first..first + orbit::MOONS) {
+                        bodies[i][3] *= lift;
+                    }
+                }
+                self.queue
+                    .write_buffer(&self.bodies, 0, cast_slice(&bodies));
+            } else {
+                self.queue.write_buffer(
+                    &self.bodies,
+                    ((orbit::SYSTEMS - 2) * 48 + 16) as u64,
+                    cast_slice(&[p.extra]),
+                );
+            }
         }
+        let p = &self.presence;
         let fit = self.time.orbit.fit();
         let crop = (out.is_some() && steps <= 1).then(|| self.raster.resize(width, height));
         let backing = crop.map_or([width as f32, height as f32], |c| {
@@ -875,7 +988,7 @@ impl Engine {
                 .write_buffer(&self.effects, 0, bytes_of(&self.effects_uniform()));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        {
+        if !is_koi {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
                 label: None,
                 timestamp_writes: timing.map(|(query_set, index)| ComputePassTimestampWrites {
@@ -984,6 +1097,8 @@ impl Engine {
                     0..4,
                     if p.light {
                         count..2 * count
+                    } else if is_koi {
+                        0..2 * count
                     } else {
                         0..count + p.count as u32
                     },

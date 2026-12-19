@@ -105,6 +105,12 @@ impl Presence {
     pub fn active(&self) -> bool {
         self.name != "loop" || self.since > 0 && self.motion[0] < 1.2
     }
+    pub fn is_quiet(&self) -> bool {
+        self.quiet
+    }
+    pub fn voice_level(&self) -> f32 {
+        self.voice.level()
+    }
     fn delay(&self) -> f32 {
         if self.fast { 0.35 } else { 1. }
     }
@@ -269,6 +275,38 @@ impl Presence {
                 if name == "sphere" { 1.5 } else { 2.2 },
                 0.2,
             )
+        }
+        if self.pack.is_koi() {
+            self.strands.clear();
+            self.style = [1., 0., 1., 1.];
+            self.mode[0] = self.light as u8 as f32;
+            self.mode[1] = (name != "loop") as u8 as f32;
+            self.mode[2] = 0.;
+            self.motion = [age, 0., 0., 1.];
+            self.count = crate::koi::common::COUNT;
+            if matches!(name, "render" | "frame") {
+                if name == "render" {
+                    let n = self.diagram.targets(age, &mut self.goals);
+                    self.goals[n..n.max(self.count)].fill([0.; 4]);
+                    self.count = n.max(self.count);
+                } else {
+                    let close = self
+                        .close
+                        .map_or(-1., |at| tick.saturating_sub(at) as f32 * DT);
+                    card::targets(
+                        now,
+                        age,
+                        close,
+                        self.card[0],
+                        self.card[1],
+                        0,
+                        level,
+                        &mut self.goals[..640],
+                    );
+                    self.goals[640..self.count].fill([0.; 4]);
+                }
+            }
+            return;
         }
         let delay = if boom { 0.30 } else { self.delay() };
         let fly = if boom && self.old.0 != "loop" {

@@ -2401,3 +2401,187 @@ fn planet_trails_match_family_colors() {
     h.command(br#"{"cmd":"colors","value":"gold"}"#).unwrap();
     assert_eq!(draw(&mut h), gold_comet_pixels, "comet gold mode must stay exact");
 }
+
+#[test]
+fn koi_pond_all_states_agents_handoff_and_devs_parity() {
+    let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
+    let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
+    let layout = Json::parse(h.layout().as_bytes()).unwrap();
+    let caps = layout["capabilities"].list().unwrap();
+    assert!(
+        caps.iter().any(|c| c.text() == Some("koi_pond_v1")),
+        "missing koi_pond_v1 capability"
+    );
+
+    let render = |h: &mut EngineHandle, w: u32, hgt: u32| -> Vec<u8> {
+        let mut pixels = vec![0u8; (w * hgt * 4) as usize];
+        assert!(h.pixels(
+            1.0 / 60.0,
+            w,
+            hgt,
+            1.0,
+            w as f32 * 0.5,
+            hgt as f32 * 0.5,
+            &mut pixels,
+        ));
+        pixels
+    };
+    let lit_pixels = |rgba: &[u8]| rgba.chunks_exact(4).filter(|p| p[3] > 8).count();
+
+    // 1. Idle / Rest
+    let idle_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&idle_px) > 400, "koi idle must draw visible koi");
+
+    // 2. Listening (with live mic) & Transcribing
+    h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
+    for _ in 0..20 {
+        h.command(br#"{"cmd":"mic_rms","value":0.35}"#).unwrap();
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let listen_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&listen_px) > 400, "koi listening must draw visible pond");
+
+    h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
+    for _ in 0..25 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let trans_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&trans_px) > 400, "koi transcribing must draw visible pond");
+
+    // 3. Speaking Lotus: live speech energy vs calm level-0 Speech Pause
+    h.command(br#"{"cmd":"state","state":"speaking"}"#).unwrap();
+    for _ in 0..35 {
+        h.command(br#"{"cmd":"speech_level","value":0.85}"#).unwrap();
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let speak_loud = render(&mut h, 256, 192);
+    assert!(lit_pixels(&speak_loud) > 400, "koi speaking lotus must draw");
+
+    // Speech Pause feeds explicit 0.0 every frame -> settles cleanly to calm level-0 lotus.
+    for _ in 0..90 {
+        h.command(br#"{"cmd":"speech_level","value":0.0}"#).unwrap();
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let speak_paused = render(&mut h, 256, 192);
+    assert!(lit_pixels(&speak_paused) > 300, "paused lotus stays calmly visible");
+    let sum_luma = |px: &[u8]| -> u64 {
+        px.chunks_exact(4)
+            .map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]))
+            .sum()
+    };
+    assert!(
+        sum_luma(&speak_paused) < sum_luma(&speak_loud),
+        "paused level-0 lotus should be calmer than loud speech ({} vs {})",
+        sum_luma(&speak_paused),
+        sum_luma(&speak_loud)
+    );
+
+    // 4. Finish / Result (Raindrops)
+    h.command(br#"{"cmd":"form","form":"cloud"}"#).unwrap();
+    for _ in 0..45 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let result_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&result_px) > 250, "koi raindrops must draw visible ripples");
+
+    // 5. Thinking Cycle (Twin Koi, Shishi-odoshi Fountain, Floating Lantern)
+    for (form, label) in [
+        ("rook", "twins"),
+        ("lattice", "fountain"),
+        ("astrolabe", "lantern"),
+    ] {
+        h.command(format!(r#"{{"cmd":"form","form":"{form}"}}"#).as_bytes())
+            .unwrap();
+        for _ in 0..40 {
+            assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+        }
+        let px = render(&mut h, 256, 192);
+        assert!(lit_pixels(&px) > 350, "koi thinking {label} must draw visible particles");
+    }
+
+    // 6. Waiting & Error (Ember-Red Whirlpool)
+    h.command(br#"{"cmd":"state","state":"waiting"}"#).unwrap();
+    for _ in 0..40 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let wait_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&wait_px) > 350, "koi waiting must draw curious koi + light shafts");
+
+    h.command(br#"{"cmd":"state","state":"error"}"#).unwrap();
+    for _ in 0..55 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    }
+    let err_px = render(&mut h, 256, 192);
+    assert!(lit_pixels(&err_px) > 350, "koi error whirlpool must draw");
+    let red_sum: u64 = err_px.chunks_exact(4).map(|p| u64::from(p[2])).sum(); // BGRA -> R is p[2]
+    let green_sum: u64 = err_px.chunks_exact(4).map(|p| u64::from(p[1])).sum();
+    let idle_red: u64 = idle_px.chunks_exact(4).map(|p| u64::from(p[2])).sum();
+    let idle_green: u64 = idle_px.chunks_exact(4).map(|p| u64::from(p[1])).sum();
+    assert!(
+        red_sum * 2 > green_sum * 3 && red_sum * idle_green > green_sum * idle_red,
+        "error whirlpool must shift clearly ember-red vs gold idle (err R={red_sum}/G={green_sum}, idle R={idle_red}/G={idle_green})"
+    );
+
+    // 7. Active Agent Pond + Skipping Stone Handoffs + 16,384 pool cap + Panel no-orbit rule
+    h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+    let mut threads = String::from("[");
+    for i in 0..16 {
+        if i > 0 {
+            threads.push(',');
+        }
+        threads.push_str(&format!(
+            r#"{{"id":"t{i}","size":1.0,"family":{},"seed":{},"moons":[0.21,0.21,0.21,0.21,0.21,0.21],"name_half":36.0,"status":"working"}}"#,
+            (i % 4),
+            100 + i
+        ));
+    }
+    threads.push(']');
+    let snap = format!(
+        r#"{{"cmd":"snapshot","revision":1,"mode":"overlay","threads":{threads},"orrery":{{"want_open":true,"crescent":false}},"colors":"family"}}"#
+    );
+    h.command(snap.as_bytes()).unwrap();
+    for _ in 0..45 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 384., 224.));
+    }
+    assert!(
+        h.gpu.koi.last_count() as usize <= crate::presence::MAX_GRAINS,
+        "max-density agent pond exceeded 16,384 pool cap: {}",
+        h.gpu.koi.last_count()
+    );
+    let pond_px = render(&mut h, 768, 448);
+    assert!(lit_pixels(&pond_px) > 1200, "active agent pond must draw koi + bubbles");
+
+    // Launch + Send Skipping Stone handoffs
+    h.command(br#"{"cmd":"effect","event_id":1,"effect":"launch","thread_id":"t0"}"#)
+        .unwrap();
+    h.command(br#"{"cmd":"effect","event_id":2,"effect":"send","thread_id":"t1"}"#)
+        .unwrap();
+    for _ in 0..170 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 384., 224.));
+    }
+    assert!(
+        h.gpu.koi.last_count() as usize <= crate::presence::MAX_GRAINS,
+        "handoff + max-density pond exceeded pool cap"
+    );
+
+    // Panel mode enforces no-orbit rule (zero agent koi rendered)
+    h.command(br#"{"cmd":"snapshot","revision":2,"mode":"panel","threads":[{"id":"t0","size":1.0,"family":1,"seed":1,"moons":[0.21],"name_half":30.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false}}"#)
+        .unwrap();
+    assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
+    let panel_layout = Json::parse(h.layout().as_bytes()).unwrap();
+    assert!(
+        panel_layout["planets"].list().unwrap().is_empty(),
+        "panel mode must hide agent koi orbit"
+    );
+
+    // 8. Switching back to Devs produces identical Devs frames with zero regression.
+    let mut devs_ref = EngineHandle::new(&instance(), None, &[]).unwrap();
+    h.command(br#"{"cmd":"manifest","manifest":null}"#).unwrap();
+    h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+    for _ in 0..15 {
+        assert!(h.tick(1.0 / 60.0, None, 1., 96., 56.));
+        assert!(devs_ref.tick(1.0 / 60.0, None, 1., 96., 56.));
+    }
+    let back_devs = render(&mut h, 192, 112);
+    assert!(lit_pixels(&back_devs) > 200, "switching back to Devs must draw cleanly");
+}

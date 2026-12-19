@@ -11,6 +11,7 @@ pub type Look = [[f32; 4]; 51];
 pub struct Pack {
     pub look: Look,
     custom: Json,
+    koi: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -133,11 +134,22 @@ impl Pack {
         if custom != Json::Null && custom["kind"].text() != Some("points") {
             return None;
         }
+        let koi = custom["choreography"].text() == Some("koi_pond");
         let mut look = [[0.; 4]; 51];
         apply(&mut look, &devs()["look"]);
         apply(&mut look, &custom["look"]);
-        look[49][3] = std::env::var("ROOK_LOOP_STYLE").ok().and_then(|v| loop_style(&v)).unwrap_or(6.);
-        Some(Self { look, custom })
+        look[49][3] = if koi {
+            8.
+        } else {
+            std::env::var("ROOK_LOOP_STYLE")
+                .ok()
+                .and_then(|v| loop_style(&v))
+                .unwrap_or(6.)
+        };
+        Some(Self { look, custom, koi })
+    }
+    pub fn is_koi(&self) -> bool {
+        self.koi
     }
     pub fn form(&self, name: &str) -> Form {
         let f = self.entry("forms", name);
@@ -165,8 +177,17 @@ impl Pack {
     }
     pub fn thinking(&self, ticks: u64) -> &str {
         let state = self.entry("states", "thinking");
-        let period = (state["turn"].number().unwrap_or(4.) * 60.).round().max(1.) as u64;
+        let period = (state["turn"].number().unwrap_or(if self.koi { 6. } else { 4. }) * 60.)
+            .round()
+            .max(1.) as u64;
         let turn = (ticks / period) as usize;
+        if self.koi {
+            if let Some(icon) = choice(state, turn) {
+                return choice(self.entry("icons", icon), turn).unwrap_or(icon);
+            }
+            const KOI_THINK: [&str; 3] = ["rook", "lattice", "astrolabe"];
+            return KOI_THINK[turn % KOI_THINK.len()];
+        }
         let cycle = crate::thinking::THINK;
         let key = if turn % 2 == 0 {
             state["rook"].text().unwrap_or(cycle[0])

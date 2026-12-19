@@ -808,6 +808,9 @@ impl EngineHandle {
         if !self.visible() || g.time.open() != 1. {
             return -1;
         }
+        if g.presence.pack.is_koi() {
+            return g.koi.hit(x, y - self.offset).map_or(-1, |i| i as i32);
+        }
         g.time
             .orbit
             .hit(x, y - self.offset)
@@ -830,7 +833,9 @@ impl EngineHandle {
         let g = &self.gpu;
         let t = &g.time;
         let p = &g.presence;
-        let wide = self.wide.unwrap_or(self.visible() || p.wide());
+        let wide = self.wide.unwrap_or(
+            self.visible() || p.wide() || (p.pack.is_koi() && g.koi.has_flight()),
+        );
         let hover = t.hover.map_or(-1, |n| n as i32);
         let fit = t.orbit.fit();
         #[cfg(target_os = "linux")]
@@ -842,10 +847,10 @@ impl EngineHandle {
         #[cfg(not(target_os = "linux"))]
         let dma = "";
         let mut out = format!(
-            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
+            r#"{{"capabilities":["orbit_fit","orbit_fit_v2","orbit_fit2","origin","carry","scene_snapshot_v3","effects_v3","shimmer","pooled_targets_v3","gpu_labels_v3","async_ring_v3","koi_pond_v1"{dma}],"form":"{}","wide":{wide},"compact":{},"active":{},"open":{:.6},"closing":{},"hover":{hover},"offset_y":{},"orbit_x":{},"orbit_y":{},"orbit_scale":{},"orbit_flip":{},"planets":["#,
             p.name,
             !wide,
-            p.active() || self.visible(),
+            p.active() || self.visible() || (p.pack.is_koi() && g.koi.has_flight()),
             t.open(),
             t.closing,
             self.offset,
@@ -855,9 +860,17 @@ impl EngineHandle {
             fit.sign < 0.
         );
         if self.visible() {
-            let fold_y = if p.name == "loop" { g.rest_y } else { p.form_y };
-            t.orbit
-                .layout(&mut out, t.open(), t.closing, self.offset, fold_y);
+            if p.pack.is_koi() {
+                let hover_id = t.hover.and_then(|i| match t.orbit.id(i) {
+                    crate::orbit::PlanetId::Thread(s) => Some(s.as_str()),
+                    crate::orbit::PlanetId::Legacy(_) => None,
+                });
+                g.koi.layout(&mut out, t.open(), self.offset, hover_id);
+            } else {
+                let fold_y = if p.name == "loop" { g.rest_y } else { p.form_y };
+                t.orbit
+                    .layout(&mut out, t.open(), t.closing, self.offset, fold_y);
+            }
         }
         out.push(']');
         if p.name == "render" {

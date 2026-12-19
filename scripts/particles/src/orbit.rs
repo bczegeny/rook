@@ -997,6 +997,44 @@ impl Orbit {
     pub fn trace_phase(&self) -> f32 {
         self.trace_phase as f32
     }
+
+    pub(crate) fn koi_specs(&self) -> Vec<crate::koi::agents::AgentSpec> {
+        self.planets
+            .iter()
+            .map(|p| crate::koi::agents::AgentSpec {
+                id: match &p.id {
+                    PlanetId::Thread(s) => s.clone(),
+                    PlanetId::Legacy(n) => n.to_string(),
+                },
+                family: p.family.unwrap_or(p.hue),
+                seed: (p.phase as u32).wrapping_add(p.kind as u32),
+                children: p.moon_sizes.len(),
+                name_half: p.name_half,
+                landed: p.landed,
+            })
+            .collect()
+    }
+
+    pub(crate) fn pond_bounds(&self, hero_y: f64) -> crate::koi::agents::PondBounds {
+        let fit = self.fit();
+        let cy = f64::from(self.y) + fit.y + fit.cy;
+        crate::koi::agents::PondBounds {
+            left: fit.left,
+            right: fit.right,
+            top: cy - fit.ry,
+            bottom: cy + fit.ry,
+            center_x: fit.x,
+            center_y: cy,
+            rx: fit.rx,
+            ry: fit.ry,
+            scale: fit.scale,
+            peek: fit.peek > 0.5,
+            sign: fit.sign,
+            arc: fit.arc,
+            span: fit.span,
+            hero_y,
+        }
+    }
 }
 
 fn place_names(planets: &[Planet], fit: Fit) -> Vec<[f64; 2]> {

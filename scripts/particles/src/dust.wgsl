@@ -153,6 +153,9 @@ fn dust(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u
     let a0 = g.a0;  // x, y, depth_bright, z_norm
     let a1 = g.a1;  // vx, vy, rad_override, base
     let a2 = g.a2.xyz;  // size, tone, blue rank
+    if (loop_style() == 8u) {
+        return koi_dust(vertex, slot, spark, g);
+    }
     if (loop_style() == 6u && slot < min(640u, icon.active_count) && a1.z > 0.0 && a2.z >= 0.0) {
         return lit_dust(vertex, gid, spark, g);
     }
@@ -252,8 +255,131 @@ fn grain(v: DustOut) -> @location(0) vec4f {
     if (v.world.x > 0.0) {
         return dust_globe(v.uv, v.world, v.color.x, false);
     }
-    let w = exp(-v.falloff * u2) * (1.0 - u2);
-    return vec4f(v.color * w, 0.0);
+    let glow = exp(-v.falloff * u2);
+    let core = select(glow, 0.56 * glow + 1.85 * glow * glow * glow * glow * glow, v.world.y > 0.5);
+    return vec4f(v.color * (core * (1.0 - u2)), 0.0);
+}
+
+// Dedicated Koi Pond dark-mode grain shader matching the eight locked C++ studies.
+// Devs never enters this path (loop_style() == 8u is exclusive to choreography "koi_pond").
+fn koi_dust(vertex: u32, slot: u32, spark: bool, g: Particle) -> DustOut {
+    var out: DustOut;
+    out.world = vec4f(0.0);
+    let a0 = g.a0;  // x, y, d, z
+    let a1 = g.a1;  // vx, vy, rad_scale, salt_b
+    let a2 = g.a2;  // stone_or_crest, tone_or_family, mode_flags, shade
+    let mode_raw = i32(round(a2.z));
+    let base_mode = mode_raw & 7;
+    let is_agent = slot >= icon.active_count;
+    let gid = select(slot, slot - icon.active_count, is_agent);
+    let is_spark = select(
+        ((slot * 2654435761u) % 100u) < u32(round(100.0 * look.falloff.z)),
+        (mode_raw & 8) != 0,
+        is_agent
+    );
+    let d_val = a0.z;
+    if (d_val <= 0.002 || (spark && !is_spark)) {
+        out.position = vec4f(-2.0, -2.0, 0.0, 1.0);
+        out.uv = vec2f(0.0);
+        out.color = vec3f(0.0);
+        out.falloff = 0.0;
+        return out;
+    }
+    let scale = viewport.scale;
+    let now = select(viewport.dust_time % DUST_TIME_WRAP, 0.0, viewport.reduced_motion != 0u);
+    let zi = clamp(a0.w, -1.0, 1.0);
+    let b = a1.w;
+    let nb = clamp((b - 0.18) / 0.82, 0.0, 1.0);
+    let tw = select(1.0, 0.68 + 0.56 * (0.5 + 0.5 * sin(now * look.energy.x + f32(gid) * 1.6180339887)), is_spark);
+    let err = select(icon.mode.w, 0.0, is_agent);
+    let dark = clamp(a2.w, 0.0, 1.0);
+    let hue = min(i32(a2.y) >> 2u, 3);
+    let hk = select(0.0, fract(a2.y), hue > 0);
+    let hi = max(hue, 1) - 1;
+    var sp_col = mix(dust_tint(look.spark.rgb, look.sparks[hi].rgb, hk, look.bridge[hi].rgb), look.ember.rgb, err);
+    sp_col = vec3f(sp_col.r, sp_col.g * (1.0 - 0.82 * dark), sp_col.b * (1.0 - 0.70 * dark));
+    if (base_mode == 2) {
+        sp_col = vec3f(1.0, 0.42, 0.14);
+    }
+    var rad: f32;
+    var col: vec3f;
+    var falloff = look.falloff.x;
+    var stretch = 0.0;
+    var vdir = vec2f(1.0, 0.0);
+    if (spark) {
+        rad = look.energy.w * scale;
+        col = sp_col * (0.28 * tw * d_val);
+        falloff = look.falloff.y;
+    } else {
+        let d_nom = (look.sprite.x + look.sprite.y * b) * select(1.0, 1.08, is_spark);
+        let d_floor = select(look.sprite.z, look.sprite.w, zi < -0.15);
+        rad = 0.5 * max(d_floor, d_nom * (1.0 + look.energy.z * zi)) * scale * max(a1.z, 0.01);
+        let t = i32(a2.y) & 3;
+        if (is_spark) {
+            col = sp_col * ((0.72 + 0.28 * nb) * look.falloff.w * tw * d_val * look.energy.y);
+        } else {
+            col = mix(look.gold[t].rgb, look.ember.rgb, err);
+            col = vec3f(col.r, col.g * (1.0 - 0.82 * dark), col.b * (1.0 - 0.70 * dark));
+            if (t < 3) {
+                let gmin = select(0.34, 0.016, err > 0.01 || dark > 0.01);
+                let bmin = select(0.03, 0.006, err > 0.01 || dark > 0.01);
+                col.g = clamp(col.g * (1.0 + 0.12 * zi), gmin, 0.95);
+                col.b = clamp(col.b * (1.0 + 0.28 * zi), bmin, 0.60);
+            }
+            if (t < 3 && hk > 0.0) {
+                col = dust_tint(col, look.hues[3 * hi + t].rgb, hk, look.bridge[hi].rgb);
+            }
+            col *= (0.38 + 0.50 * nb) * d_val * look.energy.y;
+        }
+        let h1 = f32((gid * 1597334677u) & 65535u) / 32768.0 - 1.0;
+        let h2 = f32((gid * 3812015801u) & 65535u) / 32768.0 - 1.0;
+        let nrm = normalize(vec3f(a0.x / 52.0 + 0.55 * h1, a0.y / 52.0 + 0.55 * h2,
+                                  max(0.05, 0.65 + 0.55 * zi) + 0.25 * sin(now * 0.9 + f32(gid) * 0.73)));
+        let ndh = dot(nrm, vec3f(-0.30, -0.42, 0.856));
+        if (ndh > 0.55) {
+            var gc = mix(dust_tint(vec3f(1.0, 0.87, 0.55), look.sparks[hi].rgb, hk, look.bridge[hi].rgb),
+                         look.ember.rgb, err);
+            gc = vec3f(gc.r, gc.g * (1.0 - 0.82 * dark), gc.b * (1.0 - 0.70 * dark));
+            col += gc * (pow(ndh, 20.0) * 1.45 * look.effects.x * d_val * look.energy.y);
+        }
+        if (a2.x < -0.001) {
+            let cw = -a2.x;
+            let dl = max(length(a1.xy), 0.0001);
+            vdir = a1.xy / dl;
+            stretch = 2.32 * cw;
+            col *= 1.0 / (1.0 + 1.12 * cw);
+        } else {
+            let spd = length(a1.xy);
+            if (spd > 18.0 && all(icon.carry == vec4f(0.0))) {
+                stretch = look.effects.y * min(1.35, (spd - 18.0) / 145.0);
+                vdir = a1.xy / spd;
+            }
+            if (base_mode == 3 && stretch > 0.0) {
+                rad *= 1.0 - 0.16 * stretch;
+                stretch *= 0.83;
+            }
+            if (base_mode == 4) {
+                stretch *= 0.64;
+            }
+            if (a2.x > 0.001) {
+                let st = a2.x;
+                rad *= 1.0 - 0.24 * st;
+                stretch *= 1.0 - 0.59 * st;
+                col *= 1.0 + 0.42 * st;
+                col.g *= 1.0 + 0.045 * st;
+                col.b *= 1.0 + 0.48 * st;
+            }
+        }
+        if (base_mode == 1) {
+            out.world.y = 1.0;
+        }
+    }
+    let q = dust_corner(vertex, (viewport.origin * viewport.scale) + a0.xy * scale, rad, stretch, vdir);
+    out.position = q.position;
+    out.uv = q.uv;
+    out.color = icon_color(slot, a0.xy, col);
+    out.falloff = falloff;
+    return out;
 }
 
 // The light theme: light_mode 2, the shadows, then light_mode 1, the cores, of _draw_soft_light.

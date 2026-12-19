@@ -6,6 +6,7 @@ mod engine;
 mod genesis;
 pub mod gpu;
 mod json;
+pub(crate) mod koi;
 mod labels;
 #[cfg(test)]
 mod metal;

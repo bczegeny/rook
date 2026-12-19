@@ -512,6 +512,8 @@ ACTIVITY_LABELS = {"find_npc": "SEARCHING THE MAP", "find_object": "FINDING THE 
                    "background": "RUNNING A LONG JOB"}
 ACTIVITY_LABELS.update(find="SEARCHING FILES", waypoint="SETTING A WAYPOINT")
 RETRY_LABEL = "RETRYING (503)"
+# Each sculpted choreography and the engine capability that draws it. An engine without it shows Devs.
+SCULPTED = {"koi_pond": "koi_pond_v1"}
 # Turning speed (radians per second) of the three-dimensional forms.
 SPIN = {"lattice": 0.4, "sphere": 0.25, "globe": 0.35, "ear": 0.3, "rook": 0.45}
 # Plain thinking alternates the rook with each of the theme's thinking forms.
@@ -12030,6 +12032,16 @@ class _ParticleEngine:
 
     def select(self, scene):
         pack = scene.pack if scene.pack_name != pack_player.DEFAULT_PACK else None
+        choreo = pack.get("choreography") if isinstance(pack, dict) else None
+        need = SCULPTED.get(choreo)
+        if need:
+            if not self.layout:
+                pack = None  # Wait until the first layout reports capabilities before sending a sculpted pack.
+            elif not self.supports(need):
+                if need not in self.unsupported:
+                    self.unsupported.add(need)
+                    print(f"Rook native engine lacks {need!r} for theme {scene.pack_name!r}; Using Devs.", file=sys.stderr)
+                pack = None
         if self.pack is not pack and self.pack != pack:
             manifest = {"kind": "points", **{k: v for k, v in pack.items() if not k.startswith("_")}} if pack else None
             self.change("manifest", manifest=manifest)
@@ -23222,14 +23234,31 @@ def _check_points_pack():
         assert settings.theme_pack_in_force({})[0] == "devs"
         assert settings.theme_pack_in_force(settings.valid({"theme": name}))[0] == name
         assert settings.theme_pack_in_force(settings.valid({"theme": "removed"}))[0] == "devs"
-        path.write_text(json.dumps(dict(kind="points", base="devs", icons={}, states={})))
+        manifest = dict(kind="points", base="devs", icons={}, states={}, choreography="koi_pond")
+        path.write_text(json.dumps(manifest))
         pack = pack_player.validate_pack(name, themes_dir=root)
+        assert pack["choreography"] == "koi_pond"
+        path.write_text(json.dumps(dict(manifest, choreography=False)))
+        try:
+            pack_player.validate_pack(name, themes_dir=root)
+        except ValueError as exc:
+            assert "choreography" in str(exc)
+        else:
+            raise AssertionError("A points pack accepted a boolean choreography")
 
     engine, scene = _ParticleEngine(Mock()), Scene(0.)
     scene.pack_name, scene.pack, scene.spring_gl = name, pack, True
-    engine.layout = {"capabilities": ["scene_snapshot_v3", "orbit_fit2", "gpu_labels_v3"]}
+    with patch.object(sys, "stderr", io.StringIO()) as log:
+        engine.select(scene)
+        assert not log.getvalue() and "manifest" not in engine.sent
+        engine.layout = {"capabilities": ["scene_snapshot_v3", "orbit_fit2", "gpu_labels_v3"]}
+        engine.select(scene)
+        engine.select(scene)
+        assert engine.pack is None and log.getvalue().count("Using Devs") == 1
+    engine.layout["capabilities"].append("koi_pond_v1")
+    engine.unsupported.discard("koi_pond_v1")
     engine.select(scene)
-    assert engine.sent["manifest"][1]["manifest"]["kind"] == "points"
+    assert engine.sent["manifest"][1]["manifest"]["choreography"] == "koi_pond"
     scene.orbit_fit = peek.layout(640, 400, dict(x=0, y=0, w=1280, h=800))["orbit"]
     scene.handle({"state": "speaking", "flights_view": "peek", "flights": [
         dict(id="a", name="Build", state="asking", agent="codex", children=[dict(id="one"), dict(name="two")])]}, 0.)

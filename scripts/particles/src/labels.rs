@@ -238,6 +238,59 @@ impl Atlas {
         count as u32
     }
 
+    pub fn prepare_koi(
+        &self,
+        queue: &Queue,
+        placements: &[crate::koi::agents::AgentPlacement],
+    ) -> u32 {
+        if self.entries.is_empty() || placements.is_empty() {
+            return 0;
+        }
+        let mut rows = [[0f32; 12]; PLANETS];
+        let mut count = 0;
+        for p in placements.iter().take(PLANETS) {
+            let Some(b) = self.entries.iter().find(|b| b.id == p.id) else {
+                continue;
+            };
+            if p.label_alpha <= 0.01 {
+                continue;
+            }
+            let [w, h] = b.size.map(|n| n as f32);
+            let [x, y] = b.at.map(|n| n as f32);
+            let logical_w = w / b.scale;
+            let fit = (p.label_right - p.label_left).max(0.) as f32;
+            if fit <= 0.5 {
+                continue;
+            }
+            let drawn_w = logical_w.min(fit);
+            let src_w = (drawn_w * b.scale).min(w);
+            let clip_fade = if drawn_w + 0.5 < logical_w {
+                14.0_f32.min(drawn_w * 0.35) / drawn_w
+            } else {
+                0.
+            };
+            rows[count] = [
+                ((p.label_left + p.label_right) * 0.5) as f32,
+                p.label_top as f32,
+                drawn_w,
+                h / b.scale,
+                x,
+                y,
+                src_w,
+                h,
+                p.label_alpha as f32,
+                p.label_alpha as f32,
+                clip_fade,
+                0.,
+            ];
+            count += 1;
+        }
+        if count > 0 {
+            queue.write_buffer(&self.quads, 0, bytemuck::cast_slice(&rows[..count]));
+        }
+        count as u32
+    }
+
     pub fn draw(&self, pass: &mut RenderPass, count: u32) {
         pass.set_pipeline(&self.pass.0);
         pass.set_bind_group(0, &self.pass.1, &[]);
