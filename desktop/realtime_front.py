@@ -2551,6 +2551,8 @@ async def _check():
     assert "## Your proactive side" in prompt
     audit = (ROOT / "prompts/realtime-audit.md").read_text()
     assert "Shadow audit" in audit and "Silent action-only handoff" in audit and not re.search("[—–;]", audit)
+    assert "already started work or file edits" in audit and "move the work to the right thread" in audit
+    assert "merges to main" in audit and "production deploys" in audit and "data deletion" in audit
     assert "Never use em dashes" in prompt and "## Completion updates" in prompt
     assert "T3 roster." in prompt and "get_model_roster" in prompt
     assert "## Live T3 model table" not in prompt and "--- Live model table ---" not in prompt
