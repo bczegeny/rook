@@ -935,7 +935,7 @@ class RealtimeFront:
                  timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
                  presence_cb=None, voice_setting_cb=None, dark_cb=None, clipboard_cb=None,
-                 can_speak_cb=None, can_deliver_cb=None, on_status=None, on_event=None,
+                 can_speak_cb=None, can_deliver_cb=None, delivery_blocks_cb=None, on_status=None, on_event=None,
                  drain_main_delta_cb=None, commit_main_delta_cb=None, audit_cb=None,
                  vision_cb=None, plugin_tools=(), plugin_tool_cb=None):
         self.config = config
@@ -944,6 +944,7 @@ class RealtimeFront:
         self.on_speak_chunk = on_speak_chunk
         self.can_speak_cb = can_speak_cb
         self.can_deliver_cb = can_deliver_cb
+        self.delivery_blocks_cb = delivery_blocks_cb
         self._inflight_dispatches = set()
         self.audit_cb = audit_cb
         self._playing_update = None
@@ -974,6 +975,8 @@ class RealtimeFront:
         self._deferred_updates = []
         self._compact_task = None
         self._compact_socket = None
+        self._compact_gen = 0
+        self._compact_retry_at = 0
         self._warm_task = None
         self._warm_socket = None
         self._warm_gen = 0
@@ -1165,6 +1168,9 @@ class RealtimeFront:
                 payload["reasoning_budget_message"] = "\nEnough thinking. Call the tool or answer concisely now.\n"
         if stream:
             payload["stream_options"] = {"include_usage": True}
+        else:
+            payload.update(tool_choice="none", chat_template_kwargs={"enable_thinking": False},
+                           reasoning_budget_tokens=0, max_tokens=1024, temperature=0.2)
         headers = {"Content-Type": "application/json", "User-Agent": "Rook/realtime-front",
                    "Connection": "keep-alive" if stream else "close"}
         if key := self.config.get("api_key"):
@@ -1183,6 +1189,8 @@ class RealtimeFront:
             keep = False
             got_response = False
             try:
+                if not stream and gen is not None and gen != self._compact_gen:
+                    raise OSError("The owner interrupted compaction.")
                 conn.request("POST", url.path, body_bytes, headers)
                 sock = conn.sock
                 if stream:
@@ -1191,8 +1199,8 @@ class RealtimeFront:
                         raise OSError("The voice turn was interrupted.")
                 else:
                     self._compact_socket = sock
-                    if self._closed:
-                        raise OSError("The voice agent has stopped.")
+                    if self._closed or (gen is not None and gen != self._compact_gen):
+                        raise OSError("Compaction was interrupted.")
                 with conn.getresponse() as response:
                     if response.status != 200:
                         raise OSError(f"The voice server returned HTTP {response.status}.")
@@ -1200,8 +1208,11 @@ class RealtimeFront:
                     if not first_line:
                         raise OSError("The voice server returned an empty response.")
                     got_response = True
-                    sock.settimeout(timeout)
+                    if stream and sock.fileno() >= 0:
+                        sock.settimeout(timeout)
                     if response.headers.get_content_type() == "text/event-stream":
+                        if not stream:
+                            raise ValueError("Expected a non-streaming summary.")
                         result = _stream_message(chain([first_line], response), on_sentence, timings_out=timings_out)
                         if not response.will_close:
                             try:
@@ -1213,7 +1224,10 @@ class RealtimeFront:
                         body = json.loads(first_line + response.read())
                         if timings_out is not None and isinstance(body.get("timings"), dict):
                             timings_out.update(body["timings"])
-                        result = body["choices"][0]["message"], body.get("usage") or {}
+                        choice = body["choices"][0]
+                        if not stream and choice.get("finish_reason") != "stop":
+                            raise ValueError(f"Invalid summary finish_reason: {choice.get('finish_reason')!r}")
+                        result = choice["message"], body.get("usage") or {}
                     keep = (stream and not self._closed and (gen is None or gen == self._turn_gen)
                             and not response.will_close and response.isclosed() and conn.sock is not None)
                     return result
@@ -1241,27 +1255,52 @@ class RealtimeFront:
         return message
 
     def _maybe_schedule_compaction(self):
-        if (self._closed or self.last_prompt_tokens < self.config.get("compact_tokens", DEFAULT_COMPACT_TOKENS)
+        limit = self.config.get("compact_tokens", DEFAULT_COMPACT_TOKENS)
+        if (self._closed or self.last_prompt_tokens < limit or time.monotonic() < self._compact_retry_at
                 or self._compact_task and not self._compact_task.done()):
             return
-        tail_start = max(1, len(self.history) - 6)
-        while tail_start > 1 and self.history[tail_start]["role"] != "user":
-            tail_start -= 1
+        tail_start = len(self.history)
+        tokens = tail_tokens = 0
+        # Keep whole recent turns. Always summarize at least the oldest turn.
+        for i in range(tail_start - 1, 1, -1):
+            tokens += (len(json.dumps(self.history[i])) + 3) // 4
+            if tokens > limit // 5:
+                break
+            if self.history[i]["role"] == "user":
+                tail_start, tail_tokens = i, tokens
         if tail_start > 1:
-            self._compact_task = asyncio.create_task(self._compact(self.history[:tail_start], tail_start))
+            self._compact_task = asyncio.create_task(self._compact(
+                self.history[:tail_start], tail_start, tail_tokens, self._compact_gen))
+            self._compact_task.add_done_callback(lambda _: self.schedule_warm())
 
-    async def _compact(self, messages, tail_start):
+    def _preempt_compaction(self):
+        if self._compact_task and not self._compact_task.done():
+            self._compact_gen += 1
+            if sock := self._compact_socket:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    async def _compact(self, messages, tail_start, tail_tokens, gen):
         began = time.monotonic()
+        before_tokens = self.last_prompt_tokens
         messages.append({"role": "user", "content": "Summarize the earlier conversation for your next turn. Keep "
                          "decisions, requests, actions, results and open questions. Use plain text and no tools."})
-        ok = False
+        reason, error, summary_tokens = "interrupted", None, 0
         try:
-            message, _ = await asyncio.to_thread(self._request, messages, self.tools)
-            summary = clean_spoken(message.get("content"))
-            if not summary or message.get("tool_calls") or "<tool_call>" in message["content"]:
+            message, _ = await asyncio.to_thread(self._request, messages, self.tools, gen=gen)
+            content = message.get("content") or ""
+            if message.get("tool_calls") or message.get("function_call") or re.search(r"<tool_call\b", content, re.I):
+                reason, error = "tool_call", "The summary contained a tool call."
                 return
+            summary = clean_spoken(content)
+            if not summary:
+                reason, error = "empty", "The summary was empty."
+                return
+            summary_tokens = (len(summary) + 3) // 4
             async with self._lock:
-                if self._closed:
+                if self._closed or gen != self._compact_gen:
                     return
                 stamp = _prompt_stamp(self.root)
                 sections = _prompt_sections(self.root, None, self.personality_upgrade)
@@ -1270,14 +1309,19 @@ class RealtimeFront:
                                 {"role": "assistant", "content": "Understood."}, *self.history[tail_start:]]
                 self._prompt_key, self._sections = stamp, sections
                 self.last_prompt_tokens = 0
-                ok = True
-        except Exception:
-            # A later turn can retry with the original history.
-            return
+                reason = "compacted"
+        except Exception as exc:
+            reason = "interrupted" if gen != self._compact_gen else "request_failed"
+            error = repr(exc)
         finally:
+            ok = reason == "compacted"
+            if not ok:
+                self._compact_retry_at = time.monotonic() + 60
             self.last_compact_ms = round((time.monotonic() - began) * 1000)
             if self.on_event:
-                self.on_event("realtime_compact", ms=self.last_compact_ms, ok=ok)
+                self.on_event("realtime_compact", ms=self.last_compact_ms, ok=ok, reason=reason, error=error,
+                              tail_start=tail_start, before_tokens=before_tokens, tail_tokens=tail_tokens,
+                              summary_tokens=summary_tokens)
 
     async def _desktop_action(self, name, args, turn_context):
         callback = self.actions[name]
@@ -1565,8 +1609,46 @@ class RealtimeFront:
                 pass
 
     def can_deliver_now(self):
-        return (not self.busy and self._playing_update is None and self._can_speak_now()
-                and (self.can_deliver_cb is None or self.can_deliver_cb()))
+        return not self.busy and self._can_play_update()
+
+    def _can_play_update(self, continuing=False):
+        if self._playing_update is not None or not self._can_speak_now():
+            return False
+        if self.can_deliver_cb is None or self.can_deliver_cb():
+            return True
+        # A stream's own queued speech blocks new updates, but its next sentence can still play.
+        return (continuing and self.delivery_blocks_cb is not None
+                and set(self.delivery_blocks_cb()) <= {"voice_id", "voice_texts", "playing"})
+
+    def _log_deferred(self, item):
+        if not self.on_event:
+            return
+        why = []
+        if not self._can_speak_now():
+            why.append("recording")
+        if self.busy:
+            why.append("busy")
+        if self._playing_update is not None:
+            why.append("playing_update")
+        if self.delivery_blocks_cb:
+            why.extend(self.delivery_blocks_cb())
+        elif self.can_deliver_cb and not self.can_deliver_cb():
+            why.append("can_deliver_cb")
+        self.on_event("realtime_rook_update", status="deferred", source=item["source"],
+                      spoken_chars=len(item["spoken"]), why=why)
+
+    def settle_carried_updates(self, items, heard=""):
+        """Only a complete update in the played answer settles its original delivery callback."""
+        remaining = []
+        played = " " + clean_spoken(heard).casefold() + " "
+        for item in items:
+            if f" {item['spoken'].casefold()} " in played:
+                self._run_delivered(item["on_delivered"])
+            else:
+                remaining.append(item)
+        if remaining:
+            self._deferred_updates[:0] = remaining
+            self.schedule_flush_deferred()
 
     def record_spoken_event(self, spoken, *, source, details=""):
         # Relay pairs and audit notes only append. Compaction alone replaces the cached prefix.
@@ -1588,8 +1670,7 @@ class RealtimeFront:
         self._deferred_updates.append(item)
         if any(sent is item for sent in await self.flush_deferred_updates()):
             return {"ok": True, "spoken": clean, "verbatim": True}
-        if self.on_event:
-            self.on_event("realtime_rook_update", status="deferred", source=source, spoken_chars=len(clean))
+        self._log_deferred(item)
         return {"ok": True, "spoken": "", "deferred": True, "verbatim": True}
 
     async def flush_deferred_updates(self) -> list[dict]:
@@ -1642,6 +1723,8 @@ class RealtimeFront:
             if self._closed:
                 return {"ok": False, "error": "The voice agent has stopped."}
             followup = details is not None
+            if not followup:
+                self._preempt_compaction()
             if not followup and expected_gen != self._turn_gen:
                 return {"ok": False, "interrupted": True, "spoken": "", "thought": "", "tools": [], "handoffs": []}
             gen = self._turn_gen
@@ -1695,7 +1778,12 @@ class RealtimeFront:
             def enqueue(sentence):
                 loop.call_soon_threadsafe(speak, sentence)
 
+            held_chunks = []
+
             def speak(sentence):
+                if followup and (held_chunks or not self._can_play_update(continuing=bool(chunks))):
+                    held_chunks.append(sentence)
+                    return
                 if (gen == self._turn_gen and self._can_speak_now()
                         and not turn.cancelling() and not turn.done()):
                     chunks.append(sentence)
@@ -1900,16 +1988,13 @@ class RealtimeFront:
                     pass
             if spoken:
                 self._remember("Rook", spoken)
-                if not chunks:
-                    deliver_ok = not followup or self.can_deliver_cb is None or self.can_deliver_cb()
-                    if deliver_ok and self._can_speak_now():
-                        self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
-                    elif followup:
-                        self._deferred_updates.append({
-                            "spoken": spoken, "details": details or spoken, "source": "handoff", "on_delivered": None})
-                        if self.on_event:
-                            self.on_event("realtime_rook_update", status="deferred", source="handoff",
-                                          spoken_chars=len(spoken))
+                if followup and (held_chunks or not chunks and not self._can_play_update()):
+                    remaining = " ".join(held_chunks) if chunks else spoken
+                    item = {"spoken": remaining, "details": details or spoken, "source": "handoff", "on_delivered": None}
+                    self._deferred_updates.append(item)
+                    self._log_deferred(item)
+                elif not chunks and self._can_speak_now():
+                    self.on_speak(spoken, details=details or spoken, answer=followup or not handoffs)
             self._maybe_schedule_compaction()
             if audio_wav and self.config.get("warm_prefix"):
                 loop.call_soon(self.schedule_warm)
@@ -1926,11 +2011,7 @@ class RealtimeFront:
             tasks.append(self._health_task)
         if self._compact_task:
             tasks.append(self._compact_task)
-            if sock := self._compact_socket:
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            self._preempt_compaction()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1951,6 +2032,7 @@ async def _check_companion():
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Companion")
     methods = {"can_speak_stream", "can_speak_thought", "can_phone_voice", "read_stream", "submit_backend_handoff"}
     methods.update({"start_realtime_backend", "queue_realtime_backend", "realtime_backend_loop", "realtime_can_deliver",
+                    "realtime_delivery_blocks",
                     "realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
                     "_norm_t3_name", "_t3_query_matches", "_upsert_roster_row",
                     "_t3_linked_environments", "_t3_environment_id", "_t3_catalog", "_t3_project_list",
@@ -2158,12 +2240,20 @@ async def _check_companion():
     c.voice_id, c.voice_texts, c.playing = None, {}, set()
     c.dark, c.speech_pause, c.realtime_tasks = None, None, frozenset()
     c.pending_turns = set()
+    c.realtime_delivery_blocks = lambda: env["realtime_delivery_blocks"](c)
     for field in ("voice_id", "voice_texts", "playing", "dark", "speech_pause", "realtime_tasks", "pending_turns"):
         original = getattr(c, field)
         setattr(c, field, True)
         assert not env["realtime_can_deliver"](c)
         setattr(c, field, original)
     assert env["realtime_can_deliver"](c)
+    c.pending_turns, c.turn_source = {c.latest_turn}, "realtime_audit"
+    assert env["realtime_can_deliver"](c)
+    c.pending_turns.add("owner")
+    assert not env["realtime_can_deliver"](c)
+    c.pending_turns, c.turn_source = {c.latest_turn}, "realtime_handoff"
+    assert not env["realtime_can_deliver"](c)
+    c.pending_turns, c.turn_source = set(), "typed"
     c.cut_note = {"at": 1, "why": "cut"}
     c.cut_lines.return_value = 'Your voice was cut off.\nTester heard: "Hi"\nTester did not hear: "Rest"'
     c.realtime_front.handle_turn = AsyncMock(return_value={"ok": True, "spoken": "Got it."})
@@ -2462,8 +2552,9 @@ async def _check():
 
         def do_POST(self):
             assert self.path == "/v1/chat/completions" and self.headers.get("Authorization") == "Bearer test"
-            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-            if not requests[-1].get("stream") and requests[-1].get("max_tokens") == 1:
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(request)
+            if not request.get("stream") and request.get("max_tokens") == 1:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -2475,6 +2566,17 @@ async def _check():
             reply = replies.pop(0)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream" if isinstance(reply, list) else "application/json")
+            if not request["stream"]:
+                assert self.headers["Connection"] == "close"
+                choice = {"message": reply, "finish_reason": reply.pop("finish_reason", "stop")}
+                body = json.dumps({"choices": [choice]}).encode()
+                self.send_header("Connection", "close")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                summarizing.set()
+                assert resume.wait(0.8)
+                self.wfile.write(body)
+                return
             self.end_headers()
             if reply == "stall":
                 time.sleep(0.6)
@@ -2496,9 +2598,6 @@ async def _check():
                     b'"timings":{"cache_n":195000,"prompt_n":3000,"prompt_ms":42.5,"predicted_per_second":315.4}}\n\n'
                     b'data: [DONE]\n\n')
                 return
-            if not requests[-1]["stream"]:
-                summarizing.set()
-                assert resume.wait(0.8)
             self.wfile.write(json.dumps({"choices": [{"message": reply}]}).encode())
 
     def call(name, **args):
@@ -2550,6 +2649,7 @@ async def _check():
     assert "lie've" in prompt and "- rook:rook:" in prompt and "- coffee: Brew notes for Tester." in prompt
     assert "## One unified Rook" in prompt and "Full context preserved." in prompt
     assert "## Your proactive side" in prompt
+    assert "one or two quick searches" in prompt and "full request verbatim" in prompt
     audit = (ROOT / "prompts/realtime-audit.md").read_text()
     assert "Shadow audit" in audit and "Silent action-only handoff" in audit and not re.search("[—–;]", audit)
     assert "already started work or file edits" in audit and "move the work to the right thread" in audit
@@ -2861,6 +2961,9 @@ async def _check():
             await front.handle_turn("Remember this.")
             assert await asyncio.to_thread(summarizing.wait, 0.5)
             assert not requests[-1]["stream"] and requests[-1]["messages"][0] == requests[0]["messages"][0]
+            assert requests[-1].items() >= dict(tools=front.tools, tool_choice="none", max_tokens=1024,
+                                               temperature=0.2, reasoning_budget_tokens=0,
+                                               chat_template_kwargs={"enable_thinking": False}).items()
             tail_start = len(requests[-1]["messages"]) - 1
             tail = front.history[tail_start:]
             assert len(tail) >= 6 and tail[0]["role"] == "user"
@@ -2872,6 +2975,48 @@ async def _check():
                                           {"role": "assistant", "content": "Understood."}]
             assert front.history[3:-2] == tail and front.history[-1]["content"] == "Another update."
             assert len([m for m in front.history if m["role"] == "system"]) == 1
+
+            # One large tool turn must fit in the summary even when there is no older turn.
+            large = RealtimeFront(dict(config, compact_tokens=1000), dispatch_backend=dispatch, on_speak=Mock(),
+                                  on_event=lambda name, **kw: events.append((name, kw)))
+            large.history.extend([{"role": "user", "content": "Find it."},
+                                  {"role": "assistant", "tool_calls": [call("recall_memory")]},
+                                  {"role": "tool", "content": "data" * 1200},
+                                  {"role": "assistant", "content": "Found it."}])
+            large.last_prompt_tokens = 1500
+            original = large.history.copy()
+            for invalid in ({"content": "Partial.", "finish_reason": "length"}, {"content": ""},
+                            {"content": "<tool_call>bad</tool_call>"}, {"tool_calls": [call("recall_memory")]}):
+                large._compact_retry_at = 0
+                replies.append(invalid)
+                large._maybe_schedule_compaction()
+                failed = large._compact_task
+                await failed
+                event, fields = events[-1]
+                assert event == "realtime_compact" and not fields["ok"] and fields["reason"] and fields["error"]
+                assert fields["tail_start"] == len(original) and fields["tail_tokens"] == 0
+                large._maybe_schedule_compaction()
+                assert large.history == original and large._compact_task is failed
+            large._compact_retry_at = 0
+            large.config["warm_prefix"] = True
+            replies.append({"content": "The search succeeded."})
+            large._maybe_schedule_compaction()
+            await large._compact_task
+            await large._warm_task
+            assert requests[-2]["messages"][:-1] == original and requests[-1]["max_tokens"] == 1
+            assert len(large.history) == 3 and "The search succeeded." in large.history[1]["content"]
+            large.config["warm_prefix"] = False
+            large.last_prompt_tokens = 1500
+            summarizing.clear()
+            resume.clear()
+            replies.extend([{"content": "Stale summary."}, {"content": "Ready."}])
+            large._maybe_schedule_compaction()
+            assert await asyncio.to_thread(summarizing.wait, 0.5)
+            assert (await large.handle_turn("Are you there?"))["spoken"] == "Ready."
+            await asyncio.wait_for(large._compact_task, 0.5)
+            resume.set()
+            assert events[-1][1]["reason"] == "interrupted" and large.history[-1]["content"] == "Ready."
+            await large.close()
 
             # Verify read_clipboard text direct + image auto-escalation, and fake-send guard (retry + fallback).
             clip_state = [{"ok": True, "kind": "text", "text": "hello clipboard"}]
@@ -2973,7 +3118,8 @@ async def _check():
             speak_allowed = [False]
             delivered_marks = []
             front_def = RealtimeFront(
-                config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
+                dict(config, compact_tokens=240000), dispatch_backend=dispatch,
+                on_speak=lambda text, **kw: speech.append((text, kw)),
                 can_speak_cb=lambda: speak_allowed[0],
                 t3_send_cb=AsyncMock(return_value={"ok": True, "title": "Architect", "delivery": "started"}),
                 on_event=lambda name, **kw: events.append((name, kw)))
@@ -2981,6 +3127,7 @@ async def _check():
                 spoken="Architect finished auditing Makase.", details="Full Makase audit.", source="batch",
                 on_delivered=lambda: delivered_marks.append("closed"))
             assert def_res["deferred"] and not delivered_marks and len(front_def._deferred_updates) == 1
+            assert events[-1][1]["why"] == ["recording"]
             speak_allowed[0] = True
             replies.append({"tool_calls": [call("send_to_t3_thread", thread_id="t1", machine="workstation-pc",
                                                 verbatim_words="Check status.")]})
@@ -2998,6 +3145,21 @@ async def _check():
             speak_allowed[0] = True
             flushed = await front_def.flush_deferred_updates()
             assert len(flushed) == 1 and speech[-1][0] == "Background handoff finished."
+            front_def.can_deliver_cb = lambda: False
+            front_def.on_speak_chunk = Mock()
+            replies.append([{"content": "Hold this. "}, {"content": "And this."}])
+            await front_def._on_backend_done("blocked", "Run task", {"ok": True, "summary": "Done."})
+            front_def.on_speak_chunk.assert_not_called()
+            assert len(front_def._deferred_updates) == 1 and "can_deliver_cb" in events[-1][1]["why"]
+            front_def.can_deliver_cb = lambda: not front_def.on_speak_chunk.called
+            await front_def.flush_deferred_updates()
+            assert speech[-1][0] == "Hold this. And this."
+            replies.append([{"content": "Start now. "}, {"content": "Wait here."}])
+            await front_def._on_backend_done("paused", "Run task", {"ok": True, "summary": "Done."})
+            front_def.on_speak_chunk.assert_called_once_with("Start now.", first=True, answer=True)
+            assert [item["spoken"] for item in front_def._deferred_updates] == ["Wait here."]
+            front_def.can_deliver_cb = front_def.on_speak_chunk = None
+            await front_def.flush_deferred_updates()
             # A silent reply releases held news without including it in the prompt.
             speak_allowed[0] = False
             await front_def.deliver_rook_update(spoken="News after PASS.")

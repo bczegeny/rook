@@ -122,7 +122,7 @@ pub struct Engine {
     drift: f32,
     peak: f32,
     still: u32,
-    pub(crate) throws: Vec<(orbit::PlanetId, u64)>,
+    pub(crate) throws: Vec<(orbit::PlanetId, u64, bool)>,
     viewport: Buffer,
     icon: Buffer,
     orbit_uniform: Buffer,
@@ -441,7 +441,7 @@ impl Engine {
     pub(crate) fn roster(&mut self, mut next: orbit::Orbit) {
         let old = &self.time.orbit;
         let remap = |i: usize| next.index(old.id(i));
-        self.throws.retain(|(id, _)| next.index(id).is_some());
+        self.throws.retain(|(id, _, _)| next.index(id).is_some());
         self.time.hover = self.time.hover.and_then(remap);
         let grains = next.grains(&self.templates);
         self.count = grains.len() as u32;
@@ -609,6 +609,7 @@ impl Engine {
                     .unwrap();
                 self.time.orbit.event(planet, 2., 0., angle(nearest));
             }
+            "report" => self.report(planet),
             _ => self.send(planet),
         }
     }
@@ -632,10 +633,34 @@ impl Engine {
             if self
                 .throws
                 .last()
-                .is_none_or(|&(_, tick)| tick != self.time.tick)
+                .is_none_or(|&(_, tick, inbound)| tick != self.time.tick || inbound)
             {
                 self.throws
-                    .push((self.time.orbit.id(target).clone(), self.time.tick));
+                    .push((self.time.orbit.id(target).clone(), self.time.tick, false));
+            }
+        }
+    }
+
+    pub fn report(&mut self, target: usize) {
+        if self.time.open() > 0.05 && target < self.time.orbit.len() {
+            if self.presence.pack.is_koi() {
+                let target_id = match self.time.orbit.id(target) {
+                    orbit::PlanetId::Thread(s) => s.clone(),
+                    orbit::PlanetId::Legacy(n) => n.to_string(),
+                };
+                let bounds = self.time.orbit.pond_bounds(f64::from(self.rest_y));
+                self.koi.trigger_report(target_id, bounds);
+                return;
+            }
+            let target_id = self.time.orbit.id(target);
+            let dup = self
+                .throws
+                .iter()
+                .rev()
+                .take(4)
+                .any(|(id, tick, inbound)| *inbound && id == target_id && self.time.tick - tick < 12);
+            if !dup {
+                self.throws.push((target_id.clone(), self.time.tick, true));
             }
         }
     }
@@ -762,7 +787,7 @@ impl Engine {
         let center = origin.unwrap_or([(width / 2) as f32, (cy * scale).round()]);
         let elapsed = self.time.tick as f64 / 60.;
         self.throws
-            .retain(|&(_, tick)| self.time.tick - tick < 255 && busy);
+            .retain(|&(_, tick, _)| self.time.tick - tick < 255 && busy);
         let mut label_count = 0;
         let mut count;
         let wave_age;
@@ -850,7 +875,7 @@ impl Engine {
                     self.count as f32,
                     wave_grains as f32,
                 ]);
-                for (id, tick) in &self.throws {
+                for (id, tick, inbound) in &self.throws {
                     let Some(target) = self.time.orbit.index(id) else {
                         continue;
                     };
@@ -859,8 +884,18 @@ impl Engine {
                         let mut send = [0.; 12];
                         send[0] = target as f32;
                         send[1] = age;
+                        send[2] = if *inbound { 1.0 } else { 0.0 };
                         bodies.push(send);
                         count += 72;
+                        if *inbound && age < 0.32 {
+                            // Subtle departure glow on the reporting planet while the inbound comet launches.
+                            let u = (age / 0.10).min(1.);
+                            let pulse = 1. + 0.55 * u * u * (3. - 2. * u) * (-age / 0.22).exp();
+                            bodies[target][3] *= pulse;
+                        }
+                        continue;
+                    }
+                    if *inbound {
                         continue;
                     }
                     let t = age - 0.75;

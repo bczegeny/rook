@@ -1573,7 +1573,7 @@ fn scene_snapshot_and_idempotent_effects() {
     assert_eq!(h.gpu.time.hover, Some(2));
     assert_eq!(
         h.gpu.throws,
-        [(crate::orbit::PlanetId::Thread("a".into()), h.gpu.time.tick)]
+        [(crate::orbit::PlanetId::Thread("a".into()), h.gpu.time.tick, false)]
     );
     let [x, y, ..] = h.gpu.time.orbit.bodies()[2];
     let mut id = [0u8; 8];
@@ -2791,9 +2791,10 @@ fn koi_pond_smooth_transitions_and_speaking_handoffs() {
         ("idle->listening", br#"{"cmd":"state","state":"listening"}"#, 45),
         ("listening->transcribing", br#"{"cmd":"state","state":"transcribing"}"#, 25),
         ("transcribing->thinking_twins", br#"{"cmd":"state","state":"thinking"}"#, 90),
-        ("twins->fountain", br#"{"cmd":"form","form":"lattice"}"#, 45),
-        ("fountain->lantern", br#"{"cmd":"form","form":"astrolabe"}"#, 45),
-        ("lantern->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
+        ("twins->pagoda", br#"{"cmd":"form","form":"lattice"}"#, 45),
+        ("pagoda->paper_orb", br#"{"cmd":"form","form":"astrolabe"}"#, 45),
+        ("paper_orb->current", br#"{"cmd":"state","state":"search"}"#, 45),
+        ("current->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
         ("speaking->result", br#"{"cmd":"form","form":"cloud"}"#, 45),
         ("result->waiting", br#"{"cmd":"state","state":"waiting"}"#, 45),
         ("waiting->error", br#"{"cmd":"state","state":"error"}"#, 45),
@@ -2894,4 +2895,95 @@ fn koi_pond_smooth_transitions_and_speaking_handoffs() {
     }
     let final_layout = Json::parse(h.layout().as_bytes()).unwrap();
     assert_eq!(final_layout["planets"].list().unwrap().len(), 2);
+
+    // 4. Inbound report comet from an active koi fires back to Rook without removing the koi.
+    h.command(br#"{"cmd":"effect","event_id":13,"effect":"report","thread_id":"t-bound"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    assert!(
+        h.gpu.koi.has_flight(),
+        "inbound report on active koi must fire a return stone/pulse back to Rook"
+    );
+    let after_report = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(
+        after_report["planets"].list().unwrap().len(),
+        2,
+        "inbound report must never remove the reporting koi from orbit"
+    );
+
+    // 5. R3 Twilight Surface Breach: completing and dropping a koi retains its breach ring until finished.
+    h.command(br#"{"cmd":"effect","event_id":14,"effect":"complete","thread_id":"t-speak-launch"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    // Remove t-speak-launch from roster immediately: R3 breach must stay alive until completion (~3.2s).
+    h.command(br#"{"cmd":"snapshot","revision":3,"mode":"overlay","threads":[{"id":"t-bound","size":1.0,"family":1,"seed":7,"moons":[],"name_half":28.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false}}"#).unwrap();
+    for _ in 0..70 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    assert!(
+        h.gpu.koi.agents.len() == 2,
+        "R3 breach koi must finish its surface breach before disappearing"
+    );
+    assert!(
+        h.gpu.koi.last_count() as usize <= crate::presence::MAX_GRAINS,
+        "R3 breach + meniscus ring must stay within MAX_GRAINS"
+    );
+    for _ in 0..160 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    assert_eq!(
+        h.gpu.koi.agents.len(),
+        1,
+        "departing koi should clear cleanly once R3 Twilight Surface Breach finishes"
+    );
+
+    // 6. Active work states (search/find/open/write/timer) route to L3 Banked Pond Current cleanly.
+    h.command(br#"{"cmd":"state","state":"search"}"#).unwrap();
+    for _ in 0..48 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let current_raw = read(&h.gpu, &h.gpu.rows);
+    let current_lit = bytemuck::cast_slice::<_, [f32; 12]>(&current_raw)[..crate::koi::common::COUNT]
+        .iter()
+        .filter(|r| r[2] > 0.05)
+        .count();
+    assert!(
+        current_lit > 800,
+        "L3 Banked Pond Current must draw visible koi and pond current (lit={current_lit})"
+    );
+}
+
+#[test]
+fn devs_inbound_report_comet_preserves_planet_in_overlay_and_peek() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let mut h = EngineHandle::new(&instance(), None, b"").expect("devs engine");
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"overlay","threads":[{"id":"p1","size":1.0,"family":1,"seed":3,"moons":[],"name_half":24.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false}}"#).unwrap();
+    for _ in 0..40 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    h.command(br#"{"cmd":"effect","event_id":1,"effect":"report","thread_id":"p1"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    assert!(
+        h.gpu.throws.iter().any(|(id, _, inbound)| *inbound && *id == crate::orbit::PlanetId::Thread("p1".into())),
+        "Devs must launch an inbound comet (inbound=true) on report effect"
+    );
+    // Switch to Peek (crescent=true) and wait for the crescent transition to finish opening.
+    h.command(br#"{"cmd":"snapshot","revision":2,"mode":"peek","threads":[{"id":"p1","size":1.0,"family":1,"seed":3,"moons":[],"name_half":24.0,"status":"working"}],"orrery":{"want_open":true,"crescent":true}}"#).unwrap();
+    for _ in 0..180 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        if h.gpu.time.orbit.crescent && h.gpu.time.open() == 1.0 {
+            break;
+        }
+    }
+    assert!(h.gpu.time.orbit.crescent && h.gpu.time.open() > 0.5);
+    h.command(br#"{"cmd":"effect","event_id":2,"effect":"report","thread_id":"p1"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let layout = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(layout["planets"].list().unwrap().len(), 1, "planet must remain in Peek orbit on report");
+    assert!(
+        h.gpu.throws.iter().any(|(id, _, inbound)| *inbound && *id == crate::orbit::PlanetId::Thread("p1".into())),
+        "Peek must also launch an inbound comet on report"
+    );
 }

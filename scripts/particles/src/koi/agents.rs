@@ -1,5 +1,6 @@
 //! Live miniature koi and the bubbles that follow their tails.
 use super::common::*;
+use crate::presence::MAX_GRAINS;
 use std::sync::OnceLock;
 
 const MAX_AGENTS: usize = 16;
@@ -9,6 +10,10 @@ const SLOTS: usize = 384;
 const BUBBLE: usize = 48;
 const HISTORY: usize = 160;
 const SCALE: f64 = 0.48;
+const RETURN_DURATION: f64 = 3.2;
+const MENISCUS_COUNT: usize = 160;
+// The hero and up to three transient stones share the GPU pool.
+const AGENT_BUDGET: usize = MAX_GRAINS - COUNT - super::MAX_TRANSIENT_FLIGHTS * 560;
 
 #[derive(Clone, Debug)]
 pub struct AgentSpec {
@@ -159,6 +164,17 @@ fn template() -> &'static Template {
             sample(Part::Fan, 20, side);
             sample(Part::Pelvic, 5, side);
             sample(Part::Tail, 33, side);
+        }
+        // Break the regular spacing once in the swimmer's own coordinates.
+        for (j, g) in result.fish.iter_mut().enumerate() {
+            if matches!(g.part, Part::Eye | Part::Barbel | Part::Lip) {
+                continue;
+            }
+            let (sin, cos) = (TAU * fract(0.61803398875 * j as f64)).sin_cos();
+            let jitter = 2.25 * noise_hash(j as u32 + 481).sqrt();
+            let offset = V::new(cos, 0.72 * sin, noise_hash(j as u32 + 82) - 0.5);
+            g.p = g.p.add(offset.scale(jitter));
+            g.power *= 0.51 + 0.97 * noise_hash(j as u32 + 437);
         }
         for j in ANATOMY..SLOTS {
             let u = (j - ANATOMY) as f64 + 0.5;
@@ -388,6 +404,23 @@ impl PondBounds {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Birth {
+    age: f64,
+    landing_pitch: f64,
+}
+
+#[derive(Default)]
+struct ReturnState {
+    age: f64,
+    departing: bool,
+    breach_anchor: Option<V>,
+}
+
+fn window(t: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    ease((t - a) / (b - a)) * ease((d - t) / (d - c))
+}
+
 struct Swimmer {
     spec: AgentSpec,
     lane_slot: usize,
@@ -405,9 +438,9 @@ struct Swimmer {
     pace: f64,
     spawn_age: f64,
     spawn_delay: f64,
-    birth: Option<(V, f64)>,
+    birth: Option<Birth>,
     hit: Option<f64>,
-    returning: Option<f64>,
+    returning: Option<ReturnState>,
     bubbles: [Bubble; CHILDREN],
     start: usize,
 }
@@ -474,10 +507,24 @@ impl Swimmer {
     }
 
     fn speed(&self) -> f64 {
-        14.6 + 2.8 * noise_hash(self.spec.seed) + 0.55 * (0.87 * self.time + self.phase).sin()
+        if let Some(ret) = &self.returning {
+            return 16.0 + 19.0 * window(ret.age + 1.2, 1.27, 1.84, 2.68, 3.66);
+        }
+        let cruise =
+            14.6 + 2.8 * noise_hash(self.spec.seed) + 0.55 * (0.87 * self.time + self.phase).sin();
+        self.birth.map_or(cruise, |Birth { age, .. }| {
+            mix(
+                14.6 + 65.0 * (-2.1 * age).exp(),
+                cruise,
+                ramp(age, 2.07, 3.78),
+            )
+        })
     }
 
-    fn swim(&mut self, hover: bool, reduced: bool) {
+    fn swim(&mut self, bounds: &PondBounds, hover: bool, reduced: bool) {
+        if self.birth.is_some_and(|b| b.age == 0.0) {
+            return;
+        }
         self.pace = mix(
             self.pace,
             if hover { 0.12 } else { 1.0 },
@@ -495,13 +542,16 @@ impl Swimmer {
         } else {
             lane.right - old.x
         };
-        if self.turn.is_none() && room <= speed * duration * 0.39 + 1.0 {
+        if self.turn.is_none()
+            && self.birth.is_none_or(|b| b.age >= 0.35)
+            && room <= speed * duration * 0.39 + 1.0
+        {
             self.turn = Some(0.0);
         }
         let u = self
             .turn
             .map_or(0.0, |elapsed| sat((elapsed + dt) / duration));
-        let yaw = self.yaw + TAU * 0.5 * ease(u) + 0.14 * (0.76 * self.time + self.phase).sin();
+        let yaw = self.yaw + TAU * 0.5 * ease(u);
         if u >= 1.0 {
             self.yaw += TAU * 0.5;
             self.turn = None;
@@ -514,10 +564,30 @@ impl Swimmer {
             .clamp(-1.0, 1.0)
             .asin()
             .clamp(-0.45, 0.45);
-        let kick = self.hit.map_or(0.0, |hit| bell(hit - 0.62, 0.38))
-            + self.birth.map_or(0.0, |(_, age)| bell(age - 1.24, 0.29));
-        let bank = (-0.31 * sq((TAU * 0.5 * u).sin()) + 0.12 * kick).clamp(-0.44, 0.44);
-        let heading = Heading { yaw, pitch, bank };
+        let kick = self.hit.map_or(0.0, |hit| bell(hit - 0.62, 0.38));
+        let bank = -0.31 * sq((TAU * 0.5 * u).sin()) + 0.12 * kick;
+        let sway = 0.14 * (0.76 * self.time + self.phase).sin();
+        let mut heading = Heading {
+            yaw: yaw + sway,
+            pitch,
+            bank,
+        };
+        let mut lane_weight = 1.0;
+        if let Some(Birth { age, landing_pitch }) = self.birth {
+            let bend = ramp(age, 0.35, 2.68);
+            let settle = ramp(age, 2.07, 3.78);
+            heading.yaw = yaw + mix(0.13 * (2.3 * age).sin() * bend, sway, settle);
+            heading.pitch = mix(landing_pitch, mix(-0.089, pitch, settle), bend);
+            heading.bank = mix(-0.285 * (TAU * 0.5 * bend).sin(), bank, settle);
+            lane_weight = bend;
+        }
+        if let Some(ret) = &self.returning {
+            let rt = ret.age + 1.2;
+            heading.pitch = mix(heading.pitch, -0.407, window(rt, 1.32, 1.95, 2.36, 2.98))
+                + 0.12 * window(rt, 2.65, 3.32, 3.4, 4.08);
+            heading.bank -= 0.19 * window(rt, 1.35, 1.92, 2.25, 2.84);
+        }
+        debug_assert!(heading.orient(V::new(0.0, -1.0, 0.0)).y < -0.72);
         let mut step = heading.orient(V::new(-speed * dt, 0.0, 0.0));
         let room = if step.x < 0.0 {
             old.x - lane.left
@@ -525,11 +595,20 @@ impl Swimmer {
             lane.right - old.x
         };
         // Preserve cruise speed through depth as the head approaches an edge.
-        step.x *= ease(room / 12.0);
+        step.x *= mix(1.0, ease(room / 12.0), lane_weight);
+        if self.returning.is_some() || self.birth.is_some() {
+            let margin = 14.0 * bounds.scale;
+            let room = if step.y < 0.0 {
+                old.y - bounds.top
+            } else {
+                bounds.bottom - old.y
+            };
+            step.y *= ease((room - margin) / 12.0);
+        }
         step.z = step.z.signum() * (sq(speed * dt) - sq(step.x) - sq(step.y)).max(0.0).sqrt();
         let mut center = old.add(step);
         let clamped_x = bounded(center.x, lane.left, lane.right);
-        center.x = mix(center.x, clamped_x, 0.18);
+        center.x = mix(center.x, clamped_x, 0.18 * lane_weight);
         if reduced {
             self.y_base = lane.y;
             self.spawn_age = 2.0;
@@ -537,7 +616,13 @@ impl Swimmer {
             self.y_base += (lane.y - self.y_base) * (1.0 - (-2.5 * DT).exp());
             self.spawn_age = (self.spawn_age + DT).min(2.0);
         }
-        center.y = self.y_base + lane.rise * wave.sin();
+        if self.returning.is_none() {
+            let lane_y = self.y_base + lane.rise * wave.sin();
+            let follow = self.birth.map_or(1.0, |b| {
+                mix(1.0 - (-4.0 * DT).exp(), 1.0, ramp(b.age, 2.07, 3.78)) * lane_weight
+            });
+            center.y = mix(center.y, lane_y, follow);
+        }
         let shift = center.sub(old).sub(step);
         if shift.len2() > 4.0 {
             // A large resize moves the trail smoothly with its swimmer.
@@ -567,14 +652,10 @@ impl Swimmer {
         let speed = self.speed();
         let depth = center.z.clamp(-55.0, 55.0);
         let mut phase = TAU * self.time * 0.38 + self.phase + self.wave_offset;
-        let mut glow = 0.0;
-        let mut shine = 0.0;
         if let Some(hit) = self.hit {
             phase += 1.55 * ramp(hit, 0.0, 1.05);
-            glow = 1.15 * ramp(hit, 0.0, 0.12) * ramp(hit, 1.05, 0.73);
-            shine = 55.0 - 117.0 * hit;
         }
-        if let Some((_, age)) = self.birth {
+        if let Some(Birth { age, .. }) = self.birth {
             phase += 1.55 * ramp(age, 0.86, 1.63);
         }
         let mut eye = V::default();
@@ -593,9 +674,6 @@ impl Swimmer {
         {
             let rear = sat((p.x + 24.0) / 84.0);
             let beat = phase - 0.077 * p.x;
-            if glow > 0.0 {
-                power *= 1.0 + glow * bell(p.x - shine, 11.0);
-            }
             match part {
                 Part::Tail => {
                     p.y += (p.y - 1.0) * u * 0.105 * (beat - 0.7).sin();
@@ -748,30 +826,108 @@ impl Swimmer {
         p.y -= 1.5 * kf * (1.0 - turn) + 0.65 * (phase + 0.6).sin();
         p
     }
+}
 
-    fn emerge(&self, j: usize, row: &mut KoiState, aft: f64) {
-        let Some((source, age)) = self.birth else {
+fn emerge(row: &mut KoiState, j: usize, aft: f64, age: f64) {
+    let (delay, duration) = if j < ANATOMY {
+        (0.44 * aft, 0.42)
+    } else {
+        (1.14 + 0.22 * noise_hash(j as u32), 0.76)
+    };
+    let reveal = ramp(age, delay, delay + duration);
+    row.d *= reveal;
+    if j < ANATOMY {
+        row.d *= 1.0 + 0.23 * bell(age - delay - 0.4, 0.18);
+    }
+    row.z -= 0.48 * (1.0 - reveal);
+}
+
+impl ReturnState {
+    fn shimmer(&self, row: &mut KoiState, j: usize, aft: f64, center_y: f64) {
+        if self.age >= RETURN_DURATION {
+            row.d = 0.0;
+            return;
+        }
+        let rt = self.age + 1.2;
+        let air = j >= SLOTS;
+        let seed = noise_hash(j as u32 + 15);
+        let noise = noise_hash(j as u32 + 728);
+        let birth = if air {
+            if j >= SLOTS + BUBBLE { 3.10 } else { 2.86 }
+        } else {
+            2.47 + 0.64 * aft + 0.28 * (seed - 0.5)
+        };
+        let age = rt - birth;
+        let ridge = if air {
+            1.0
+        } else {
+            ease((center_y - row.y + 5.0) / 10.0)
+        };
+        row.d *= 1.0 + bell(age, 0.155) * (0.48 + 1.54 * ridge);
+        if age <= 0.0 {
+            return;
+        }
+        let q = TAU * noise;
+        let (sin, cos) = q.sin_cos();
+        let spread = age * (1.0 - (-4.0 * age).exp());
+        let r = if air {
+            16.0 * (1.0 - (-3.0 * spread).exp()) * (0.34 + 0.66 * seed)
+        } else {
+            spread * (5.0 + 15.0 * seed)
+        };
+        row.x += r * cos - spread * if air { 1.0 } else { 4.0 + 12.0 * seed };
+        row.y += r * sin * if air { 0.81 } else { 0.68 } - spread * if air { 12.0 } else { 4.0 }
+            + 2.0 * (6.0 * age + q).sin() * ease(age / 0.42);
+        row.z += 0.38 * sin * ease(age / 0.8);
+        let caustic =
+            0.18 + 0.82 * sq(0.5 + 0.5 * (8.0 * age + q + 2.0 * (0.19 * row.x).sin()).sin());
+        let end = birth + if air { 0.91 } else { 1.13 } + 0.62 * noise;
+        row.d = mix(row.d, (0.12 + 0.66 * sq(seed)) * caustic, ease(age / 0.53))
+            * (1.0 + 0.56 * bell(rt - 3.8, 0.39))
+            * (1.0 - ramp(rt, birth + 0.22, end.min(RETURN_DURATION + 1.2 - DT)));
+    }
+
+    fn meniscus(&self, open: f64, out: &mut Vec<KoiState>) {
+        let Some(anchor) = self.breach_anchor else {
             return;
         };
-        let seed = noise_hash(j as u32 + 956);
-        let salt2 = noise_hash(j as u32 + 713);
-        let a = TAU * fract(0.618034 * j as f64);
-        let home = ease((age - 0.04 - 0.42 * seed - 0.23 * aft) / 1.02);
-        let curl = 4.0 * home * (1.0 - home);
-        let center = self.history[self.head].center;
-        let scale = 1.0 + 0.085 * bell(age - 1.55, 0.18) - 0.018 * bell(age - 1.87, 0.15);
-        let dest = between(center, point(row), scale);
-        let axis = V::new(29.0, 11.0, 0.0);
-        let spine = source
-            .add(axis.scale(home))
-            .add(turn_xy(axis, TAU * 0.25).scale(0.11 * ((j % 3) as f64 - 1.0) * curl));
-        let band = turn_xy(axis, -TAU * 0.25).scale(0.85 + 0.12 * (3.0 * a).sin() + 0.09 * salt2);
-        let pos =
-            between(between(source, dest, home), spine, 0.84 * sq(curl)).add(band.scale(curl));
-        row.x = pos.x;
-        row.y = pos.y;
-        let drift = (0.06 + 0.22 * salt2) * (0.56 + 0.44 * sq((4.0 * a + home * 5.0).sin()));
-        row.d = mix(drift, row.d, ramp(home, 0.56, 1.0)) * ramp(home, 0.01, 0.32);
+        let elapsed = self.age - 0.90;
+        if elapsed >= 1.89 + 0.17 {
+            return;
+        }
+        for j in 0..MENISCUS_COUNT.min(AGENT_BUDGET.saturating_sub(out.len())) {
+            let j = j as u32;
+            let scatter = noise_hash(j + 571) + noise_hash(j + 2481) - 1.0;
+            let q = TAU * noise_hash(j + 1818);
+            let (sin, cos) = q.sin_cos();
+            let age = (elapsed - 0.17 * noise_hash(j + 3991)).max(0.0);
+            let u = sat(age / 1.98);
+            let r = (3.0 + 56.0 * (1.0 - (1.0 - u).powi(3)))
+                * (1.0 + 0.066 * (3.0 * q + 3.0 * u).sin() + 0.045 * (7.0 * q - 4.0 * u).sin())
+                + scatter * (6.0 + 20.0 * u);
+            let depth = 0.42 + 0.58 * (0.5 + 0.5 * sin);
+            let caustic =
+                0.09 + 0.91 * sq(0.5 + 0.5 * (5.0 * q + 4.0 * u + (2.0 * q - 3.0 * u).sin()).cos());
+            let light = 1.35
+                * caustic
+                * depth
+                * (1.0 - 0.77 * sq(scatter))
+                * ease(age / 0.26)
+                * (1.0 - ramp(age, 0.21, 1.89));
+            let drift = (noise_hash(j + 4071) - 0.5) * (3.4 + 7.0 * u);
+            let mut row = KoiState::simple(
+                anchor.x + r * cos - age * 8.0,
+                anchor.y + 0.26 * r * sin + drift,
+                0.0,
+                0.0,
+                light * open,
+                0.32 * sin,
+                if j % 5 == 0 { 2 } else { 1 },
+            );
+            row.mode = MODE_AGENT_KOI;
+            row.rad_scale = 0.95;
+            out.push(row);
+        }
     }
 }
 
@@ -832,6 +988,8 @@ fn push_clear(p: &mut V, q: V, gap: f64) {
 #[derive(Default)]
 pub struct AgentPond {
     school: Vec<Swimmer>,
+    roster_len: usize,
+    smooth_scale: f64,
     bounds: Option<PondBounds>,
     open: f64,
 }
@@ -851,32 +1009,39 @@ impl AgentPond {
         let mut used = [false; MAX_AGENTS];
         // Preserve stable lane_slot for every existing swimmer first so roster churn never teleports koi.
         for spec in specs.iter().take(count) {
-            if let Some(prev) = old.iter().find(|a| a.spec.id == spec.id) {
-                if prev.lane_slot < MAX_AGENTS {
-                    used[prev.lane_slot] = true;
-                }
+            if let Some(prev) = old[..self.roster_len].iter().find(|a| a.spec.id == spec.id) {
+                used[prev.lane_slot] = true;
             }
         }
+        self.roster_len = count;
         self.school.reserve(count);
+        let mut free = used
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &taken)| (!taken).then_some(i));
         let mut new_batch = 0usize;
         for spec in specs.iter().take(count) {
             let mut spec = spec.clone();
             spec.children = spec.children.min(CHILDREN);
             let swimmer = if let Some(index) = old.iter().position(|a| a.spec.id == spec.id) {
                 let mut swimmer = old.swap_remove(index);
-                if swimmer.spec.landed && !spec.landed {
+                if let Some(ret) = &mut swimmer.returning
+                    && ret.departing
+                {
+                    swimmer.lane_slot = free.next().unwrap();
+                    ret.departing = false;
+                }
+                if !spec.landed && (swimmer.spec.landed || swimmer.returning.is_some()) {
                     swimmer.returning = None;
+                    swimmer.spawn_age = 0.0;
+                    swimmer.spawn_delay = 0.0;
                 }
                 swimmer.bubbles[spec.children..].fill(Bubble::default());
                 swimmer.spec = spec;
                 swimmer.lane = bounds.lane(swimmer.lane_slot, count.max(swimmer.lane_slot + 1));
                 swimmer
             } else {
-                let slot = used
-                    .iter()
-                    .position(|&taken| !taken)
-                    .unwrap_or(self.school.len().min(MAX_AGENTS - 1));
-                used[slot] = true;
+                let slot = free.next().unwrap();
                 let lane = bounds.lane(slot, count.max(slot + 1));
                 // Stagger organic entrance slightly when multiple agents arrive in one snapshot.
                 let delay = 0.08 * new_batch as f64;
@@ -885,33 +1050,100 @@ impl AgentPond {
             };
             self.school.push(swimmer);
         }
+        // Keep orbit indices stable. Removed swimmers finish behind the active roster.
+        for mut swimmer in old {
+            if let Some(ret) = &mut swimmer.returning
+                && ret.age < RETURN_DURATION
+            {
+                ret.departing = true;
+                self.school.push(swimmer);
+            }
+        }
         self.bounds = Some(*bounds);
     }
 
     pub fn is_established(&self, id: &str) -> bool {
-        self.school
-            .iter()
-            .any(|a| a.spec.id == id && a.returning.is_none() && a.birth.is_none() && a.spawn_age > 0.35)
+        self.school.iter().any(|a| {
+            a.spec.id == id
+                && !a.spec.landed
+                && a.returning.is_none()
+                && a.birth.is_none_or(|b| b.age >= 3.4)
+                && a.spawn_age > 0.35
+        })
     }
 
-    pub fn trigger_birth(&mut self, id: &str, plunge_pos: V) {
-        if let Some(a) = self.school.iter_mut().find(|a| a.spec.id == id) {
-            a.birth = Some((plunge_pos, 0.0));
+    fn target_scale(&self, bounds: &PondBounds) -> f64 {
+        let mut density = self.roster_len.max(1) as f64;
+        if bounds.peek {
+            density *= TAU / bounds.span.clamp(0.1, TAU);
+        }
+        SCALE * bounds.scale.clamp(0.35, 1.0) * (8.0 / density).sqrt().clamp(0.53, 1.0)
+    }
+
+    pub fn trigger_birth(&mut self, id: &str, plunge_pos: V, impact_dir: V) {
+        if self.smooth_scale == 0.0
+            && let Some(bounds) = self.bounds
+        {
+            self.smooth_scale = self.target_scale(&bounds);
+        }
+        if let Some(a) = self.school[..self.roster_len]
+            .iter_mut()
+            .find(|a| a.spec.id == id)
+        {
+            let forward = if impact_dir.len2() < 0.001 {
+                V::new(if a.lane_slot % 4 < 2 { -1.0 } else { 1.0 }, 0.0, 0.0)
+            } else {
+                impact_dir.unit2()
+            };
+            a.yaw = if forward.x <= 0.0 { 0.0 } else { TAU * 0.5 };
+            let landing_pitch = forward
+                .y
+                .atan2(forward.x.abs().max(0.25))
+                .clamp(-0.44, 0.44);
+            let heading = Heading {
+                yaw: a.yaw,
+                pitch: landing_pitch,
+                bank: 0.0,
+            };
+            let direction = heading.orient(V::new(-1.0, 0.0, 0.0));
+            let start = plunge_pos.sub(direction.scale(52.0 * self.smooth_scale));
+            a.birth = Some(Birth {
+                age: 0.0,
+                landing_pitch,
+            });
             a.spawn_age = 2.0;
             a.spawn_delay = 0.0;
             a.returning = None;
+            a.hit = None;
+            a.turn = None;
+            a.pace = 1.0;
+            a.velocity = direction.scale(a.speed());
+            a.bubbles.fill(Bubble::default());
+            a.initialized = true;
+            for lag in 0..HISTORY {
+                let center = start.sub(a.velocity.scale(lag as f64 * DT));
+                a.history[(a.head + HISTORY - lag) % HISTORY] = Sample {
+                    center,
+                    heading,
+                    notch: center.sub(direction.scale(56.0 * self.smooth_scale)),
+                };
+            }
         }
     }
 
     pub fn trigger_receive(&mut self, id: &str) {
-        if let Some(a) = self.school.iter_mut().find(|a| a.spec.id == id) {
+        if let Some(a) = self
+            .school
+            .iter_mut()
+            .find(|a| a.spec.id == id && a.returning.is_none())
+        {
             a.hit = Some(0.0);
         }
     }
 
     pub fn trigger_return(&mut self, id: &str) {
         if let Some(a) = self.school.iter_mut().find(|a| a.spec.id == id) {
-            a.returning.get_or_insert(0.0);
+            a.returning.get_or_insert_with(ReturnState::default);
         }
     }
 
@@ -928,7 +1160,7 @@ impl AgentPond {
         if let Some((p, _)) = self.target_state(id) {
             return p;
         }
-        let i = self.len().min(MAX_AGENTS - 1);
+        let i = self.roster_len.min(MAX_AGENTS - 1);
         let lane = bounds.lane(i, i + 1);
         V::new((lane.left + lane.right) * 0.5, lane.y, 0.0)
     }
@@ -940,7 +1172,7 @@ impl AgentPond {
         hero: &[KoiState; COUNT],
         rows: &[KoiState],
     ) {
-        for i in 0..self.len() {
+        for i in 0..self.roster_len {
             let a = &self.school[i];
             let tail = a.history[a.head].notch;
             let body = &rows[a.start..a.start + ANATOMY];
@@ -970,7 +1202,7 @@ impl AgentPond {
                 let mut measure = |row: &KoiState| {
                     nearest = nearest.min(sq(row.x - p.x) + sq(row.y - p.y));
                 };
-                for (j, other) in self.school.iter().enumerate() {
+                for (j, other) in self.school[..self.roster_len].iter().enumerate() {
                     let center = other.history[other.head].center;
                     if j != i
                         && (p.x - center.x).abs() < radius / 0.437 + 35.0
@@ -999,7 +1231,7 @@ impl AgentPond {
                 if p.sub(fin).len2() > limit {
                     p = fin.add(p.sub(fin).unit2().scale(limit));
                 }
-                for other in &self.school {
+                for other in &self.school[..self.roster_len] {
                     let c = other.history[other.head].center;
                     if (p.x - c.x).abs() < 45.0 && (p.y - c.y).abs() < 35.0 {
                         for row in &rows[other.start..other.start + ANATOMY] {
@@ -1037,7 +1269,7 @@ impl AgentPond {
     fn separate(&mut self, bounds: &PondBounds, hero: &[KoiState; COUNT], rows: &[KoiState]) {
         let mut centers = [V::default(); MAX_AGENTS * CHILDREN];
         let mut n = 0;
-        for a in &self.school {
+        for a in &self.school[..self.roster_len] {
             for b in &a.bubbles[..a.spec.children] {
                 let delta = b.pos.sub(b.previous);
                 centers[n] = if b.settled {
@@ -1055,7 +1287,7 @@ impl AgentPond {
             let mut moved = false;
             for i in 0..n {
                 let mut p = centers[i];
-                for other in &self.school {
+                for other in &self.school[..self.roster_len] {
                     let c = other.history[other.head].center;
                     if (p.x - c.x).abs() < 45.0 && (p.y - c.y).abs() < 35.0 {
                         for row in &rows[other.start..other.start + ANATOMY] {
@@ -1102,7 +1334,7 @@ impl AgentPond {
                 {
                     return false;
                 }
-                for a in &self.school {
+                for a in &self.school[..self.roster_len] {
                     let c = a.history[a.head].center;
                     if (p.x - c.x).abs() < 45.0
                         && (p.y - c.y).abs() < 35.0
@@ -1134,7 +1366,7 @@ impl AgentPond {
             }
         }
         let mut cursor = 0;
-        for a in &mut self.school {
+        for a in &mut self.school[..self.roster_len] {
             for b in &mut a.bubbles[..a.spec.children] {
                 b.pos = centers[cursor];
                 b.settled = true;
@@ -1156,56 +1388,81 @@ impl AgentPond {
         out: &mut Vec<KoiState>,
     ) {
         self.open = sat(open);
-        let count = self.len();
-        if count == 0 {
+        let count = self.roster_len;
+        if self.school.is_empty() {
             return;
         }
         let model = template();
-        let density = if bounds.peek {
-            count as f64 * TAU / bounds.span.clamp(0.1, TAU)
+        let target = self.target_scale(bounds);
+        self.smooth_scale = if reduced_motion || self.smooth_scale == 0.0 {
+            target
         } else {
-            count as f64
+            mix(self.smooth_scale, target, 1.0 - (-4.0 * DT).exp())
         };
-        let scale = SCALE * bounds.scale.clamp(0.35, 1.0) * (8.0 / density).sqrt().clamp(0.53, 1.0);
         let mut first = 0;
         let mut settle_bubbles = !reduced_motion || self.bounds != Some(*bounds);
         let mut labels = [[0.0; 3]; MAX_AGENTS];
+        let mut label_count = 0;
+        let mut rendered = 0;
         for (i, a) in self.school.iter_mut().enumerate() {
-            if self.bounds != Some(*bounds) {
+            if i < count && self.bounds != Some(*bounds) {
                 a.lane = bounds.lane(a.lane_slot, count.max(a.lane_slot + 1));
             }
             if reduced_motion {
                 a.birth = None;
                 a.hit = None;
-                if a.returning.is_some() {
-                    a.returning = Some(1.0);
-                }
             }
+            if let Some(ret) = &mut a.returning {
+                ret.age = if reduced_motion || ret.age + DT >= RETURN_DURATION - 1e-9 {
+                    RETURN_DURATION
+                } else {
+                    ret.age + DT
+                };
+            }
+            let end = out.len() + SLOTS + a.spec.children * BUBBLE;
+            if rendered != i || end > AGENT_BUDGET {
+                continue;
+            }
+            rendered += 1;
             a.swim(
-                !closing && hover_id == Some(a.spec.id.as_str()),
+                bounds,
+                a.returning.is_none() && !closing && hover_id == Some(a.spec.id.as_str()),
                 reduced_motion,
             );
             a.start = out.len();
-            out.resize(
-                a.start + SLOTS + a.spec.children * BUBBLE,
-                KoiState::default(),
-            );
-            a.pose(model, scale, &mut out[a.start..]);
+            out.resize(end, KoiState::default());
+            a.pose(model, self.smooth_scale, &mut out[a.start..]);
+            if let Some(ret) = &mut a.returning
+                && ret.age >= 0.90
+                && ret.breach_anchor.is_none()
+                && !reduced_motion
+            {
+                ret.breach_anchor = model
+                    .fish
+                    .iter()
+                    .zip(&out[a.start..end])
+                    .filter(|(g, _)| g.p.x < -27.0)
+                    .map(|(_, row)| point(row))
+                    .min_by(|p, q| p.y.total_cmp(&q.y));
+            }
             for k in 0..a.spec.children {
                 settle_bubbles |= !a.bubbles[k].ready;
                 let target = a.slipstream(k, first + k, bounds);
                 a.bubbles[k].follow(target, if reduced_motion { 0.0 } else { DT });
             }
             first += a.spec.children;
-            labels[i] = a.label(bounds);
+            if i < count && a.returning.as_ref().is_none_or(|r| r.age < 0.45) {
+                labels[label_count] = a.label(bounds);
+                label_count += 1;
+            }
         }
         self.bounds = Some(*bounds);
-        if first > 0 && settle_bubbles {
+        if rendered >= count && first > 0 && settle_bubbles {
             self.settle(model, bounds, hero_rows, out);
             self.separate(bounds, hero_rows, out);
         }
         first = 0;
-        for a in &mut self.school {
+        for a in &mut self.school[..rendered] {
             let rows = &mut out[a.start..a.start + SLOTS + a.spec.children * BUBBLE];
             for (k, chunk) in rows[SLOTS..].chunks_exact_mut(BUBBLE).enumerate() {
                 bubble(chunk, a.bubbles[k].pos, a.time, k, first + k);
@@ -1223,22 +1480,18 @@ impl AgentPond {
                     row.family_tone = 4.0 * a.spec.family as f32 + row.tone as f32 + 0.72;
                 }
                 if (ANATOMY..SLOTS).contains(&j) {
-                    for &[x, y, half] in &labels[..count] {
+                    for &[x, y, half] in &labels[..label_count] {
                         let dx = (row.x - x).abs() - half;
                         let dy = (row.y - y).abs() - 7.0;
                         row.d *= ease((dx.max(dy) - 1.0) / 6.0);
                     }
                 }
-                if let Some((_, age)) = a.birth {
-                    if j < SLOTS {
-                        let aft = model
-                            .fish
-                            .get(j)
-                            .map_or(1.0, |g| sat((g.p.x + 24.0) / 84.0));
-                        a.emerge(j, row, aft);
-                    } else {
-                        row.d *= ramp(age, 1.1, 1.65);
-                    }
+                let aft = model
+                    .fish
+                    .get(j)
+                    .map_or(1.0, |g| sat((g.p.x + 52.0) / 114.0));
+                if let Some(birth) = a.birth {
+                    emerge(row, j, aft, birth.age);
                 } else if a.spawn_age < a.spawn_delay + 0.72 {
                     // Organic water-emergence rise for newly synced agents (zero abrupt pop-in).
                     let age = (a.spawn_age - a.spawn_delay).max(0.0);
@@ -1263,7 +1516,21 @@ impl AgentPond {
                     row.x = bounded(row.x, bounds.left, bounds.right);
                     row.y = bounded(row.y, bounds.top, bounds.bottom);
                 }
-                // Fade cleanly into/out of dark water in place rather than rubber-banding into Rook.
+                if let Some(hit) = a.hit {
+                    if j < SLOTS {
+                        let surge = bell(hit - 0.48 * aft, 0.18);
+                        row.d *= 1.0 + 1.8 * surge;
+                        row.y -= surge;
+                    } else {
+                        let k = (j - SLOTS) / BUBBLE;
+                        let surge = bell(hit - 0.48 - 0.12 * k as f64, 0.18);
+                        row.d *= 1.0 + 2.6 * surge;
+                        row.y -= 2.5 * surge;
+                    }
+                }
+                if let Some(ret) = &a.returning {
+                    ret.shimmer(row, j, aft, a.history[a.head].center.y);
+                }
                 row.d *= progress;
             }
             if let Some(hit) = &mut a.hit {
@@ -1273,27 +1540,48 @@ impl AgentPond {
                     a.hit = None;
                 }
             }
-            if let Some((_, age)) = &mut a.birth {
+            if let Some(Birth { age, .. }) = &mut a.birth {
                 *age += DT;
-                if *age > 2.3 {
+                if *age >= 3.78 {
                     a.wave_offset += 1.55;
                     a.birth = None;
                 }
             }
-            if let Some(t) = &mut a.returning {
-                *t = (*t + DT).min(1.0);
+        }
+        // Keep the ring rows after every swimmer and its bubbles.
+        for a in &self.school[..rendered] {
+            if let Some(ret) = &a.returning {
+                ret.meniscus(self.open, out);
+            }
+        }
+        self.school.retain(|a| {
+            !a.returning
+                .as_ref()
+                .is_some_and(|r| r.departing && r.age >= RETURN_DURATION)
+        });
+    }
+
+    pub fn mask_pending(&self, pending: &[String], out: &mut [KoiState]) {
+        for a in &self.school[..self.roster_len] {
+            if pending.contains(&a.spec.id)
+                && let Some(rows) = out.get_mut(a.start..a.start + SLOTS + a.spec.children * BUBBLE)
+            {
+                for row in rows {
+                    row.d = 0.0;
+                }
             }
         }
     }
 
-    pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
+    pub fn hit(&self, x: f64, y: f64, exclude_ids: &[String]) -> Option<usize> {
         let _bounds = self.bounds.as_ref()?;
         let mut best = f64::INFINITY;
         let mut result = None;
         for (i, a) in self.school.iter().enumerate() {
             if a.returning.is_some()
                 || a.visible(self.open) < 0.5
-                || a.birth.is_some_and(|(_, age)| age < 0.8)
+                || a.birth.is_some_and(|b| b.age < 0.8)
+                || exclude_ids.contains(&a.spec.id)
             {
                 continue;
             }
@@ -1319,13 +1607,21 @@ impl AgentPond {
         self.school
             .iter()
             .enumerate()
+            .filter(|(_, a)| {
+                !a.returning
+                    .as_ref()
+                    .is_some_and(|r| r.departing && r.age > 0.45)
+            })
             .map(|(index, a)| {
                 let [x, y, half] = a.label(bounds);
                 let p = a.history[a.head].center;
                 let k = a.visible(open);
                 let hover = hover_id == Some(a.spec.id.as_str());
-                let alpha =
-                    ramp(k, 0.58, 1.0) * a.birth.map_or(1.0, |(_, age)| ramp(age, 0.87, 1.42));
+                let alpha = ramp(k, 0.58, 1.0)
+                    * a.birth.map_or(1.0, |b| ramp(b.age, 0.87, 1.42))
+                    * a.returning
+                        .as_ref()
+                        .map_or(1.0, |r| 1.0 - ramp(r.age, 0.0, 0.45));
                 AgentPlacement {
                     id: a.spec.id.clone(),
                     index,
@@ -1352,7 +1648,7 @@ impl Swimmer {
         } else {
             ease((self.spawn_age - self.spawn_delay) / 0.58)
         };
-        sat(open) * appear * (1.0 - ease(self.returning.unwrap_or(0.0)))
+        sat(open) * appear
     }
 
     fn label(&self, bounds: &PondBounds) -> [f64; 3] {

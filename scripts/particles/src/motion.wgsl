@@ -276,19 +276,23 @@ fn world(s: Seed, b: Body) -> Particle {
                     vec4f(0,0,radius,base),vec4f(1,select(s.color.z,s.color.w,family),rank,0));
 }
 
-// Each in-flight send has its own record. Its 24-grain head and 48-grain tail follow the moving limb.
+// Each in-flight send or inbound update has its own record (send.z > 0.5 = inbound from planet back to Rook).
+// Its 24-grain head and 48-grain tail follow the moving limb without disturbing the planet.
 fn comet(i: u32, slot: u32) -> Particle {
     let j = slot % 72u;
     let send = bodies[THROWS + slot/72u].place;
     let dest = u32(send.x);
+    let inbound = send.z > 0.5;
     let b = bodies[dest].place;
     let side = select(-1.0,1.0,b.x >= 0.0);
-    let start = vec2f(side*9.0*icon.loop_scale,select(icon.rest_y,icon.form_y,icon.mode.y > 0.0));
-    let d = b.xy-start;
-    var mid = start + vec2f(side*max(70.0*lane.scale,0.5*length(d)),0) + 0.25*d;
+    let rook_pt = vec2f(side*9.0*icon.loop_scale,select(icon.rest_y,icon.form_y,icon.mode.y > 0.0));
+    let d = b.xy-rook_pt;
+    var mid = rook_pt + vec2f(side*max(70.0*lane.scale,0.5*length(d)),0) + 0.25*d;
     let reach = 346.0 * lane.scale - 8.0;
     mid.x = clamp(mid.x, lane.fit_origin.x-reach, lane.fit_origin.x+reach);
-    let end = b.xy-normalize(b.xy-mid)*b.z;
+    let limb = b.xy-normalize(b.xy-mid)*b.z;
+    let start = select(rook_pt, limb, inbound);
+    let end = select(limb, rook_pt, inbound);
     let t = send.y;
     let tail = j >= 24u;
     let k = select(f32(j)/24.0,(f32(j)-23.0)/48.0,tail);

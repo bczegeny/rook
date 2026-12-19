@@ -239,6 +239,7 @@ struct PendingEffect {
 enum EffectEvent {
     Launch { event_id: u64, thread_id: String },
     Send { event_id: u64, thread_id: String },
+    Report { event_id: u64, thread_id: String },
     Complete { event_id: u64, thread_id: String },
     Shimmer { event_id: u64, kind: Effect },
 }
@@ -259,6 +260,10 @@ impl EffectEvent {
                 thread_id: thread()?,
             },
             "send" => Self::Send {
+                event_id,
+                thread_id: thread()?,
+            },
+            "report" => Self::Report {
                 event_id,
                 thread_id: thread()?,
             },
@@ -284,6 +289,7 @@ impl EffectEvent {
         match self {
             Self::Launch { event_id, .. }
             | Self::Send { event_id, .. }
+            | Self::Report { event_id, .. }
             | Self::Complete { event_id, .. }
             | Self::Shimmer { event_id, .. } => *event_id,
         }
@@ -293,6 +299,7 @@ impl EffectEvent {
         match self {
             Self::Launch { thread_id, .. }
             | Self::Send { thread_id, .. }
+            | Self::Report { thread_id, .. }
             | Self::Complete { thread_id, .. } => Some(thread_id),
             Self::Shimmer { .. } => None,
         }
@@ -620,7 +627,7 @@ impl EngineHandle {
             let event = &pending.event;
             if g.scene_mode == SceneMode::Panel as u32
                 || g.time.tick - pending.queued_tick >= PENDING_TICKS
-                || !opened && matches!(event, EffectEvent::Send { .. })
+                || !opened && matches!(event, EffectEvent::Send { .. } | EffectEvent::Report { .. })
             {
                 return false;
             }
@@ -640,11 +647,17 @@ impl EngineHandle {
                         || g.time.orbit.crescent != g.time.want_crescent
                         || g.throws
                             .last()
-                            .is_some_and(|&(_, tick)| tick == g.time.tick)
+                            .is_some_and(|&(_, tick, inbound)| !inbound && tick == g.time.tick)
                     {
                         return true;
                     }
                     g.send(index);
+                }
+                EffectEvent::Report { .. } => {
+                    if g.time.open() <= 0.05 || g.time.orbit.crescent != g.time.want_crescent {
+                        return true;
+                    }
+                    g.report(index);
                 }
                 EffectEvent::Complete { .. } => g.planet_event("return", index),
                 EffectEvent::Shimmer { .. } => unreachable!(),
@@ -754,9 +767,12 @@ impl EngineHandle {
                     Some(index().filter(|i| *i < g.time.orbit.len())?)
                 };
             }
-            "throw" | "comet" | "bang" | "return" => {
+            "throw" | "comet" | "report" | "bang" | "return" => {
                 let i = index().filter(|i| *i < g.time.orbit.len())?;
                 if matches!(key, "throw" | "comet") && g.time.open() != 1. {
+                    return None;
+                }
+                if key == "report" && g.time.open() <= 0.05 {
                     return None;
                 }
                 if key == "bang" {

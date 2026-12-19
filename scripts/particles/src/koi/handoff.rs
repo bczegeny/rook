@@ -14,6 +14,7 @@ const TRANSIENT: usize = 320 + 3 * 80;
 pub enum HandoffKind {
     Launch,
     Send,
+    Report,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +22,7 @@ pub struct HandoffEvent {
     pub impacted: bool,
     pub finished: bool,
     pub impact_pos: V,
+    pub impact_dir: V,
 }
 
 pub struct HandoffFlight {
@@ -37,15 +39,19 @@ pub struct HandoffFlight {
 
 impl HandoffFlight {
     pub fn new(kind: HandoffKind, target_id: Option<String>, target_pos: V, hero_y: f64) -> Self {
-        let origin = V::new(0.0, hero_y, 0.0);
-        let target_pos = V::new(target_pos.x, target_pos.y, 0.0);
+        let (origin, target) = if kind == HandoffKind::Report {
+            // Inbound update comet flies from the active agent koi back to Rook's hero anchor.
+            (V::new(target_pos.x, target_pos.y, 0.0), V::new(0.0, hero_y, 0.0))
+        } else {
+            (V::new(0.0, hero_y, 0.0), V::new(target_pos.x, target_pos.y, 0.0))
+        };
         Self {
             kind,
             id: target_id,
             origin,
-            target: target_pos,
-            recipient: target_pos,
-            direction: (target_pos.y - hero_y).atan2(target_pos.x),
+            target,
+            recipient: target,
+            direction: (target.y - origin.y).atan2(target.x - origin.x),
             kisses: [origin; 3],
             tick: 0,
             previous: Vec::new(),
@@ -92,16 +98,38 @@ impl HandoffFlight {
         p
     }
 
+    pub fn impact_dir(&self) -> V {
+        let a = self.at(LAND - 0.08);
+        let b = self.at(LAND);
+        let d = V::new(b.x - a.x, b.y - a.y, 0.0);
+        if d.len2() > 1e-4 {
+            d.unit2()
+        } else {
+            let fallback = V::new(self.target.x - self.origin.x, self.target.y - self.origin.y, 0.0);
+            if fallback.len2() > 1e-4 {
+                fallback.unit2()
+            } else {
+                V::new(-1.0, 0.0, 0.0)
+            }
+        }
+    }
+
     fn advance(&mut self, live: Option<(V, V)>, count: usize) -> (Frame, HandoffEvent) {
         let t = self.tick as f64 / 60.0;
         if let Some((pos, velocity)) = live {
-            self.recipient = V::new(pos.x, pos.y, 0.0);
-            if velocity.len2() > 0.001 {
-                self.direction = velocity.y.atan2(velocity.x);
-            }
-            if t <= LAND {
-                self.target = pos.add(velocity.scale(LAND - t));
-                self.target.z = 0.0;
+            if self.kind == HandoffKind::Report {
+                if t <= FIRE {
+                    self.origin = V::new(pos.x, pos.y, 0.0);
+                }
+            } else {
+                self.recipient = V::new(pos.x, pos.y, 0.0);
+                if velocity.len2() > 0.001 {
+                    self.direction = velocity.y.atan2(velocity.x);
+                }
+                if t <= LAND {
+                    self.target = pos.add(velocity.scale(LAND - t));
+                    self.target.z = 0.0;
+                }
             }
         }
         // Once a kiss touches water, its center stays there even if the fish turns.
@@ -120,6 +148,7 @@ impl HandoffFlight {
                 impacted,
                 finished: !self.is_active(),
                 impact_pos: self.target,
+                impact_dir: self.impact_dir(),
             },
         )
     }
@@ -153,6 +182,7 @@ impl HandoffFlight {
     pub fn step_transient(
         &mut self,
         target_live: Option<(V, V)>,
+        hero_world: Option<&[KoiState; COUNT]>,
         out: &mut Vec<KoiState>,
     ) -> HandoffEvent {
         let (frame, event) = self.advance(target_live, TRANSIENT);
@@ -166,6 +196,18 @@ impl HandoffFlight {
                     CORE + (i - 320) * RING / 80
                 };
                 let mut row = frame.morph(self, i, j, None);
+                if self.kind != HandoffKind::Report {
+                    if let Some(hw) = hero_world {
+                        // Peel transient grains gently out of the live hero pose during windup.
+                        let peel = ramp(frame.t, 0.0, FORMED);
+                        if peel < 1.0 {
+                            let src = hw[(i * 811) % COUNT];
+                            row.x = mix(src.x, row.x, peel);
+                            row.y = mix(src.y, row.y, peel);
+                            row.z = mix(src.z, row.z, peel);
+                        }
+                    }
+                }
                 self.velocity(i, &mut row);
                 out.push(row);
             }
@@ -254,7 +296,8 @@ impl Frame {
     ) -> KoiState {
         let t = self.t;
         let age = t - LAND;
-        let send = f.kind == HandoffKind::Send;
+        let send = self.kind_is_steer(f.kind);
+        let report = f.kind == HandoffKind::Report;
         let seed = noise_hash(i as u32 + 473);
         let salt2 = noise_hash(i as u32 + 1127);
         let a = TAU * fract(j as f64 * 0.618033989);
@@ -341,10 +384,10 @@ impl Frame {
         if age >= 0.0 && !(CORE..CORE + 3 * RING).contains(&j) {
             let (sin, cos) = a.sin_cos();
             let u = sat(age / 1.45);
-            let radius = if send { 56.0 } else { 66.0 } * (1.0 - sq(1.0 - u));
+            let radius = if send { 36.0 } else if report { 44.0 } else { 66.0 } * (1.0 - sq(1.0 - u));
             let (band, gain) = match j {
-                0..400 => (1.0, 0.66),
-                400..680 => (0.77, 0.37),
+                0..400 => (1.0, if send { 0.34 } else { 0.66 }),
+                400..680 => (0.77, if send { 0.20 } else { 0.37 }),
                 _ => (0.18 + 0.79 * seed, 0.21),
             };
             let rr = radius
@@ -466,5 +509,10 @@ impl Frame {
             row.stone_or_crest = self.stone as f32;
         }
         row
+    }
+
+    #[inline]
+    fn kind_is_steer(&self, kind: HandoffKind) -> bool {
+        kind == HandoffKind::Send
     }
 }

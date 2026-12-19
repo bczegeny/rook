@@ -438,6 +438,7 @@ impl WaitingErrorState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.scene = None;
     }

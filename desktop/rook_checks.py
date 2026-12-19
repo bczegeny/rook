@@ -13363,6 +13363,62 @@ def check_journal():
             export.__globals__["ROOK_LOG"] = str(c.journal.file)
             assert export(seq - 1, 0, time.time())[1:3] == (seq, [])
         await front.close()
+        fresh("instant/fallback")
+        c = companion()
+        update_log = Mock()
+        front = c.realtime_front = realtime_front.RealtimeFront(
+            {}, dispatch_backend=c.submit_backend_handoff, on_speak=c.realtime_speak, on_event=update_log,
+            can_speak_cb=lambda: not c.is_listening(), can_deliver_cb=c.realtime_can_deliver,
+            delivery_blocks_cb=c.realtime_delivery_blocks)
+        c.recording, c.realtime_tasks = True, {asyncio.current_task()}
+        delivered = []
+        await front.deliver_rook_update(spoken="The build passed.", on_delivered=lambda: delivered.append("build"))
+        await front.deliver_rook_update(spoken="The tests passed.", on_delivered=lambda: delivered.append("tests"))
+        assert update_log.call_args.kwargs["why"] == ["recording", "realtime_tasks"]
+        c.recording = False
+        pending = front._deferred_updates.copy()
+        with patch.object(front, "handle_turn", return_value={"fallback": True, "error": "Timeout"}):
+            with patch.object(c.harness, "turn", fail_send), contextlib.suppress(OSError):
+                await c.handle_realtime_front("How did it go?")
+            assert not c.pending_turns and front._deferred_updates == pending
+            for failure in ("cut", "error", "uncovered", None):
+                await c.handle_realtime_front("How did it go?")
+                assert all(item["spoken"] in sent[-1] for item in pending) and not front._deferred_updates
+                answer = "Still checking.\n\nThe build passed." if failure == "uncovered" else "Yes. The build passed."
+                await agent(c, result(c, answer))
+                assert not delivered and c.voice_id
+                if failure == "cut":
+                    c.stop_voice()
+                else:
+                    await voice(c, error="Playback failed" if failure == "error" else None)
+                if failure:
+                    assert not delivered and front._deferred_updates == pending
+        assert delivered == ["build"] and front._deferred_updates == pending[1:]
+        c.realtime_tasks = set()
+        await front.flush_deferred_updates()
+        assert delivered == ["build"]
+        await voice(c)
+        assert delivered == ["build", "tests"]
+        await front.close()
+        # Planet stabilization: held subagents, child-wakeup gaps, and inbound updates stay working instead of flickering.
+        f_sub = {"id": "m/t-sub", "state": "working", "since": 100, "finished": None, "children": []}
+        f_gap = {"id": "m/t-gap", "state": "working", "since": 101, "finished": None, "children": [{"id": "c1"}]}
+        f_in = {"id": "m/t-in", "state": "working", "since": 102, "finished": None, "children": []}
+        f_done = {"id": "m/t-done", "state": "working", "since": 103, "finished": None, "children": []}
+        prev_f = {"m/t-sub": f_sub, "m/t-gap": f_gap, "m/t-in": f_in, "m/t-done": f_done}
+        landed_f = {k: {**v, "state": "landed", "finished": 200, "children": []} for k, v in prev_f.items()}
+        pending_land = {}
+        held = {"m/t-sub"}
+        pulses = {"m/t-in": 10.0}
+        s1 = stabilize_flights(prev_f, landed_f, held, pulses, pending_land, 11.0)
+        assert s1["m/t-done"]["state"] == "landed", "plain finished thread lands immediately"
+        assert all(s1[k]["state"] == "working" for k in ("m/t-sub", "m/t-gap", "m/t-in")), s1
+        s2 = stabilize_flights(s1, landed_f, held, pulses, pending_land, 14.2)
+        assert s2["m/t-sub"]["state"] == "working", "held subagent thread must never land"
+        assert s2["m/t-gap"]["state"] == "landed", "child-wakeup thread lands cleanly after 3.0s grace"
+        assert s2["m/t-in"]["state"] == "working", "recently pulsed thread holds through 4.5s update grace"
+        s3 = stabilize_flights(s2, landed_f, held, pulses, pending_land, 15.7)
+        assert s3["m/t-in"]["state"] == "landed", "pulsed thread lands once grace expires"
         sent.clear()
         # A restart during a recording: nothing to recover, and the owner hears that it was cut.
         fresh("recording")

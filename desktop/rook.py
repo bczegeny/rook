@@ -1071,6 +1071,44 @@ def flight_list(before, t3, herdr_rows, herdr_known, names, here, now):
     return dict(sorted(flights.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
 
 
+def stabilize_flights(before, current, held_fids, last_in_pulse, pending_land, now_mono,
+                      grace=3.0, pulse_grace=4.5):
+    """Prevent active planets from flickering out and respawning while waiting on subagents,
+    during brief child-to-parent wakeup gaps, or while Rook processes an inbound update."""
+    out = dict(current)
+    for fid, old in before.items():
+        if old.get("state") not in ("working", "asking"):
+            pending_land.pop(fid, None)
+            continue
+        cur = out.get(fid)
+        if cur is not None and cur.get("state") in ("working", "asking"):
+            pending_land.pop(fid, None)
+            continue
+        # Only stabilize transitions into landed (not explicit local-unknown drops where cur is None).
+        if cur is None:
+            pending_land.pop(fid, None)
+            continue
+        # Watcher explicitly knows this thread is still busy or waiting on subagents/held work.
+        if fid in held_fids:
+            pending_land.pop(fid, None)
+            out[fid] = {**old, "state": "working", "finished": None}
+            continue
+        recent_pulse = (now_mono - last_in_pulse.get(fid, -math.inf)) < 6.0
+        had_children = bool(old.get("children"))
+        if not recent_pulse and not had_children and fid not in pending_land:
+            continue
+        first = pending_land.setdefault(fid, now_mono)
+        hold_s = pulse_grace if recent_pulse else grace
+        if now_mono - first < hold_s:
+            out[fid] = {**old, "state": "working", "finished": None}
+        else:
+            pending_land.pop(fid, None)
+    for fid in list(pending_land):
+        if fid not in before:
+            pending_land.pop(fid, None)
+    return dict(sorted(out.items(), key=lambda item: (item[1]["since"] or 0, item[0])))
+
+
 async def messages(stream, private=False):
     """The JSON lines of a stream, of any length. A line that is not JSON goes to stderr, or with private (a line that
     may carry the owner's words or images) only its length does."""
@@ -3781,7 +3819,7 @@ class Companion:
                 timers_cb=self.realtime_list_timers,
                 on_speak_chunk=self.realtime_speak_chunk, initial_turns=initial_seed,
                 can_speak_cb=lambda: not self.is_listening(),
-                can_deliver_cb=self.realtime_can_deliver,
+                can_deliver_cb=self.realtime_can_deliver, delivery_blocks_cb=self.realtime_delivery_blocks,
                 on_status=lambda state, activity="": self.show(
                     state, **({"quiet": False} if state == "thinking" else {}), activity=activity
                 ) if not self.is_listening() else None,
@@ -5918,6 +5956,14 @@ class Companion:
                 f"last part of this turn, first. Then tell {pn('him')} in a sentence or two what still needs {pn('him')} "
                 f"from {'them' if count != 1 else 'it'}, first what needs {pn('him')}, then the updates. Say nothing "
                 "about what is already settled.") + "\n\n" + news_body(along_told, time.time()) + "\n"
+        deferred = []
+        if (self.realtime_front is not None and source in ("spoken", "typed") and not client
+                and not self.dark and self.speech_pause is None and self.voice and self.voice.returncode is None):
+            deferred = self.realtime_front._deferred_updates
+            if deferred:
+                now += ("\nThese updates have not played yet. Answer the request first. Include any relevant update "
+                        "verbatim in your spoken paragraph. The others will play separately.\n"
+                        + "\n".join("- " + item["spoken"] for item in deferred) + "\n")
         on_hold = self.held_items(seen.get("mail"), not client) if source in ("spoken", "typed") else []
         if on_hold or source in ("spoken", "typed") and "mail" in seen and seen["mail"] is None:  # Only when it says something.
             now += "\n" + relay.settings.render(  # Dark's own line above says what to do with them while dark.
@@ -5982,7 +6028,7 @@ class Companion:
             self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                               steer)
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
-            if exclusive or turn in self.front_relay_turns:
+            if exclusive or turn in self.front_relay_turns or deferred:
                 self.waiters.pop(turn, None)
                 self.pending_turns.discard(turn)
                 self.backend_silent_turns.discard(turn)
@@ -5998,6 +6044,8 @@ class Companion:
                 self.models_stamp, self.models_snapshot = models_before
             self.unheard({"turn": turn, "along": [*riding, *noted]}, remember=False)
             raise
+        if deferred:  # No await since the prompt snapshot. A failed send leaves the queue intact.
+            self.realtime_front._deferred_updates = []
         if digest_seq is not None:
             self.realtime_front.drain_backend_digest()
             if digest_seq:
@@ -6040,7 +6088,7 @@ class Companion:
                     self.stamp = None  # As for a turn nobody heard: its items wait for its news to come back.
             self.unmark()  # its news back. A merged one's own answer must sound before a press settles it.
         self.carry(carried, release=release, notices=owed[3] if owed else (), told=[] if release else checkin_ids,
-                   work_ids=work.finished_ids(text) if report is not None else ())
+                   work_ids=work.finished_ids(text) if report is not None else (), deferred=deferred)
         if riding:  # Heard to its end, it is told and counts one mention of each item, as a batch does.
             ids = item_ids(riding)
             self.carry(ids, ids[0] if len(riding) == 1 and ids else None, checkin=ids, along=riding, work_ids=along_work)
@@ -8448,8 +8496,8 @@ class Companion:
                 self.reveal_scene(self.staged, fallback=True)
             if message.get("error"):  # Playback failed: what the owner heard of it counts for nothing.
                 self.take_cut_note("failed", item_id)
-                if self.stamp and item_id in self.stamp.get("said", ()) and any(
-                        entry[1] in BATCHED for entry in (*self.stamp.get("along", ()), *self.stamp.get("news", ()))):
+                if self.stamp and item_id in self.stamp.get("said", ()) and (self.stamp.get("deferred") or any(
+                        entry[1] in BATCHED for entry in (*self.stamp.get("along", ()), *self.stamp.get("news", ())))):
                     self.stamp["speech_failed"] = True
                 self.unmark(said=False)
             was_playing = item_id in self.playing
@@ -8647,6 +8695,7 @@ class Companion:
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"debug_replay": self.debug_replay_on})  # Shift+left-click on the loop goes to Rook.
         self.flights_view, self.flights_sent = relay.settings.flights_view_in_force(saved)[0], None
+        self._last_in_pulse = {}
         colors = {"planet_colors": relay.settings.planet_colors_in_force(saved)[0] == "on"}
         if wake := getattr(self, "flights_wake", None):  # The flights task reads now, or stops reading.
             wake.set()
@@ -12332,9 +12381,16 @@ class Companion:
         error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
         return {"ok": result["ok"], "handoff_id": handoff_id, "summary": answer, "error": error}
 
+    def realtime_delivery_blocks(self):
+        audit_only = self.turn_source == "realtime_audit" and self.pending_turns == {self.latest_turn}
+        return [name for name, active in (
+            ("voice_id", self.voice_id), ("voice_texts", self.voice_texts), ("playing", self.playing),
+            ("dark", self.dark or self.dark_muted()), ("speech_pause", self.speech_pause is not None),
+            ("realtime_tasks", self.realtime_tasks), ("pending_turns", self.pending_turns and not audit_only)
+        ) if active]
+
     def realtime_can_deliver(self):
-        return not (self.voice_id or self.voice_texts or self.playing or self.dark or self.dark_muted()
-                    or self.speech_pause is not None or self.realtime_tasks or self.pending_turns)
+        return not self.realtime_delivery_blocks()
 
     def is_listening(self):
         return bool(self.talking() or self.recording or not self.capture_finished.is_set())
@@ -14475,6 +14531,15 @@ class Companion:
     def flight_pulse(self, flight, way):
         """Tell the overlay, at the moment it happens, that a message went out to a flight (way "out") or that its news
         was queued for Rook (way "in"). The overlay decides what to draw."""
+        if flight and way == "in":
+            now_m = time.monotonic()
+            pulses = getattr(self, "_last_in_pulse", None)
+            if pulses is None:
+                pulses = {}
+                self._last_in_pulse = pulses
+            pulses[flight] = now_m
+            if len(pulses) > 64:
+                self._last_in_pulse = {k: v for k, v in pulses.items() if now_m - v < 60.0}
         overlay = self.flights_surface()
         if flight and self.flights_view != "off" and overlay is not None:
             try:
@@ -14541,10 +14606,12 @@ class Companion:
         after each overlay start. Remote flights come from keep_remote_flights."""
         self.roster.flights_wake = self.flights_wake = asyncio.Event()
         flights, names, problem = {}, (None, {}), None
+        last_good_t3, pending_land = {}, {}
         while True:
             overlay = self.flights_surface()
             if self.flights_view == "off" or overlay is None:
                 flights = {}  # What ends while nothing shows never lands late as fresh news.
+                pending_land.clear()
                 await self.flights_wake.wait()
             else:
                 begun = time.monotonic()
@@ -14552,8 +14619,17 @@ class Companion:
                 if why != problem and why:
                     self.log("flights_unknown", machine=here, why=why)
                 problem, fresh, now = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS, time.time()
-                t3 = {machine: data if begun - at < 3 * watch.REMOTE_FLIGHT_SECONDS else None
-                      for machine, (at, data) in self.roster.flights.items()}
+                t3 = {}
+                for machine, (at, data) in self.roster.flights.items():
+                    if isinstance(data, list):
+                        last_good_t3[machine] = (at, data)
+                    if isinstance(data, list) and begun - at < 3 * watch.REMOTE_FLIGHT_SECONDS:
+                        t3[machine] = data
+                    elif (prev := last_good_t3.get(machine)) and begun - prev[0] < 3 * watch.REMOTE_FLIGHT_SECONDS:
+                        # Hold the last known remote roster across transient SSH timeouts so planets never vanish and respawn.
+                        t3[machine] = prev[1]
+                    else:
+                        t3[machine] = None
                 t3[here] = found
                 # Sync T3's auto-generated titles into the roster directory as soon as T3 writes them.
                 for mname, rows_t3 in t3.items():
@@ -14576,7 +14652,20 @@ class Companion:
                     if fid.startswith(watch.HERDR):
                         flights[fid] = flight
                         del self.launched[fid]
+                prev_flights = flights
                 flights = flight_list(flights, t3, rows, known, names[1], here, now)
+                held_fids = {
+                    flight_id(m, tid)
+                    for (m, tid), entry in self.watcher.entries.items()
+                    if entry.get("subagents") or entry.get("held") or entry.get("busy")
+                }
+                pulses = getattr(self, "_last_in_pulse", None)
+                if pulses is None:
+                    pulses = {}
+                    self._last_in_pulse = pulses
+                flights = stabilize_flights(
+                    prev_flights, flights, held_fids, pulses, pending_land, begun
+                )
                 for fid, (at, flight) in list((self.launched or {}).items()):
                     # A launch or wake's planet appears with the burst. Keep it until a read that began after it says
                     # whether it still runs (with a brief grace on local SQLite WAL lag so the wake read never drops it).
@@ -14805,7 +14894,7 @@ class Companion:
             await self.mail(record_pending, *seen, title=self.watched_title(source), listed=self.listed(source))
 
     def carry(self, ids, ask=None, release=False, notices=(), told=(), checkin=(), work_ids=(), along=(), news=(),
-              back=None):
+              back=None, deferred=()):
         """Count the mailbox items the turn just submitted carries as offered. ask is the item of a turn that is that
         one message alone. told holds check-in item ids whose delivered reminders or video-held updates close once the owner
         hears the whole answer. checkin holds a nudge's item, whose mention counts only once the owner hears it. Once the
@@ -14821,7 +14910,7 @@ class Companion:
             self.loop.create_task(self.mail(mailbox.offered, ids))
         if notices:
             self.journal_write("offered", list(notices))
-        if told or ask or release or notices or checkin or work_ids or along or news or back:
+        if told or ask or release or notices or checkin or work_ids or along or news or back or deferred:
             if self.stamp and self.stamp["turn"] in self.pending_turns:
                 self.stamp["turn"] = self.latest_turn
                 self.stamp["ask"] = self.stamp.get("ask") or ask
@@ -14838,6 +14927,8 @@ class Companion:
                 self.stamp = {"turn": self.latest_turn, "ask": ask, "release": release, "notices": list(notices),
                               "ids": told, "checkin": list(checkin), "work": list(work_ids), "along": list(along),
                               "news": list(news), "back": back}
+            if deferred:
+                self.stamp.setdefault("deferred", []).extend(deferred)
 
     def settle_stamp(self, completed, heard, quiet=False, retry_cut_news=False):
         """The turn with the stamp ended. heard says whether its answer is speech the owner can hear: not an error, not
@@ -14899,6 +14990,10 @@ class Companion:
             return
         if stamp and "turns" in stamp and self.voice_id is None and self.spoke_turn in stamp["turns"]:
             self.stamp = None
+            if deferred := stamp.pop("deferred", None):
+                heard = " ".join(text for item, (text, end) in self.reply_said.items()
+                                 if item in stamp.get("said", ()) and end == (text, "", ""))
+                self.realtime_front.settle_carried_updates(deferred, heard)
             self.close_stamp(stamp)
 
     def forget_cut_news(self, key):
@@ -14919,6 +15014,8 @@ class Companion:
         interrupt() and read_agent() for a turn cut or left unanswered, and a turn the harness failed to send. The news
         an unprompted turn told itself goes back the same way, unless quiet: an answer with nothing to say aloud used it
         up untold, so it is not given again. An explicit stop or silence then settles it, in settle_cut."""
+        if stamp and (deferred := stamp.pop("deferred", None)):
+            self.realtime_front.settle_carried_updates(deferred)
         morning_left = bool(stamp and (set(stamp.get("notices") or ()) & self.morning_ids))
         retry = []
         if stamp and quiet:

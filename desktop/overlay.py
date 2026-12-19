@@ -5239,7 +5239,14 @@ class FlightsState:
                     flock.land(fid, f["name"] or f["model"] or "New thread", flock.landed[fid].at)
                 continue
             if b is not None and b.finish_at is not None:
-                continue  # Still pouring into the loop: it is born again once it has gone (see step).
+                if now < b.finish_at:
+                    # A brief turn-gap finish had not started unwinding yet: cancel it so the planet stays smoothly.
+                    b.finish_at = None
+                    for y in b.young:
+                        if y.gone is not None and y.gone >= now:
+                            y.gone = None
+                else:
+                    continue  # Still pouring into the loop: it is born again once it has gone (see step).
             if b is None:
                 self._born(f, now, scene)
                 continue
@@ -5494,6 +5501,7 @@ class FlightsState:
             self.out_p = self.give_p = self.out = self.give = self.flock.open_k = 0.0
             self.flock.closing = False
             self.flock.throws.clear()
+            self.flock.reports.clear()
             self.flock.beams.clear()
             self.flock.shocks.clear()
             self.flock.ripples.clear()
@@ -5569,6 +5577,8 @@ class FlightsState:
                 self.flock.hits = [h for h in self.flock.hits if now < h[1] + familiars.SHIMMER_TIME]
             if self.flock.beams:  # And its spent pulses, as Familiars.step does.
                 self.flock.beams = [bm for bm in self.flock.beams if now < bm[1] + 1.5 * bm[3] + 0.1]
+            if self.flock.reports:
+                self.flock.reports = [rp for rp in self.flock.reports if now < rp[1] + familiars.THROW_HELD + familiars.SEND_LEAD]
             if self.settled:
                 return
             self.settled, self.measured = True, False
@@ -6049,6 +6059,12 @@ class Scene:
                 if fid and not existing["flight"]:
                     existing["flight"] = fid
                     existing["at"] = now
+                    waking_late = (
+                        (fid not in live or live[fid].finish_at is not None)
+                        and existing["outcome"] not in ("not-landed", "unknown")
+                    )
+                    if waking_late:
+                        existing["launch"] = True
                     if existing["outcome"] not in ("not-landed", "unknown"):
                         self.koi_handoff_until = max(self.koi_handoff_until, now + 4.5)
                 if entry.get("launch") is True:
@@ -12087,11 +12103,11 @@ class _ParticleEngine:
         if cmd == "manifest" or not v3 and cmd in ("carry", "mic_rms", "speech_level"):
             return self._send(cmd, **args)
         # Collect all state changes before the draw. Effects follow the revision that names their targets.
-        if cmd in ("throw", "bang", "return", "shimmer"):
+        if cmd in ("throw", "report", "bang", "return", "shimmer"):
             if not v3:
                 return self._send(cmd, **args)
             self.event_id += 1
-            effect = {"throw": "send", "bang": "launch", "return": "complete", "shimmer": "shimmer"}[cmd]
+            effect = {"throw": "send", "report": "report", "bang": "launch", "return": "complete", "shimmer": "shimmer"}[cmd]
             self.pending.append(dict(event_id=self.event_id, effect=effect, **args))
             return True
         if cmd in ("state", "activity", "form", "frame"):
@@ -12249,9 +12265,13 @@ class _ParticleEngine:
                 elif b.bang_at is not None:
                     due.add(("bang", tid, b.bang_at))
             due.update(("throw", tid, at) for tid, at in flock.throws if tid in ids and at <= scene.last)
+            due.update(("report", tid, at) for tid, at in flock.reports if tid in ids and at <= scene.last)
         for cmd, tid, at in sorted(due - self.events, key=lambda e: (e[2], e[1], e[0])):
             if not v3 and cmd == "throw" and self.layout.get("open") != 1:
                 due.remove((cmd, tid, at))  # Rust only accepts a throw once the orbit has fully opened.
+                continue
+            if cmd == "report" and not opened:
+                due.remove((cmd, tid, at))
                 continue
             if cmd == "bang" and not opened:
                 if v3:

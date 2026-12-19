@@ -1,13 +1,11 @@
-//! Twin koi, bamboo fountain and floating lantern from the six-second thinking cycle.
+//! Each thinking turn cycles through Dual Koi Current, Pagoda Lantern and Paper Orb.
 use super::common::*;
 use std::sync::OnceLock;
 
-const KOI: usize = 792;
+pub const KOI: usize = 792;
 const TICKS: usize = 360;
 const R: f64 = 33.5;
 const TILT: f64 = 0.65;
-const POND: f64 = 48.0;
-const REFLECTION_START: usize = 620 + 204 + 260 + 210 + 150;
 
 fn rand1(i: usize) -> f64 {
     noise_hash(i as u32 + 11041)
@@ -77,6 +75,44 @@ fn model() -> &'static [(Grain, f64); KOI] {
     })
 }
 
+/// The lead koi keeps its original sculpture slots during the split.
+pub fn twins_lead_slots() -> &'static [usize; COUNT] {
+    static SLOTS: OnceLock<[usize; COUNT]> = OnceLock::new();
+    SLOTS.get_or_init(|| {
+        let fish = &base_sculpture().fish;
+        let mut used = [false; COUNT];
+        let mut slots = [0; COUNT];
+        for (i, (g, _)) in model().iter().enumerate() {
+            let mut best = 0;
+            let mut distance = f64::INFINITY;
+            for (j, candidate) in fish.iter().enumerate() {
+                if used[j] || candidate.part != g.part {
+                    continue;
+                }
+                let v = g.p.sub(candidate.p);
+                let d = sq(v.x) + sq(v.y) + sq(v.z);
+                if d < distance {
+                    best = j;
+                    distance = d;
+                    if d == 0.0 {
+                        break;
+                    }
+                }
+            }
+            assert!(distance < 1e-8);
+            used[best] = true;
+            slots[i] = best;
+        }
+        for (slot, j) in slots[KOI..]
+            .iter_mut()
+            .zip((0..COUNT).filter(|&j| !used[j]))
+        {
+            *slot = j;
+        }
+        slots
+    })
+}
+
 #[derive(Default, Clone, Copy)]
 struct Sample {
     p: V,
@@ -85,50 +121,68 @@ struct Sample {
 }
 
 pub struct ThinkingState {
-    icon: Option<usize>,
-    tick: usize,
+    ticks: [Option<usize>; 3],
     frames: [Vec<Sample>; 3],
+    lanterns: [Vec<KoiState>; 2],
 }
 
 impl ThinkingState {
     pub fn new() -> Self {
         Self {
-            icon: None,
-            tick: 0,
+            ticks: [None; 3],
             frames: std::array::from_fn(|_| vec![Sample::default(); COUNT]),
+            lanterns: Default::default(),
         }
     }
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
-        self.icon = None;
+        self.ticks = [None; 3];
     }
     pub fn step(&mut self, icon: usize, reduced_motion: bool, out: &mut [KoiState; COUNT]) {
         let icon = icon % 3;
-        if self.icon != Some(icon) {
-            self.icon = Some(icon);
-            self.tick = 0;
+        let previous = self.ticks[icon];
+        let tick = previous.map_or(0, |t| (t + 1) % TICKS);
+        if icon != 0 {
+            let lantern = [Lantern::Pagoda, Lantern::Orb][icon - 1];
+            if reduced_motion {
+                out.copy_from_slice(lantern.settled());
+                for r in out {
+                    r.vx = 0.0;
+                    r.vy = 0.0;
+                }
+                return;
+            }
+            let frame = &mut self.lanterns[icon - 1];
+            if previous.is_none() {
+                frame.clone_from(lantern.settled());
+            } else {
+                lantern.step(tick, frame);
+            }
+            self.ticks[icon] = Some(tick);
+            out.copy_from_slice(frame);
+            return;
+        }
+        if previous.is_none() {
             let [prev, now, next] = &mut self.frames;
-            scene(icon, TICKS - 1, prev);
-            scene(icon, 0, now);
-            scene(icon, 1, next);
+            scene(TICKS - 1, prev);
+            scene(0, now);
+            scene(1, next);
+            self.ticks[0] = Some(0);
         } else if !reduced_motion {
             self.frames.rotate_left(1);
-            self.tick = (self.tick + 1) % TICKS;
-            scene(icon, (self.tick + 1) % TICKS, &mut self.frames[2]);
+            self.ticks[0] = Some(tick);
+            scene((tick + 1) % TICKS, &mut self.frames[2]);
         }
         let [prev, now, next] = &self.frames;
         for (i, dst) in out.iter_mut().enumerate() {
             let Sample { p, mut d, tone } = now[i];
             let mut vx = (next[i].p.x - prev[i].p.x) * 30.0;
             let mut vy = (next[i].p.y - prev[i].p.y) * 30.0;
-            if icon == 0 {
-                if i < 2 * KOI {
-                    d = (prev[i].d + 2.0 * d + next[i].d) * 0.25;
-                }
-                vx *= 0.52;
-                vy *= 0.52;
-            } else if icon == 2 && (REFLECTION_START..REFLECTION_START + 200).contains(&i) {
-                vy += 54.0 + 20.0 * jitter(i);
+            if i < 2 * KOI {
+                d = (prev[i].d + 2.0 * d + next[i].d) * 0.25;
             }
+            vx *= 0.52;
+            vy *= 0.52;
             if reduced_motion {
                 vx = 0.0;
                 vy = 0.0;
@@ -138,15 +192,11 @@ impl ThinkingState {
     }
 }
 
-fn scene(icon: usize, tick: usize, frame: &mut [Sample]) {
+fn scene(tick: usize, frame: &mut [Sample]) {
     let t = tick as f64 / 60.0;
     let f = TAU * t / 6.0;
-    match icon {
-        0 => twins(f, frame),
-        1 => fountain(t, f, frame),
-        _ => lantern(f, frame),
-    }
-    let drift = if icon == 0 { 0.14 } else { 0.23 };
+    twins(f, frame);
+    let drift = 0.14;
     // Salt has only 256 distinct values across all 1792 grains.
     let offsets: [_; 256] = std::array::from_fn(|i| {
         let (s, c) = (TAU * (i as f64 / 255.0) + f).sin_cos();
@@ -386,416 +436,337 @@ fn twins(f: f64, frame: &mut [Sample]) {
     }
 }
 
-fn angle(time: f64) -> f64 {
-    let x = 6.0 * fract(time / 6.0);
-    let mut degrees =
-        -21.0 + 13.0 * ramp(x, 0.08, 2.4) + 12.0 * ramp(x, 2.1, 2.94) + 36.0 * ramp(x, 2.73, 3.85)
-            - 61.0 * ramp(x, 4.39, 5.21);
-    let u = (x - 5.10).max(0.0);
-    degrees -= 5.0
-        * ramp(x, 4.92, 5.10)
-        * (-4.5 * u).exp()
-        * ((15.0 * u).cos() + 0.3 * (15.0 * u).sin())
-        * ramp(x, 6.0, 5.72);
-    degrees * TAU / 360.0
+// The study uses these IDs to offset the water phase.
+#[derive(Clone, Copy, PartialEq)]
+enum Lantern {
+    Orb = 0,
+    Pagoda = 2,
 }
-fn tube(a: f64, l: f64, u: f64, w: f64) -> V {
-    let r = l * a.cos() + u * a.sin();
-    V::new(
-        2.0 - 0.918 * r + 0.396 * w,
-        2.0 + l * a.sin() - u * a.cos(),
-        0.396 * r + 0.918 * w,
-    )
-}
-fn view(mut p: V) -> V {
-    rotate(&mut p.y, &mut p.z, -0.226);
-    p
-}
-fn fountain(t: f64, f: f64, frame: &mut [Sample]) {
-    let a = angle(t);
-    let mut i = 0;
-    let mut put = |p, d, tone| {
-        frame[i] = dust(view(p), d, tone, i);
-        i += 1;
-    };
-    // The diagonal cut exposes the inner wall above the water.
-    for j in 0..660 {
-        let (v, u) = (az(j) + 0.34 * jitter(j + 183)).sin_cos();
-        let mut r = 8.6 + 1.1 * jitter(j);
-        let lip = 39.0 - 6.8 * u;
-        let mut l = mix(-45.0, lip, q(j));
-        let sun = 0.16 + 0.8 * sq(sat(0.76 * u + 0.57 * v)) + 0.55 * u.abs().powf(5.0);
-        let mut d =
-            (0.22 + 0.53 * sun) * (0.58 + 0.8 * rand1(j + 43)) * if v < -0.26 { 0.34 } else { 1.0 };
-        let mut tone = if u > 0.64 {
-            2
-        } else if v > 0.1 {
-            1
-        } else {
-            0
+
+impl Lantern {
+    fn settled(self) -> &'static Vec<KoiState> {
+        static PAGODA: OnceLock<Vec<KoiState>> = OnceLock::new();
+        static ORB: OnceLock<Vec<KoiState>> = OnceLock::new();
+        let cache = match self {
+            Self::Pagoda => &PAGODA,
+            Self::Orb => &ORB,
         };
-        if (430..540).contains(&j) {
-            l = [-38.0, 1.0, 24.0][(j - 430) % 3] + 1.45 * jitter(j + 413);
-            r += 1.0;
-            d = 0.45 + 0.43 * sun;
-            tone = 2;
-        } else if j >= 540 {
-            let rim = j < 617;
-            l = lip
-                - if rim {
-                    0.85 * rand1(j)
-                } else {
-                    1.0 + rand1(j) * 6.0
-                };
-            r = if rim { 7.0 + 1.74 * q(j) } else { 6.85 };
-            d = if rim {
-                0.71 + 0.38 * sun
-            } else {
-                0.045 + 0.08 * sun
-            };
-            tone = if rim { 2 } else { 0 };
-        }
-        put(tube(a, l, r * u, r * v), d, tone);
-    }
-    for j in 0..176 {
-        let b = az(j) + 0.56 * jitter(j + 11);
-        let mut r = 4.65 + jitter(j);
-        let mut l = q(j);
-        if j >= 123 {
-            l = if j < 147 { 0.19 } else { 1.0 };
-            r += if j < 147 { 0.8 } else { -0.9 * q(j) };
-        }
-        let p = V::new(
-            -53.0 + 19.0 * l + 1.6 * b.sin(),
-            -48.0 + 4.0 * l + r * b.cos(),
-            -8.0 + 11.0 * l + r * b.sin(),
-        );
-        put(
-            p,
-            (0.35 + 0.41 * sq(b.cos())) * if j >= 123 { 1.24 } else { 1.0 },
-            if j >= 123 { 2 } else { 1 },
-        );
-    }
-    // Two posts hold the rocker. A third supports the spout.
-    for j in 0..322 {
-        let (v, u) = (TAU * rand1(j + 2700)).sin_cos();
-        let r = 3.7 * rand1(j + 3300).sqrt();
-        let side = if j % 2 == 1 { 1.0 } else { -1.0 };
-        let (p, d) = if j < 156 {
-            let h = -6.0 + (POND + 6.0) * ((j / 2) as f64 + 0.5 + jitter(j + 4500)) / 78.0;
-            let p = V::new(2.0 + 5.2 * side + r * u, h, 12.05 * side + r * v);
-            let mut d = (0.11 + 0.17 * rand1(j + 922)) * if side < 0.0 { 0.65 } else { 1.0 };
-            if (h - 32.0).abs() < 1.5 {
-                d *= 2.0;
+        cache.get_or_init(|| {
+            let mut frame = vec![KoiState::default(); COUNT];
+            // Run the preceding cycle and retain frame zero with its spring velocities.
+            for tick in 0..=TICKS {
+                self.step(tick % TICKS, &mut frame);
             }
-            (p, d)
-        } else if j < 274 {
-            let h = -48.0 + (POND + 48.0) * ((j - 156) as f64 + 0.5 + jitter(j + 4500)) / 118.0;
-            let p = V::new(-49.0 + 0.72 * r * u, h, -9.0 + 0.72 * r * v);
-            let mut d = 0.13 + 0.14 * rand1(j + 922);
-            if (h + 21.0).abs() < 1.6 || (h - 17.0).abs() < 1.6 {
-                d *= 2.0;
-            }
-            (p, d)
-        } else {
-            let w = if j < 292 {
-                mix(-17.0, 17.0, q(j))
+            frame
+        })
+    }
+
+    fn step(self, tick: usize, frame: &mut [KoiState]) {
+        let t = TAU * tick as f64 / TICKS as f64;
+        let yaw = if self == Self::Pagoda { 0.20 } else { 0.16 };
+        let mut scene = Scene {
+            icon: self,
+            n: 0,
+            t,
+            yaw: yaw * t.sin() + 0.024 * (2.0 * t + 0.3).sin(),
+            pitch: 0.223 + 0.027 * (t + 0.7).sin(),
+            roll: 0.034 * (t - 0.25).sin() + 0.004 * (2.0 * t + 0.4).sin(),
+            bob: 2.65 * (2.0 * t + 0.2).sin() + 0.4 * t.sin(),
+            sway: 1.56 * (t - 0.6).sin(),
+            flicker: 1.0
+                + 0.077 * (5.0 * t).sin()
+                + 0.046 * (9.0 * t + 0.8).cos()
+                + 0.032 * (14.0 * t).sin(),
+            frame,
+        };
+        match self {
+            Self::Pagoda => scene.pagoda(),
+            Self::Orb => scene.orb(),
+        }
+        scene.water();
+        assert_eq!(scene.n, COUNT);
+    }
+}
+
+fn polar(r: f64, h: f64, a: f64) -> V {
+    V::new(r * a.sin(), h, r * a.cos())
+}
+
+fn lantern_jitter(i: u32) -> f64 {
+    2.0 * noise_hash(i) - 1.0
+}
+
+fn gauss(i: u32) -> f64 {
+    (-2.0 * (1.0 - noise_hash(i + 2903)).ln()).sqrt() * (TAU * noise_hash(i + 5897)).cos()
+}
+
+struct Scene<'a> {
+    icon: Lantern,
+    n: usize,
+    t: f64,
+    yaw: f64,
+    pitch: f64,
+    roll: f64,
+    bob: f64,
+    sway: f64,
+    flicker: f64,
+    frame: &'a mut [KoiState],
+}
+
+impl Scene<'_> {
+    fn add(&mut self, mut p: V, power: f64, tone: u8, part: u8) {
+        if part < 3 {
+            rotate(&mut p.x, &mut p.z, -self.yaw);
+            p.y -= 27.0;
+            rotate(&mut p.x, &mut p.y, self.roll);
+            p.y += 27.0 + self.bob;
+            p.x += self.sway;
+        }
+        let angle = if part >= 3 { 0.239 } else { self.pitch };
+        rotate(&mut p.y, &mut p.z, angle);
+        let f = 320.0 / (320.0 - p.z);
+        let n = self.n as u32;
+        let b = salt(n);
+        let a = self.t + TAU * b;
+        let drift = if part == 4 { 0.055 } else { 0.13 };
+        let x = p.x * f + drift * a.cos();
+        let y = 23.0 - p.y * f + drift * a.sin();
+        let mut light = power
+            * if sparkle(n) { 0.32 } else { 1.22 - 0.46 * b }
+            * (0.87 + 0.24 * noise_hash(n + 120));
+        if n.wrapping_mul(2_654_435_761) % 100 < 14 {
+            light *= 0.96 + 0.31 * (2.0 * self.t + TAU * b).sin();
+        }
+        let r = &mut self.frame[self.n];
+        self.n += 1;
+        spring_step_1d(&mut r.x, &mut r.vx, x, 40.0);
+        spring_step_1d(&mut r.y, &mut r.vy, y, 40.0);
+        r.d += 0.28 * (light - r.d);
+        r.z += 0.28 * (p.z / 48.0 - r.z);
+        // The study fixes each grain's pigment at phase zero.
+        if self.t == 0.0 {
+            *r = KoiState::simple(r.x, r.y, r.vx, r.vy, r.d, r.z, tone);
+        }
+    }
+
+    fn ring_light(&self, a: f64) -> f64 {
+        0.35 + 0.65 * sat((a + self.yaw).cos() + 0.3)
+    }
+
+    fn ring(&mut self, count: usize, r: f64, h: f64, strength: f64, tone: u8) {
+        for _ in 0..count {
+            let n = self.n as u32;
+            let a = TAU * noise_hash(n);
+            let height = h + if self.icon == Lantern::Pagoda && h < 10.0 {
+                0.8 * gauss(n + 107)
             } else {
-                18.0
+                0.24 * noise_hash(n + 107)
             };
-            (
-                V::new(2.0 + 0.396 * w + 3.4 * u, 2.0 + 3.4 * v, 0.918 * w),
-                0.24 + 0.33 * sq(u) + 0.14 * v + 0.36,
-            )
-        };
-        put(p, d, if j >= 274 { 2 } else { 0 });
-    }
-    for j in 0..96 {
-        let b = az(j);
-        let u = q(j);
-        let r = (1.0 - u.powf(4.0)).sqrt() * (1.0 + 0.09 * (5.0 * b + u).cos());
-        let p = V::new(
-            37.0 + 20.0 * b.cos() * r,
-            POND - 21.0 * u.powf(0.30) + 2.0 * jitter(j + 340),
-            -16.0 + 10.0 * b.sin() * r,
-        );
-        put(
-            p,
-            (0.045 + 0.14 * u * u) * (0.35 + rand1(j + 81)),
-            u8::from(u > 0.81),
-        );
-    }
-    let target = 2.0 + 33.0 * a.tan() - 2.0 / a.cos();
-    for j in 0..84 {
-        let age = fract(7.0 * t / 6.0 + rand1(j + 960));
-        let k = (age / 0.55).min(1.0);
-        let u = if age < 0.55 {
-            0.21 * k + 0.79 * k * k
-        } else {
-            1.0 - ease((age - 0.55) / 0.45)
-        };
-        let p = V::new(
-            -33.0 + 5.5 * u.sqrt() + (2.0 + 2.0 * u) * jitter(j + 563),
-            mix(-42.0, target, u),
-            3.0 + 9.0 * u + 3.0 * jitter(j + 45),
-        );
-        let d = if age < 0.55 {
-            (0.08 + 0.53 * sq(rand1(j + 16))) * ramp(age, 0.55, 0.51)
-        } else {
-            0.0
-        };
-        put(p, d, 2);
-    }
-    // Each bead crosses the low lip, hits the pond and returns in darkness.
-    for j in 0..226 {
-        let emit = 3.27 + 1.10 * q(j);
-        let age = t - emit;
-        let w = 8.0 * jitter(j);
-        let l = 25.0 + 20.0 * jitter(j + 79);
-        let (p, d) = if age < 0.0 {
-            let fill = ramp(t, 0.05, emit - 0.24);
-            let u = -4.9 + 9.4 * fill + 1.5 * jitter(j + 18);
-            let launch = ramp(age, -0.35, 0.0);
-            let p = between(tube(a, l, u, w), tube(a, 43.0, -5.7, w * 0.65), launch);
-            (
-                p,
-                (0.009 + 0.18 * fill) * (0.6 + 0.63 * rand1(j + 1)) + 0.18 * launch,
-            )
-        } else {
-            let exit = tube(angle(emit), 43.0, -5.7, w * 0.65);
-            let run = 15.0 + 4.0 * rand1(j + 22);
-            let flight = ((25.0 + 950.0 * (POND - exit.y)).sqrt() - 5.0) / 475.0;
-            let k = age.min(flight);
-            let mut p = exit.add(V::new(
-                -run * k / flight,
-                5.0 * k + 237.5 * k * k,
-                5.0 * k / flight,
-            ));
-            let splash = sat((age - flight) / 0.38);
-            p = p.add(V::new(
-                6.0 * az(j).cos() * splash,
-                -(8.0 + 17.0 * rand1(j)) * splash * (1.0 - splash),
-                9.0 * az(j).sin() * splash,
-            ));
-            let mut d = (0.28 + 0.48 * rand1(j)) * ramp(splash, 1.0, 0.02);
-            p = between(
-                p,
-                tube(a, l, -4.9 + 1.5 * jitter(j + 18), w),
-                ramp(t, 5.27, 6.0),
+            self.add(
+                polar(r + 0.6 * gauss(n), height, a),
+                strength * self.ring_light(a),
+                tone,
+                2,
             );
-            d += 0.009 * (0.6 + 0.63 * rand1(j + 1)) * ramp(t, 5.65, 6.0);
-            (p, d)
-        };
-        put(p, d, 2);
+        }
     }
-    for j in 0..228 {
-        let b = az(j);
-        let (p, energy) = if j < 88 {
-            let r = 46.0 + 8.0 * jitter(j) + 1.3 * (3.0 * b + f).sin();
-            (
-                V::new(
-                    r * b.cos(),
-                    POND + 0.6 * (4.0 * b - f).cos(),
-                    r * 0.77 * b.sin(),
-                ),
-                0.07 + 0.15 * sq((b * 3.0 + 2.0 * f).cos()),
-            )
-        } else {
-            let k = j % 3;
-            let age = 6.0 * fract((t - [3.60, 4.04, 5.10][k]) / 6.0);
-            let u = sat(age / 1.56);
-            let r = 2.0
-                + if k == 2 { 19.0 } else { 15.0 } * (1.0 - sq(1.0 - u)) * ramp(age, 2.0, 1.55)
-                + 1.8 * jitter(j);
+
+    fn flame(&mut self, count: usize, h: f64, height: f64, radius: f64, intensity: f64) {
+        let t = self.t;
+        for i in 0..count {
+            let j = i as f64;
+            let mut u = (j + 0.5) / count as f64;
+            let v = fract(0.45 + j * 0.56984029);
+            let a = 2.39996323 * j + 0.08 * t.sin();
+            u += 0.032 * (j * 1.71 + t * 3.0).sin() * u * (1.0 - u);
+            let w = (TAU * 0.5 * u.powf(0.62)).sin().max(0.0).powf(0.82) * (1.0 - 0.48 * u);
+            let r = radius * w * if i % 5 == 0 { 1.0 } else { v.powf(0.68) };
+            let mut p = polar(r, h + height * u * (1.0 + (self.flicker - 1.0) * 0.39), a);
+            p.x += radius * (0.31 * (5.0 * u + 1.0).sin() + 0.25) * u
+                + sq(u) * (3.5 * (3.0 * t - 4.0 * u).sin() + 1.1 * (7.0 * t - 3.0 * u).sin());
+            p.z += 2.0 * u * (4.0 * t - u).sin();
+            let core = (-sq((u - 0.31) / 0.36) - sq(r / (radius * 0.60))).exp();
+            let d = (0.24 + 1.53 * core) * (0.38 + 0.62 * w) * self.flicker;
+            let tone = u8::from(core > 0.4) + u8::from(core > 0.17);
+            self.add(p, intensity * d, tone, 0);
+        }
+    }
+
+    fn orb(&mut self) {
+        self.flame(208, 19.0, 25.0, 10.2, 1.35);
+        // The hoops cast thin shadows across one continuous silk surface.
+        for i in 0..960 {
+            let n = self.n as u32;
+            let mut h = 59.4 * ((i as f64 + 0.5) / 960.0 - 0.5) + 0.55 * lantern_jitter(n + 91);
+            h -= 0.46 * (TAU * h / 6.6).sin();
+            let a = 3.52 * (fract(i as f64 * 0.618033989) - 0.5) + 0.039 * lantern_jitter(n + 67);
+            let r = 29.0 * (1.0 - sq(h / 32.8)).sqrt() + 0.38 * (TAU * h / 6.6).cos();
+            let p = polar(r, 35.0 + h, a);
+            let front = (a + self.yaw).cos();
+            let rim = (-sq(front / 0.14)).exp();
+            let warm = (-sq((h + 5.0) / 18.0) - sq((p.x + self.yaw * p.z) / 18.0)).exp();
+            let mut d = (0.071 + 0.13 * sat(front) + 1.05 * warm * self.flicker)
+                * (0.76 + 0.25 * lantern_jitter(n + 22))
+                + 0.23 * rim;
+            d *= 1.0 - 0.5 * (-sq((fract(h / 6.6) - 0.5) / 0.08)).exp();
+            self.add(p, d * ease((front + 0.28) / 0.28), u8::from(warm > 0.50), 1);
+        }
+        self.ring(60, 13.0, 65.0, 0.53, 1);
+        self.ring(40, 10.8, 68.0, 0.31, 0);
+        for i in 0..28 {
+            let a = TAU * 0.5 * i as f64 / 27.0;
+            let p = V::new(7.2 * a.cos(), 68.0 + 7.4 * a.sin(), 1.9 * a.cos());
+            self.add(p, 0.26 + 0.17 * (a * 3.0).sin(), 1, 2);
+        }
+        self.ring(58, 18.5, 4.3, 0.42, 1);
+        self.ring(34, 16.0, 0.8, 0.31, 0);
+        for i in 0..4 {
+            let a = self.t + i as f64 * 2.4;
+            let side = if i % 2 == 0 { -1.0 } else { 1.0 };
             let p = V::new(
-                if k == 2 { 36.0 } else { -41.0 } + r * b.cos(),
-                POND + 0.4 * (3.0 * b + f).cos(),
-                if k == 2 { -15.0 } else { 17.0 } + 1.26 * r * b.sin(),
+                side * (16.0 + i as f64 * 5.0) + 3.0 * a.sin(),
+                70.0 - sq(i as f64) * 1.8 + 5.0 * a.cos(),
+                6.0 * a.sin(),
             );
-            (
-                p,
-                ramp(u, 0.0, 0.07) * sq(1.0 - u) * (0.53 + 1.19 * sq((b * 2.0 + f).cos())),
-            )
-        };
-        put(p, energy, 1);
+            self.add(p, 0.66 + 0.49 * (a * 2.0).sin(), 2, 2);
+        }
     }
-}
 
-fn square(side: usize, u: f64, y: f64, r: f64) -> V {
-    let mut p = V::new(u * r, y, r);
-    rotate(&mut p.x, &mut p.z, side as f64 * TAU / 4.0);
-    p
-}
+    fn pagoda(&mut self) {
+        self.flame(204, 13.0, 28.0, 7.3, 1.46);
+        for j in -1..=1 {
+            let a = j as f64 * TAU / 6.0;
+            for i in 0..200 {
+                let n = self.n as u32;
+                let u = (i as f64 + 0.5 + 0.98 * (noise_hash(n) - 0.5)) / 200.0;
+                let mut v = fract(i as f64 * 0.618033989 + 0.67 + 0.235 * noise_hash(n + 72));
+                if i % 5 < 2 {
+                    v = (if i % 5 == 0 { 0.93 } else { 0.07 }) + 0.054 * (noise_hash(n + 29) - 0.5);
+                }
+                let r = 18.0 + 11.0 * u - 1.6 * (0.5 * TAU * u).sin();
+                let s = 0.095 + 0.81 * v;
+                let h = 10.0 + 36.0 * u;
+                let mut p = between(polar(r, h, a - TAU / 12.0), polar(r, h, a + TAU / 12.0), s);
+                p.y += 1.6 * sq(2.0 * s - 1.0);
+                let core = (-sq((p.x + self.yaw * p.z) / 13.0) - sq((p.y - 22.0) / 18.0)).exp();
+                let line = (-sq((v - 0.5) / 0.23)).exp();
+                let d = (0.088
+                    + 0.105 * line
+                    + 0.45 * core * self.flicker
+                    + 0.38 * (2.0 * v - 1.0).abs().powi(4))
+                    * (0.28 + 0.72 * (0.5 * TAU * u).sin());
+                self.add(
+                    p,
+                    d * ease((p.z - self.yaw * p.x) / 9.0),
+                    u8::from(core > 0.46),
+                    1,
+                );
+            }
+        }
+        // Each roof panel dips between the swept corners.
+        for j in -1..=1 {
+            let a = j as f64 * TAU / 6.0;
+            for i in 0..112 {
+                let k = i as f64;
+                let (u, v, strength) = match i {
+                    0..50 => (1.0, (k + 0.5) / 50.0, 0.055),
+                    50..82 => {
+                        let edge = match j {
+                            -1 => 0.0,
+                            0 => (i % 2) as f64,
+                            _ => 1.0,
+                        };
+                        ((k - 49.5) / 32.0, edge, if j == 0 { 0.55 } else { 0.28 })
+                    }
+                    _ => (fract(k * 0.416712), fract(k * 0.61803), 0.21),
+                };
+                let r = 3.0 + 37.0 * u;
+                let h = 66.0 - 17.0 * (1.0 - sq(1.0 - u)) + 5.0 * u.powi(4) * sq(2.0 * v - 1.0);
+                let p = between(polar(r, h, a - TAU / 12.0), polar(r, h, a + TAU / 12.0), v);
+                let mut d = strength * (0.47 + 0.6 * u);
+                if i >= 50 {
+                    d *= 1.0 - 0.93 * ease((u - 0.42) / 0.33);
+                }
+                self.add(
+                    p,
+                    d * (0.53 + 0.47 * ease((p.z - self.yaw * p.x + 4.0) / 9.0)),
+                    u8::from(i < 50),
+                    2,
+                );
+            }
+        }
+        self.ring(32, 5.0, 67.0, 0.6, 1);
+        for i in 0..28 {
+            let u = (i as f64 + 0.5) / 28.0;
+            self.add(
+                polar(
+                    2.5 * (0.5 * TAU * u.powf(0.67)).sin(),
+                    68.0 + 8.0 * u,
+                    i as f64 * 2.4,
+                ),
+                0.67,
+                1,
+                2,
+            );
+        }
+        self.ring(76, 25.0, 6.0, 0.54, 1);
+        self.ring(72, 24.0, 2.0, 0.42, 0);
+        self.ring(44, 18.0, 8.0, 0.35, 0);
+    }
 
-fn lantern(f: f64, frame: &mut [Sample]) {
-    let yaw = 0.56 + 0.17 * (f - 0.62).sin();
-    let bob = 1.55 * (2.0 * f + 0.45).sin() + 0.43 * (3.0 * f).sin();
-    let drift = 3.05 * f.sin();
-    let breath = 0.5 + 0.5 * (2.0 * f - 0.8).sin();
-    let flame = 0.83
-        + 0.37 * breath
-        + 0.073 * (11.0 * f).sin()
-        + 0.046 * (17.0 * f).cos()
-        + 0.034 * (25.0 * f).sin();
-    let float_on_pond = |mut p: V| {
-        rotate(&mut p.x, &mut p.z, yaw);
-        p.y -= 18.0;
-        rotate(
-            &mut p.y,
-            &mut p.z,
-            0.031 * f.cos() + 0.018 * (3.0 * f).sin(),
-        );
-        rotate(
-            &mut p.x,
-            &mut p.y,
-            0.036 * (2.0 * f).sin() + 0.015 * (3.0 * f).cos(),
-        );
-        view(p.add(V::new(drift, 18.0 + bob, 2.5 * f.cos())))
-    };
-    let mut i = 0;
-    let mut put = |p, d, tone| {
-        frame[i] = dust(p, d, tone, i);
-        i += 1;
-    };
-    // Light passes through the paper on each side of the lantern.
-    for j in 0..620 {
-        let (side, cell, cols, rows, transmission) = match j {
-            0..300 => (0, j, 15, 20.0, 1.0),
-            300..552 => (3, j - 300, 14, 18.0, 0.90),
-            _ => (1 + j % 2, (j - 552) / 2, 5, 7.0, 0.29),
-        };
-        let seed = 1000 * side + cell;
-        let u = 1.94 * (((cell % cols) as f64 + rand1(seed)) / cols as f64 - 0.5);
-        let y = -36.0 + 48.0 * ((cell / cols) as f64 + rand1(seed + 500)) / rows;
-        let r = 18.6 + 0.58 * jitter(j) + 0.24 * (12.0 * u + side as f64).cos();
-        let p = square(side, u, y, r);
-        let d2 = sq(p.x - 2.0 * (5.0 * f).sin()) + sq(p.z) + sq((y + 8.0) * 0.88);
-        let warmth = (-d2 / 1150.0).exp();
-        let grain = 0.62 + 0.68 * rand1(j + 137);
-        put(
-            float_on_pond(p),
-            (0.13 + 1.05 * warmth * flame) * grain * transmission,
-            0,
-        );
-    }
-    for j in 0..204 {
-        let side = j % 4;
-        let (y, u) = if j >= 132 {
-            (
-                if j % 8 < 4 { -35.0 } else { 10.0 } + 1.3 * jitter(j),
-                q(j) * 2.0 - 1.0,
-            )
-        } else {
-            (mix(-39.0, 13.0, q(j)), 0.995 + 0.066 * jitter(j))
-        };
-        let p = square(side, u, y, 19.55 + jitter(j + 88));
-        put(
-            float_on_pond(p),
-            (0.32 + 0.47 * rand1(j)) * if side == 2 { 0.26 } else { 1.0 },
-            1,
-        );
-    }
-    for j in 0..260 {
-        let u = 2.0 * q(j) - 1.0;
-        let h = fract(j as f64 * 0.754877666);
-        let r = if j < 168 {
-            27.6 + 1.25 * jitter(j)
-        } else {
-            mix(19.0, 28.0, h)
-        };
-        let y = if j < 168 {
-            mix(12.0, 19.0, h)
-        } else {
-            12.0 + jitter(j)
-        };
-        let light =
-            (0.23 + 0.5 * sq((0.46 * (y - 12.0)).cos())) * if j % 4 == 2 { 0.25 } else { 1.0 };
-        put(
-            float_on_pond(square(j % 4, u, y, r)),
-            light,
-            if j >= 168 || y < 13.0 { 2 } else { 0 },
-        );
-    }
-    for j in 0..210 {
-        let u = 2.0 * q(j) - 1.0;
-        let h = if j < 98 {
-            1.0
-        } else {
-            fract(j as f64 * 0.754877666)
-        };
-        let r = 12.0 + 14.0 * h + 1.36 * jitter(j);
-        let y = -45.0 + 7.0 * (1.0 - sq(1.0 - h)) - 4.8 * u.powf(4.0) * h + 1.5 * jitter(j + 76);
-        put(
-            float_on_pond(square(j % 4, u, y, r)),
-            (0.28 + 0.48 * h) * if j % 4 == 2 { 0.38 } else { 1.0 },
-            if j < 98 { 2 } else { 1 },
-        );
-    }
-    for j in 0..150 {
-        let u = q(j).powf(1.45);
-        let b = az(j);
-        let radial = rand1(j + 890).sqrt();
-        let r = 9.6 * (1.0 - sq(2.0 * u - 1.0)).sqrt() * (1.0 - 0.78 * u) * radial;
-        let tip = u * u * (3.0 * (f * 5.0).sin() + 2.0 * (9.0 * f).cos());
-        let p = V::new(
-            tip + r * b.cos(),
-            6.0 - u * (29.0 + 3.0 * (7.0 * f).sin() + 1.5 * (11.0 * f).cos()),
-            r * b.sin(),
-        );
-        put(
-            float_on_pond(p),
-            flame * (0.55 + 0.58 * rand1(j)) * (1.0 - 0.38 * u) * (1.0 + 0.8 * (1.0 - radial)),
-            2,
-        );
-    }
-    for j in 0..200 {
-        let u = (j as f64 + rand1(j + 66)) / 200.0;
-        let x = 42.0 * jitter(j + 350) * (1.0 - 0.50 * u);
-        let wave =
-            (4.0 * f - 24.0 * u + 0.07 * x).sin() + 0.52 * (3.0 * f + 38.0 * u - 0.1 * x).cos();
-        let y = 25.0 + bob * 0.75 + 30.0 * u + 1.6 * wave + 2.5 * jitter(j + 711);
-        let p = V::new(drift + x + wave * (2.0 + 3.0 * u), y, 5.0);
-        let light = (0.07 + 0.48 * sq((13.0 * u - 2.0 * f + 0.04 * x).cos()))
-            * flame
-            * (1.0 - 0.88 * u)
-            * (0.36 + rand1(j));
-        put(p, light, 1);
-    }
-    for j in 200..320 {
-        let b = az(j) + 0.04 * (f + az(j) * 5.0).sin();
-        let r = if j % 2 == 1 { 39.0 } else { 51.0 }
-            + 2.2 * (3.0 * b + 2.0 * f).sin()
-            + 2.4 * jitter(j);
-        let p = view(V::new(
-            drift + r * b.cos(),
-            20.0 + 0.72 * (f + 4.0 * b).sin(),
-            r * b.sin(),
-        ));
-        let light =
-            (0.034 + 0.16 * sq((4.0 * b + 2.0 * f).cos())) * if j % 2 == 1 { 1.0 } else { 0.6 };
-        put(p, light, 0);
-    }
-    for j in 0..28 {
-        let age = fract(f / TAU + q(j));
-        let u = if age < 0.81 {
-            age / 0.81
-        } else {
-            1.0 - ease((age - 0.81) / 0.19)
-        };
-        let p = V::new(
-            drift + 69.0 * jitter(j + 31) + 5.0 * (f * 2.0 + az(j)).sin(),
-            if j < 10 {
-                -39.0 - 20.0 * u
-            } else {
-                8.0 - 64.0 * u
-            },
-            14.0 * az(j).cos(),
-        );
-        let light = if age < 0.81 {
-            (if j < 10 { 0.42 } else { 0.55 }) * sq((TAU * 0.5 * u).sin()) * (0.28 + rand1(j + 501))
-        } else {
-            0.0
-        };
-        put(p, light, 2);
+    fn water(&mut self) {
+        let t = self.t;
+        let icon = self.icon as u8 as f64;
+        for j in 0..2 {
+            let u = fract(t / TAU + j as f64 * 0.5 + 0.20 + 0.054 * icon);
+            let age = (u / 0.9).min(1.0);
+            let radius = 32.0 + 25.0 * (age - ease((u - 0.9) / 0.1));
+            for _ in 0..104 {
+                let n = self.n as u32;
+                let a = TAU * noise_hash(n) + 0.05 * (t + 0.5 * j as f64).sin();
+                let r = radius
+                    + 0.6 * gauss(n)
+                    + 0.56 * (4.0 * a - 2.0 * t).sin()
+                    + 0.41 * (7.0 * a + t).sin();
+                let p = polar(r, 0.12 * (5.0 * a - 2.0 * t).sin(), a);
+                let glint = sq(0.5 + 0.5 * (5.0 * a - 2.0 * t + (2.0 * a).sin()).cos());
+                let light = (0.032 + 0.185 * glint)
+                    * self.ring_light(a)
+                    * (0.3 + 0.7 * a.sin().abs())
+                    * ease(u / 0.16)
+                    * ease((0.9 - u) / 0.24);
+                self.add(
+                    p,
+                    light * ease((p.x.abs() - 15.0) / 20.0 + 0.6 * a.cos()),
+                    1,
+                    3,
+                );
+            }
+        }
+        for j in 0..8 {
+            let q = j as f64 * 0.83 - 2.0 * t + icon * 1.26;
+            let u = j as f64 / 7.0;
+            let count = 38 - 4 * j;
+            let mut w = (18.0 - 11.0 * u) * (1.0 + 0.26 * (q * 2.0).cos());
+            w *= 0.4 + 0.6 * noise_hash(j + 481);
+            for i in 0..count {
+                let v = 2.0 * (i as f64 + 0.5) / count as f64 - 1.0;
+                let x = v * w + self.sway + 3.0 * q.sin() + 1.2 * (2.0 * q + v).sin();
+                let z = 30.0
+                    + 9.2 * j as f64
+                    + 2.0 * (q + v).sin()
+                    + 0.8 * (v * 5.0 + q).cos()
+                    + 3.5 * lantern_jitter(i + 40 * j);
+                let d = (0.13 + 0.62 * sq((q + v * 2.0).cos()))
+                    * sq(1.0 - u).powf(1.5)
+                    * (1.0 - 0.95 * v * v);
+                self.add(
+                    V::new(x, 0.19 * (6.0 * v + q).sin(), z),
+                    d,
+                    u8::from(v.abs() < 0.35),
+                    4,
+                );
+            }
+        }
     }
 }

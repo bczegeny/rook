@@ -182,8 +182,8 @@ impl Pack {
             .max(1.) as u64;
         let turn = (ticks / period) as usize;
         if self.koi {
-            // Always lead every thinking turn with Twin Koi Current ("rook"),
-            // then alternate cleanly with Bamboo Fountain ("lattice") and Floating Lantern ("astrolabe").
+            // Each turn starts with Dual Koi Current ("rook"), followed by
+            // N3 Pagoda Lantern ("lattice") and N1 Paper Orb ("astrolabe").
             const KOI_THINK: [&str; 3] = ["rook", "lattice", "astrolabe"];
             return KOI_THINK[turn % KOI_THINK.len()];
         }

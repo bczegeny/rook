@@ -1505,6 +1505,7 @@ class Familiars:
         self.ripples = []  # (orbit angle, at): a finished planet's ripple, running both ways round the orbit's line.
         self.shocks = []  # When genesis bursts: its wave runs out from the loop across the orbit (see shock).
         self.throws = []  # (tid, at): Rook's sends thrown as orbs from the loop into planets in flight (see throw).
+        self.reports = []  # (tid, at): inbound update comets from active planets back to Rook (see beam).
         self._ring = None  # Cached ellipse samples for the genesis wave.
         self.trace_slot = None  # The shared pool of trail grains.
         self.trace_spread = 1.0  # The orbit line's width, eased as the planets' is.
@@ -1614,14 +1615,19 @@ class Familiars:
         light leaves its limb for the loop's nearest point, and where it lands the loop shimmers (see shimmer). A
         send (way "out") draws nothing new. Pulses from one planet leave at least BEAM_GAP apart; extras queue."""
         b = self.bodies.get(tid)
-        if self.native or way != "in" or b is None:
+        if way != "in" or b is None:
+            return
+        self.reports = [rp for rp in self.reports if at < rp[1] + THROW_HELD + SEND_LEAD]
+        at = max(at, b.beam_next)
+        b.beam_next = at + BEAM_GAP
+        if (tid, at) not in self.reports:
+            self.reports.append((tid, at))
+        if self.native:
             return
         self._flush()  # A due body has no place yet.
         # Spent pulses and hits go here too, before the queue's clamp: step prunes them only while the view shows.
         self.beams = [bm for bm in self.beams if at < bm[1] + 1.5 * bm[3] + 0.1]
         self.hits = [h for h in self.hits if at < h[1] + SHIMMER_TIME]
-        at = max(at, b.beam_next)
-        b.beam_next = at + BEAM_GAP
         x, y = (b.last[0], b.last[1]) if b.last else b.place(at)[:2]
         a = self._hit(x, y)
         self.beams.append((tid, at, a, BEAM_TIME))

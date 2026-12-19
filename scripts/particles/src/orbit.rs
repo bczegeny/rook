@@ -621,7 +621,7 @@ impl Orbit {
                     p.seat = old.seat;
                 }
                 p.phase = old.phase;
-                if !old.landed || p.landed || old.event[2] < 0. {
+                if p.landed || old.event[2] < 0. {
                     p.event = old.event;
                 }
                 p.lift = old.lift;
