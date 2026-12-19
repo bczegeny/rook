@@ -57,6 +57,8 @@
   const stop = document.getElementById("stop");
   const PAUSE_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="4" width="4.5" height="16" rx="1.6" fill="currentColor"/><rect x="13.5" y="4" width="4.5" height="16" rx="1.6" fill="currentColor"/></svg>';
   const PLAY_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M8.2 4.8c0-1.1 1.2-1.8 2.2-1.2l10.2 6.2c.9.5.9 1.9 0 2.4l-10.2 6.2c-1 .6-2.2-.1-2.2-1.2V4.8Z" fill="currentColor"/></svg>';
+  const STOP_SVG = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.6" fill="currentColor"/></svg>';
+  let shiftHeld = false;
   const form = document.getElementById("presence-form");
   const viewer = document.getElementById("viewer");
   const content = document.getElementById("viewer-content");
@@ -1466,16 +1468,19 @@
     drawLabel();
     banner.hidden = !guide || state.dark || state.rook === "hidden";
     const paused = state.rook === "speaking" && Boolean(state.paused);
+    const stopMode = demo === "live" && hoverLoop && shiftHeld && !state.quiet && ["thinking", "speaking"].includes(state.rook);
     if (pauseBtn) {
-      const showPause = demo === "live" && !state.quiet && state.rook === "speaking" && (paused || hoverLoop);
+      const showPause = stopMode || (demo === "live" && !state.quiet && state.rook === "speaking" && (paused || hoverLoop));
       pauseBtn.hidden = !showPause;
-      pauseBtn.classList.toggle("is-paused", paused);
-      const wantSvg = paused ? PLAY_SVG : PAUSE_SVG;
+      pauseBtn.classList.toggle("is-stop", stopMode);
+      pauseBtn.classList.toggle("is-paused", paused && !stopMode);
+      const wantSvg = stopMode ? STOP_SVG : (paused ? PLAY_SVG : PAUSE_SVG);
       if (pauseBtn.innerHTML !== wantSvg) pauseBtn.innerHTML = wantSvg;
-      pauseBtn.setAttribute("aria-label", paused ? "Resume speech" : "Pause speech");
-      pauseBtn.title = paused ? "Resume speech" : "Pause speech";
+      const tip = stopMode ? "Stop turn" : (paused ? "Resume speech" : "Pause speech");
+      pauseBtn.setAttribute("aria-label", tip);
+      pauseBtn.title = tip;
     }
-    stop.hidden = demo !== "live" || !hoverLoop || state.quiet || !["thinking", "speaking"].includes(state.rook);
+    stop.hidden = true;
     if (docked) {
       const mood = moodAndKind()[0];
       const status = paused ? "Paused" : mood === "resting" || mood === "quiet" ? "Ready" : mood[0].toUpperCase() + mood.slice(1);
@@ -2251,11 +2256,41 @@
     hit.addEventListener("pointercancel", endDrag);
     hit.addEventListener("lostpointercapture", endDrag);
     window.addEventListener("pointerup", endDrag);
-    window.addEventListener("blur", () => { drag = null; });
+    const setShiftHeld = (on) => {
+      const next = Boolean(on);
+      if (next === shiftHeld) return;
+      shiftHeld = next;
+      render();
+    };
+    const overPause = (e) => {
+      if (!pauseBtn || pauseBtn.hidden) return false;
+      const r = pauseBtn.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
+    window.addEventListener("keydown", (e) => { if (e.key === "Shift") setShiftHeld(true); });
+    window.addEventListener("keyup", (e) => { if (e.key === "Shift") setShiftHeld(false); });
+    window.addEventListener("blur", () => { drag = null; setShiftHeld(false); });
+    hit.addEventListener("pointermove", (e) => {
+      setShiftHeld(e.shiftKey);
+      if (pauseBtn) pauseBtn.classList.toggle("is-hovered", overPause(e));
+    });
+    hit.addEventListener("pointerleave", () => {
+      if (pauseBtn) pauseBtn.classList.remove("is-hovered");
+    });
     hit.addEventListener("click", (e) => {
       if (dragged && (!docked || host.spatial)) {
         dragged = false;
         e.preventDefault();
+        return;
+      }
+      if (overPause(e)) {
+        const stopNow = (shiftHeld || e.shiftKey) && hoverLoop && !state.quiet && ["thinking", "speaking"].includes(state.rook);
+        if (stopNow) {
+          for (const c of captions) fadeCaption(c, performance.now() / 1000, QUICK_OUT);
+          postNative({ action: "interrupt" });
+        } else {
+          postNative({ action: state.paused ? "resume" : "pause" });
+        }
         return;
       }
       if (debugReplay && atRest()) postNative({ action: "loop_click", shift: e.shiftKey });
@@ -2265,14 +2300,6 @@
       e.preventDefault();
       if (e.shiftKey && atRest()) postNative({ action: "debug_replay", shift: true });
     });
-    if (pauseBtn) {
-      pauseBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
-      pauseBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        if (pauseBtn.hidden) return;
-        postNative({ action: state.paused ? "resume" : "pause" });
-      });
-    }
     stop.addEventListener("click", () => {
       if (stop.hidden) return;
       for (const c of captions) fadeCaption(c, performance.now() / 1000, QUICK_OUT);

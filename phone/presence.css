@@ -363,13 +363,14 @@ body.spatial:not(.peek, .docked, .companion) #stop {
   background: radial-gradient(circle, rgba(14, 15, 19, 0.44) 15%, rgba(14, 15, 19, 0) 74%);
   color: oklch(94% 0.08 90);
   cursor: pointer;
-  pointer-events: auto;
+  pointer-events: none;
   opacity: 1;
   transition: opacity 120ms ease-out;
 }
 #pause[hidden] { display: none; }
 #pause.is-paused { opacity: 0.6; }
-#pause.is-paused:hover { opacity: 1; }
+#pause.is-paused:hover, #pause.is-paused.is-hovered { opacity: 1; }
+#pause.is-stop { opacity: 1; }
 #pause:active { opacity: 0.78; }
 #pause:focus-visible { outline: 2px solid oklch(94% 0.08 90); outline-offset: -2px; }
 body.spatial:not(.peek, .docked, .companion) #pause {

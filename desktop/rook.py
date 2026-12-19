@@ -8593,6 +8593,11 @@ class Companion:
         self.scene_at = self.staged = self.staged_item = None  # A new overlay shows no scene.
         self.send_font()  # At start, and after every restart of the overlay.
         self.send_answers()
+        if getattr(self, "_shift_sent", False) or self.shift_held():
+            self._shift_sent = True
+            send(self.overlay, {"shift": True})
+        else:
+            self._shift_sent = False
         await self.replay_presence(self.overlay)
 
     def _recent_answers(self):
@@ -16633,7 +16638,7 @@ class Companion:
         await self.recover_media_duck()
         use_keys = not _desk.uses_helper() and self.use_keys and ecodes is not None
         key = chord = None
-        supers = modifiers = set()
+        supers = shifts = modifiers = set()
         talk_keys, chord_keys = self.talk_keys, self.chord_keys  # Filled in place, so a setting change applies at once.
         if use_keys:
             key = getattr(ecodes, "KEY_" + self.args.key.upper(), None) if self.args.key else None
@@ -16644,9 +16649,10 @@ class Companion:
             if modifier != "super" or not isinstance(chord, int):
                 raise ValueError(f"Unknown chord {self.args.chord!r}. Use Super and one key, like super+r.")
             supers = {ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA}
+            shifts = {ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT}
             # Super with Ctrl, Alt, or Shift and R belongs to the owner's Hyprland bindings, such as reminders.
-            modifiers = supers | {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL, ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT,
-                                  ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT}
+            modifiers = supers | shifts | {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL,
+                                           ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT}
             # The hold keys work everywhere, in the game too: hold one to talk, or tap it to start and tap it again to
             # send. Commas separate them. An empty value means none.
             # The talk_keys setting, else --hold-key. A key that also types waits a moment first (ChordWait).
@@ -16701,6 +16707,14 @@ class Companion:
         devices = self.key_devices = {}  # The open keyboards, by path; shift_held() reads Shift from them too.
         nodes = {}  # The device node checked at each path, so a new device at an old path is checked again.
         down = {}  # The modifier keys down on each open keyboard, by path.
+        self._shift_sent = False
+
+        def sync_shift():
+            held_now = any(bool(keys & shifts) for keys in down.values())
+            if held_now != self._shift_sent:
+                self._shift_sent = held_now
+                if self.overlay and self.overlay.returncode is None:
+                    send(self.overlay, {"shift": held_now})
 
         def drop(device):
             """Forget a keyboard that is gone, and end a recording it started."""
@@ -16709,6 +16723,7 @@ class Companion:
             devices.pop(device.path, None)
             nodes.pop(device.path, None)
             down.pop(device.path, None)
+            sync_shift()
             if listening and listening[0] == device:
                 listening[1].set()
 
@@ -16839,6 +16854,8 @@ class Companion:
                         chord_wait.other()  # Another key while a key that also types waits: it was typing.
                 if event.code in modifiers:
                     (down[device.path].add if event.value else down[device.path].discard)(event.code)
+                    if event.code in shifts:
+                        sync_shift()
                     if event.code not in talk_keys:  # A modifier can be a hold key too, such as Right Ctrl.
                         continue
                 if event.code in talk_keys:

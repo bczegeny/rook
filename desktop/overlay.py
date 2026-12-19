@@ -3021,7 +3021,8 @@ def _term_css():
                          min-width: 56px; min-height: 56px; border-radius: 28px;
                          opacity: 1.0; transition: opacity 120ms ease-out; }}
     button.pause-icon.is-paused {{ opacity: 0.6; }}
-    button.pause-icon.is-paused:hover {{ opacity: 1.0; }}
+    button.pause-icon.is-paused:hover, button.pause-icon.is-paused.is-hovered {{ opacity: 1.0; }}
+    button.pause-icon.is-stop {{ opacity: 1.0; }}
     button.pause-icon:active {{ opacity: 0.78; }}
     button.pause-icon:focus-visible {{ outline: 2px solid {_hex(PALE_GOLD)}; outline-offset: -2px; }}
     """
@@ -3053,7 +3054,8 @@ def _rail_css():
                               opacity: 1.0; transition: opacity 120ms ease-out; }
     .rail button.pause-icon:hover { background-color: transparent; }
     .rail button.pause-icon.is-paused { opacity: 0.6; }
-    .rail button.pause-icon.is-paused:hover { opacity: 1.0; }
+    .rail button.pause-icon.is-paused:hover, .rail button.pause-icon.is-paused.is-hovered { opacity: 1.0; }
+    .rail button.pause-icon.is-stop { opacity: 1.0; }
     .rail button.pause-icon:active { background-color: transparent; opacity: 0.78; }
     .rail-horizon { background-color: transparent; min-height: 1px; opacity: 0.45; transition: opacity 160ms ease-out;
                     background-image: linear-gradient(to right, transparent, #866333 26%, #ffdc94, #866333 74%, transparent); }
@@ -13435,6 +13437,10 @@ class Overlay(Gtk.Application):
         self._rail_fading, self._rail_fade_id, self._rail_on, self._rail_mapped_at, self._rail_pushed = (
             None, 0, None, 0.0, None)
         self._rail_glide_id, self._rail_remap_id, self._rail_wake_until, self._rail_remaps = 0, 0, 0.0, []
+        self.shift_held = False
+        self._evdev_shift = False
+        self._gtk_shift = False
+        self._pause_hovered = False
 
     # ---- window ----
     def do_activate(self):
@@ -13517,6 +13523,10 @@ class Overlay(Gtk.Application):
         keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
                                            Gtk.CallbackAction.new(self._carry_cancel)))
         win.add_controller(keys)
+        shift_keys = Gtk.EventControllerKey()
+        shift_keys.connect("key-pressed", self._on_shift_key_press)
+        shift_keys.connect("key-released", self._on_shift_key_release)
+        win.add_controller(shift_keys)
         self.area.add_controller(replay_click)
         loop_motion = Gtk.EventControllerMotion()
         loop_motion.connect("motion", lambda _c, x, y: self._loop_pointer(x, y))
@@ -15000,8 +15010,14 @@ class Overlay(Gtk.Application):
         self._hero_drag = hero_drag
         hero_motion = Gtk.EventControllerMotion()
         hero_motion.connect("enter", lambda *_: self._hover(True))
-        hero_motion.connect("leave", lambda *_: self._hover(False))
+        hero_motion.connect("motion", lambda _c, x, y: self._hero_pointer(x, y))
+        hero_motion.connect("leave", lambda *_: (self._hover(False), self._set_pause_hover(False)))
         hero.add_controller(hero_motion)
+        if hasattr(Gtk, "EventControllerKey"):
+            rail_shift_keys = Gtk.EventControllerKey()
+            rail_shift_keys.connect("key-pressed", self._on_shift_key_press)
+            rail_shift_keys.connect("key-released", self._on_shift_key_release)
+            win.add_controller(rail_shift_keys)
         controls = Gtk.Box(valign=Gtk.Align.START)
         self.rail_status = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END, css_classes=["rail-status"])
         controls.append(self.rail_status)
@@ -16928,6 +16944,8 @@ class Overlay(Gtk.Application):
             self.scene.replay_pulse_at = time.monotonic()
         if isinstance(msg.get("debug_replay"), bool):
             self.replay_on = msg["debug_replay"]
+        if isinstance(msg.get("shift"), bool):
+            self._set_shift(msg["shift"], source="evdev")
         if msg.get("toggle_answer") is True:
             self._toggle_answer()
         if isinstance(msg.get("draft"), str):
@@ -17183,68 +17201,65 @@ class Overlay(Gtk.Application):
         self._region_key = None
 
     def _place_stop(self, home=None):
-        """Anchor the Stop pill centred right over the very bottom of whatever animation is playing."""
-        if home is None:
-            home = self.scene.is_home(time.monotonic(), self._held())
-        show = not home and self.scene.view is None and self._hover_card()
-        docked = getattr(self, "rail_open", False) and getattr(self, "companion_stage", None) is None
-        rail_stop = getattr(self, "rail_stop_btn", None)
-        if docked:
+        """Stop now lives inside the center Pause/Play icon when Shift is held; keep the separate Stop pill hidden."""
+        if hasattr(self, "stop_btn") and self.stop_btn is not None:
             self.stop_btn.set_visible(False)
-            if rail_stop is not None:
-                rail_top = RAIL_TOP + RAIL_LIFT + ORB - 28
-                if getattr(rail_stop, "get_margin_top", lambda: None)() != rail_top:
-                    rail_stop.set_margin_top(rail_top)
-                rail_stop.set_visible(show)
-            return
-        if rail_stop is not None:
+        if (rail_stop := getattr(self, "rail_stop_btn", None)) is not None:
             rail_stop.set_visible(False)
-        self.stop_btn.set_visible(show)
-        if not show:
-            return
-        # GTK4 Widget.measure() includes margin_start + margin_end; using it raw shrinks mx every frame and drifts left.
-        bw = self.stop_btn.get_width() if hasattr(self.stop_btn, "get_width") else 0
-        if bw <= 0 and hasattr(self.stop_btn, "measure"):
-            try:
-                ms = self.stop_btn.get_margin_start() if hasattr(self.stop_btn, "get_margin_start") else 0
-                me = self.stop_btn.get_margin_end() if hasattr(self.stop_btn, "get_margin_end") else 0
-                bw = self.stop_btn.measure(Gtk.Orientation.HORIZONTAL, -1)[1] - ms - me
-            except Exception:
-                bw = 0
-        bw = max(56, bw or 58)
-        ax = ay = 0.0
-        if (wrap := getattr(self, "area_wrap", None)) is not None and hasattr(self.area, "compute_bounds"):
-            try:
-                ok, bounds = self.area.compute_bounds(wrap)
-                if ok:
-                    ax, ay = bounds.get_x(), bounds.get_y()
-            except Exception:
-                pass
-        if getattr(self, "companion_stage", None) is not None:
-            cx, cy = self.companion_stage.centre(self.scene.last)
-            mx = max(0, round(ax + cx - bw / 2))
-            my = max(0, round(ay + cy + ORB * COMPANION_SCALE / 2 - 28))
+
+    def _on_shift_key_press(self, _ctrl, keyval, _keycode, _state):
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._set_shift(True, source="gtk")
+        return False
+
+    def _on_shift_key_release(self, _ctrl, keyval, _keycode, state):
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._set_shift(False, source="gtk")
+        return False
+
+    def _set_shift(self, held, *, source="evdev"):
+        held = bool(held)
+        if source == "gtk":
+            self._gtk_shift = held
         else:
-            w = self.area.get_width() or self.area.get_content_width() or ORB_W
-            cx_a = self._canvas_cx(w)
-            mx = max(0, round(ax + cx_a - bw / 2))
-            my = max(0, round(ay + self.scene.lift + ORB - 28))
-        if getattr(self.stop_btn, "get_margin_start", lambda: None)() != mx:
-            self.stop_btn.set_margin_start(mx)
-        if getattr(self.stop_btn, "get_margin_top", lambda: None)() != my:
-            self.stop_btn.set_margin_top(my)
+            self._evdev_shift = held
+        want = bool(getattr(self, "_evdev_shift", False) or getattr(self, "_gtk_shift", False))
+        if want != getattr(self, "shift_held", False):
+            self.shift_held = want
+            Overlay._place_pause(self)
+            for glyph in (getattr(self, "_pause_glyph", None), getattr(self, "_rail_pause_glyph", None)):
+                if glyph is not None and hasattr(glyph, "queue_draw"):
+                    glyph.queue_draw()
+
+    def _set_pause_hover(self, on):
+        on = bool(on)
+        if on == getattr(self, "_pause_hovered", False):
+            return
+        self._pause_hovered = on
+        for btn in (getattr(self, "pause_btn", None), getattr(self, "rail_pause_btn", None)):
+            if btn is not None and hasattr(btn, "has_css_class"):
+                if on != btn.has_css_class("is-hovered"):
+                    (btn.add_css_class if on else btn.remove_css_class)("is-hovered")
+
+    def _stop_mode(self, gesture=None):
+        """True when holding Shift while hovering over an active turn transforms the center button into Stop."""
+        shift = bool(getattr(self, "shift_held", False))
+        if not shift and gesture is not None and hasattr(gesture, "get_current_event_state"):
+            shift = bool(gesture.get_current_event_state() & Gdk.ModifierType.SHIFT_MASK)
+        return shift and self._hover_card()
 
     def _make_pause_button(self):
-        """Create a borderless 56x56 Pause/Play glyph button with a soft radial scrim."""
+        """Create a borderless, pointer-transparent 56x56 Pause/Play/Stop glyph overlay so drags work anywhere."""
         btn = Gtk.Button()
         btn.set_focusable(False)
         btn.set_size_request(56, 56)
+        if hasattr(btn, "set_can_target"):
+            btn.set_can_target(False)
         btn.add_css_class("pause-icon")
         btn.set_tooltip_text("Pause speech")
         glyph = Gtk.DrawingArea(content_width=56, content_height=56)
         glyph.set_draw_func(self._draw_pause_glyph)
         btn.set_child(glyph)
-        btn.connect("clicked", self._toggle_pause)
         return btn, glyph
 
     def _draw_pause_glyph(self, _area, cr, w, h):
@@ -17258,7 +17273,18 @@ class Overlay(Gtk.Application):
         cr.arc(cx, cy, min(w, h) * 0.48, 0, 2 * math.pi)
         cr.fill()
         cr.set_source_rgba(*PALE_GOLD, 0.96)
-        if getattr(self.scene, "paused", False):
+        if self._stop_mode():
+            # Crisp centered rounded Stop square matching the Pause/Play icon weight.
+            side, rr = 18.0, 3.0
+            x0, y0 = cx - side / 2.0, cy - side / 2.0
+            cr.new_sub_path()
+            cr.arc(x0 + side - rr, y0 + rr, rr, -math.pi / 2, 0)
+            cr.arc(x0 + side - rr, y0 + side - rr, rr, 0, math.pi / 2)
+            cr.arc(x0 + rr, y0 + side - rr, rr, math.pi / 2, math.pi)
+            cr.arc(x0 + rr, y0 + rr, rr, math.pi, 3 * math.pi / 2)
+            cr.close_path()
+            cr.fill()
+        elif getattr(self.scene, "paused", False):
             # Optically centered rounded Play triangle.
             pts = [(cx - 6.0, cy - 10.0), (cx + 10.5, cy), (cx - 6.0, cy + 10.0)]
             r = 2.0
@@ -17291,28 +17317,35 @@ class Overlay(Gtk.Application):
                 cr.fill()
 
     def _place_pause(self, home=None):
-        """Centre the 56x56 Pause/Play glyph over the speaking swarm across Overlay, Peek, Companion, and Panel."""
+        """Centre the 56x56 Pause/Play/Stop glyph over the swarm across Overlay, Peek, Companion, and Panel."""
         pause_btn = getattr(self, "pause_btn", None)
         if pause_btn is None:
             return
         if home is None:
-            home = self.scene.is_home(time.monotonic(), self._held())
+            home = self.scene.is_home(time.monotonic(), Overlay._held(self))
         paused = bool(getattr(self.scene, "paused", False))
         speaking = not home and self.scene.view is None and self.scene.state == "speaking"
-        show = speaking and (paused or self._hover_card())
+        stop_mode = not home and self.scene.view is None and Overlay._stop_mode(self)
+        show = stop_mode or (speaking and (paused or self._hover_card()))
         docked = getattr(self, "rail_open", False) and getattr(self, "companion_stage", None) is None
         rail_pause = getattr(self, "rail_pause_btn", None)
         for btn, glyph in ((pause_btn, getattr(self, "_pause_glyph", None)),
                            (rail_pause, getattr(self, "_rail_pause_glyph", None))):
             if btn is None:
                 continue
+            redraw = False
             if hasattr(btn, "has_css_class"):
-                if paused != btn.has_css_class("is-paused"):
-                    (btn.add_css_class if paused else btn.remove_css_class)("is-paused")
-                    if glyph is not None and hasattr(glyph, "queue_draw"):
-                        glyph.queue_draw()
+                want_paused = paused and not stop_mode
+                if want_paused != btn.has_css_class("is-paused"):
+                    (btn.add_css_class if want_paused else btn.remove_css_class)("is-paused")
+                    redraw = True
+                if stop_mode != btn.has_css_class("is-stop"):
+                    (btn.add_css_class if stop_mode else btn.remove_css_class)("is-stop")
+                    redraw = True
+            if redraw and glyph is not None and hasattr(glyph, "queue_draw"):
+                glyph.queue_draw()
             if hasattr(btn, "set_tooltip_text"):
-                tip = "Resume speech" if paused else "Pause speech"
+                tip = "Stop turn" if stop_mode else ("Resume speech" if paused else "Pause speech")
                 if getattr(btn, "get_tooltip_text", lambda: None)() != tip:
                     btn.set_tooltip_text(tip)
         if docked:
@@ -17350,6 +17383,20 @@ class Overlay(Gtk.Application):
         if getattr(pause_btn, "get_margin_top", lambda: None)() != my:
             pause_btn.set_margin_top(my)
 
+    def _on_pause_button(self, x, y, from_hero=False):
+        """True when (x, y) lies inside the visible 56x56 center Pause/Play/Stop button."""
+        btn = getattr(self, "rail_pause_btn", None) if from_hero else getattr(self, "pause_btn", None)
+        if btn is None or not btn.get_visible():
+            return False
+        if from_hero:
+            cx, cy = self.rail_width / 2.0, RAIL_TOP + RAIL_LIFT + ORB / 2.0
+        elif getattr(self, "companion_stage", None) is not None:
+            cx, cy = self.companion_stage.centre(self.scene.last)
+        else:
+            w = self.area.get_width() or self.area.get_content_width() or ORB_W
+            cx, cy = self._canvas_cx(w), self.scene.lift + ORB / 2.0
+        return abs(x - cx) <= 28.0 and abs(y - cy) <= 28.0
+
     def _toggle_pause(self, *_):
         if getattr(self.scene, "paused", False):
             self._emit({"event": "resume"})
@@ -17361,8 +17408,10 @@ class Overlay(Gtk.Application):
         self._emit({"event": "interrupt"})
 
     def _hover(self, value):
-        # Track raw pointer presence so hovering Rook before a turn starts still reveals Stop immediately on thinking/speaking.
+        # Track raw pointer presence so hovering Rook before a turn starts still reveals Pause/Shift-Stop on thinking/speaking.
         self.hovered = bool(value)
+        if not self.hovered:
+            Overlay._set_pause_hover(self, False)
         self._apply_state()
 
     def _held(self):
@@ -18161,8 +18210,9 @@ class Overlay(Gtk.Application):
         from_hero = _gesture is not None and _gesture is getattr(self, "_hero_drag", None)
         if from_hero and (widget := _gesture.get_widget()) is not None and hasattr(widget, "pick"):
             hit = widget.pick(x, y, Gtk.PickFlags.DEFAULT)
+            rail_pause = getattr(self, "rail_pause_btn", None)
             while hit is not None and hit is not widget:
-                if isinstance(hit, Gtk.Button):
+                if isinstance(hit, Gtk.Button) and hit is not rail_pause:
                     return
                 hit = hit.get_parent()
         fl = self.scene.flights
@@ -18482,6 +18532,12 @@ class Overlay(Gtk.Application):
         self._carry_click(gesture, *c.click, from_hero=getattr(c, "from_hero", False))
 
     def _carry_click(self, gesture, x, y, from_hero=False):
+        if Overlay._on_pause_button(self, x, y, from_hero=from_hero):
+            if Overlay._stop_mode(self, gesture):
+                Overlay._stop(self)
+            else:
+                Overlay._toggle_pause(self)
+            return
         if from_hero:
             if (abs(x - self.rail_width / 2) <= LOOP_HIT[0] / 2
                     and abs(y - (RAIL_TOP + self._form_y())) <= LOOP_HIT[1] / 2):
@@ -18634,7 +18690,11 @@ class Overlay(Gtk.Application):
         vx, vy, rx, ry = scene.vignette
         scene.vignette = (vx + dx, vy + dy, rx, ry)
 
+    def _hero_pointer(self, x, y):
+        Overlay._set_pause_hover(self, Overlay._on_pause_button(self, x, y, from_hero=True))
+
     def _loop_pointer(self, x, y):
+        Overlay._set_pause_hover(self, x >= 0 and y >= 0 and Overlay._on_pause_button(self, x, y, from_hero=False))
         self.scene.rest_hint = bool(self.answer) and self._on_loop(x, y)
         if self.scene.flights is not None:  # The flights' full view opens while the pointer rests on the loop.
             try:
@@ -18956,7 +19016,8 @@ class Overlay(Gtk.Application):
         if self.stop_btn.get_visible():
             self._place_stop(home)
         if getattr(self, "pause_btn", None) is not None and (
-                self.pause_btn.get_visible() or (self.scene.state == "speaking" and getattr(self.scene, "paused", False))):
+                self.pause_btn.get_visible() or self._hover_card()
+                or (self.scene.state == "speaking" and getattr(self.scene, "paused", False))):
             self._place_pause(home)
         # A settled native loop keeps its input region until its allocation or contents change.
         idle = (self.scene.engine and home and stage is None and not self.scene.captions
@@ -22714,28 +22775,6 @@ def _check_answer_while_busy():
     ov_stop._hover_card = Overlay._hover_card.__get__(ov_stop)
     ov_stop._canvas_cx = Overlay._canvas_cx.__get__(ov_stop)
     ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.quiet, ov_stop.scene.lift = True, "ready", False, 20
-    Overlay._hover(ov_stop, True)
-    assert ov_stop.hovered and not stop_state["vis"]
-    # Even while scene.home is still stale True before Scene.step() runs, thinking reveals Stop (unless quiet).
-    ov_stop.scene.state = "thinking"
-    for _ in range(5):
-        Overlay._place_stop(ov_stop, home=False)
-    assert stop_state["vis"] and stop_state["ms"] == round(WIDTH / 2 - 58 / 2), stop_state
-    assert stop_state["mt"] == round(20 + ORB - 28), stop_state
-    ov_stop.scene.quiet = True
-    Overlay._place_stop(ov_stop, home=False)
-    assert not stop_state["vis"], stop_state
-    # Speech pause UI: Scene holds level 0, freezes captions, reports PAUSED, and centres the 56x56 Play/Pause button.
-    ov_stop.scene.quiet = False
-    ov_stop.scene.handle({"state": "speaking", "caption": "First sentence. Second sentence.", "seconds": 4.0}, 1.0)
-    ov_stop.scene.step(1.2, held=False)
-    clock_before = ov_stop.scene.captions[-1].clock
-    ov_stop.scene.handle({"paused": True}, 1.2)
-    assert ov_stop.scene.paused and ov_stop.scene.label_text(1.3) == "PAUSED", ov_stop.scene.label_text(1.3)
-    for step_t in (1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
-        ov_stop.scene.step(step_t, held=False)
-    assert ov_stop.scene.captions[-1].clock == clock_before, "Paused captions must stay frozen"
-    assert ov_stop.scene.said == 0.0 and ov_stop.scene.voice < 0.01, (ov_stop.scene.said, ov_stop.scene.voice)
     pause_state = {"vis": False, "ms": 0, "mt": 0, "classes": set(), "tip": ""}
     pause_stub = types.SimpleNamespace(
         set_visible=lambda v: pause_state.__setitem__("vis", bool(v)),
@@ -22751,22 +22790,74 @@ def _check_answer_while_busy():
         set_tooltip_text=lambda t: pause_state.__setitem__("tip", t),
     )
     ov_stop.pause_btn = pause_stub
+    Overlay._hover(ov_stop, True)
+    assert ov_stop.hovered and not stop_state["vis"] and not pause_state["vis"]
+    # Separate bottom Stop pill stays hidden; during thinking only Shift+hover reveals the centered 56x56 Stop button.
+    ov_stop.scene.state = "thinking"
+    for _ in range(3):
+        Overlay._place_stop(ov_stop, home=False)
+        Overlay._place_pause(ov_stop, home=False)
+    assert not stop_state["vis"] and not pause_state["vis"], (stop_state, pause_state)
+    Overlay._set_shift(ov_stop, True)
+    Overlay._place_pause(ov_stop, home=False)
+    assert not stop_state["vis"] and pause_state["vis"] and "is-stop" in pause_state["classes"], pause_state
+    assert pause_state["tip"] == "Stop turn" and pause_state["ms"] == round(WIDTH / 2 - 28), pause_state
+    assert pause_state["mt"] == round(20 + ORB / 2 - 28), pause_state
+    ov_stop.scene.quiet = True
+    Overlay._place_pause(ov_stop, home=False)
+    assert not pause_state["vis"], pause_state
+    Overlay._set_shift(ov_stop, False)
+    # Speech pause UI: Scene holds level 0, freezes captions, reports PAUSED, and centres the 56x56 Play/Pause/Stop button.
+    ov_stop.scene.quiet = False
+    ov_stop.scene.handle({"state": "speaking", "caption": "First sentence. Second sentence.", "seconds": 4.0}, 1.0)
+    ov_stop.scene.step(1.2, held=False)
+    clock_before = ov_stop.scene.captions[-1].clock
+    ov_stop.scene.handle({"paused": True}, 1.2)
+    assert ov_stop.scene.paused and ov_stop.scene.label_text(1.3) == "PAUSED", ov_stop.scene.label_text(1.3)
+    for step_t in (1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0):
+        ov_stop.scene.step(step_t, held=False)
+    assert ov_stop.scene.captions[-1].clock == clock_before, "Paused captions must stay frozen"
+    assert ov_stop.scene.said == 0.0 and ov_stop.scene.voice < 0.01, (ov_stop.scene.said, ov_stop.scene.voice)
     ov_stop.hovered = False
     Overlay._place_pause(ov_stop, home=False)
-    assert pause_state["vis"] and "is-paused" in pause_state["classes"], pause_state
+    assert pause_state["vis"] and "is-paused" in pause_state["classes"] and "is-stop" not in pause_state["classes"], pause_state
     assert pause_state["ms"] == round(WIDTH / 2 - 28) and pause_state["mt"] == round(20 + ORB / 2 - 28), pause_state
     emitted_pause = []
     ov_stop._emit = emitted_pause.append
-    Overlay._toggle_pause(ov_stop)
+    # Clean click on the centered 56x56 Play button resumes speech; Shift+hover transforms it into Stop in place.
+    cx_btn, cy_btn = WIDTH / 2.0, 20.0 + ORB / 2.0
+    Overlay._carry_click(ov_stop, None, cx_btn, cy_btn)
     assert emitted_pause == [{"event": "resume"}], emitted_pause
     ov_stop.scene.handle({"paused": False}, 2.1)
     Overlay._place_pause(ov_stop, home=False)
     assert not pause_state["vis"] and "is-paused" not in pause_state["classes"], pause_state
     ov_stop.hovered = True
     Overlay._place_pause(ov_stop, home=False)
-    assert pause_state["vis"], pause_state
-    Overlay._toggle_pause(ov_stop)
+    assert pause_state["vis"] and "is-stop" not in pause_state["classes"] and pause_state["tip"] == "Pause speech", pause_state
+    Overlay._carry_click(ov_stop, None, cx_btn, cy_btn)
     assert emitted_pause[-1] == {"event": "pause"}, emitted_pause
+    # Holding Shift while hovering transforms Pause in place into Stop, and clicking emits interrupt; releasing Shift reverts to Pause.
+    Overlay._set_shift(ov_stop, True)
+    Overlay._place_pause(ov_stop, home=False)
+    assert pause_state["vis"] and "is-stop" in pause_state["classes"] and pause_state["tip"] == "Stop turn", pause_state
+    Overlay._carry_click(ov_stop, None, cx_btn, cy_btn)
+    assert emitted_pause[-1] == {"event": "interrupt"}, emitted_pause
+    Overlay._set_shift(ov_stop, False)
+    Overlay._place_pause(ov_stop, home=False)
+    assert pause_state["vis"] and "is-stop" not in pause_state["classes"] and pause_state["tip"] == "Pause speech", pause_state
+    # Pressing and dragging starting directly on top of the 56x56 center button moves Rook without firing pause/stop.
+    emitted_before_drag = len(emitted_pause)
+    ov_stop.carry = None
+    ov_stop.left = ov_stop.monitor = ov_stop._settle = ov_stop._dock_hold = ov_stop._companion_connected = None
+    ov_stop.rail_open = False
+    Overlay._carry_begin(ov_stop, None, cx_btn, cy_btn)
+    assert ov_stop.carry is not None and ov_stop.carry.click == (cx_btn, cy_btn), ov_stop.carry
+    ov_stop.carry.moving = True
+    ov_stop.carry.press = {"x": cx_btn, "y": cy_btn}
+    ov_stop._carry_drop = lambda c: setattr(ov_stop, "carry", None)
+    ov_stop._carry_cancel = lambda *_: setattr(ov_stop, "carry", None)
+    Overlay._carry_end(ov_stop, None, DRAG_START * 4, 0.0)
+    assert len(emitted_pause) == emitted_before_drag, emitted_pause[emitted_before_drag:]
     # Hovering a dismissed error at rest (scene.home == True) must not hold/reopen the error card.
     ov_stop.scene.home, ov_stop.scene.state, ov_stop.scene.quiet = True, "error", False
     assert not Overlay._held(ov_stop)
