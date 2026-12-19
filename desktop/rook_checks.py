@@ -2617,9 +2617,12 @@ def check_agent():
             try:
                 sys.modules["plugin_loader"] = None
                 read_preferences = spy_read
+                _, instant_prompt, _ = await start_session("claude", extra={"realtime_front": object()})
+                assert instant_prompt.count("## Instant mode") == 1
                 # Missing file at start: one line in session prompt, nothing added on later turns while still missing.
                 for kind in ("claude", "antigravity", "codex"):
                     c, sp, written = await start_session(kind)
+                    assert "## Instant mode" not in sp
                     assert "Rook found no routing preferences file" in sp and "--- Model preferences ---" not in sp, sp
                     assert "start the spoken answer with one mark, such as {diagram How a page loads |" in sp, kind
                     read_calls.clear()
@@ -13200,6 +13203,63 @@ def check_journal():
     assert asyncio.iscoroutinefunction(Companion.record), "record() must stay the recording coroutine"
 
     async def run():
+        fresh("instant")
+        c = companion()
+        front = c.realtime_front = realtime_front.RealtimeFront(
+            {}, dispatch_backend=c.submit_backend_handoff, on_speak=c.realtime_speak,
+            can_speak_cb=lambda: not c.is_listening(), can_deliver_cb=c.realtime_can_deliver)
+        c.journal.sync_front_cursor_to_latest()
+        c.journal.record_front_turn("instant", "First question", "First answer")
+        send_turn = c.harness.turn
+
+        def fail_send(*args):
+            raise OSError("Test send failed")
+
+        ready = c.wait_agent_ready
+
+        async def start_owner():
+            c.pending_turns.add("owner")
+            return 0
+
+        c.wait_agent_ready = start_owner
+        c.pending_video = {"test": True}
+        async with c.turn_lock:
+            assert await c.submit("Wait", source="realtime_handoff", backend_waiter=c.loop.create_future()) is False
+        assert c.pending_video and not c.backend_silent_turns and not c.waiters
+        c.pending_turns.clear()
+        c.wait_agent_ready = ready
+        c.harness.turn = fail_send
+        try:
+            await c.submit("News", source="watch")
+        except OSError as exc:
+            assert str(exc) == "Test send failed"
+        else:
+            raise AssertionError("The harness should have failed")
+        c.harness.turn = send_turn
+        assert c.journal.peek_front_turns_since_cursor()[0] and not c.pending_turns
+        await c.submit("Report", source="startup")
+        assert c.latest_turn in c.front_relay_turns and "First question" in sent[-1]
+        assert not c.journal.peek_front_turns_since_cursor()[0]
+        c.journal.record_front_turn("instant-2", "Second question", "Second answer")
+        marks = []
+        c.close_stamp = marks.append
+        c.carry([], told=["startup"])
+        await agent(c, result(c, "The build passed."))
+        await asyncio.gather(*front.active_handoffs)
+        assert not marks and c.voice_id and front.history[-1]["content"] == "The build passed."
+        assert c.journal.read_main_turns_since_cursor()[0][-1]["source"] == "startup"
+        await voice(c)
+        assert len(marks) == 1
+        async with c.turn_lock:
+            await c.submit("Private", source="realtime_audit")
+        assert "Second question" not in sent[-1] and c.journal.peek_front_turns_since_cursor()[0]
+        await agent(c, result(c, "PASS"))
+        c._speak_timer_line("Tea is ready.")
+        c._speak_timer_line("The timer was late.", alarm=False)
+        assert [m["content"] for m in front.history[-4::2]] == [
+            "[Update from main Rook (alarm)]\nTea is ready.", "[Update from main Rook (timer)]\nThe timer was late."]
+        await front.close()
+        sent.clear()
         # A restart during a recording: nothing to recover, and the owner hears that it was cut.
         fresh("recording")
         c = await start()
@@ -13791,6 +13851,14 @@ def check_journal():
         # A news turn's line starts, then a typed request steers the turn and takes nothing along. The merged answer
         # is queued: a press before its first sound settles nothing, though the line from before the steer still plays.
         await watch_turn("steer-early", "", hear=False, steps=(streamed("The steer-early thread merged."),))
+        # Exclusive requests leave the active relay and its listening window intact. The owner can still steer.
+        original = c.latest_turn, c.stamp, c.turn_timing
+        c.listen_end, c.pending_video = asyncio.Event(), {"test": True}
+        for source, client in (("realtime_handoff", None), ("realtime_audit", None), ("typed", "phone")):
+            assert await c.submit("Wait", source=source, client=client) is False
+            assert (c.latest_turn, c.stamp, c.turn_timing) == original and c.pending_turns == {original[0]}
+            assert not c.listen_end.is_set() and c.pending_video and not c.backend_silent_turns and not c.waiters
+        c.listen_end, c.pending_video = None, None
         await voice(c, end=False)
         await c.submit("What changed?", source="typed")
         assert len(c.pending_turns) == 2, c.pending_turns

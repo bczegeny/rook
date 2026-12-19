@@ -19,6 +19,9 @@ import threading
 import time
 from pathlib import Path
 
+FRONT_RELAY_SOURCES = frozenset({"watch", "inbox", "status", "job", "batch", "back", "timer", "nudge", "startup"})
+SILENT_FRONT_SOURCES = frozenset({"realtime_handoff", "realtime_audit"})
+
 ENDED = ("closed", "interrupted", "empty")  # A row in any of these states owes the owner nothing.
 TABLES = (
     """
@@ -1281,12 +1284,13 @@ class Journal:
         """Pin front_cursor to the current highest requests rowid after building the 25-turn seed."""
         key = self._cursor_key("front_cursor", client)
         with self.lock:
-            row = self.conn.execute("SELECT COALESCE(MAX(rowid), 0) AS hi FROM requests").fetchone()
+            row = self.conn.execute("SELECT COALESCE(MAX(rowid), 0) AS hi FROM requests WHERE client = ? AND brain = ?",
+                                    (client or self.client, self.client)).fetchone()
             hi = int(row["hi"]) if row else 0
             self._set_cursor(key, hi)
             return hi
 
-    def read_front_turns_since_cursor(self, *, client=None, limit=25):
+    def peek_front_turns_since_cursor(self, *, client=None, limit=25):
         """Return (rows, max_seq) of front-end turns completed since Main Rook's committed cursor."""
         sender = client or self.client
         key = self._cursor_key("main_cursor", sender)
@@ -1308,26 +1312,28 @@ class Journal:
                 self._set_cursor(key, int(seq))
 
     def read_main_turns_since_cursor(self, *, client=None, limit=15):
-        """Return (rows, max_rowid) of the newest completed Main Rook requests since front_cursor.
-        Never replays ancient history when front_cursor is uninitialized."""
+        """Read the oldest complete page. Stop before the first unfinished request in this conversation."""
         sender = client or self.client
         key = self._cursor_key("front_cursor", sender)
         with self.lock:
-            hi_row = self.conn.execute("SELECT COALESCE(MAX(rowid), 0) AS hi FROM requests").fetchone()
-            hi = int(hi_row["hi"]) if hi_row else 0
             cur = self._get_cursor(key)
+            scope = "client = ? AND brain = ? AND rowid > ?"
+            params = (sender, self.client, cur or 0)
+            visible = f"source NOT IN {tuple(sorted(SILENT_FRONT_SOURCES))}"
+            safe_hi = self.conn.execute(
+                f"SELECT COALESCE(MIN(CASE WHEN state IN {IN_FLIGHT} AND {visible} THEN rowid END) - 1, "
+                f"MAX(rowid), ?) FROM requests WHERE {scope}", (cur or 0, *params),
+            ).fetchone()[0]
             if cur is None:
-                self._set_cursor(key, hi)
-                return [], hi
+                self._set_cursor(key, safe_hi)
+                return [], safe_hi
             rows = self.conn.execute(
                 "SELECT rowid AS seq, turn, at, source, text, answer, tools FROM requests "
-                "WHERE client = ? AND brain = ? AND rowid > ? AND state IN ('closed', 'answered') "
-                "AND source != 'realtime_handoff' ORDER BY rowid DESC LIMIT ?",
-                (sender, self.client, cur, limit),
+                f"WHERE {scope} AND rowid <= ? AND state IN ('closed', 'answered') AND {visible} "
+                "ORDER BY rowid ASC LIMIT ?", (*params, safe_hi, limit),
             ).fetchall()
-            items = [dict(r) for r in reversed(rows)]
-            max_seq = max(items[-1]["seq"] if items else cur, hi)
-            return items, max_seq
+            items = [dict(r) for r in rows]
+            return items, items[-1]["seq"] if items else safe_hi
 
     def advance_front_cursor(self, seq, *, client=None):
         key = self._cursor_key("front_cursor", client)
@@ -1915,10 +1921,15 @@ def check():
         # Real-time front_turns and committed client/brain cursors survive restarts.
         record.record_front_turn("ft-1", "What time is it?", "It is noon.", tools=("get_local_time",))
         record.record_front_turn("ft-1", "Duplicate ignored", "Ignored.")
-        frows, fmax = record.read_front_turns_since_cursor()
+        frows, fmax = record.peek_front_turns_since_cursor()
         assert len(frows) == 1 and frows[0]["turn_id"] == "ft-1" and fmax == frows[0]["seq"]
+        record.record_front_turn("ft-2", "Next?", "Yes.")
+        assert record.peek_front_turns_since_cursor(limit=1) == (frows, fmax)
         record.advance_main_cursor(fmax)
-        assert record.read_front_turns_since_cursor()[0] == []
+        frows, fmax = record.peek_front_turns_since_cursor()
+        assert [r["turn_id"] for r in frows] == ["ft-2"]
+        record.advance_main_cursor(fmax)
+        assert record.peek_front_turns_since_cursor()[0] == []
         # Uninitialized front_cursor must pin to MAX(rowid) and NEVER replay ancient turns from rowid=1.
         mrows_init, mmax_init = record.read_main_turns_since_cursor()
         assert mrows_init == [] and mmax_init > 0
@@ -1936,6 +1947,25 @@ def check():
         record.close(["e-seeded"])
         record.sync_front_cursor_to_latest()
         assert record.read_main_turns_since_cursor()[0] == []
+        record.accept("other", "s12", "spoken", "Waiting", client="other")
+        for n in range(18):
+            turn = f"page-{n}"
+            record.accept(turn, "s12", "watch", "News")
+            if n != 16:
+                record.answer([turn], "Done.")
+        for expected in (range(15), [15], []):
+            page, seq = record.read_main_turns_since_cursor()
+            assert [r["turn"] for r in page] == [f"page-{n}" for n in expected]
+            record.advance_front_cursor(seq)
+        record.answer(["page-16"], "Late.")
+        page, seq = record.read_main_turns_since_cursor()
+        assert [r["turn"] for r in page] == ["page-16", "page-17"]
+        record.advance_front_cursor(seq)
+        for source in SILENT_FRONT_SOURCES:
+            record.accept(source, "s12", source, "Private")
+            record.answer([source], "PASS")
+        page, hi = record.read_main_turns_since_cursor()
+        assert not page and hi > seq
     print("Request journal: all checks passed.")
 
 

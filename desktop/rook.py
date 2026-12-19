@@ -133,6 +133,7 @@ import draw  # The slide mark's parser, and the board of the Excalidraw slide vi
 import harness  # How Rook starts its main agent, writes to it, and reads from it.
 import jobs  # Watch jobs: scripts the owner asked for, which Rook supervises and which fire with a receipt.
 import journal  # The durable record of each request, and the notices the owner is owed after a restart.
+from journal import FRONT_RELAY_SOURCES, SILENT_FRONT_SOURCES
 import machine  # Explicit state machines: strict in checks, logged in life.
 import mailbox  # What needs the owner, kept until it is settled. Local module: it shadows Python's own mailbox.
 import media  # Desktop media attention, MPRIS playback control, and music ducking with restore guard.
@@ -3570,6 +3571,9 @@ class Companion:
         self.phone = session.PhoneSession(self)  # Clients that attach, such as the owner's phone. Its server starts in run.
         self.phone_turns = set()  # Turns a device sent, whose answers go to that device and are not spoken here.
         self.backend_silent_turns = set()
+        self.realtime_backend_queue = {source: [] for source in SILENT_FRONT_SOURCES}
+        self.realtime_backend_ready = asyncio.Event()
+        self.realtime_backend_task = None
         self.front_relay_turns = set()
         self.turn_clients = {}  # turn: the device that sent it, while it runs, for that device's surface.
         self.restarts = {"overlay": [], "voice": []}  # When each child last died on its own.
@@ -3741,6 +3745,7 @@ class Companion:
                 timers_cb=self.realtime_list_timers,
                 on_speak_chunk=self.realtime_speak_chunk, initial_turns=initial_seed,
                 can_speak_cb=lambda: not self.is_listening(),
+                can_deliver_cb=self.realtime_can_deliver,
                 on_status=lambda state, activity="": self.show(
                     state, **({"quiet": False} if state == "thinking" else {}), activity=activity
                 ) if not self.is_listening() else None,
@@ -3828,6 +3833,8 @@ class Companion:
                             if stuck_claim is not None:
                                 stuck_claim.release()
                             self.capture_finished.set()
+                            if self.realtime_front is not None:
+                                self.realtime_front.schedule_flush_deferred()
                             self.show_resting()
                     elif (not self.recording and self.transcribing_since is not None
                           and now - self.transcribing_since >= TRANSCRIBE_STALL_SECONDS):
@@ -4095,7 +4102,7 @@ class Companion:
         if not isinstance(sp, dict) or sp.get("phase") not in ("pausing", "paused", "resuming"):
             return {"ok": False, "error": "Speech is not paused."}
         if not (self.voice and self.voice.returncode is None):
-            self.speech_pause = None
+            self._finish_speech_pause(cut=True)
             return {"ok": False, "error": "The speech worker is not running."}
         if sp.get("phase") == "resuming":
             return {"ok": True, "paused": False, "phase": "resuming", "id": sp["item"], "seq": sp["seq"]}
@@ -4137,6 +4144,8 @@ class Companion:
         if sp is None:
             return
         self.speech_pause = None
+        if self.realtime_front is not None:
+            self.realtime_front.schedule_flush_deferred()
         self.resume_held = None
         if getattr(self, "overlay_last", None) and self.overlay_last.get("paused"):
             self.show(None, paused=False)
@@ -4542,6 +4551,8 @@ class Companion:
                   + (self.game.UNSPOKEN_EVENTS if self.game else "")
                   + _slot("unspoken_events") + "\n\n"  # Additive inline sentence slot: fragment must start with " ".
                   + (self.game.PROMPT if self.game else "")  # --wow
+                  + ((ROOT / "prompts/realtime-audit.md").read_text().strip() + "\n\n"
+                     if self.realtime_front is not None else "")
                   + _slot("modes") +  # Additive paragraph slot: fragment must end with "\n\n".
                   f"To show {OWNER} a picture or a video on {pn('his')} screen, use the rook:show skill.\n\n"
                   "To check, pause, play, or toggle media in Chromium, Spotify, VLC, or mpv, use the rook:media skill or relay.py media.\n\n"
@@ -5516,17 +5527,22 @@ class Companion:
         return round((time.monotonic() - waited) * 1000) if was_warming else 0
 
     async def submit(self, text, label="Images: none.", shots=(), source=None, note=None, timing=None,
-                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD, recap_turn=False):
+                     inbox_entries=(), turn=None, client=None, listed=LIST_UNREAD, recap_turn=False,
+                     backend_waiter=None):
         """Send one turn to Claude. source names who it came from, and the replay labels it by that alone: only
         "spoken" and "typed" are the owner. A turn with no source is never taken for their words. note is one more first
         line for this turn only, such as when a held turn came in. client is the device that sent it, such as
         The owner's phone, whose command already chose the turn: its answer is not spoken here, and it is not presence
         at the desk. A device's request returns False, unsent, when a turn started while it waited here: it never
         joins another turn."""
+        exclusive = client or source in SILENT_FRONT_SOURCES
+        if exclusive and self.pending_turns:
+            return False
         report, mail, release, carried, checkin_ids, lines, prefs_update, models_update = None, None, False, [], [], "", "", ""
         given = text  # As it came, for the watchdog to give again: the held report and fresh lines are added anew.
         spend = []  # What the mailbox lines use up, such as a check-in: it runs only once the turn really goes.
-        self.end_listen_after()  # A new turn closes a listen window at once.
+        if not exclusive:
+            self.end_listen_after()
         if source in ("spoken", "typed") and not client and turn is None and self.handsoff() \
                 and self.end_handsoff("desk"):  # A word at the desk ends hands-off mode. The phone's does not.
             ended = relay.settings.render(f"Hands-off mode ended just now, when {OWNER} spoke at the desk. Your morning "
@@ -5538,7 +5554,7 @@ class Companion:
                 return "stopped"
             if heeded:
                 note = f"{heeded}\n{note}" if note else heeded
-        if source != "show" and (not client or not self.pending_turns):
+        if source != "show" and not exclusive:
             self.pending_video = None
         if (self.replay_armed and source in ("spoken", "typed") and not client and turn is None
                 and not self.pending_turns):  # The armed debug replay: the words are ignored and never sent.
@@ -5566,24 +5582,24 @@ class Companion:
                 seen["mail"] = await asyncio.wait_for(
                     self.mail(held_mail, time.time(), (bool(self.dark) or self.speech_pause is not None) and not client),
                     MAILBOX_SECONDS)
-        if seen.get("mail") and not seen["mail"][0]:  # The focus ended, maybe outside Rook: its mark goes.
-            self.clear_held_notice("focus")
         warm_ms = await self.wait_agent_ready()
         owed_read = None
         if (self.held_note is not None and source in ("spoken", "typed")
                 and not self.dark and self.speech_pause is None and not client):
             owed_read = await self.owed()  # Before the report is taken: no await may come between the two.
-        prefs_before = self.prefs_stamp
+        prefs_before = prefs_after = self.prefs_stamp
         if self.prefs_stamp is not None and (stamp := prefs_stat()) != self.prefs_stamp:
-            # Read before the turn is registered, so nothing can come between registration and send.
-            self.prefs_stamp = stamp
-            self.prefs_stamp, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
+            if not exclusive:  # Reserve this read so a second owner turn does not repeat it.
+                self.prefs_stamp = stamp
+            prefs_after, prefs_update = await asyncio.to_thread(read_preferences, updated=True)
         models_before = (self.models_stamp, self.models_snapshot)
-        if self.models_stamp is not None and (mstamp := models.stat_stamp()) != self.models_stamp:
-            self.models_stamp = mstamp
-            self.models_stamp, self.models_snapshot, models_update = await asyncio.to_thread(
+        models_after = models_before
+        if self.models_stamp is not None and (stamp := models.stat_stamp()) != self.models_stamp:
+            if not exclusive:
+                self.models_stamp = stamp
+            stamp, snapshot, models_update = await asyncio.to_thread(
                 read_model_table, updated=True, before=self.models_snapshot)
-        self.schedule_models_refresh()
+            models_after = stamp, snapshot
         # The list of what waits on the owner: the owner's own turn reads it here, among its other reads before the
         # take. Every other turn's caller read it before its checks of delivery and passed it as listed, so an unprompted
         # turn waits here no more than it did before the list.
@@ -5598,6 +5614,25 @@ class Companion:
         if self.switching or not self.agent or self.agent.returncode is not None or self.warming:
             # Item 10: a live switch or agent close happened during the reads above; wait until ready and warmed.
             await self.wait_agent_ready()
+        # Device and silent senders hold turn_lock. Desk speech can still start during any read above.
+        # No await separates this last admission check from harness.turn.
+        if exclusive:
+            if self.pending_turns:
+                return False
+            self.end_listen_after()
+            if source != "show":
+                self.pending_video = None
+        if seen.get("mail") and not seen["mail"][0]:
+            self.clear_held_notice("focus")
+        if not exclusive or self.prefs_stamp == prefs_before:
+            self.prefs_stamp = prefs_after
+        else:
+            prefs_update = ""
+        if not exclusive or (self.models_stamp, self.models_snapshot) == models_before:
+            self.models_stamp, self.models_snapshot = models_after
+        else:
+            models_update = ""
+        self.schedule_models_refresh()
         if self.cut_at > asked and source in ("spoken", "typed") and not client:  # A stop came while it waited.
             self.prefs_stamp = prefs_before if prefs_update else self.prefs_stamp
             if models_update:
@@ -5649,12 +5684,6 @@ class Companion:
                 noted += [entry for entry in news if entry[1] in BATCHED and tuple(entry[:3]) in keys]
                 self.stamp["news"] = [entry for entry in news if not (entry[1] in BATCHED and tuple(entry[:3]) in keys)]
                 took_news = len(self.stamp["news"]) < len(news)
-        if client and self.pending_turns:  # A spoken turn or an event started in an await above.
-            if prefs_update:  # The next turn carries the preferences update instead.
-                self.prefs_stamp = prefs_before
-            if models_update:
-                self.models_stamp, self.models_snapshot = models_before
-            return False  # Nothing registered: its row stays queued, and its sender waits for idle again.
         if joined and self.turn_source and self.turn_source not in (*BATCHED, "batch") and not self.turn_spoken:
             line = (f"This request joined your turn for the {self.turn_source}, which was still running. That turn's "
                     "result is not told yet.")
@@ -5681,13 +5710,18 @@ class Companion:
         prior_reply_said = dict(self.reply_said) if steer else None
         self.latest_turn = turn
         self.pending_turns.add(self.latest_turn)
-        if (self.realtime_front is not None
-                and source in ("spoken", "typed", "batch", "back", "watch", "inbox", "timer", "job", "nudge", "status")):
-            if digest := self.realtime_front_digest_for_main():
+        digest_seq = None
+        if source in SILENT_FRONT_SOURCES:
+            self.backend_silent_turns.add(turn)
+            if backend_waiter is not None:
+                self.waiters[turn] = backend_waiter
+        if self.realtime_front is not None and (source in FRONT_RELAY_SOURCES
+                                                or source in ("spoken", "typed", "realtime_handoff")):
+            digest, digest_seq = self.realtime_front_digest_for_main()
+            if digest:
                 note = f"{digest}\n{note}" if note else digest
-            if source in ("batch", "back", "watch", "inbox", "timer", "job", "nudge", "status"):
-                if not client and not self.handsoff():
-                    self.front_relay_turns.add(turn)
+            if source in FRONT_RELAY_SOURCES and not client and not self.handsoff():
+                self.front_relay_turns.add(turn)
         if self.handsoff() and not client and source not in ("spoken", "typed"):  # Silent to its end, and on the ledger.
             self.handsoff_turns, self.handsoff_night = self.handsoff_turns | {turn}, self.dark["night_id"]
             self.journal_write("handsoff_turn", self.handsoff_night, turn, time.time())
@@ -5905,10 +5939,29 @@ class Companion:
             self.harness.turn(self.agent, self.session, self.latest_turn, f"{sent_label}\n{now}\n{text}", sent_shots,
                               steer)
         except BaseException:  # The turn never reached the agent, so what it took along goes back.
+            if exclusive or turn in self.front_relay_turns:
+                self.waiters.pop(turn, None)
+                self.pending_turns.discard(turn)
+                self.backend_silent_turns.discard(turn)
+                self.front_relay_turns.discard(turn)
+                self.phone_turns.discard(turn)
+                self.turn_clients.pop(turn, None)
+                self.latest_turn = prior_turn
+                if not client:
+                    self.journal_write("close", [turn], "interrupted", "send")
+            if prefs_update:
+                self.prefs_stamp = prefs_before
             if models_update:
                 self.models_stamp, self.models_snapshot = models_before
-            self.unheard({"turn": self.latest_turn, "along": [*riding, *noted]}, remember=False)
+            self.unheard({"turn": turn, "along": [*riding, *noted]}, remember=False)
             raise
+        if digest_seq is not None:
+            self.realtime_front.drain_backend_digest()
+            if digest_seq:
+                try:
+                    self.journal.advance_main_cursor(digest_seq)
+                except Exception as exc:
+                    self.log("realtime_cursor_failed", error=repr(exc))
         if cut:  # The note reached the agent: it goes once.
             self.cut_note = None
             # A steered reply goes on: the pieces this note told are never told again.
@@ -6111,6 +6164,9 @@ class Companion:
                     self.pending_quote_calls = {cid: t for cid, t in self.pending_quote_calls.items()
                                                 if t not in completed}
                 if not self.pending_turns:
+                    if self.realtime_front is not None:
+                        self.realtime_backend_ready.set()
+                        self.realtime_front.schedule_flush_deferred()
                     self.retrying = False
                     self.turn_sent_quotes = {}
                     self.pending_quote_calls = {}
@@ -6181,7 +6237,11 @@ class Companion:
                          spoken_cut=max(0, len(lead_sentences(answer)) - SPOKEN_SENTENCES) if answer else 0,
                          seconds=round(time.monotonic() - self.turn_started, 1), tools=self.turn_tools,
                          first_speech=self.first_speech, failure=failed or None)
-                for turn in completed:  # A typed request waits for its own answer.
+                for turn in completed:  # A merged owner answer never becomes a handoff summary.
+                    if turn in self.backend_silent_turns and not backend:
+                        if (waiter := self.waiters.pop(turn, None)) and not waiter.done():
+                            waiter.set_result({"ok": False, "error": "The owner interrupted the action."})
+                        continue
                     if (waiter := self.waiters.pop(turn, None)) and not waiter.done():
                         waiter.set_result({"ok": not message.get("is_error"), "answer": speech.shown(answer),
                                            "spoken": speech.shown(spoken_lead(answer)) if answer else ""})
@@ -6200,7 +6260,7 @@ class Companion:
                     self.stamp["turn"] = self.latest_turn
                 self.close_cards("turn ended")
                 if (front_relay and not quiet and answer.strip() and self.silenced_turn not in completed
-                        and not away_routed and not self.dark_muted()):
+                        and not away_routed):
                     self.show(None, activity="")
                     # The front end owns this news now: close its stamp once the update is actually delivered.
                     relay_stamp = self.stamp if self.stamp and self.stamp["turn"] in completed else None
@@ -6217,11 +6277,6 @@ class Companion:
                     kwargs = {}
                     if relay_stamp is not None:
                         kwargs["on_delivered"] = lambda s=relay_stamp: self.close_stamp(s)
-                    if self.journal and hasattr(self.journal, "sync_front_cursor_to_latest"):
-                        try:
-                            self.journal.sync_front_cursor_to_latest()
-                        except Exception:
-                            pass
                     self.realtime_front.schedule_rook_update(
                         spoken=spoken_lead(marked), details=answer, source=self.turn_source or "watch", **kwargs)
                     continue
@@ -6704,6 +6759,9 @@ class Companion:
             self.unheard(self.stamp)
         asked = bool(self.pending_turns)
         self.pending_turns.clear()
+        if self.realtime_front is not None:
+            self.realtime_backend_ready.set()
+            self.realtime_front.schedule_flush_deferred()
         self.pending_video = None
         self.usage_mark, self.usage_context, self.line_turns = None, None, frozenset()
         self.names_unanswered()
@@ -6896,10 +6954,10 @@ class Companion:
     def say_stalled(self, stuck, again, gone=""):
         """Tell the owner in one line that their agent stalled. The requests in again go to a new agent; for the others they
         say them again."""
-        stuck = [entry for entry in stuck if entry[4] != "realtime_handoff"]
+        stuck = [entry for entry in stuck if entry[4] not in SILENT_FRONT_SOURCES]
         if not stuck:
             return
-        again = [entry for entry in again if entry[4] != "realtime_handoff"]
+        again = [entry for entry in again if entry[4] not in SILENT_FRONT_SOURCES]
         owner_asked = any(entry[4] in ("spoken", "typed") for entry in stuck)
         line = STALL_AGAIN if again else STALL_ASK if owner_asked else "My agent stalled, so I stopped it."
         line = f"{line} {gone}" if gone else line  # Its cards went with it: said once, plainly.
@@ -7054,6 +7112,8 @@ class Companion:
             self.wake_wait = None
         self.end_steps()
         self.spoke_turn = self.answered = None  # Cut speech never counts as heard, and opens no listen window.
+        if self.realtime_front is not None:
+            self.realtime_front.playback_finished(None, False)
         self.unmark()  # Cut speech: an id already on its way to the voice never marks the stamp again.
         if self.stamp and "turns" in self.stamp:  # Its turn ended and its speech was cut: what went along goes back.
             self.unheard(self.stamp)
@@ -7174,6 +7234,14 @@ class Companion:
             if self.stamp and self.stamp["turn"] in self.pending_turns:  # The cut turn is never heard.
                 self.unheard(self.stamp)
             self.latest_turn = None
+            if self.realtime_front is not None:
+                for turn in self.pending_turns & self.backend_silent_turns:
+                    if (waiter := self.waiters.pop(turn, None)) and not waiter.done():
+                        waiter.set_result({"ok": False, "error": STOP_ANSWER})
+                self.backend_silent_turns.difference_update(self.pending_turns)
+                self.front_relay_turns.difference_update(self.pending_turns)
+                self.realtime_backend_ready.set()
+                self.realtime_front.schedule_flush_deferred()
             self.pending_turns.clear()
             self.names_unanswered()
             self.turn_clients = {}
@@ -8087,6 +8155,8 @@ class Companion:
                 self.listen_end, self.listen_heard, self.listen_cancelled = asyncio.Event(), False, False
                 # talking() is true from here, before any await, so a waiting delivery holds until the window ends.
                 self.recording_task = self.loop.create_task(self.listen_after())
+                if self.realtime_front is not None:
+                    self.recording_task.add_done_callback(lambda _: self.realtime_front.schedule_flush_deferred())
         elif not self.permission:
             self.show("thinking")
 
@@ -8305,6 +8375,8 @@ class Companion:
                         self.show(None, caption="")
                 if not self.speech_paused_ui():
                     self.maybe_restore_media_duck(after_speech=True)
+                if self.realtime_front is not None:
+                    self.realtime_front.schedule_flush_deferred()
                 continue
             if is_thought and isinstance(self.thought_items, set):
                 self.thought_items.discard(item_id)
@@ -8350,6 +8422,11 @@ class Companion:
                         self.show(None, paused=False)
                     if self.phone:
                         self.phone.live("state", {"paused": False})
+            if self.realtime_front is not None and text is not None:
+                if message.get("error"):
+                    self.realtime_front.playback_finished(item_id, False)
+                else:
+                    self.heard_check(item_id)
             if self.voice_id is not None and item_id == self.voice_id:
                 self.voice_id = None
                 if self.stream_prefix is not None:
@@ -8360,9 +8437,8 @@ class Companion:
                         self.stream_ended = message
                 else:
                     self.finish_speech(message)
-                if (self.realtime_front is not None and not self.is_listening()
-                        and not self.voice_texts and self.voice_id is None):
-                    self.realtime_front.schedule_flush_deferred()
+            if self.realtime_front is not None and not self.voice_texts and not message.get("error"):
+                self.realtime_front.schedule_flush_deferred()
             if text is not None or was_playing:
                 self.maybe_restore_media_duck(after_speech=was_playing)
         if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
@@ -8397,6 +8473,8 @@ class Companion:
             task.cancel()
         if voice is self.voice and (self.voice_id is not None or self.stream_ended is not None):
             self.voice_id = self.stream_ended = self.spoke_turn = None
+            if self.realtime_front is not None:
+                self.realtime_front.playback_finished(None, False)
             if self.stamp and "turns" in self.stamp:  # Its speech will never end: the turn is not heard.
                 self.unheard(self.stamp)
             self.end_steps()
@@ -9952,6 +10030,8 @@ class Companion:
         since, ended, hold = self.dark["since"], time.time(), self.dark.get("hold", False)
         night = self.handsoff()
         self.dark = None
+        if self.realtime_front is not None:
+            self.realtime_front.schedule_flush_deferred()
         if self.phone:
             self.phone.live("state", {"dark": False})
         (STATE / "dark.json").unlink(missing_ok=True)
@@ -10217,6 +10297,8 @@ class Companion:
         elif not self.speech_paused_ui():
             self.show(None, caption=line, seconds=round(len(line) * self.speech_rate, 2))
             self.loop.call_later(15, lambda: None if self.voice_texts else self.show(None, caption=""))
+        if spoken and self.voice_muted == "off" and self.realtime_front is not None:
+            self.realtime_front.record_spoken_event(line, source="alarm" if alarm else "timer")
         return spoken and self.voice_muted == "off"
 
     def fire(self, timer):
@@ -10525,6 +10607,7 @@ class Companion:
             return None
         self.recording_task = self.loop.create_task(self.record(released))
         if self.realtime_front is not None:
+            self.recording_task.add_done_callback(lambda _: self.realtime_front.schedule_flush_deferred())
             self.realtime_front.schedule_health_probe()
             if self.vision_sidecar is not None and not self.gone_dark():
                 if self._rt_glance_task and not self._rt_glance_task.done():
@@ -10933,7 +11016,7 @@ class Companion:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "error": str(exc)}
 
-    async def realtime_media_control(self, action, target=""):
+    async def realtime_media_control(self, action, target="", *, turn_context=None):
         try:
             if action in ("status", "play", "pause", "toggle") or (_desk.IS_LINUX and action in ("next", "previous")):
                 ok, output = await asyncio.to_thread(media.control, action, target or None)
@@ -10951,12 +11034,12 @@ class Companion:
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "output": str(exc)}
 
-    def realtime_manage_timer(self, action, seconds=0, label="", target=""):
+    def realtime_manage_timer(self, action, seconds=0, label="", target="", *, turn_context=None):
         if action == "cancel":
             return self.timer_request("cancel", target or label)
         return self.timer_request("set", json.dumps({"seconds": seconds, "label": label}))
 
-    def realtime_open_url(self, url):
+    def realtime_open_url(self, url, *, turn_context=None):
         if not realtime_front.valid_web_url(url) or not (_desk.IS_MAC or _desk.IS_LINUX):
             return {"ok": False, "error": "Rook cannot open that link."}
         try:
@@ -10966,7 +11049,7 @@ class Companion:
             return {"ok": False, "error": str(exc)}
         return {"ok": True}
 
-    async def realtime_set_presence_mode(self, mode):
+    async def realtime_set_presence_mode(self, mode, *, turn_context=None):
         if mode == "panel":
             return await self.panel_request({"action": "open"})
         if self.panel_open:
@@ -10975,7 +11058,7 @@ class Companion:
                 return closed
         return await self.peek_request("open" if mode == "peek" else "close")
 
-    async def realtime_set_voice_setting(self, key, value):
+    async def realtime_set_voice_setting(self, key, value, *, turn_context=None):
         if key == "voice_muted" and isinstance(value, bool):
             value = "on" if value else "off"
         elif key == "voice_medium" and isinstance(value, str):
@@ -10998,7 +11081,7 @@ class Companion:
         applied = await self.settings_request("apply", "")
         return {"ok": True, **update} if applied.get("ok") else applied
 
-    async def realtime_set_dark_mode(self, enabled, duration_minutes=0):
+    async def realtime_set_dark_mode(self, enabled, duration_minutes=0, *, turn_context=None):
         if not enabled:
             return await self.dark_off()
         body = {"until": time.time() + duration_minutes * 60} if duration_minutes else {}
@@ -11266,7 +11349,7 @@ class Companion:
                           "in_flight": active, "waiting_on_owner": waiting})
         return sorted(found, key=lambda t: not (t["in_flight"] or t["waiting_on_owner"]))
 
-    async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0) -> dict:
+    async def realtime_run_plugin_tool(self, plugin_id, relay_command, tool_name, args, timeout_s=3.0, *, turn_context=None) -> dict:
         """Execute an active plugin's validated front_tools command in a relay subprocess (zero shell, zero direct import)."""
         if plugin_loader.active_command(plugin_id, relay_command) is None:
             return {"ok": False, "error": f"Plugin {plugin_id!r} is not active or does not own {relay_command!r}."}
@@ -11345,26 +11428,21 @@ class Companion:
                 return eid
         return None
 
-    def realtime_front_digest_for_main(self) -> str:
-        """Read unconsumed real-time front turns from the durable journal cursor (plus in-memory digest)."""
-        parts = []
+    def realtime_front_digest_for_main(self) -> tuple[str, int]:
+        """Peek now. Only a successful harness send consumes the transcript."""
         if self.journal:
             try:
-                rows, max_seq = self.journal.read_front_turns_since_cursor()
+                rows, max_seq = self.journal.peek_front_turns_since_cursor()
                 if rows:
                     lines = []
                     for r in rows:
                         tools = f" [tools: {r['tools']}]" if r.get("tools") else ""
                         lines.append(f"Owner: {' '.join((r.get('user_text') or '').split())}\n"
                                      f"Rook: {' '.join((r.get('assistant_text') or '').split())}{tools}")
-                    self.journal.advance_main_cursor(max_seq)
-                    parts.append("[Recent voice front-end context since your last turn]\n" + "\n".join(lines))
-            except Exception:
-                pass
-        if self.realtime_front is not None and (mem_digest := self.realtime_front.drain_backend_digest()):
-            if not parts:
-                parts.append(mem_digest)
-        return "\n\n".join(parts)
+                    return "[Recent voice front-end context since your last turn]\n" + "\n".join(lines), max_seq
+            except Exception as exc:
+                self.log("realtime_digest_failed", error=repr(exc))
+        return self.realtime_front.peek_backend_digest(), 0
 
     def realtime_drain_main_delta(self) -> tuple[str, int]:
         """Read completed Main Rook turns since the front end's committed cursor without advancing yet."""
@@ -11372,7 +11450,7 @@ class Companion:
             return "", 0
         rows, max_seq = self.journal.read_main_turns_since_cursor()
         if not rows:
-            return "", 0
+            return "", max_seq
         relayed = getattr(self, "_front_relayed_turns", None) or ()
         now = time.time()
         lines = []
@@ -11432,7 +11510,7 @@ class Companion:
                 "pending_requests": thread.get("pendingRequestCount") or 0,
                 "messages": messages}
 
-    async def realtime_direct_t3_send(self, thread_id, machine, verbatim_words, brief_summary="", new_work_name="") -> dict:
+    async def realtime_direct_t3_send(self, thread_id, machine, verbatim_words, brief_summary="", new_work_name="", *, turn_context=None) -> dict:
         def handoff(reason):
             return {"ok": False, "use_handoff": True, "reason": reason}
 
@@ -11504,7 +11582,7 @@ class Companion:
         if self.journal:
             try:
                 self.journal.send_intent(req_key, "realtime_t3_send", machine, thread_id, self.session,
-                                         getattr(self, "_rt_current_turn_id", "") or uuid4().hex,
+                                         turn_context.turn_id if turn_context else uuid4().hex,
                                          description=title, text=brief, project=(row or {}).get("project"))
             except Exception:
                 pass
@@ -11615,7 +11693,7 @@ class Companion:
         return {"ok": True, "machine": target, "projects": projects}
 
     async def realtime_launch_t3_thread(self, project, verbatim_words, machine="", role="build", title="",
-                                        brief_summary="", new_work_name="", runtime_mode="full-access") -> dict:
+                                        brief_summary="", new_work_name="", runtime_mode="full-access", *, turn_context=None) -> dict:
         if reason := t3_bridge.needs_shipping_approval(verbatim_words, brief_summary, new_work_name):
             return {"ok": False, "use_handoff": True, "reason": reason}
         target = self._resolve_t3_machine(machine=machine)
@@ -11678,7 +11756,7 @@ class Companion:
         if self.journal:
             try:
                 self.journal.send_intent(req_key, "realtime_t3_launch", target, project_id or "scratch", self.session,
-                                         getattr(self, "_rt_current_turn_id", "") or uuid4().hex,
+                                         turn_context.turn_id if turn_context else uuid4().hex,
                                          description=clean_title or proj_name, text=brief, project=proj_name)
             except Exception:
                 pass
@@ -11729,7 +11807,7 @@ class Companion:
         return {"ok": True, "thread_id": tid, "run_id": run_id, "title": res_title,
                 "project": proj_name, "machine": target, "model": model_spoken}
 
-    async def realtime_organize_t3_thread(self, thread_id, action, machine="", snoozed_until="") -> dict:
+    async def realtime_organize_t3_thread(self, thread_id, action, machine="", snoozed_until="", *, turn_context=None) -> dict:
         valid_actions = ("settle", "unsettle", "pin", "unpin", "archive", "unarchive",
                          "snooze", "unsnooze", "mark_unread")
         act = (action or "").strip().lower()
@@ -11759,7 +11837,7 @@ class Companion:
         return {"ok": True, "thread_id": thread_id, "machine": target, "action": act, "title": title}
 
     async def realtime_organize_t3_threads(self, action, thread_ids=None, project="", query="", machine="",
-                                           statuses=None, snoozed_until="") -> dict:
+                                           statuses=None, snoozed_until="", *, turn_context=None) -> dict:
         """Organize (settle, unsettle, archive, pin, snooze, etc.) multiple T3 threads in parallel in one tool call."""
         valid_actions = ("settle", "unsettle", "pin", "unpin", "archive", "unarchive",
                          "snooze", "unsnooze", "mark_unread")
@@ -11846,7 +11924,7 @@ class Companion:
             "errors": failed[:10],
         }
 
-    async def realtime_update_t3_thread(self, thread_id, title="", machine="", action="rename") -> dict:
+    async def realtime_update_t3_thread(self, thread_id, title="", machine="", action="rename", *, turn_context=None) -> dict:
         act = (action or "rename").strip().lower()
         if act not in ("rename", "regenerate_title"):
             return {"ok": False, "error": f"Invalid update action {action!r}."}
@@ -11872,7 +11950,7 @@ class Companion:
                 entry["title"] = new_title
         return {"ok": True, "thread_id": thread_id, "machine": target, "action": act, "title": new_title}
 
-    async def realtime_interrupt_t3_thread(self, thread_id, machine="", reason="") -> dict:
+    async def realtime_interrupt_t3_thread(self, thread_id, machine="", reason="", *, turn_context=None) -> dict:
         target = self._resolve_t3_machine(thread_id=thread_id, machine=machine)
         bridge, env_id, err = await self._t3_bridge_for_machine(target)
         if err:
@@ -11891,7 +11969,7 @@ class Companion:
         return {"ok": True, "thread_id": thread_id, "machine": target, "title": title}
 
     async def realtime_t3_pending_request(self, action="list", thread_id="", machine="", request_id="",
-                                          answers=None) -> dict:
+                                          answers=None, *, turn_context=None) -> dict:
         act = (action or "list").strip().lower()
         if act not in ("list", "read", "respond"):
             return {"ok": False, "error": f"Invalid pending request action {action!r}."}
@@ -11909,15 +11987,63 @@ class Companion:
             return {"ok": False, "error": res["error"]}
         return {"ok": True, "action": act, "machine": target, **res}
 
+    async def queue_realtime_backend(self, source, prompt, label="Images: none.", shots=()):
+        result = self.loop.create_future()
+        self.realtime_backend_queue[source].append((prompt, label, shots, result))
+        if self.realtime_backend_task is None or self.realtime_backend_task.done():
+            self.realtime_backend_task = self.loop.create_task(self.realtime_backend_loop())
+        return await result
+
+    async def realtime_backend_loop(self):
+        """Keep the head queued until admitted. Only the owner can steer a running turn."""
+        queues = self.realtime_backend_queue
+        while any(queues.values()) and not self.exit.is_set():
+            try:
+                if self.pending_turns:
+                    self.realtime_backend_ready.clear()
+                    await self.realtime_backend_ready.wait()
+                    continue
+                if not self.idle():
+                    await asyncio.sleep(0.1)
+                    continue
+                listed = await self.list_read()
+                async with self.turn_lock:
+                    if not self.idle():
+                        continue
+                    source = "realtime_handoff" if queues["realtime_handoff"] else "realtime_audit"
+                    queue = queues[source]
+                    prompt, label, shots, result = queue[0]
+                    if result.cancelled():
+                        queue.pop(0)
+                        continue
+                    turn = str(uuid4())
+                    waiter = self.loop.create_future()
+                    try:
+                        submitted = await self.submit(prompt, label, shots, source=source, turn=turn,
+                                                      listed=listed, backend_waiter=waiter)
+                    finally:
+                        if turn not in self.pending_turns:
+                            self.waiters.pop(turn, None)
+                            self.backend_silent_turns.discard(turn)
+                    if submitted is False:
+                        continue
+                    queue.pop(0)
+                try:
+                    answer = await asyncio.wait_for(waiter, timeout=180.0)
+                except TimeoutError:
+                    self.waiters.pop(turn, None)
+                    answer = {"ok": False, "error": "Rook did not answer within 180 seconds."}
+                if not result.done():
+                    result.set_result(answer)
+            except Exception as exc:
+                self.log("realtime_backend_error", error=repr(exc))
+                await asyncio.sleep(0.25)
+
     async def submit_backend_handoff(self, instruction, context="", urgent=False, handoff_id="",
-                                     include_screenshot=False, shots_cb=None, extra_shots=()) -> dict:
+                                     include_screenshot=False, shots_cb=None, extra_shots=(), turn_context=None) -> dict:
         prompt = realtime_front.backend_silent_prefix()
-        if self.realtime_front is not None:
-            digest = (self.realtime_front_digest_for_main()
-                      if callable(getattr(type(self), "realtime_front_digest_for_main", None))
-                      else self.realtime_front.drain_backend_digest())
-            if isinstance(digest, str) and digest:
-                prompt += f"{digest}\n\n"
+        if turn_context is not None:
+            prompt += f'Owner\'s exact words this turn: "{turn_context.raw_text}"\n\n'
         prompt += ("Urgent. " if urgent else "") + instruction
         if context:
             prompt += f"\n\nContext: {context}"
@@ -11934,26 +12060,14 @@ class Companion:
                                        for n in range(len(shots) + 1, len(shots) + len(extra_shots) + 1))
                 label = f"{label} {clip_listed}" if shots else label.replace("Images: none.", f"Images: {clip_listed}", 1)
                 shots = [*shots, *extra_shots]
-        turn = str(uuid4())
-        self.backend_silent_turns.add(turn)
-        fut = self.waiters[turn] = self.loop.create_future()
-        try:
-            listed = await self.list_read()
-            await self.submit(prompt, label, shots, source="realtime_handoff", turn=turn, listed=listed)
-            result = await asyncio.wait_for(fut, timeout=180.0)
-            answer = result.get("answer", "")
-            error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
-            return {"ok": result["ok"], "handoff_id": handoff_id, "summary": answer, "error": error}
-        except Exception as exc:
-            return {"ok": False, "handoff_id": handoff_id, "summary": "",
-                    "error": "Rook did not answer within 180 seconds." if isinstance(exc, TimeoutError) else str(exc)}
-        finally:
-            self.waiters.pop(turn, None)
-            if turn in self.pending_turns:
-                if self.latest_turn == turn:
-                    self.silenced_turn = turn  # A late result after a timeout must stay quiet.
-            else:
-                self.backend_silent_turns.discard(turn)
+        result = await self.queue_realtime_backend("realtime_handoff", prompt, label, shots)
+        answer = result.get("answer", "")
+        error = None if result["ok"] else result.get("error") or answer or "Rook could not complete the action."
+        return {"ok": result["ok"], "handoff_id": handoff_id, "summary": answer, "error": error}
+
+    def realtime_can_deliver(self):
+        return not (self.voice_id or self.voice_texts or self.playing or self.dark or self.dark_muted()
+                    or self.speech_pause is not None or self.realtime_tasks)
 
     def is_listening(self):
         return bool(self.talking() or self.recording or not self.capture_finished.is_set())
@@ -11993,6 +12107,8 @@ class Companion:
             items = getattr(self, "_rt_voice_items", None)
             if isinstance(items, dict) and self.voice_id is not None:
                 items[self.voice_id] = (self._rt_turn_seq, rt_began)
+        if self.voice_muted == "off" and self.voice and self.voice.returncode is None:
+            return self.voice_id
 
     async def check_realtime_props(self):
         if self.realtime_front is None:
@@ -12008,18 +12124,20 @@ class Companion:
                      warn_limit=info["warn_limit"])
 
     def launch_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
-                              source="spoken", images=(), asr_ms=None):
+                              source="spoken", images=(), asr_ms=None, window=None):
         """Run a realtime front-end turn outside record() so talking() clears immediately for speech and barge-in."""
         self.show("thinking", quiet=False, activity="")
         task = asyncio.create_task(self.handle_realtime_front(
             text, audio_wav=audio_wav, shots_task=shots_task, in_game=in_game, source=source,
-            images=images, asr_ms=asr_ms))
+            images=images, asr_ms=asr_ms, window=window))
         self.realtime_tasks = self.realtime_tasks | {task}
         task.add_done_callback(self._realtime_task_done)
         return task
 
     def _realtime_task_done(self, task):
         self.realtime_tasks = self.realtime_tasks - {task}
+        if self.realtime_front is not None:
+            self.realtime_front.schedule_flush_deferred()
         if not task.cancelled() and (exc := task.exception()) is not None:
             self.log("realtime_front_error", error=repr(exc))
             if not self.is_listening() and not self.pending_turns:
@@ -12027,7 +12145,7 @@ class Companion:
                 self.show_resting()
 
     async def handle_realtime_front(self, text, *, audio_wav=None, shots_task=None, in_game=False,
-                                    source="spoken", images=(), asr_ms=None):
+                                    source="spoken", images=(), asr_ms=None, window=None):
         began = time.monotonic()
         if source in ("spoken", "typed"):
             self.last_request = began
@@ -12038,7 +12156,6 @@ class Companion:
                 self.save_presence()
             self.away_asked = None
         rt_turn_id = str(uuid4())
-        self._rt_current_turn_id = rt_turn_id
         prev_seq = getattr(self, "_rt_turn_seq", 0)
         turn_seq = (prev_seq if isinstance(prev_seq, int) and not isinstance(prev_seq, bool) else 0) + 1
         self._rt_turn_seq = turn_seq
@@ -12078,9 +12195,11 @@ class Companion:
                     glance_note = ""
             else:
                 gtask.cancel()
+        window_label = " ".join(filter(None, ((window or {}).get("class"), (window or {}).get("title"))))
+        turn_context = realtime_front.TurnContext(rt_turn_id, text, source, window_label, glance_note, began)
         result = await self.realtime_front.handle_turn(
             text=text, audio_wav=audio_wav, source=source, context_note=context_note,
-            glance_note=glance_note,
+            glance_note=glance_note, turn_context=turn_context,
             shots_cb=take_shots if shots_task is not None else None)
         telemetry = result.get("telemetry") or {}
         extra_log = {k: v for k, v in telemetry.items() if v is not None}
@@ -12100,6 +12219,13 @@ class Companion:
                  interrupted=bool(result.get("interrupted")), fallback=bool(result.get("fallback")),
                  **extra_log,
                  **({"error": result["error"]} if result.get("error") else {}))
+        if result.get("ok") or result.get("interrupted") and result.get("tools"):
+            if self.journal:
+                try:
+                    self.journal.record_front_turn(rt_turn_id, text, result.get("spoken") or "", source=source,
+                                                   tools=result.get("tools") or ())
+                except Exception as exc:
+                    self.log("realtime_transcript_failed", turn=rt_turn_id, error=repr(exc))
         if result.get("interrupted"):
             if shots_task is not None and not shots_consumed:
                 shots_task.cancel()
@@ -12117,12 +12243,6 @@ class Companion:
         if result.get("ok") and result.get("spoken"):
             realtime_front.record_realtime_turn(
                 text, result["spoken"], source=source, tools=result.get("tools") or ())
-            if getattr(self, "journal", None) and hasattr(self.journal, "record_front_turn"):
-                try:
-                    self.journal.record_front_turn(
-                        rt_turn_id, text, result["spoken"], source=source, tools=result.get("tools") or ())
-                except Exception:
-                    pass
         if not result.get("spoken") and not self.is_listening():
             self.show(None, activity="")
             self.show_resting()
@@ -12146,7 +12266,7 @@ class Companion:
                         return
                     shots = self.desk_shots(window, in_game)
                     return await self.handle_realtime_front(text, audio_wav=None, shots_task=shots,
-                                                            in_game=in_game, source="typed")
+                                                            in_game=in_game, source="typed", window=window)
                 shots = self.desk_shots(window, in_game)
                 label, shots = await self.bounded_shots(shots, in_game)
                 # Pasted images go beside the desk's screenshot, as a device's images go with its request (request_label).
@@ -12576,8 +12696,6 @@ class Companion:
                             await self.finish_capture(discarded, discard=True)
                         shots.cancel()  # A chord means typing: no screenshot is taken or kept.
                         self.show_resting()
-                        if self.realtime_front is not None and not speaking:
-                            self.realtime_front.schedule_flush_deferred()
                         return
                     if capture is not None:
                         self.transcribing_since = time.monotonic()
@@ -12624,7 +12742,7 @@ class Companion:
             self.show_resting()
         elif result and result.text and self.realtime_front is not None and not stop_intent(result.text):
             self.launch_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
-                                       in_game=in_game, source="spoken", asr_ms=transcribe_ms)
+                                       in_game=in_game, source="spoken", asr_ms=transcribe_ms, window=window)
         elif result and result.text:
             await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
                 "record_ms": record_ms, "transcribe_ms": transcribe_ms,
@@ -12645,8 +12763,6 @@ class Companion:
                 self.speak(answer=False)
             else:
                 self.show_resting()
-                if self.realtime_front is not None and not speaking:
-                    self.realtime_front.schedule_flush_deferred()
 
     def show_resting(self):
         """After a talk that sends nothing, show what Rook showed before it: the turn in progress, the last reply,
@@ -14496,9 +14612,13 @@ class Companion:
             if event == "watch":
                 extra[1]()
 
-    def heard_check(self):
+    def heard_check(self, speech_id=None):
         """Stamp once the turn ended and its last speech played to the end. A stop, a silence, or a new recording
         clears spoke_turn first, so a cut answer stamps nothing."""
+        if speech_id is not None:
+            if self.realtime_front is not None:
+                self.realtime_front.playback_finished(speech_id, True)
+            return
         stamp = self.stamp
         if stamp and "turns" in stamp and self.voice_id is None and stamp.get("speech_failed"):
             self.stamp = None
@@ -16582,6 +16702,9 @@ class Companion:
             await self.exit.wait()
         finally:
             if self.realtime_front is not None:
+                if self.realtime_backend_task:
+                    self.realtime_backend_task.cancel()
+                    await asyncio.gather(self.realtime_backend_task, return_exceptions=True)
                 await self.realtime_front.close()
             # The next start counts the time Rook was down from this row, and reads what the stop cut off.
             planned = self.planned_stop()
