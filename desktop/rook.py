@@ -14034,11 +14034,25 @@ class Companion:
         threading.Thread(target=_send_nav, daemon=True).start()
 
     def _headset_cue_args(self, kind):
+        """Return (cue_name, volume) for targeted AirPods start/end chimes whenever voice volume is non-zero."""
         saved = settings.read_settings()[0]
         volume = saved.get("voice_volume", self.args.voice_volume)
-        if settings.talk_sound_in_force(saved)[0] != "on" or volume <= 0:
+        if volume <= 0:
             return None
         return settings.talk_cue_in_force(saved, kind)[0], volume
+
+    def stop_headset_recording(self, *, cancel=False):
+        """Stop (or cancel) an active headset recording cleanly from a keyboard escape or external trigger."""
+        if not self.headset_recording and self.headset_released is None:
+            return False
+        ev = self.headset_released
+        if ev is None or ev.is_set():
+            return False
+        if cancel:
+            ev.cancelled = True
+        ev.set()
+        self.log("headset_stop", source="keyboard", cancel=cancel)
+        return True
 
     def start_headset_talk(self, evdev_info):
         """Start a Bluetooth headset click-to-talk recording using a temporary PipeWire call-mode lease."""
@@ -14151,26 +14165,101 @@ class Companion:
                     )
 
             if capture is not None:
-                heard_speech = False
-                last_speech_at = time.monotonic()
-                started_wait = last_speech_at
+                # Set up Smart Turn v3.2 end-of-turn detection when available so AirPods in HFP mode
+                # (whose stem press emits HFP tones instead of AVRCP stop keys) stop cleanly after speech.
+                decider = None
+                st_thresh = relay.smart_turn_threshold_in_force(saved)[0]
+                detector, st_status = self.smart_turn_detector()
+                if st_status == "on" and detector is not None and turn_end is not None:
+                    if hasattr(detector, "load"):
+                        self.loop.create_task(asyncio.to_thread(detector.load))
+                    decider = turn_end.TurnDecider(
+                        detector,
+                        threshold=st_thresh,
+                        initial_pause_s=SMART_TURN_PAUSE_SECONDS,
+                        recheck_interval_s=None,
+                        max_wait_s=headset.POST_SPEECH_SILENCE_SECONDS,
+                        min_speech_s=LISTEN_AFTER_RUN_SECONDS,
+                    )
+
+                heard_at = first_speech_since = quiet_since = None
+                loud_since = speech_since = None
+                noise_samples = []
+                noise_floor = 0.0
+                started_wait = time.monotonic()
                 last_call_poll = started_wait
                 while not released.is_set():
-                    now = time.monotonic()
-                    if self.level >= 0.02:
-                        heard_speech = True
-                        last_speech_at = now
+                    now, level = time.monotonic(), self.level
+                    # Calibrate ambient HFP mic noise floor from the quietest frames during the first 0.5 s.
+                    if heard_at is None and now - started_wait < 0.50 and level > 0.0:
+                        noise_samples.append(level)
+                        noise_floor = min(noise_samples)
+                    speech_thresh = max(LISTEN_AFTER_LEVEL, noise_floor * 2.5)
+                    quiet_thresh = max(LISTEN_AFTER_QUIET, noise_floor * 1.6)
+                    loud_since = (loud_since or now) if level >= quiet_thresh else None
+                    speech_since = (speech_since or now) if level >= speech_thresh else None
+                    loud = loud_since is not None and now - loud_since >= LISTEN_AFTER_RUN_SECONDS
+                    speech = speech_since is not None and now - speech_since >= LISTEN_AFTER_RUN_SECONDS
+                    if heard_at is None:
+                        if speech:
+                            first_speech_since = speech_since
+                            heard_at = now
+                    elif speech:
+                        heard_at, quiet_since = now, None
+                        if decider is not None:
+                            decider.reset()
+                    elif loud:
+                        quiet_since = None
+                        if decider is not None:
+                            decider.reset()
+                    elif quiet_since is None:
+                        quiet_since = now
+
                     if now - started_wait >= limit_seconds:
                         released.set()
                         break
-                    if not heard_speech and now - started_wait >= headset.NO_SPEECH_CANCEL_SECONDS:
+                    if heard_at is None and now - started_wait >= headset.NO_SPEECH_CANCEL_SECONDS:
                         released.cancelled = True
                         released.set()
                         self.log("headset_silence", reason="no_speech_timeout", seconds=round(now - started_wait, 1))
                         break
-                    if heard_speech and now - last_speech_at >= headset.POST_SPEECH_SILENCE_SECONDS:
+                    if (quiet_since is not None and decider is not None
+                            and first_speech_since is not None and loud_since is None
+                            and heard_at - first_speech_since < SMART_TURN_SPEECH_SECONDS):
+                        quiet_s = now - quiet_since
+                        speech_seconds = heard_at - first_speech_since
+                        if decider.due(quiet_s, speech_seconds, now) is None:
+                            infer_began = time.monotonic()
+                            capture_ref = capture
+                            audio_fn = lambda: turn_end.trim_trailing_silence(
+                                turn_end.snapshot_capture_audio(
+                                    capture_ref, max_seconds=turn_end.WINDOW_SECONDS + quiet_s
+                                ),
+                                max_tail_s=0.20,
+                                rms_threshold=quiet_thresh,
+                            )
+                            decision = await asyncio.to_thread(decider.check, now, audio_fn)
+                            if decision.action == "complete":
+                                infer_elapsed = time.monotonic() - infer_began
+                                still_quiet = (
+                                    not released.is_set()
+                                    and self.level < quiet_thresh
+                                    and turn_end.tail_is_quiet(
+                                        capture_ref,
+                                        infer_elapsed + 0.05,
+                                        rms_threshold=quiet_thresh,
+                                    )
+                                )
+                                if still_quiet:
+                                    released.set()
+                                    self.log("headset_silence", reason="turn_complete",
+                                             seconds=round(quiet_s, 2),
+                                             smart_turn_p=round(decision.probability, 4) if decision.probability is not None else None)
+                                    break
+                                decider.reset()
+                    if quiet_since is not None and now - quiet_since >= headset.POST_SPEECH_SILENCE_SECONDS:
                         released.set()
-                        self.log("headset_silence", reason="post_speech_silence", seconds=round(now - last_speech_at, 1))
+                        self.log("headset_silence", reason="post_speech_pause", seconds=round(now - quiet_since, 1))
                         break
                     if now - last_call_poll >= headset.CALL_HOLD_POLL_INTERVAL:
                         last_call_poll = now
@@ -14181,7 +14270,7 @@ class Companion:
                             self.log("headset_turn_aborted", reason="call_started_mid_recording", generation=hs_gen)
                             break
                     try:
-                        await asyncio.wait_for(released.wait(), 0.1)
+                        await asyncio.wait_for(released.wait(), 0.05)
                     except TimeoutError:
                         pass
 
@@ -17592,8 +17681,11 @@ class Companion:
                 if event.value == 1:
                     self.last_key = time.monotonic()
                     self.save_presence()
-                    if event.code == ecodes.KEY_ESC and self.overlay and self.overlay.returncode is None:
-                        self.mode_out(self.overlay, {"event": "drag_cancel"})
+                    if event.code == ecodes.KEY_ESC:
+                        if self.stop_headset_recording(cancel=True):
+                            continue
+                        if self.overlay and self.overlay.returncode is None:
+                            self.mode_out(self.overlay, {"event": "drag_cancel"})
                     if chord_wait.pending and event.code != chord_wait.pending[1]:
                         chord_wait.other()  # Another key while a key that also types waits: it was typing.
                 if event.code in modifiers:
@@ -17606,6 +17698,8 @@ class Companion:
                     # A hold talks until its release. A tap becomes a toggle that the next press stops.
                     if event.value == 1:
                         if self.end_listen_after(key=True):  # A press in a listen window only ends it.
+                            continue
+                        if self.stop_headset_recording():  # A talk key stops and sends an active headset recording.
                             continue
                         if event.code in chord_keys and not self.talking():
                             chord_wait.press(device, event.code)
@@ -17633,6 +17727,8 @@ class Companion:
                     # One press starts a recording, and the next press stops and sends it. A press
                     # while the recording is transcribed or sent, or during a hold, does nothing.
                     if self.end_listen_after(key=True):  # A press in a listen window only ends it.
+                        continue
+                    if self.stop_headset_recording():
                         continue
                     if not self.talking():
                         released = asyncio.Event()

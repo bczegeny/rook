@@ -22,7 +22,7 @@ DEFAULT_DEVICE = "auto"
 
 DEBOUNCE_SECONDS = 0.35
 NO_SPEECH_CANCEL_SECONDS = 12.0
-POST_SPEECH_SILENCE_SECONDS = 30.0
+POST_SPEECH_SILENCE_SECONDS = 3.0
 STEREO_SETTLE_MARGIN = 0.20
 STEREO_GATE_TIMEOUT = 3.0
 SOURCE_POLL_INTERVAL = 0.10
@@ -31,18 +31,23 @@ CALL_HOLD_POLL_INTERVAL = 0.50
 
 BT_BUS_BLUETOOTH = 0x0005
 KEY_A_CODE = 30
+KEY_MUTE_CODE = 113
 KEY_NEXTSONG_CODE = 163
 KEY_PLAYPAUSE_CODE = 164
 KEY_PREVIOUSSONG_CODE = 165
+KEY_STOPCD_CODE = 166
 KEY_PLAYCD_CODE = 200
 KEY_PAUSECD_CODE = 201
 
 HEADSET_BUTTON_CODES = (KEY_PLAYCD_CODE, KEY_PAUSECD_CODE, KEY_PLAYPAUSE_CODE)
+HEADSET_STOP_CODES = (KEY_PLAYCD_CODE, KEY_PAUSECD_CODE, KEY_PLAYPAUSE_CODE, KEY_STOPCD_CODE, KEY_MUTE_CODE)
 MEDIA_NAV_CODES = {KEY_NEXTSONG_CODE: "next", KEY_PREVIOUSSONG_CODE: "previous"}
 KEY_NAMES = {
+    KEY_MUTE_CODE: "KEY_MUTE",
     KEY_PLAYCD_CODE: "KEY_PLAYCD",
     KEY_PAUSECD_CODE: "KEY_PAUSECD",
     KEY_PLAYPAUSE_CODE: "KEY_PLAYPAUSE",
+    KEY_STOPCD_CODE: "KEY_STOPCD",
     KEY_NEXTSONG_CODE: "KEY_NEXTSONG",
     KEY_PREVIOUSSONG_CODE: "KEY_PREVIOUSSONG",
 }
@@ -750,7 +755,8 @@ class HeadsetEngine:
         if code in MEDIA_NAV_CODES:
             nav = MEDIA_NAV_CODES[code]
             return "media", nav, {**payload, "action": "media", "reason": nav}
-        if code not in HEADSET_BUTTON_CODES:
+        allowed_codes = HEADSET_STOP_CODES if is_headset_recording else HEADSET_BUTTON_CODES
+        if code not in allowed_codes:
             return "ignore", "unhandled_key", {**payload, "action": "ignore", "reason": "unhandled_key"}
 
         now_f = float(now)
@@ -850,6 +856,26 @@ def check():
     assert is_headset_evdev_device(BT_BUS_BLUETOOTH, [KEY_PLAYPAUSE_CODE])
     assert not is_headset_evdev_device(0x0003, [KEY_PLAYPAUSE_CODE])  # USB media keys ignored
     assert not is_headset_evdev_device(BT_BUS_BLUETOOTH, [KEY_PLAYPAUSE_CODE, KEY_A_CODE])  # BT keyboard ignored
+
+    # 1b. /proc/bus/input/devices stdlib fallback parser extracts AVRCP devices and ignores keyboards.
+    proc_sample = (
+        "I: Bus=0005 Vendor=004c Product=2030 Version=215e\n"
+        'N: Name="Headset Pro (AVRCP)"\n'
+        "U: Uniq=00:11:22:33:44:55\n"
+        "H: Handlers=kbd event28 \n"
+        "B: EV=3\n"
+        "B: KEY=300 0 0 0\n\n"
+        "I: Bus=0003 Vendor=1234 Product=5678 Version=0100\n"
+        'N: Name="USB Keyboard"\n'
+        "H: Handlers=kbd event3 \n"
+        "B: KEY=40000000\n"
+    )
+    parsed_proc = desk.parse_proc_bus_input_devices(
+        proc_sample, is_headset_evdev_device, KEY_NAMES, HEADSET_BUTTON_CODES, word_bits=64,
+    )
+    assert len(parsed_proc) == 1 and parsed_proc[0]["path"] == "/dev/input/event28"
+    assert parsed_proc[0]["vendor"] == 0x004C and parsed_proc[0]["product"] == 0x2030
+    assert "KEY_PLAYCD" in parsed_proc[0]["keys"] and "KEY_PAUSECD" in parsed_proc[0]["keys"]
 
     # 2. PipeWire card parsing, profile preference (LC3 > mSBC > CVSD), and strict matching.
     cards = desk.parse_pw_bluez_cards(_sample_pw_dump(include_source=False))
@@ -1072,12 +1098,14 @@ def check():
     assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 0, 10.6)[:2] == ("ignore", "key_up")
     assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 1, 10.7, is_headset_recording=True)[:2] == ("ignore", "debounced")
     assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 0, 10.75)[:2] == ("ignore", "key_up")
-    # Valid second click stops recording.
+    # Valid second click stops recording (including KEY_STOPCD / KEY_MUTE while recording).
     assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 1, 11.2, is_headset_recording=True)[:2] == ("stop", "stop_recording")
     assert eng.handle_key_event(KEY_PLAYPAUSE_CODE, 0, 11.25)[:2] == ("ignore", "key_up")
+    assert eng.handle_key_event(KEY_MUTE_CODE, 1, 12.0, is_headset_recording=True)[:2] == ("stop", "stop_recording")
+    assert eng.handle_key_event(KEY_MUTE_CODE, 0, 12.05)[:2] == ("ignore", "key_up")
     # Next/previous track forward while grabbed.
-    assert eng.handle_key_event(KEY_NEXTSONG_CODE, 1, 12.0)[:2] == ("media", "next")
-    assert eng.handle_key_event(KEY_NEXTSONG_CODE, 0, 12.05)[:2] == ("ignore", "key_up")
+    assert eng.handle_key_event(KEY_NEXTSONG_CODE, 1, 12.5)[:2] == ("media", "next")
+    assert eng.handle_key_event(KEY_NEXTSONG_CODE, 0, 12.55)[:2] == ("ignore", "key_up")
     # SYN_DROPPED clears stuck down_codes so ungrab proceeds when window expires.
     eng.down_codes.add(KEY_PLAYCD_CODE)
     assert eng.desired_grab_action(200.0) is None

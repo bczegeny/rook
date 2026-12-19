@@ -5,7 +5,7 @@ use super::common::*;
 use super::idle::{depth_cell, freeze, front_depth};
 use std::sync::OnceLock;
 
-pub const L1_BODY_COUNT: usize = 1180;
+pub const L1_BODY_COUNT: usize = 1280;
 const CAUSTIC_COUNT: usize = COUNT - L1_BODY_COUNT;
 const L3_BODY_COUNT: usize = 1120;
 const CURRENT_N: usize = 600;
@@ -26,6 +26,64 @@ fn jitter(i: usize) -> f64 {
 
 fn eye_angle(p: V) -> f64 {
     (p.y + 3.6).atan2(p.x + 40.0)
+}
+
+fn sample_l1() -> [usize; L1_BODY_COUNT] {
+    use Part::*;
+    let fish = &base_sculpture().fish;
+    let mut slots = [0; L1_BODY_COUNT];
+    let mut n = 0;
+    for (part, count) in [
+        (Body, 560),
+        (Arch, 100),
+        (Eye, 38),
+        (Lip, 18),
+        (Barbel, 30),
+        (Tail, 268),
+        (Dorsal, 88),
+        (Fan, 142),
+        (Pelvic, 36),
+    ] {
+        let src: Vec<_> = (0..COUNT).filter(|&i| fish[i].part == part).collect();
+        if part == Eye {
+            for side in [1.0, -1.0] {
+                let mut rim = Vec::new();
+                for &i in &src {
+                    if fish[i].v == side {
+                        if fish[i].u == 1.0 {
+                            slots[n] = i;
+                            n += 1;
+                        } else {
+                            rim.push(i);
+                        }
+                    }
+                }
+                rim.sort_by(|&a, &b| eye_angle(fish[a].p).total_cmp(&eye_angle(fish[b].p)));
+                for j in 0..18 {
+                    slots[n] = rim[j * rim.len() / 18];
+                    n += 1;
+                }
+            }
+        } else {
+            for j in 0..count {
+                slots[n] = src[(2 * j + 1) * src.len() / (2 * count)];
+                n += 1;
+            }
+        }
+    }
+    debug_assert_eq!(n, L1_BODY_COUNT);
+    let mut donor = 1;
+    for j in 0..L1_BODY_COUNT {
+        let g = fish[slots[j]];
+        if matches!(g.part, Eye | Barbel) || (matches!(g.part, Tail | Fan) && g.u > 0.92) {
+            while sparkle(donor) || salt(donor) > 0.39 {
+                donor += 1;
+            }
+            slots.swap(j, donor as usize);
+            donor += 1;
+        }
+    }
+    slots
 }
 
 // Carry the original sculpture indices through both the sampling and the donor swaps.
@@ -102,7 +160,7 @@ fn build_caustic_disk() -> [V; CAUSTIC_COUNT] {
         for m in 0..24 {
             let seed = 30000 + 24 * j + m;
             let a = TAU * rand1(seed);
-            let r = 56.0 * rand1(seed + 20000).sqrt();
+            let r = 62.0 * rand1(seed + 20000).sqrt();
             let p = V::new(r * a.cos(), 0.0, r * a.sin());
             let mut d = 1e6_f64;
             for b in 0..j {
@@ -208,7 +266,7 @@ fn l1_model() -> &'static L1Model {
         let fish = &base_sculpture().fish;
         let mut slot = [0; COUNT];
         let mut keep = [false; COUNT];
-        slot[..L1_BODY_COUNT].copy_from_slice(&sample::<L1_BODY_COUNT>(1));
+        slot[..L1_BODY_COUNT].copy_from_slice(&sample_l1());
         for &i in &slot[..L1_BODY_COUNT] {
             debug_assert!(!keep[i]);
             keep[i] = true;
@@ -272,9 +330,11 @@ struct CausticScene<'a> {
 impl<'a> CausticScene<'a> {
     fn new(path: &'a CausticPath, t: f64, exit_dt: f64) -> Self {
         let f = t * 1.35;
-        let scale = 0.82;
-        let tilt = 0.52;
         let turn = ease(exit_dt / 0.62);
+        // Keep full idle Rookfish size and lush side-3/4 silhouette while listening,
+        // smoothly gliding into the Option B dive scale and bank only as the swirl/dive begins.
+        let scale = mix(1.0, 0.82, turn);
+        let tilt = mix(0.16, 0.52, turn);
         let cruise = path.total_len() / 1.29;
         let travel = cruise * integral(exit_dt, 0.62)
             + (111.0 - cruise) * integral(exit_dt - 1.60, 0.38);
@@ -346,7 +406,9 @@ impl<'a> CausticScene<'a> {
         let fish = &base_sculpture().fish;
         let body = &model.slot[..L1_BODY_COUNT];
 
-        // 1. Koi body (1,180 grains, exact Option B posture, fin tuck, submersion fade).
+        // 1. Koi body (1,360 grains, full idle Rookfish silhouette with subtle alert ripple,
+        // smooth fin tuck and submersion fade into the exact Option B swirl-to-dive).
+        let alert = 1.0 - self.turn;
         let facing = self.axis(V::new(0.0, 0.0, 1.0), -40.0).z;
         let head = self.station(-40.0);
         let pitch = head.pitch;
@@ -386,7 +448,7 @@ impl<'a> CausticScene<'a> {
                     p.y += u * 2.6 * e.sin();
                     p.x += u * 3.1 * e.cos();
                     p.z += side * u * 4.0 * e.cos();
-                    let tuck = 0.18 + 0.72 * self.turn + 0.08 * (1.0 - facing.abs());
+                    let tuck = 0.72 * self.turn;
                     let (wall, root) = if part == Fan {
                         (8.5, -28.0)
                     } else {
@@ -411,6 +473,13 @@ impl<'a> CausticScene<'a> {
                 }
                 _ => {}
             }
+            let voice_body = level_at(0.0028 * (x + 55.0).max(0.0));
+            if alert > 0.0 && !matches!(part, Eye | Lip) {
+                let ripple_phase = 0.14 * x - 7.2 * self.t;
+                let ripple_amp = alert * (0.26 + 0.90 * voice_body);
+                p.z += 0.75 * ripple_amp * ripple_phase.sin();
+                p.y += 0.35 * ripple_amp * (ripple_phase + 0.8).sin();
+            }
             let mut pos = self.swim(p);
             let front = self.axis(V::new(0.0, p.y, p.z), x).z;
             let mut d = power * (0.41 + 0.85 * ease((front + 7.0) / 14.0));
@@ -419,8 +488,12 @@ impl<'a> CausticScene<'a> {
             } else if part == Tail {
                 d = power * (0.59 + 0.5 * u);
             }
+            if alert > 0.0 && !matches!(part, Eye) {
+                let sheen = sq(0.5 + 0.5 * (0.12 * x - 6.6 * self.t).cos());
+                d *= 1.0 + alert * (0.14 + 0.38 * voice_body) * sheen;
+            }
             if matches!(part, Dorsal | Arch) {
-                d *= 1.0 + 0.34 * level_at(0.003 * (x + 55.0).max(0.0));
+                d *= 1.0 + 0.34 * voice_body;
             }
             d *= if sparkle(source as u32) {
                 0.59
@@ -498,9 +571,12 @@ impl<'a> CausticScene<'a> {
             let y = -wave * (1.4 + 3.4 * focus) + 1.4 * a2.sin();
             // Quiet moonlit whisper at rest; bright refracted caustic network on live voice;
             // luminous 3-arm spiral swirl around the koi as Listening ends into the dive.
-            let mut d = whisper * 0.33
-                + (0.024 + 1.27 * focus) * (0.055 * (1.0 - curl) + wave) * (0.32 + 0.68 * seed)
-                + eddy * (0.032 + 0.34 * thread);
+            let mut d = 1.15
+                * (whisper * 0.33
+                    + (0.024 + 1.27 * focus)
+                        * (0.055 * (1.0 - curl) + wave)
+                        * (0.32 + 0.68 * seed)
+                    + eddy * (0.032 + 0.34 * thread));
 
             let cx = self.origin.x * follow * (1.0 - curl);
             let cy = self.origin.y * follow * (1.0 - curl);

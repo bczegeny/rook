@@ -16,8 +16,8 @@ This optional plugin lets ⟦owner⟧ click a Bluetooth headset button such as A
 ## How it works
 
 1. While Rook is speaking aloud or during the reply window right after Rook finishes speaking, clicking the headset button starts listening through the headset microphone.
-2. Rook temporarily switches only that Bluetooth headset card into call mode (`save: false`) and records straight from that headset's PipeWire source node. The OS default desk microphone never changes.
-3. Clicking the button again stops recording and immediately restores the headset back to stereo playback before Rook speaks back.
+2. Rook temporarily switches only that Bluetooth headset card into call mode (`save: false`), plays a short start chime in the headset, and records straight from that headset's PipeWire source node. The OS default desk microphone never changes.
+3. Recording finishes automatically after you pause speaking (using Smart Turn when installed, or a 3-second quiet pause), on a second button click for headsets that send AVRCP in call mode, or when you tap any keyboard talk key (or press Escape to cancel). Rook plays an end chime and immediately restores stereo playback before answering.
 4. Outside the reply window (in default `reply` mode), Rook releases the headset button so normal music play and pause keep working.
 
 ## Settings

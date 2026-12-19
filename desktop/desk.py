@@ -4604,14 +4604,80 @@ def bluez_cards(timeout=1.5):
     return parse_pw_bluez_cards(raw) if raw is not None else None
 
 
+def parse_proc_bus_input_devices(text, matcher, key_names, button_codes, *, word_bits=None):
+    """Stdlib fallback parser for /proc/bus/input/devices when python-evdev is not installed."""
+    import ctypes
+    import re
+    bits_per_word = int(word_bits) if word_bits else ctypes.sizeof(ctypes.c_ulong) * 8
+    found = []
+    for block in (text or "").split("\n\n"):
+        bus = vendor = product = None
+        name = uniq = event_dev = ""
+        key_codes = set()
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if line.startswith("I:"):
+                m_bus = re.search(r"Bus=([0-9a-fA-F]+)", line)
+                m_ven = re.search(r"Vendor=([0-9a-fA-F]+)", line)
+                m_pro = re.search(r"Product=([0-9a-fA-F]+)", line)
+                if m_bus:
+                    bus = int(m_bus.group(1), 16)
+                if m_ven:
+                    vendor = int(m_ven.group(1), 16)
+                if m_pro:
+                    product = int(m_pro.group(1), 16)
+            elif line.startswith("N:"):
+                m_name = re.search(r'Name="(.*)"', line)
+                if m_name:
+                    name = m_name.group(1)
+            elif line.startswith("U:"):
+                m_uniq = re.search(r"Uniq=(.*)", line)
+                if m_uniq:
+                    uniq = m_uniq.group(1).strip()
+            elif line.startswith("H:"):
+                m_ev = re.search(r"\b(event\d+)\b", line)
+                if m_ev:
+                    event_dev = f"/dev/input/{m_ev.group(1)}"
+            elif line.startswith("B: KEY="):
+                words = line.split("=", 1)[1].strip().split()
+                for word_idx, hex_word in enumerate(reversed(words)):
+                    try:
+                        val = int(hex_word, 16)
+                    except ValueError:
+                        continue
+                    base = word_idx * bits_per_word
+                    while val:
+                        lsb = val & -val
+                        key_codes.add(base + lsb.bit_length() - 1)
+                        val ^= lsb
+        if bus is None or not event_dev:
+            continue
+        if not matcher(bus, key_codes):
+            continue
+        found.append({
+            "path": event_dev,
+            "name": name,
+            "bus": bus,
+            "vendor": vendor or 0,
+            "product": product or 0,
+            "uniq": uniq,
+            "keys": [key_names[c] for c in button_codes if c in key_codes],
+        })
+    return found
+
+
 def headset_evdev_devices(matcher, key_names, button_codes):
-    """Return Bluetooth AVRCP headset evdev candidate dicts on Linux, or [] if evdev is absent."""
+    """Return Bluetooth AVRCP headset evdev candidate dicts on Linux, with /proc/bus/input/devices fallback."""
     if not IS_LINUX:
         return []
     try:
         from evdev import InputDevice, ecodes, list_devices
     except ImportError:
-        return []
+        try:
+            proc_text = Path("/proc/bus/input/devices").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return []
+        return parse_proc_bus_input_devices(proc_text, matcher, key_names, button_codes)
     found = []
     for path in list_devices():
         dev = None
