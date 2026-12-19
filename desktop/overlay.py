@@ -5022,6 +5022,7 @@ class DispatchState:
 
 FLIGHT_STATES = ("working", "asking", "landed")
 FLIGHT_VIEWS = ("hover", "peek", "always", "off")
+FLIGHT_TITLES = ("hover", "always")
 LABEL_PAD_X = 3  # Left and right outline/halo margin inside GPU planet label bitmaps (matching macOS).
 FLIGHT_NAME_ORIGIN = {"c": "centre", "l": "left", "r": "right"}  # Where a name's reveal spreads from, by its anchor.
 FLIGHT_MARGIN = 24.0  # How far inside a stage's edge the Familiars model keeps every body and name.
@@ -5111,8 +5112,9 @@ class FlightsState:
     Names fade after VIEW_HOVER_GRACE seconds. The always view keeps the planets visible between hovers.
     The companion includes landed lines. The Panel shows tasks in its list and keeps the header clear."""
 
-    def __init__(self, view="hover", staged=False, rail_half=None):
+    def __init__(self, view="hover", staged=False, rail_half=None, titles="always"):
         self.view = view
+        self.titles = titles if titles in FLIGHT_TITLES else "always"
         self.flock = None  # The Familiars of the stage in use: made on first use, and again when the stage changes.
         self.staged = staged  # On the companion stage.
         self.known = {}  # The last list, by id.
@@ -5450,9 +5452,14 @@ class FlightsState:
         if self.flock is not None:
             self.flock.hover(None)
 
+    def _show_title(self, tid):
+        if not self.flock or not self.flock.stage.names:
+            return False
+        return self.titles == "always" or tid == self.flock.hovered
+
     def body_boxes(self):
-        """Each body's small box, loop-relative, while the view with names is open: the pointer may rest there."""
-        if not self.visible() or self.out < 0.5 or not self.flock.stage.names:
+        """Each body's small box, loop-relative, while the view with names (or hover-only titles) is open: the pointer may rest there."""
+        if not self.visible() or self.out < 0.5 or (not self.flock.stage.names and self.titles != "hover"):
             return []
         out = []
         for b in self.flock.bodies.values():
@@ -5635,7 +5642,7 @@ class FlightsState:
             b.low, b.half = top - y - familiars.NAME_GAP, (ink_right - ink_left) / 2
             b.shown, b.cut = b.name, ink_right - ink_left if b.half + 0.01 < b.name_half else None
             b.swap = float(b.cut is not None and b.told and b.tid == flock.hovered)
-            if b.name and b.name_a > 0.004 and b.half > 0 and flock.stage.names and not b.swap:
+            if b.name and b.name_a > 0.004 and b.half > 0 and self._show_title(b.tid) and not b.swap:
                 self.spots.append((_cased(b.name, "name"), ink_left + b.name_half, top, b.name_a, -1.0, "c",
                                    grow * familiars.NAME_SIZE, "name", b.cut, _name_tint(b.family)))
         if self.native_open and self.out == 1 and not scene.flights_hidden and not scene.dispatch:
@@ -5774,7 +5781,7 @@ class FlightsState:
         infold = familiars.infold_scale(flock)  # A newborn's name draws in with the orrery as it fades.
         self.edge = flock.stage.box[0] - FLIGHT_MARGIN if flock.stage.box and not self.orbit_fit else None
         small = grow * familiars.LANDED_SCALE  # Landed lines are lettered smaller, so many fit (the model seats them).
-        names = flock.names(now)
+        names = flock.names(now, hover_only=self.titles == "hover")
         lines = [(n, "name", grow * familiars.NAME_SIZE, cut, _name_tint(fam))
                  for n, cut, fam in zip(names, flock.name_cuts, flock.name_families)] + [
             (n, "label", grow, None, None) for n in flock.details(now)] + [
@@ -5933,6 +5940,7 @@ class Scene:
         self.rest_hint = False
         self.waiting = ""
         self.flights_view = "hover"  # The flights_view setting, as Rook last sent it.
+        self.flight_titles = "always"  # The flight_titles setting (hover or always), as Rook last sent it.
         self.flights = None  # The live threads around the loop (FlightsState), once a list comes and the view is on.
         self.flights_faulted = False  # A fault turned flights off for this run of the overlay (see flights_fault).
         self.flights_staged = False  # On the companion stage: set by the window.
@@ -6821,10 +6829,15 @@ class Scene:
                 self.flights = None
             elif self.flights is not None:
                 self.flights.view = self.flights_view
+        if msg.get("flight_titles") in FLIGHT_TITLES:
+            self.flight_titles = msg["flight_titles"]
+            if self.flights is not None:
+                self.flights.titles = self.flight_titles
         if (isinstance(msg.get("flights"), list) and self.flights_view != "off" and not self.flights_faulted
                 and (msg["flights"] or self.flights)):
             if self.flights is None:  # Made only once a thread is in flight: until then flights cost nothing.
-                self.flights = FlightsState(self.flights_view, self.flights_staged, self.rail_half)
+                self.flights = FlightsState(self.flights_view, self.flights_staged, self.rail_half,
+                                            titles=self.flight_titles)
                 self.flights.orbit_fit = self.orbit_fit
             try:  # A fault turns flights off; the rest of this message still applies.
                 self.flights.apply(msg["flights"], now, self)
@@ -12292,8 +12305,10 @@ class _ParticleEngine:
         flock = flights.flock if flights else None
         stage = flock.stage if flock else None
         font = _flight_font()
+        titles = flights.titles if flights else "always"
+        hovered = flock.hovered if (flock and titles == "hover") else None
         key = (self.roster_key, id(PALETTE), familiars.PLANET_HUES, round(scale, 2), font,
-               stage.name_scale if stage else None, self.gpu_labels)
+               stage.name_scale if stage else None, self.gpu_labels, titles, hovered)
         if key == self.label_key:
             return
         self.label_key = key
@@ -12301,6 +12316,8 @@ class _ParticleEngine:
         if self.gpu_labels and stage and stage.names:
             grow = stage.name_scale * familiars.NAME_SIZE
             for planet, tid in zip(self.snapshot["threads"], self.ids):
+                if titles == "hover" and tid != hovered:
+                    continue
                 body = flock.bodies[tid]
                 if not body.name:
                     continue
@@ -19328,9 +19345,9 @@ class Overlay(Gtk.Application):
                 rects.append((x + cx_a - ORB / 2, y + scene.lift, ORB, ORB_H))
             else:
                 rects.append((x + cx_a - LOOP_HIT[0] / 2, y + scene.rest_pad - LOOP_HIT[1] / 2, *LOOP_HIT))
-                for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
-                    # Each body the pointer may rest on, only while the flights' view is open.
-                    rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
+            for _, bx_, by_, bw_, bh_ in scene.flights.boxes if scene.flights is not None else ():
+                # Each body the pointer may rest on, while the flights' view is open.
+                rects.append((x + cx_a + bx_, y + scene.rest_pad + by_, bw_, bh_))
             if not parked and scene.guide_shown and scene.guide_shown[2] and (
                     guide_box := scene.guide_rect(x + cx_a, y + scene.lift + ORB / 2 + scene.rest_y_offset() + GUIDE_REST_DY)):
                 rects.append(guide_box)
@@ -22299,6 +22316,24 @@ def _check_rail_orrery():
     sc.handle({"flights_view": "hover"}, 8.05)
     run(sc, 8.05, 1.5, None)
     assert not fl.visible() and not fl.out
+    # flight_titles="hover" hides unhovered titles in Peek and Overlay while keeping body hit boxes active so
+    # hovering an individual fish or planet reveals only its own title, and switching back to "always" restores them.
+    sc = Scene(0.0)
+    sc.orbit_fit = peek_fit
+    sc.handle({"state": "ready", "flights_view": "peek", "flight_titles": "hover", "flights": flights(2)}, 0.0)
+    fl = sc.flights
+    run(sc, 0.0, 1.0, None)
+    assert fl.visible() and fl.boxes and not [s for s in fl.spots if s[7] == "name"]
+    fl.flock.hover("oak/t0")
+    run(sc, 1.0, 0.3, None)
+    names = [s[0] for s in fl.spots if s[7] == "name"]
+    assert len(names) == 1 and names[0].upper().startswith("THREAD 0"), names
+    fl.flock.hover(None)
+    run(sc, 1.3, 0.2, None)
+    assert not [s for s in fl.spots if s[7] == "name"]
+    sc.handle({"flight_titles": "always"}, 1.5)
+    run(sc, 1.5, 0.2, None)
+    assert len([s for s in fl.spots if s[7] == "name"]) == 2
 
     # GPU planet label bitmaps must crop tightly around ink + LABEL_PAD_X and fit inside Rust's 2 * label_half span
     # across integer and fractional scales so short titles like "Architect" never trigger right-edge clipping or fade.
@@ -23390,14 +23425,29 @@ def _check_particle_labels():
         assert snap.append_texture.call_count == 3
         roster({"é": "Beta"})
         assert engine.set_label.call_count == 2 and engine.set_label.call_args.args[3] != rgba
+        # flight_titles="hover" clears unhovered GPU labels and uploads only the hovered thread's label cleanly.
+        scene.handle({"flight_titles": "hover"}, scene.last)
+        engine._labels(scene.flights, 1)
+        engine.clear_label.assert_called_with(123, wire, n)
+        assert not engine.label_cache
+        scene.flights.flock.hover("é")
+        engine._labels(scene.flights, 1)
+        assert engine.set_label.call_count == 3 and wire in engine.label_cache
+        scene.flights.flock.hover(None)
+        engine._labels(scene.flights, 1)
+        assert not engine.label_cache
+        scene.handle({"flight_titles": "always"}, scene.last)
+        engine._labels(scene.flights, 1)
+        assert engine.set_label.call_count == 4 and wire in engine.label_cache
+        engine.clear_label.reset_mock()
         with patch.dict(globals(), PALETTE=THEMES["light"], LETTERING=None):
             engine._labels(scene.flights, 1)
-            assert engine.set_label.call_count == 3
+            assert engine.set_label.call_count == 5
             engine._labels(scene.flights, 2)
-            assert engine.set_label.call_count == 4
+            assert engine.set_label.call_count == 6
             with patch.dict(globals(), _FONT_ENTRY={}, LABEL_FONT=_font("Sans", 17, Pango.Weight.BOLD)):
                 engine._labels(scene.flights, 2)
-                assert engine.set_label.call_count == 5
+                assert engine.set_label.call_count == 7
         roster({})
         engine.clear_label.assert_called_once_with(123, wire, n)
         assert not engine.label_cache

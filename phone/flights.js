@@ -135,7 +135,7 @@ const RookFlights = (() => {
     const bodies = new Map();  // id: body, in arrival order.
     const labels = [];  // This frame's names and the pointed planet's detail line (see names).
     const fl = {
-      view: "hover", stage: CRESCENT, known: new Map(), last: null,
+      view: "hover", titles: "always", stage: CRESCENT, known: new Map(), last: null,
       planetColors: false,  // Gold until the owner enables agent colours.
       hoverOn: false, hoverUntil: -Infinity, hovered: null, hoverK: 0, hoverA: 0,
       outP: 0, giveP: 0, out: 0, give: 0, fanK: 0, drop: 0, dropVel: 0,
@@ -152,7 +152,7 @@ const RookFlights = (() => {
     const native = () => typeof RookPresence !== "undefined" && RookPresence.stats.metalV2;
     const v3 = () => RookPresence.stats.sceneV3;
     const metalBoxes = [];
-    let roster = [], metalOpen = false, metalCrescent = false, metalShowNames = false, metalHover = null, metalColors = null;
+    let roster = [], metalOpen = false, metalCrescent = false, metalShowNames = false, metalHover = null, metalHoverId = null, metalColors = null;
     let metalContext = null, snapshot = null, layoutFresh = false, rosterDirty = true;
     let wakeTimer;
     const returning = new Set();
@@ -174,7 +174,8 @@ const RookFlights = (() => {
         RookPresence.setLabels([]);
         return;
       }
-      RookPresence.setLabels(roster.filter(p => bodies.has(p.id) && bodies.get(p.id).name).map(({ id }) => {
+      RookPresence.setLabels(roster.filter(p => bodies.has(p.id) && bodies.get(p.id).name
+        && (fl.titles === "always" || p.id === metalHoverId)).map(({ id }) => {
         const b = bodies.get(id);
         return { thread_id: id, text: b.name, font, hue: fl.planetColors ? b.hue : 0 };
       }));
@@ -282,11 +283,14 @@ const RookFlights = (() => {
         RookPresence.sendCommand({ cmd: "colors", value: metalColors ? "family" : "gold" });
       }
       const hovered = open && !fan && roster.some((p) => p.id === fl.hovered) ? fl.hovered : null;
+      const hoverChanged = metalHoverId !== hovered;
+      metalHoverId = hovered;
       const hit = v3() || !hovered ? hovered : roster.findIndex((p) => p.id === hovered);
       if (metalHover !== hit) {
         metalHover = hit;
         RookPresence.sendCommand(v3() ? { cmd: "hover", thread_id: hit } : { cmd: "hover", index: hit });
       }
+      if (hoverChanged && fl.titles === "hover") syncMetalLabels();
       if (fan && open && (v3() || layoutFresh && snapshot?.open === 1 && !snapshot.closing)) {
         for (const row of fl.fan.rows) {
           if (row.thrown || !row.flight || !bodies.has(row.flight) || !roster.some((p) => p.id === row.flight)) continue;
@@ -330,7 +334,7 @@ const RookFlights = (() => {
         if (!b) continue;
         if (p.label_left !== undefined && p.label_right !== undefined && p.label_top !== undefined) {
           const x = (p.label_left + p.label_right) / 2, y = p.label_top, a = p.label_alpha ?? 0;
-          if (!gpuLabels && metalShowNames && b.name && a > 0 && p.label_right > p.label_left) {
+          if (!gpuLabels && metalShowNames && (fl.titles === "always" || fl.hovered === b.id) && b.name && a > 0 && p.label_right > p.label_left) {
             labels.push({ id: b.id, kind: "name", text: b.name, x, y, a, width: p.label_right - p.label_left,
                           hue: fl.planetColors ? b.hue : 0 });
           }
@@ -1191,7 +1195,7 @@ const RookFlights = (() => {
         if (fl.stage === ORRERY && fl.hovered !== b.id) a *= max(smooth((z + 0.25) / 0.4), fresh * (1 - b.behind));
         if (b.finishAt !== null) a *= 1 - smooth((now - b.finishAt) / 0.6);
         const top = (y + b.low + NAME_GAP) * s;
-        if (fl.showNames && b.name && a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
+        if (fl.showNames && (fl.titles === "always" || fl.hovered === b.id) && b.name && a * seen > 0.004) {  // hue tints the name (see presence.css) while planet_colors is on.
           labels.push({ id: b.id, kind: "name", text: b.name, x, y: top + loopY, a: a * seen,
                         hue: fl.planetColors ? b.hue : 0 });
         }
@@ -1316,7 +1320,7 @@ const RookFlights = (() => {
         RookPresence.sendCommand({ cmd: "roster", planets: [] });
         RookPresence.sendCommand({ cmd: "offset_y", value: 0 });
         metalOpen = metalCrescent = metalShowNames = layoutFresh = false;
-        metalColors = snapshot = metalContext = null;
+        metalHover = metalHoverId = metalColors = snapshot = metalContext = null;
         roster = [];
         rosterDirty = true;
         returning.clear();
@@ -1325,6 +1329,12 @@ const RookFlights = (() => {
       setView(v) {
         if (["hover", "peek", "always", "off"].includes(v)) fl.view = v;
         if (v === "off") { bodies.clear(); fl.fan = fl.turnFire = null; fl.drawable = false; rosterDirty = true; }
+      },
+      setTitles(v) {
+        if (["hover", "always"].includes(v) && fl.titles !== v) {
+          fl.titles = v;
+          if (native()) syncMetalLabels();
+        }
       },
       // The planet_colors setting, true or false: every frame's rows and names read it.
       setColors(on) {

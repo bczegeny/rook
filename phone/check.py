@@ -1244,6 +1244,10 @@ def check_points(phone, base):
     assert phone.js("""last("manifest").manifest.name === sample.name && last("snapshot").colors === "family" &&
         last("snapshot").threads.some(t => t.status === "asking" && t.family === 1 && t.moons.length === 6)""")
     assert phone.js("commands.filter(c => c.cmd === 'set_label').map(c => c.text)") == ["Build"]
+    phone.js("overlay({flight_titles:'hover'})")
+    assert phone.js("commands.findLast(c => c.cmd === 'clear_label')?.thread_id === 'f'")
+    phone.js("overlay({flight_titles:'always'})")
+    assert phone.js("commands.findLast(c => c.cmd === 'set_label')?.text === 'Build'")
     phone.js("overlay({pack:'devs', pack_manifest:null})")
     assert phone.js("last('manifest').manifest === null && host.info().pack === 'devs'")
     phone.js("overlay({pack:sample.name, pack_manifest:sample, state:'ready'})")

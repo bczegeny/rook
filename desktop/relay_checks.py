@@ -886,6 +886,20 @@ def check_settings():
                                               "loop all the time."), live_fv.stdout
             assert [cmd for cmd, _ in asked] == ["overlay"], asked
             assert "flights_view: always (settings file)" in run_cli("get", "flights_view").stdout
+            # flight_titles controls whether titles stay visible or show only on hover over an individual fish/planet.
+            assert "flight_titles: always (default)" in run_cli("get", "flight_titles").stdout
+            asked[:] = []
+            live_ft = run_cli("set", "flight_titles", "Hover")
+            assert live_ft.stdout.strip() == (
+                "Saved flight_titles = hover. Agent titles stay hidden while threads are in flight and appear "
+                "only when you hover a fish or planet."), live_ft.stdout
+            assert [cmd for cmd, _ in asked] == ["overlay"], asked
+            assert "flight_titles: hover (settings file)" in run_cli("get", "flight_titles").stdout
+            assert "flight_titles must be hover, always" in run_cli("set", "flight_titles", "never").stderr
+            assert settings.valid({"flight_titles": " HOVER "}) == {"flight_titles": "hover"}
+            assert run_cli("set", "flight_titles", "previous").stdout.strip() == (
+                "Saved flight_titles = always. Agent titles show whenever the threads in flight are visible.")
+            assert "flight_titles: always (settings file)" in run_cli("get", "flight_titles").stdout
             # The agent colours: one setting, off by default, saves, tells only the overlay, and refuses a value that
             # is neither on nor off. An old moon_colors key is ignored, and is no setting any more.
             assert "planet_colors: off (default)" in run_cli("get", "planet_colors").stdout

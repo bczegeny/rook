@@ -162,6 +162,9 @@ DEBUG_REPLAY = "off"
 # always everywhere, or never. The first is the default. Off also stops the daemon's reads of them.
 FLIGHTS_VIEW_MODES = ("hover", "peek", "always", "off")
 FLIGHTS_VIEW = "hover"
+# Whether agent titles stay visible on active flights or show only while hovering an individual fish or planet.
+FLIGHT_TITLES_MODES = ("hover", "always")
+FLIGHT_TITLES = "always"
 # All planets start gold. Agent colours apply to the planets, moons, pulses and names together.
 PLANET_COLORS_MODES = ("on", "off")
 PLANET_COLORS = "off"
@@ -210,7 +213,7 @@ MACHINES_CONFIG = desk.LazyPath(lambda: CONFIG.with_name("machines.json"))
 DEFAULT_THEME_PACK = "devs"
 THEMES_DIR = Path(__file__).resolve().parent.parent / "themes"
 SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "theme", "stage", "companion_screen", "companion_home", "listen_after", "smart_turn",
-            "thread_milestones", "talk_sound", "talk_start_sound", "talk_end_sound", "debug_replay", "flights_view", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
+            "thread_milestones", "talk_sound", "talk_start_sound", "talk_end_sound", "debug_replay", "flights_view", "flight_titles", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
             "recogniser_model", "presence_mode", "quick_key", "media_key")
@@ -342,6 +345,8 @@ def valid(data):
         elif key == "debug_replay" and isinstance(value, str) and value.strip().lower() in DEBUG_REPLAY_MODES:
             found[key] = value.strip().lower()
         elif key == "flights_view" and isinstance(value, str) and value.strip().lower() in FLIGHTS_VIEW_MODES:
+            found[key] = value.strip().lower()
+        elif key == "flight_titles" and isinstance(value, str) and value.strip().lower() in FLIGHT_TITLES_MODES:
             found[key] = value.strip().lower()
         elif key == "planet_colors" and isinstance(value, str) and value.strip().lower() in PLANET_COLORS_MODES:
             found[key] = value.strip().lower()
@@ -848,6 +853,13 @@ def flights_view_in_force(saved):
     if saved.get("flights_view") in FLIGHTS_VIEW_MODES:
         return saved["flights_view"], "settings file"
     return FLIGHTS_VIEW, "default"
+
+
+def flight_titles_in_force(saved):
+    """Return (flight_titles mode, source): the saved mode while valid, else the default (always)."""
+    if saved.get("flight_titles") in FLIGHT_TITLES_MODES:
+        return saved["flight_titles"], "settings file"
+    return FLIGHT_TITLES, "default"
 
 
 def planet_colors_in_force(saved):

@@ -2511,7 +2511,7 @@ class Familiars:
         return pts
 
     # Names. ---------------------------------------------------------------------------------------------------------
-    def names(self, now):
+    def names(self, now, hover_only=False):
         """(name, x, top y, alpha, reveal seconds, anchor) per body: centred below its own body, NAME_GAP under it,
         or slid inward to stay 24 px inside the stage. A seated body always shows its name; one on its way in holds it
         while it is not clear, then fades it in over 0.3 s. It dissolves as its body unwinds. The always-on view shows
@@ -2529,6 +2529,8 @@ class Familiars:
             return out
         for b in self.bodies.values():
             if b.last is None or not b.name:
+                continue
+            if hover_only and b.tid != self.hovered:
                 continue
             x, y, z, size, _ = b.last
             # A body born from a send strand takes over its name: the name rides under the body from the first frame,

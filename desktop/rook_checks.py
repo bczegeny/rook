@@ -8081,7 +8081,7 @@ def check_speech():
                 Companion.send_font(c)
                 saved_font["font"] = "garamond"
                 Companion.send_font(c)
-                colors = {"planet_colors": False, "companion_home": None, "pack": "devs",
+                colors = {"flight_titles": "always", "planet_colors": False, "companion_home": None, "pack": "devs",
                           "pack_manifest": json.loads((settings.THEMES_DIR / "devs/manifest.json").read_text())}
                 assert [json.loads(line) for line in piped] == [
                     {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover", **colors}},

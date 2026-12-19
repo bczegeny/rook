@@ -700,6 +700,7 @@ def settings_command(argv):
             values["quick_key"] = dict(zip(("value", "source"), settings.quick_key_in_force(saved_file)))
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
         values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
+        values["flight_titles"] = dict(zip(("value", "source"), settings.flight_titles_in_force(saved_file)))
         values["planet_colors"] = dict(zip(("value", "source"), settings.planet_colors_in_force(saved_file)))
         values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
         values["memory"] = dict(zip(("value", "source"), settings.memory_in_force(saved_file)))
@@ -1009,6 +1010,27 @@ def settings_command(argv):
                 "peek": "The threads in flight stay visible in Peek Mode, and still wait for hover in Overlay Mode.",
                 "always": "The threads in flight show around Rook's loop all the time.",
                 "off": "The threads in flight no longer show."}[value])
+        return
+    if key == "flight_titles":  # Only the overlay draws agent titles: no voice reload.
+        value = value.strip().lower()
+        old = settings.flight_titles_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.FLIGHT_TITLES_MODES:
+            leave(f"flight_titles must be {', '.join(settings.FLIGHT_TITLES_MODES)}. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        answer = ask_rook("overlay")
+        if answer is None:
+            utter(f"Saved flight_titles = {value}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved flight_titles = {value}. The running Rook did not take it ({answer.get('error')}), so it "
+                  "takes effect at Rook's next start.")
+        else:
+            utter(f"Saved flight_titles = {value}. " + {
+                "hover": "Agent titles stay hidden while threads are in flight and appear only when you hover a fish or planet.",
+                "always": "Agent titles show whenever the threads in flight are visible."}[value])
         return
     if key == "planet_colors":  # Only the overlay draws them: no voice reload.
         value = value.strip().lower()

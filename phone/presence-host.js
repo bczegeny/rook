@@ -1620,6 +1620,7 @@
         const now = performance.now() / 1000;
         const flights = liveFlights;
         if (typeof o.flights_view === "string") flights.setView(o.flights_view);
+        if (typeof o.flight_titles === "string") flights.setTitles(o.flight_titles);
         flights.setColors(o.planet_colors);
         // Linux starts a send's fan only while Rook thinks aloud. Outcomes still reach a fan that shows.
         const fan = state.rook === "thinking" && !state.quiet && !state.dark;

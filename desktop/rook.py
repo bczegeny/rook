@@ -3437,6 +3437,7 @@ class Companion:
     agent_env = None
     debug_replay_on = False  # The debug_replay setting as the overlay last heard it.
     flights_view = "off"  # The flights_view setting, from send_font. Until then the flights task reads nothing.
+    flight_titles = "always"  # The flight_titles setting, from send_font: hover or always.
     flights_sent = None  # The flights list the overlay last heard. None sends the next list, as after an overlay start.
     launched = None  # {flight id: (monotonic time, flight)}: a launch's planet until its machine's own read names it.
     replay_rec = None  # The tape the running turn records into, until its answer comes.
@@ -8695,6 +8696,7 @@ class Companion:
         if (was or self.debug_replay_on) and self.overlay and self.overlay.returncode is None:
             send(self.overlay, {"debug_replay": self.debug_replay_on})  # Shift+left-click on the loop goes to Rook.
         self.flights_view, self.flights_sent = relay.settings.flights_view_in_force(saved)[0], None
+        self.flight_titles = relay.settings.flight_titles_in_force(saved)[0]
         self._last_in_pulse = {}
         colors = {"planet_colors": relay.settings.planet_colors_in_force(saved)[0] == "on"}
         if wake := getattr(self, "flights_wake", None):  # The flights task reads now, or stops reading.
@@ -8705,11 +8707,11 @@ class Companion:
                                 **({"pack": theme_pack} if theme_pack else {}),
                                 "stage": stage == "on", "companion_screen": None if companion_screen == "off" else companion_screen,
                                 "companion_home": None if companion_home == "off" else companion_home,
-                                "flights_view": self.flights_view, **colors,
+                                "flights_view": self.flights_view, "flight_titles": self.flight_titles, **colors,
                                 **({"dark": True} if self.gone_dark() else {}),
                                 **({"waiting": waiting} if waiting else {})})
         if _desk.uses_helper():
-            panel = {"flights_view": self.flights_view, **colors}
+            panel = {"flights_view": self.flights_view, "flight_titles": self.flight_titles, **colors}
             if _desk.IS_MAC:
                 panel.update(pack=theme_pack, pack_manifest=None)
                 for root in (settings.user_themes_dir(), settings.THEMES_DIR):
@@ -8839,6 +8841,8 @@ class Companion:
                                                                   relay.companion_home_in_force(saved))),
                                              "flights_view": dict(zip(("value", "source"),
                                                                 relay.settings.flights_view_in_force(saved))),
+                                             "flight_titles": dict(zip(("value", "source"),
+                                                                 relay.settings.flight_titles_in_force(saved))),
                                              "planet_colors": dict(zip(("value", "source"),
                                                                  relay.settings.planet_colors_in_force(saved))),
                                              "call_hold": dict(zip(("value", "source"), relay.settings.call_hold_in_force(saved))),
