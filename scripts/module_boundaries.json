@@ -11,6 +11,7 @@
       "desktop/launch_resolver.py",
       "desktop/models.py",
       "desktop/harness.py",
+      "desktop/headset.py",
       "desktop/agy_harness.py",
       "desktop/agy_harness_checks.py",
       "desktop/antigravity_home.py",

@@ -100,7 +100,7 @@ else
 fi
 
 # A check that reaches a real desktop tool, the agent or the sound gets a refusal, never the real program.
-for tool in claude grim hyprctl launchctl systemctl notify-send paplay pw-play pw-cat pw-record arecord parecord pactl; do
+for tool in claude grim hyprctl launchctl systemctl notify-send paplay pw-play pw-cat pw-record pw-cli wpctl arecord parecord pactl; do
     printf '#!/bin/sh\necho "guard: a check called the real %s" >&2\nexit 97\n' "$tool" > "$X/guard/$tool"
     chmod +x "$X/guard/$tool"
 done
@@ -240,6 +240,7 @@ run rook-steps "$PY" desktop/rook.py --check-steps
 run relay-dream-arcs "$SYS_PY" desktop/relay.py --check-dream-arcs
 run reflect "$SYS_PY" desktop/reflect.py
 run_pure realtime-front "$SYS_PY" desktop/realtime_front.py --check
+run_pure headset "$SYS_PY" desktop/headset.py --check
 run_pure t3-bridge "$SYS_PY" desktop/t3_bridge.py --check
 run_pure vision-glance "$SYS_PY" desktop/vision_glance.py --check
 run_pure makase-plugin "$SYS_PY" plugins/makase/commands.py --check

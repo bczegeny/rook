@@ -131,6 +131,7 @@ import baseline  # What fed the agent's instructions at its start: fixed inputs,
 import constellation  # The diagram mark's parser; the overlay draws the diagram.
 import draw  # The slide mark's parser, and the board of the Excalidraw slide viewer's page.
 import harness  # How Rook starts its main agent, writes to it, and reads from it.
+import headset  # Opt-in Linux PipeWire/BlueZ5 headset click-to-talk lease, gate, and key state machine.
 import jobs  # Watch jobs: scripts the owner asked for, which Rook supervises and which fire with a receipt.
 import journal  # The durable record of each request, and the notices the owner is owed after a restart.
 from journal import FRONT_RELAY_SOURCES, SILENT_FRONT_SOURCES
@@ -1164,6 +1165,42 @@ def close_recording_stream(capture, abort=False):
         finally:
             stream.close()
             capture._stream = None
+
+
+def start_targeted_recording(pipeline, target, *, on_first_audio=None, on_error=None):
+    """Start an AirType RecordingSession locked to one PipeWire source node via desk.PipeWireInput.
+
+    Never touches sounddevice.InputStream or the OS default microphone.
+    """
+    from airtype.pipeline import RecordingSession, SAMPLE_RATE
+
+    class TargetedRecordingSession(RecordingSession):
+        def start(self):
+            with self._audio_lock:
+                self._audio_data = []
+                self._streaming_texts = []
+                self._streaming_error = None
+                self._streaming_processed_frames = 0
+            self._streaming_stop.clear()
+            self._stream = _desk.PipeWireInput(
+                target,
+                self._audio_cb,
+                samplerate=SAMPLE_RATE,
+                channels=1,
+                on_first_audio=on_first_audio,
+                on_error=on_error,
+            )
+            self._stream.start()
+            self._streaming_thread = threading.Thread(
+                target=self._streaming_transcribe,
+                name="airtype-streaming-asr",
+                daemon=True,
+            )
+            self._streaming_thread.start()
+
+    session_obj = TargetedRecordingSession(pipeline.manager, on_level=pipeline.on_level)
+    session_obj.start()
+    return session_obj
 
 
 def discard_recording(capture, abort=False):
@@ -3728,6 +3765,20 @@ class Companion:
         self.media_watch_task = None
         self.media_watch_proc = None
         self.hush_paused = []
+        saved_headset = settings.read_settings()[0]
+        self.headset_engine = headset.HeadsetEngine(
+            claim_mode=settings.headset_claim_in_force(saved_headset)[0],
+            reply_seconds=settings.headset_reply_seconds_in_force(saved_headset)[0],
+            device_pref=settings.headset_device_in_force(saved_headset)[0],
+        )
+        self.headset_output_gate = headset.HeadsetOutputGate()
+        self.headset_gate_task = None
+        self.headset_lease = None
+        self.headset_gen = 0
+        self.headset_recording = False
+        self.headset_released = None
+        self.headset_devices = {}
+        self.headset_device_info = {}
         self.back_at = 0.0  # When the last hold for the owner's absence ended, on the wall clock.
         self.last_key = 0.0  # When a key was last pressed on a keyboard Rook reads. 0 means none yet: the owner is away.
         self.lock_read = None  # The platform's lock read in flight, with no Hyprland (a Mac).
@@ -3912,6 +3963,7 @@ class Companion:
                             self.listen_end = None
                             self.hush_hold = False
                             self.maybe_restore_media_duck()
+                            self._headset_watchdog_cleanup()
                             # Free only this task's claim on the recogniser: a phone transcription keeps its own.
                             stuck_claim, self.recording_reservation = self.recording_reservation, None
                             if stuck_claim is not None:
@@ -3991,8 +4043,8 @@ class Companion:
         return lock
 
     async def start_capture(self, end):
-        """A late start keeps ownership of the Mac audio lock until its stream has closed."""
-        lock = self._capture_lock() if _desk.IS_MAC else None
+        """A late start keeps ownership of the capture lock until its stream has closed."""
+        lock = self._capture_lock() if (_desk.IS_MAC or _desk.IS_LINUX) else None
         if lock is not None:
             await lock.acquire()
         try:
@@ -4013,9 +4065,10 @@ class Companion:
                     try:
                         capture = await start
                         if capture is not None:
-                            if late_lock is not None:
+                            if late_lock is not None and _desk.IS_MAC:
                                 self._mac_audio_dirty = True
-                            await asyncio.to_thread(discard_recording, capture, abort=late_lock is not None)
+                            await asyncio.to_thread(discard_recording, capture,
+                                                    abort=late_lock is not None and _desk.IS_MAC)
                     except Exception as exc:
                         self.log("capture_error", error=str(exc))
                     finally:
@@ -4030,13 +4083,13 @@ class Companion:
 
     async def finish_capture(self, capture, *, discard=False, abort=False):
         finish = discard_recording if discard else close_recording_stream
-        if not _desk.IS_MAC:
+        if not (_desk.IS_MAC or _desk.IS_LINUX):
             await asyncio.to_thread(finish, capture)
             return
 
         async def close():
             async with self._capture_lock():
-                await asyncio.to_thread(finish, capture, abort=abort or self._mac_audio_dirty)
+                await asyncio.to_thread(finish, capture, abort=abort or (_desk.IS_MAC and self._mac_audio_dirty))
 
         await asyncio.shield(close())
 
@@ -4158,6 +4211,7 @@ class Companion:
         if not item or item not in self.playing or item not in self.voice_texts or item in getattr(self, "alarm_items", ()):
             return {"ok": False, "error": "Rook is not speaking right now."}
         self.resume_held = None
+        self._headset_invalidate_gate("pause_speech")
         self.speech_pause_seq += 1
         seq = self.speech_pause_seq
         now_wall, now_mono = time.time(), time.monotonic()
@@ -7254,6 +7308,7 @@ class Companion:
         self.pause_catchup = None
         if self.speech_pause is not None:
             self._finish_speech_pause(cut=True)
+        self._headset_invalidate_gate("stop_voice")
         self.restore_media_duck()
 
     def unmark(self, said=True):
@@ -8443,6 +8498,9 @@ class Companion:
                         self.show(None, caption=text, seconds=round(len(text) * self.speech_rate, 2))
                     continue
                 self.playing_item = item_id
+                if self._headset_audible() and (hs_eng := getattr(self, "headset_engine", None)) is not None:
+                    hs_eng.note_speech_started(time.monotonic())
+                    self._sync_headset_grabs()
                 rt_items = getattr(self, "_rt_voice_items", None)
                 if isinstance(rt_items, dict) and (rt_item := rt_items.pop(item_id, None)) is not None:
                     rt_seq, rt_began = rt_item
@@ -8557,6 +8615,10 @@ class Companion:
                 self.realtime_front.schedule_flush_deferred()
             if text is not None or was_playing:
                 self.maybe_restore_media_duck(after_speech=was_playing)
+                if (was_playing and not self.playing and self._headset_audible()
+                        and (hs_eng := getattr(self, "headset_engine", None)) is not None):
+                    hs_eng.note_speech_ended(time.monotonic())
+                    self._sync_headset_grabs()
         if voice is self.voice:  # The worker closed: what it had not played of the answer, before anything clears.
             self.take_cut_note("failed")
         for probe, (worker, done) in list(self.probes.items()):
@@ -9042,6 +9104,9 @@ class Companion:
             return await self.panel_request(message)
         if verb == "overlay":  # A setting only the overlay reads, such as debug_replay: no voice reload.
             self.send_font()
+            return {"ok": True}
+        if verb == "headset":
+            self.reload_headset_settings()
             return {"ok": True}
         if verb == "audition":
             # Sample lines, each in its own named voice, for relay.py audition. Nothing is saved or swapped.
@@ -13587,6 +13652,8 @@ class Companion:
         if self.slide_held is not None:
             self.slide_held.append(message)
             return
+        if (hs_gate := getattr(self, "headset_output_gate", None)) is not None and hs_gate.enqueue(message):
+            return
         if self.voice_muted == "off" and not self.speech_paused_ui() and not message.get("alarm"):
             self.begin_media_duck()
         text = message["text"]
@@ -13785,6 +13852,562 @@ class Companion:
             self.log("media_error", action="recover", error=repr(exc))
         finally:
             self.media_recovered = True
+
+    async def recover_headset(self):
+        """At start-up on Linux, restore any BlueZ5 card left in call mode by an earlier crash."""
+        if not _desk.IS_LINUX:
+            return
+        try:
+            await asyncio.to_thread(headset.recover_headset, log=self.log)
+        except Exception as exc:
+            self.log("headset_recover", outcome="error", error=repr(exc))
+
+    async def shutdown_headset_lease(self):
+        """Force-release any active headset lease and evdev grabs cleanly on shutdown."""
+        self._headset_invalidate_gate("shutdown")
+        for dev in list((getattr(self, "headset_devices", None) or {}).values()):
+            with contextlib.suppress(OSError):
+                dev.ungrab()
+            with contextlib.suppress(OSError):
+                if hasattr(self, "loop"):
+                    self.loop.remove_reader(dev.fd)
+            with contextlib.suppress(OSError):
+                dev.close()
+        if isinstance(getattr(self, "headset_devices", None), dict):
+            self.headset_devices.clear()
+        if isinstance(getattr(self, "headset_device_info", None), dict):
+            self.headset_device_info.clear()
+        if (eng := getattr(self, "headset_engine", None)) is not None:
+            eng.note_connected(False)
+        lease = getattr(self, "headset_lease", None)
+        if lease is not None:
+            self.headset_lease = None
+            lease.cancel_event.set()
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(headset.release_lease, lease, log=self.log)
+
+    def reload_headset_settings(self):
+        """Apply headset_claim, headset_reply_seconds, and headset_device changes immediately."""
+        eng = getattr(self, "headset_engine", None)
+        if eng is None:
+            return
+        saved = settings.read_settings()[0]
+        eng.configure(
+            claim_mode=settings.headset_claim_in_force(saved)[0],
+            reply_seconds=settings.headset_reply_seconds_in_force(saved)[0],
+            device_pref=settings.headset_device_in_force(saved)[0],
+        )
+        self._sync_headset_grabs()
+
+    def _headset_audible(self):
+        """True only when desk speech is genuinely audible (never muted captions or zero volume)."""
+        if getattr(self, "voice_muted", "off") != "off":
+            return False
+        vol = (getattr(self, "voice_settings", None) or {}).get("voice_volume", getattr(getattr(self, "args", None), "voice_volume", 0.5))
+        return bool(vol and vol > 0 and not self.gone_dark())
+
+    def _headset_invalidate_gate(self, reason):
+        task = getattr(self, "headset_gate_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+        self.headset_gate_task = None
+        if (gate := getattr(self, "headset_output_gate", None)) is not None:
+            gate.invalidate(reason, log=self.log)
+        if (eng := getattr(self, "headset_engine", None)) is not None:
+            eng.note_output_settling(False)
+            self._sync_headset_grabs()
+
+    def _headset_watchdog_cleanup(self):
+        self.headset_recording = False
+        self.headset_released = None
+        self._headset_invalidate_gate("watchdog")
+        lease = getattr(self, "headset_lease", None)
+        if lease is not None:
+            self.headset_lease = None
+            lease.cancel_event.set()
+            threading.Thread(target=headset.release_lease, args=(lease,), kwargs={"log": self.log}, daemon=True).start()
+
+    def _sync_headset_grabs(self):
+        eng = getattr(self, "headset_engine", None)
+        devs = getattr(self, "headset_devices", None)
+        if eng is None or not devs:
+            return
+        action = eng.desired_grab_action(time.monotonic())
+        if action == "grab":
+            grabbed_any = False
+            for dev in list(devs.values()):
+                try:
+                    dev.grab()
+                    grabbed_any = True
+                except OSError:
+                    pass
+            eng.apply_grab_result(grabbed_any)
+            self.log("headset_grab", grabbed=grabbed_any, claim=eng.claim_mode)
+        elif action == "ungrab":
+            for dev in list(devs.values()):
+                with contextlib.suppress(OSError):
+                    dev.ungrab()
+            eng.apply_grab_result(False)
+            self.log("headset_grab", grabbed=False, claim=eng.claim_mode)
+
+    def _start_headset_output_gate(self, lease):
+        gate = getattr(self, "headset_output_gate", None)
+        if gate is None or not hasattr(self, "loop") or not lease.was_default_sink or lease.borrowed:
+            return
+        old = getattr(self, "headset_gate_task", None)
+        if old is not None and not old.done():
+            old.cancel()
+        gen = gate.arm()
+        if (eng := getattr(self, "headset_engine", None)) is not None:
+            eng.note_output_settling(True)
+            self._sync_headset_grabs()
+        self.headset_gate_task = self.loop.create_task(self._wait_headset_stereo_ready(gen, lease))
+
+    async def _wait_headset_stereo_ready(self, gen, lease):
+        gate = self.headset_output_gate
+        deadline = time.monotonic() + gate.timeout_s
+        try:
+            while gate.active and gate.generation == gen and time.monotonic() < deadline:
+                ready, _ = await asyncio.to_thread(
+                    _desk.headset_stereo_ready,
+                    card_id=lease.card_id,
+                    mac=lease.mac,
+                    saved_profile=lease.saved_profile,
+                    timeout=0.6,
+                )
+                if ready:
+                    await asyncio.sleep(gate.settle_s)
+                    gate.flush_ready(gen, self._deliver_after_headset_gate, active_ids=self.voice_texts, log=self.log)
+                    return
+                await asyncio.sleep(0.08)
+            if gate.active and gate.generation == gen:
+                gate.timeout_drop(gen, self._drop_late_headset_speech, log=self.log)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log("headset_output_gate", outcome="error", error=repr(exc), generation=gen)
+            if gate.active and gate.generation == gen:
+                gate.timeout_drop(gen, self._drop_late_headset_speech, log=self.log)
+        finally:
+            if (eng := getattr(self, "headset_engine", None)) is not None:
+                eng.note_output_settling(False)
+                self._sync_headset_grabs()
+
+    def _deliver_after_headset_gate(self, message):
+        """Deliver one held speech item now that the headset stereo sink has settled."""
+        if self.slide_held is not None:
+            self.slide_held.append(message)
+            return
+        if self.voice_muted == "off" and not self.speech_paused_ui() and not message.get("alarm"):
+            self.begin_media_duck()
+        text = message["text"]
+        message = {**message, "text": speech.unstale(text), "read": round(max(0.4, len(text) * self.speech_rate), 2)}
+        if self.speech_held is not None and not message.get("alarm"):
+            self.speech_held.append(message)
+        elif self.voice and self.voice.returncode is None:
+            send(self.voice, message)
+
+    def _drop_late_headset_speech(self, items):
+        """Keep replies text-only when the headset stereo sink failed to return within the gate cap."""
+        for message in items:
+            item_id = message.get("id")
+            if item_id is not None:
+                self.voice_texts.pop(item_id, None)
+                if self.voice_id == item_id:
+                    self.voice_id = None
+                    self.finish_speech({"id": item_id, "muted": True})
+
+    def _headset_forward_media_nav(self, direction):
+        """Forward KEY_NEXTSONG / KEY_PREVIOUSSONG to active MPRIS players while the headset is grabbed."""
+        method = "Next" if direction == "next" else "Previous"
+
+        def _send_nav():
+            try:
+                for player in _desk.mpris_list(timeout=0.5):
+                    bus = player.get("bus")
+                    if bus:
+                        _desk.mpris_call(bus, method, timeout=0.5)
+                        break
+            except Exception:
+                pass
+
+        threading.Thread(target=_send_nav, daemon=True).start()
+
+    def _headset_cue_args(self, kind):
+        saved = settings.read_settings()[0]
+        volume = saved.get("voice_volume", self.args.voice_volume)
+        if settings.talk_sound_in_force(saved)[0] != "on" or volume <= 0:
+            return None
+        return settings.talk_cue_in_force(saved, kind)[0], volume
+
+    def start_headset_talk(self, evdev_info):
+        """Start a Bluetooth headset click-to-talk recording using a temporary PipeWire call-mode lease."""
+        if not _desk.IS_LINUX or self.pipeline is None:
+            return None
+        if self.stopping():
+            self.log("talk_refused")
+            return None
+        prev_listen = self.recording_task if self.listen_end is not None else None
+        if prev_listen is None and self.talking():
+            return None
+        released = asyncio.Event()
+        released.cancelled = False
+        released.headset = True
+        self.headset_released = released
+        self.recording_task = self.loop.create_task(self.record_headset(released, dict(evdev_info), prev_listen=prev_listen))
+        if self.realtime_front is not None:
+            self.recording_task.add_done_callback(lambda _: self.realtime_front.schedule_flush_deferred())
+            self.realtime_front.schedule_health_probe()
+            if self.vision_sidecar is not None and not self.gone_dark():
+                if self._rt_glance_task and not self._rt_glance_task.done():
+                    self._rt_glance_task.cancel()
+                self._rt_glance_task = self.loop.create_task(self.realtime_press_glance())
+        return self.recording_task
+
+    async def record_headset(self, released, evdev_info, *, prev_listen=None):
+        """Acquire temporary BlueZ5 call mode, record strictly from the headset source, restore stereo before ASR."""
+        if prev_listen is not None:
+            if self.listen_end is not None:
+                self.listen_cancelled = True
+                self.listen_end.set()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.capture_finished.wait(), timeout=2.0)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(prev_listen), timeout=1.0)
+        if released.is_set():
+            self.headset_released = None
+            return
+
+        self._headset_invalidate_gate("new_headset_turn")
+        window = await self.hyprctl("activewindow") or {}
+        in_game = bool(self.game and window.get("title", "").startswith("World of Warcraft"))
+        limit_seconds = self.recording_seconds()
+        self.recording_released = released
+        self.headset_recording = True
+        self.hush_hold = True  # Hold paused media across the headset turn, before owner_cut().
+        speaking, heard = self.owner_cut()
+        self.talk_cut = heard
+        self.capture_finished.clear()
+        gen = self.recording_gen = self.recording_gen + 1
+        self.headset_gen += 1
+        hs_gen = self.headset_gen
+        self.level, self.level_peak = 0, None
+        self.recording = True
+        self.recording_started.set()
+        self.headset_engine.note_turn_started()
+        self._sync_headset_grabs()
+        self.show("listening", level=0.0)
+        shots = self.desk_shots(window, in_game)
+
+        lease = capture = result = audio_wav = None
+        record_ms = transcribe_ms = 0
+        cancel_ev = threading.Event()
+        saved = settings.read_settings()[0]
+        preferred_device = settings.headset_device_in_force(saved)[0]
+        eof_triggered = threading.Event()
+
+        try:
+            record_began = time.monotonic()
+            async with self._capture_lock():
+                if released.is_set():
+                    cancel_ev.set()
+                else:
+                    lease, err = await asyncio.to_thread(
+                        headset.acquire_lease,
+                        evdev_info,
+                        preferred_device,
+                        generation=hs_gen,
+                        cancel_event=cancel_ev,
+                        log=self.log,
+                    )
+                    if lease is None:
+                        shots.cancel()
+                        self.log("headset_turn_aborted", reason=err, generation=hs_gen)
+                        self.show_resting()
+                        return
+                    self.headset_lease = lease
+                    start_cue = self._headset_cue_args("start")
+
+                    def _on_first_audio():
+                        if start_cue is not None and lease.sink_target:
+                            threading.Thread(
+                                target=_desk.play_targeted_cue,
+                                args=("start", start_cue[0], lease.sink_target),
+                                kwargs={"volume": start_cue[1]},
+                                daemon=True,
+                            ).start()
+
+                    def _on_stream_error(msg):
+                        self.log("headset_stream_error", error=msg, generation=hs_gen)
+                        eof_triggered.set()
+                        self.loop.call_soon_threadsafe(released.set)
+
+                    capture = await asyncio.to_thread(
+                        start_targeted_recording,
+                        self.pipeline,
+                        lease.source_target,
+                        on_first_audio=_on_first_audio,
+                        on_error=_on_stream_error,
+                    )
+
+            if capture is not None:
+                heard_speech = False
+                last_speech_at = time.monotonic()
+                started_wait = last_speech_at
+                last_call_poll = started_wait
+                while not released.is_set():
+                    now = time.monotonic()
+                    if self.level >= 0.02:
+                        heard_speech = True
+                        last_speech_at = now
+                    if now - started_wait >= limit_seconds:
+                        released.set()
+                        break
+                    if not heard_speech and now - started_wait >= headset.NO_SPEECH_CANCEL_SECONDS:
+                        released.cancelled = True
+                        released.set()
+                        self.log("headset_silence", reason="no_speech_timeout", seconds=round(now - started_wait, 1))
+                        break
+                    if heard_speech and now - last_speech_at >= headset.POST_SPEECH_SILENCE_SECONDS:
+                        released.set()
+                        self.log("headset_silence", reason="post_speech_silence", seconds=round(now - last_speech_at, 1))
+                        break
+                    if now - last_call_poll >= headset.CALL_HOLD_POLL_INTERVAL:
+                        last_call_poll = now
+                        busy = await asyncio.to_thread(_desk.microphone_busy, 0.3)
+                        if busy:
+                            released.cancelled = True
+                            released.set()
+                            self.log("headset_turn_aborted", reason="call_started_mid_recording", generation=hs_gen)
+                            break
+                    try:
+                        await asyncio.wait_for(released.wait(), 0.1)
+                    except TimeoutError:
+                        pass
+
+                record_ms = round((time.monotonic() - record_began) * 1000)
+                stream = getattr(capture, "_stream", None)
+                if stream is not None and hasattr(stream, "stop_accepting"):
+                    stream.stop_accepting()
+                if eof_triggered.is_set() and (stream is None or getattr(stream, "frames_seen", 0) == 0):
+                    released.cancelled = True
+                if not getattr(released, "cancelled", False) and lease is not None and lease.sink_target:
+                    end_cue = self._headset_cue_args("end")
+                    if end_cue is not None:
+                        await asyncio.to_thread(
+                            _desk.play_targeted_cue, "end", end_cue[0], lease.sink_target, volume=end_cue[1], timeout=1.5
+                        )
+
+                if getattr(released, "cancelled", False):
+                    discarded, capture = capture, None
+                    await self.finish_capture(discarded, discard=True)
+                else:
+                    await self.finish_capture(capture)
+
+                self.recording = False
+                self.headset_recording = False
+                self.hush_hold = False
+                self.maybe_restore_media_duck()
+
+                # Restore stereo immediately BEFORE transcription so the headset switches back during ASR.
+                if lease is not None:
+                    active_lease, lease = lease, None
+                    if self.headset_lease is active_lease:
+                        self.headset_lease = None
+                    await asyncio.shield(asyncio.to_thread(headset.release_lease, active_lease, log=self.log))
+                    if not getattr(released, "cancelled", False):
+                        self._start_headset_output_gate(active_lease)
+
+                if getattr(released, "cancelled", False):
+                    shots.cancel()
+                    self.show_resting()
+                    return
+
+                reservation = self.asr_lock.reserve(high=True) if self.asr_lock else None
+                self.recording_reservation = reservation
+                try:
+                    self.transcribing_since = time.monotonic()
+                    self.show("transcribing")
+                    transcribe_began = time.monotonic()
+                    if reservation is not None:
+                        await reservation.wait()
+                    await self.wait_tail_text()
+                    recorded, capture = capture, None
+                    if self.realtime_front is not None:
+                        audio_wav = await asyncio.to_thread(realtime_front.capture_wav_bytes, recorded)
+                    result = await asyncio.to_thread(self.pipeline.stop_recording, recorded)
+                    if heard is not None and self.stamp is heard:
+                        self.settle_cut(keep_news=bool(result and result.text and not stop_intent(result.text)))
+                    self.transcribing_since = None
+                    transcribe_ms = round((time.monotonic() - transcribe_began) * 1000)
+                finally:
+                    if reservation is not None:
+                        reservation.release()
+                        if self.recording_reservation is reservation:
+                            self.recording_reservation = None
+        except BaseException as exc:
+            cancel_ev.set()
+            if capture is not None:
+                with contextlib.suppress(Exception):
+                    await self.finish_capture(capture, discard=True)
+            if isinstance(exc, Exception):
+                self.log("capture_error", error=str(exc), headset=True)
+                self.show_resting()
+                return
+            raise
+        finally:
+            if lease is not None:
+                active_lease, lease = lease, None
+                if self.headset_lease is active_lease:
+                    self.headset_lease = None
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(asyncio.to_thread(headset.release_lease, active_lease, log=self.log))
+            if gen == self.recording_gen:
+                self.recording = False
+                self.headset_recording = False
+                self.headset_released = None
+                self.transcribing_since = None
+                self.talk_cut = None
+                self.capture_finished.set()
+                if self.hush_hold:
+                    self.hush_hold = False
+                    self.maybe_restore_media_duck()
+            self.headset_engine.note_turn_ended(time.monotonic())
+            self._sync_headset_grabs()
+
+        if result and result.text and self.realtime_front is not None and not stop_intent(result.text):
+            self.launch_realtime_front(result.text, audio_wav=audio_wav, shots_task=shots,
+                                       in_game=in_game, source="spoken", asr_ms=transcribe_ms, window=window)
+        elif result and result.text:
+            await self.submit(result.text, *await self.bounded_shots(shots, in_game), source="spoken", timing={
+                "record_ms": record_ms, "transcribe_ms": transcribe_ms,
+                "asr_loaded": getattr(result, "loaded_now", None),
+            })
+        else:
+            self.log("empty_transcript", headset=True)
+            self._headset_invalidate_gate("empty_transcript")
+            self.silence(speaking)
+            self.show_resting()
+
+    async def watch_headset_devices(self):
+        """Dedicated Linux Bluetooth AVRCP evdev reader, strictly separate from keyboard evdev readers."""
+        nodes = {}
+        last_call_check = 0.0
+
+        def drop_headset(device):
+            with contextlib.suppress(OSError):
+                device.ungrab()
+            with contextlib.suppress(OSError):
+                self.loop.remove_reader(device.fd)
+            with contextlib.suppress(OSError):
+                device.close()
+            self.headset_devices.pop(device.path, None)
+            self.headset_device_info.pop(device.path, None)
+            nodes.pop(device.path, None)
+            if not self.headset_devices:
+                self.headset_engine.note_connected(False)
+                if self.headset_recording and self.headset_released is not None and not self.headset_released.is_set():
+                    self.headset_released.set()
+
+        def read_headset(device):
+            try:
+                evs = list(device.read())
+            except OSError:
+                drop_headset(device)
+                return
+            info = self.headset_device_info.get(device.path) or {}
+            now = time.monotonic()
+            for ev in evs:
+                if ev.type == ecodes.EV_SYN and ev.code == ecodes.SYN_DROPPED:
+                    self.headset_engine.on_syn_dropped()
+                    self.log("headset_syn_dropped", device=info.get("name"))
+                    continue
+                if ev.type != ecodes.EV_KEY:
+                    continue
+                is_speaking = bool(self.voice_id or self.voice_texts or self.playing)
+                listen_open = self.listen_end is not None and not self.listen_end.is_set()
+                is_kbd_rec = self.talking() and not self.headset_recording and not listen_open
+                is_busy_non_speaking = bool(
+                    self.latest_turn in self.pending_turns and not is_speaking
+                    and not self.headset_recording and not listen_open
+                )
+                action, reason, payload = self.headset_engine.handle_key_event(
+                    ev.code, ev.value, now,
+                    is_speaking=is_speaking,
+                    is_headset_recording=self.headset_recording,
+                    is_keyboard_recording=is_kbd_rec,
+                    is_busy_non_speaking=is_busy_non_speaking,
+                    is_stopping=self.stopping(),
+                    listen_after_open=listen_open,
+                )
+                if ev.value == 1:
+                    self.log("headset_key", device=info.get("name"), **payload)
+                if action in ("start", "cut_and_start"):
+                    self.start_headset_talk(info)
+                elif action == "stop":
+                    if self.headset_released is not None and not self.headset_released.is_set():
+                        self.headset_released.set()
+                elif action == "media":
+                    self._headset_forward_media_nav(reason)
+            self._sync_headset_grabs()
+
+        def scan_headset():
+            listed = set(list_devices())
+            for path in set(self.headset_devices) - listed:
+                drop_headset(self.headset_devices[path])
+            for path in set(nodes) - listed:
+                del nodes[path]
+            for path in listed:
+                try:
+                    ino = os.stat(path).st_ino
+                except OSError:
+                    continue
+                if nodes.get(path) == ino:
+                    continue
+                if path in self.headset_devices:
+                    drop_headset(self.headset_devices[path])
+                try:
+                    dev = InputDevice(path)
+                except OSError:
+                    continue
+                try:
+                    keys = dev.capabilities().get(ecodes.EV_KEY, [])
+                    bus = int(dev.info.bustype)
+                    info = {
+                        "path": path,
+                        "name": dev.name or "",
+                        "bus": bus,
+                        "vendor": int(dev.info.vendor),
+                        "product": int(dev.info.product),
+                        "uniq": dev.uniq or "",
+                    }
+                except OSError:
+                    dev.close()
+                    continue
+                nodes[path] = ino
+                if headset.is_headset_evdev_device(bus, keys):
+                    self.headset_devices[path] = dev
+                    self.headset_device_info[path] = info
+                    self.loop.add_reader(dev.fd, read_headset, dev)
+                    self.headset_engine.note_connected(True)
+                    self.log("headset_connected", path=path, name=info["name"])
+                else:
+                    dev.close()
+            self._sync_headset_grabs()
+
+        try:
+            while not self.exit.is_set():
+                scan_headset()
+                now = time.monotonic()
+                if self.headset_devices and now - last_call_check >= 2.0:
+                    last_call_check = now
+                    busy = await asyncio.to_thread(_desk.microphone_busy, 0.3)
+                    self.headset_engine.note_call_active(bool(busy))
+                self._sync_headset_grabs()
+                await asyncio.sleep(0.5)
+        finally:
+            for dev in list(self.headset_devices.values()):
+                drop_headset(dev)
 
     def _has_pending_media_apps(self):
         return bool(self.media_ducker is not None
@@ -16754,8 +17377,9 @@ class Companion:
                 self.phone.server.clear_media()
 
     async def run(self):
-        # Restore any music left ducked by an earlier crash first, before voice, socket, or agent launch.
+        # Restore any music left ducked or headset left in call mode by an earlier crash first.
         await self.recover_media_duck()
+        await self.recover_headset()
         use_keys = not _desk.uses_helper() and self.use_keys and ecodes is not None
         key = chord = None
         supers = shifts = modifiers = set()
@@ -17074,6 +17698,8 @@ class Companion:
         if self.game and not self.gone_dark():  # --wow: game events. Dark takes no captures.
             self.keep("game events", self.game.watch, optional=True)
         self.plugin_event_tasks(not self.gone_dark())  # Plugins' live events, stopped while dark as the game's are.
+        if _desk.IS_LINUX and ecodes is not None and self.use_keys and plugin_loader.is_active("headset"):
+            self.keep("headset", self.watch_headset_devices, optional=True)
         self.keep("thread watcher", self.watcher.run, optional=True)  # Says when delegated threads finish.
         self.keep("thread roster", lambda: watch.keep_roster(self.roster, self.log, self.roster_busy), optional=True)
         self.keep("blocked-thread scan", lambda: self.watcher.scan_forever(self.wow_focused), optional=True)
@@ -17147,6 +17773,7 @@ class Companion:
             if side:  # Its fork is killed and its copy deleted before the loop closes.
                 await asyncio.gather(side, return_exceptions=True)
             await self.shutdown_media_duck()
+            await asyncio.shield(self.shutdown_headset_lease())
             for device in list(devices.values()):
                 drop(device)
             if self.switch_task and not self.switch_task.done():

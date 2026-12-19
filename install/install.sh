@@ -3081,6 +3081,7 @@ OnFailure=rook-failed.service
 Type=simple
 WorkingDirectory=$WD_PREFIX
 ExecStart=$Q_ROOK_PY_BIN $Q_ROOK_SCRIPT --workspace %h
+ExecStopPost=-$Q_ROOK_PY_BIN $Q_RELAY_SCRIPT headset recover
 Restart=on-failure
 RestartSec=5
 RestartMode=direct

@@ -4388,6 +4388,568 @@ def exit_process(code):
     PLATFORM.exit_process(code)
 
 
+# ---- Linux PipeWire / BlueZ5 headset helpers (Phase 1 Headset Talk) ----
+
+_CALL_PROFILE_PREF = ("headset-head-unit", "headset-head-unit-msbc", "headset-head-unit-cvsd")
+
+
+def parse_hex_id(value):
+    """Parse a PipeWire/evdev vendor or product id ('0x2030', 'bluetooth:004c', 0x004c) into an int, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if ":" in text:
+        text = text.rsplit(":", 1)[-1].strip()
+    if not text:
+        return None
+    try:
+        parsed = int(text, 16)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def normalize_mac(value):
+    """Normalize a Bluetooth MAC string into uppercase colon-separated AA:BB:CC:DD:EE:FF, or '' if invalid."""
+    import re
+    if not isinstance(value, str):
+        return ""
+    hex_only = re.sub(r"[^0-9a-fA-F]", "", value)
+    if len(hex_only) != 12:
+        return ""
+    return ":".join(hex_only[i:i + 2].upper() for i in range(0, 12, 2))
+
+
+def strip_avrcp_name(name):
+    """Strip trailing AVRCP tags from a Bluetooth evdev device name ('AirPods (AVRCP)' -> 'AirPods')."""
+    import re
+    if not isinstance(name, str):
+        return ""
+    cleaned = re.sub(r"\s*\(?\s*AVRCP\s*\)?\s*$", "", name.strip(), flags=re.I)
+    return " ".join(cleaned.split())
+
+
+def is_call_profile(name):
+    """Return True when a BlueZ5 profile name is a bidirectional call/headset profile (HFP/HSP)."""
+    low = (name or "").strip().casefold()
+    return low.startswith(("headset-head-unit", "handsfree", "hfp", "hsp"))
+
+
+def select_call_profile(profiles):
+    """Choose the best available call profile: LC3/headset-head-unit > mSBC > CVSD > any other call profile."""
+    avail = [p for p in (profiles or ()) if isinstance(p, dict) and p.get("available") != "no" and p.get("name")]
+    by_name = {p["name"]: p for p in avail}
+    for wanted in _CALL_PROFILE_PREF:
+        if wanted in by_name:
+            return by_name[wanted]
+    for prof in avail:
+        if is_call_profile(prof["name"]):
+            return prof
+    return None
+
+
+def parse_pw_bluez_cards(objects):
+    """Parse pw-dump JSON objects into BlueZ5 card dicts with profiles and linked Audio/Source and Audio/Sink nodes."""
+    if not isinstance(objects, list):
+        return []
+    cards = {}
+    cards_by_mac = {}
+    nodes = []
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        otype = obj.get("type")
+        info = obj.get("info") if isinstance(obj.get("info"), dict) else {}
+        props = info.get("props") if isinstance(info.get("props"), dict) else {}
+        if otype == "PipeWire:Interface:Device" and (
+                props.get("device.api") == "bluez5" or props.get("api.bluez5.address")):
+            dev_id = obj.get("id")
+            if not isinstance(dev_id, int):
+                continue
+            params = info.get("params") if isinstance(info.get("params"), dict) else {}
+            active_list = params.get("Profile") if isinstance(params.get("Profile"), list) else []
+            active_raw = next((p for p in active_list if isinstance(p, dict) and p.get("name")), None)
+            active_profile = ({"index": int(active_raw["index"]), "name": str(active_raw["name"])}
+                              if active_raw and isinstance(active_raw.get("index"), int) else None)
+            enum_list = params.get("EnumProfile") if isinstance(params.get("EnumProfile"), list) else []
+            profiles = []
+            for p in enum_list:
+                if isinstance(p, dict) and isinstance(p.get("index"), int) and p.get("name"):
+                    profiles.append({
+                        "index": int(p["index"]),
+                        "name": str(p["name"]),
+                        "description": str(p.get("description") or p["name"]),
+                        "available": str(p.get("available") or "unknown"),
+                    })
+            mac = normalize_mac(str(props.get("api.bluez5.address") or ""))
+            card = {
+                "device_id": dev_id,
+                "serial": props.get("object.serial") if isinstance(props.get("object.serial"), int) else None,
+                "name": str(props.get("device.name") or ""),
+                "description": str(props.get("device.description") or props.get("device.nick")
+                                   or props.get("device.name") or ""),
+                "mac": mac,
+                "vendor": parse_hex_id(props.get("device.vendor.id")),
+                "product": parse_hex_id(props.get("device.product.id")),
+                "active_profile": active_profile,
+                "profiles": profiles,
+                "sources": [],
+                "sinks": [],
+            }
+            cards[dev_id] = card
+            if mac:
+                cards_by_mac[mac] = card
+        elif otype == "PipeWire:Interface:Node":
+            mclass = str(props.get("media.class") or "")
+            if mclass in ("Audio/Source", "Audio/Sink"):
+                nodes.append((obj, info, props, mclass))
+    for obj, info, props, mclass in nodes:
+        dev_id = props.get("device.id")
+        mac = normalize_mac(str(props.get("api.bluez5.address") or ""))
+        card = cards.get(dev_id) if isinstance(dev_id, int) else None
+        if card is None and mac:
+            card = cards_by_mac.get(mac)
+        if card is None:
+            continue
+        entry = {
+            "id": obj.get("id"),
+            "serial": props.get("object.serial") if isinstance(props.get("object.serial"), int) else None,
+            "name": str(props.get("node.name") or ""),
+            "profile": str(props.get("api.bluez5.profile") or ""),
+            "state": str(info.get("state") or ""),
+        }
+        if not entry["name"] and entry["serial"] is None:
+            continue
+        if mclass == "Audio/Source":
+            card["sources"].append(entry)
+        else:
+            card["sinks"].append(entry)
+    return list(cards.values())
+
+
+def match_headset_card(evdev_info, cards, preferred_name=""):
+    """Strictly match a Bluetooth AVRCP evdev device to one PipeWire BlueZ5 card. Never guess from default sink."""
+    if not cards:
+        return None, "no_bluez_cards"
+    pref = (preferred_name or "").strip()
+    if pref and pref.casefold() != "auto":
+        pref_cf = pref.casefold()
+        exact = [c for c in cards if c.get("description", "").casefold() == pref_cf
+                 or c.get("name", "").casefold() == pref_cf]
+        if len(exact) == 1:
+            return exact[0], "preferred_exact"
+        if len(exact) > 1:
+            return None, "ambiguous_preferred"
+        sub = [c for c in cards if pref_cf in c.get("description", "").casefold()
+               or pref_cf in c.get("name", "").casefold()]
+        if len(sub) == 1:
+            return sub[0], "preferred_substring"
+        return None, "ambiguous_preferred" if len(sub) > 1 else "preferred_not_found"
+
+    ev = evdev_info or {}
+    mac = normalize_mac(str(ev.get("uniq") or ev.get("mac") or ""))
+    if mac:
+        by_mac = [c for c in cards if c.get("mac") == mac]
+        if len(by_mac) == 1:
+            return by_mac[0], "mac"
+        if len(by_mac) > 1:
+            return None, "ambiguous_mac"
+        return None, "mac_not_found"
+
+    vendor = parse_hex_id(ev.get("vendor"))
+    product = parse_hex_id(ev.get("product"))
+    stripped = strip_avrcp_name(str(ev.get("name") or "")).casefold()
+    if vendor and product and stripped:
+        exact_vp = [c for c in cards
+                    if c.get("vendor") == vendor and c.get("product") == product
+                    and strip_avrcp_name(c.get("description", "")).casefold() == stripped]
+        if len(exact_vp) == 1:
+            return exact_vp[0], "vendor_product_name"
+        if len(exact_vp) > 1:
+            return None, "ambiguous_vendor_product_name"
+    if stripped:
+        by_name = [c for c in cards if strip_avrcp_name(c.get("description", "")).casefold() == stripped
+                   and (not vendor or not c.get("vendor") or c.get("vendor") == vendor)
+                   and (not product or not c.get("product") or c.get("product") == product)]
+        if len(by_name) == 1:
+            return by_name[0], "name"
+        if len(by_name) > 1:
+            return None, "ambiguous_name"
+    return None, "no_card_match"
+
+
+def pw_dump(timeout=1.5):
+    """Run pw-dump and return parsed JSON list, or None on failure or timeout."""
+    if not IS_LINUX:
+        return None
+    import json
+    import subprocess
+    try:
+        done = subprocess.run(["pw-dump"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        parsed = json.loads(done.stdout)
+        return parsed if isinstance(parsed, list) else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+
+def bluez_cards(timeout=1.5):
+    """Return list of PipeWire BlueZ5 cards, or None if pw-dump failed or timed out."""
+    raw = pw_dump(timeout=timeout)
+    return parse_pw_bluez_cards(raw) if raw is not None else None
+
+
+def headset_evdev_devices(matcher, key_names, button_codes):
+    """Return Bluetooth AVRCP headset evdev candidate dicts on Linux, or [] if evdev is absent."""
+    if not IS_LINUX:
+        return []
+    try:
+        from evdev import InputDevice, ecodes, list_devices
+    except ImportError:
+        return []
+    found = []
+    for path in list_devices():
+        dev = None
+        try:
+            dev = InputDevice(path)
+            keys = dev.capabilities().get(ecodes.EV_KEY, [])
+            if not matcher(dev.info.bustype, keys):
+                continue
+            found.append({
+                "path": path,
+                "name": dev.name or "",
+                "bus": int(dev.info.bustype),
+                "vendor": int(dev.info.vendor),
+                "product": int(dev.info.product),
+                "uniq": dev.uniq or "",
+                "keys": [key_names[c] for c in button_codes if c in keys],
+            })
+        except OSError:
+            continue
+        finally:
+            if dev is not None:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+    return found
+
+
+def set_card_profile(device_id, profile_index, timeout=1.5):
+    """Switch a PipeWire BlueZ5 card profile ephemerally (save: false) via pw-cli set-param."""
+    if not IS_LINUX:
+        return False, "Headset profile switching is supported on Linux PipeWire only."
+    import subprocess
+    param = f"{{ index: {int(profile_index)}, save: false }}"
+    try:
+        done = subprocess.run(
+            ["pw-cli", "set-param", str(int(device_id)), "Profile", param],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"pw-cli set-param failed: {error}"
+    if done.returncode != 0:
+        msg = (done.stderr or done.stdout or "").strip()
+        return False, msg or f"pw-cli exited with code {done.returncode}."
+    return True, None
+
+
+def default_audio_name(direction="input", timeout=0.8):
+    """Read-only snapshot of the current PipeWire/Pulse default source or sink name for diagnostic logs."""
+    if not IS_LINUX:
+        return None
+    import subprocess
+    kind = "source" if direction == "input" else "sink"
+    try:
+        done = subprocess.run(
+            ["pactl", f"get-default-{kind}"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+        return done.stdout.strip() or None if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def sink_muted(sink_name, timeout=0.8):
+    """Read-only snapshot of a sink's mute state for diagnostic logs. Never writes mute state."""
+    if not IS_LINUX or not sink_name:
+        return None
+    import subprocess
+    try:
+        done = subprocess.run(
+            ["pactl", "get-sink-mute", str(sink_name)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+        )
+        if done.returncode != 0:
+            return None
+        low = done.stdout.strip().casefold()
+        if "yes" in low:
+            return True
+        if "no" in low:
+            return False
+        return None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def headset_stereo_ready(card_id=None, mac="", saved_profile="", timeout=1.0):
+    """Return (ready, card) where ready is True when the card reports saved_profile and has an Audio/Sink node."""
+    cards = bluez_cards(timeout=timeout)
+    if cards is None:
+        return False, None
+    norm = normalize_mac(mac)
+    card = None
+    if norm:
+        card = next((c for c in cards if c.get("mac") == norm), None)
+    if card is None and card_id is not None:
+        card = next((c for c in cards if c.get("device_id") == card_id), None)
+    if card is None:
+        return False, None
+    active = (card.get("active_profile") or {}).get("name") or ""
+    ready = bool(active and active == saved_profile and card.get("sinks"))
+    return ready, card
+
+
+def play_targeted_cue(kind, cue_name, target, volume=0.5, timeout=2.5):
+    """Play one start or end cue directly on a targeted PipeWire sink with dont-reconnect and dont-fallback."""
+    if not IS_LINUX:
+        return "Targeted PipeWire cues are supported on Linux only."
+    if not target:
+        return "No target headset sink for cue."
+    import subprocess
+    try:
+        pcm = talk_cue(kind, cue_name)
+    except Exception as exc:
+        return f"Could not load cue {kind}/{cue_name}: {exc}"
+    cmd = [
+        "pw-play", "--raw", "--rate", str(TALK_CUE_RATE),
+        "--channels", "1", "--format", "s16", "--latency", "40ms",
+        "--target", str(target), "--volume", str(max(0.0, min(1.5, float(volume)))),
+        "-P", "{ node.dont-reconnect = true node.dont-fallback = true }", "-",
+    ]
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _, stderr = proc.communicate(input=pcm, timeout=timeout)
+        if proc.returncode != 0:
+            err = (stderr or b"").decode("utf-8", errors="replace").strip()
+            return err or f"pw-play exited with code {proc.returncode}"
+        return None
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return f"pw-play cue timed out after {timeout:.1f}s"
+    except OSError as exc:
+        return f"pw-play failed: {exc}"
+
+
+class PipeWireInput:
+    """sounddevice.InputStream-compatible wrapper around pw-record locked to one PipeWire source node.
+
+    Never falls back to or reconnects onto the OS default microphone. Buffers partial stdout reads to
+    exact float32 sample-frame alignment before calling AirType's _audio_cb(indata, frames, time_info, status).
+    """
+
+    def __init__(self, target, callback, *, samplerate=16000, channels=1, block_frames=320,
+                 on_first_audio=None, on_error=None, popen=None):
+        if not target:
+            raise ValueError("PipeWireInput requires an explicit target source serial or node name.")
+        self.target = str(target)
+        self.callback = callback
+        self.samplerate = int(samplerate)
+        self.channels = int(channels)
+        self.block_frames = max(1, int(block_frames))
+        self.on_first_audio = on_first_audio
+        self.on_error = on_error
+        self._popen = popen
+        self._proc = None
+        self._reader = None
+        self._stderr_reader = None
+        self._stderr_lines = []
+        self._stop_event = threading.Event()
+        self._accepting = threading.Event()
+        self._accepting.set()
+        self.first_audio_event = threading.Event()
+        self.frames_seen = 0
+        self.eof_error = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def command(self):
+        return [
+            "pw-record", "--raw", "--target", self.target,
+            "--rate", str(self.samplerate), "--channels", str(self.channels),
+            "--format", "f32",
+            "-P", "{ node.dont-reconnect = true node.dont-fallback = true }",
+            "-",
+        ]
+
+    def stop_accepting(self):
+        """Immediately stop forwarding audio frames to callback while keeping shutdown clean."""
+        self._accepting.clear()
+
+    def start(self):
+        import subprocess
+        with self._lock:
+            if self._proc is not None or self._closed:
+                return
+            self._stop_event.clear()
+            self._accepting.set()
+            spawn = self._popen or subprocess.Popen
+            self._proc = spawn(
+                self.command(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._stderr_reader = threading.Thread(target=self._drain_stderr, name="pw-record-stderr", daemon=True)
+            self._reader = threading.Thread(target=self._read_loop, name="pw-record-stdout", daemon=True)
+            self._stderr_reader.start()
+            self._reader.start()
+
+    def _drain_stderr(self):
+        proc = self._proc
+        err = getattr(proc, "stderr", None)
+        if err is None:
+            return
+        try:
+            for raw in iter(err.readline, b""):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line and len(self._stderr_lines) < 32:
+                    self._stderr_lines.append(line[:240])
+        except (OSError, ValueError):
+            pass
+
+    def _emit_frames(self, raw_bytes):
+        if not raw_bytes or not self._accepting.is_set():
+            return
+        frame_bytes = 4 * self.channels
+        n_frames = len(raw_bytes) // frame_bytes
+        if n_frames <= 0:
+            return
+        try:
+            import numpy as np
+            arr = np.frombuffer(raw_bytes, dtype="<f4").reshape(n_frames, self.channels).copy()
+        except ImportError:
+            import struct
+            vals = struct.unpack(f"<{n_frames * self.channels}f", raw_bytes)
+            arr = [[vals[i * self.channels + c] for c in range(self.channels)] for i in range(n_frames)]
+        first = not self.first_audio_event.is_set()
+        self.frames_seen += n_frames
+        if first:
+            self.first_audio_event.set()
+            if self.on_first_audio is not None:
+                try:
+                    self.on_first_audio()
+                except Exception:
+                    pass
+        if self.callback is not None and self._accepting.is_set():
+            try:
+                self.callback(arr, n_frames, None, None)
+            except Exception:
+                pass
+
+    def _read_loop(self):
+        proc = self._proc
+        out = getattr(proc, "stdout", None)
+        if out is None:
+            return
+        frame_bytes = 4 * self.channels
+        chunk_bytes = self.block_frames * frame_bytes
+        buf = bytearray()
+        try:
+            while not self._stop_event.is_set():
+                chunk = out.read(chunk_bytes)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                aligned = (len(buf) // frame_bytes) * frame_bytes
+                if aligned > 0:
+                    self._emit_frames(bytes(buf[:aligned]))
+                    del buf[:aligned]
+        except (OSError, ValueError) as exc:
+            if not self._stop_event.is_set():
+                self.eof_error = f"pw-record read error: {exc}"
+        finally:
+            if not self._stop_event.is_set():
+                rc = proc.poll() if proc is not None else None
+                if rc is None and proc is not None:
+                    try:
+                        rc = proc.wait(timeout=0.25)
+                    except Exception:
+                        rc = proc.poll()
+                if buf:
+                    self.eof_error = self.eof_error or f"truncated audio frame ({len(buf)} trailing bytes)"
+                elif rc not in (None, 0):
+                    tail = "; ".join(self._stderr_lines[-3:])
+                    self.eof_error = self.eof_error or f"pw-record exited with code {rc}" + (f" ({tail})" if tail else "")
+                elif self.frames_seen == 0:
+                    tail = "; ".join(self._stderr_lines[-3:])
+                    self.eof_error = self.eof_error or ("pw-record ended before delivering audio"
+                                                        + (f" ({tail})" if tail else ""))
+                if self.eof_error and self.on_error is not None:
+                    try:
+                        self.on_error(self.eof_error)
+                    except Exception:
+                        pass
+
+    def _shutdown(self, *, force=False):
+        with self._lock:
+            self._accepting.clear()
+            self._stop_event.set()
+            proc = self._proc
+            reader = self._reader
+            err_reader = self._stderr_reader
+        if proc is not None and proc.poll() is None:
+            try:
+                (proc.kill if force else proc.terminate)()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5 if force else 1.2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1.5)
+        if err_reader is not None and err_reader is not threading.current_thread():
+            err_reader.join(timeout=0.5)
+
+    def stop(self):
+        self._shutdown(force=False)
+
+    def abort(self):
+        self._shutdown(force=True)
+
+    def close(self):
+        self._shutdown(force=False)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            for stream in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+
 class MacTalkRouter:
     """Translate RookHelper talk_key events (down, up, chord_cancel) into hold-to-talk, tap-to-toggle, and cancel."""
 

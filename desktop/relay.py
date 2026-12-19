@@ -701,6 +701,9 @@ def settings_command(argv):
         values["debug_replay"] = dict(zip(("value", "source"), settings.debug_replay_in_force(saved_file)))
         values["flights_view"] = dict(zip(("value", "source"), settings.flights_view_in_force(saved_file)))
         values["flight_titles"] = dict(zip(("value", "source"), settings.flight_titles_in_force(saved_file)))
+        values["headset_claim"] = dict(zip(("value", "source"), settings.headset_claim_in_force(saved_file)))
+        values["headset_reply_seconds"] = dict(zip(("value", "source"), settings.headset_reply_seconds_in_force(saved_file)))
+        values["headset_device"] = dict(zip(("value", "source"), settings.headset_device_in_force(saved_file)))
         values["planet_colors"] = dict(zip(("value", "source"), settings.planet_colors_in_force(saved_file)))
         values["nightly_reflection"] = dict(zip(("value", "source"), settings.nightly_reflection_in_force(saved_file)))
         values["memory"] = dict(zip(("value", "source"), settings.memory_in_force(saved_file)))
@@ -1031,6 +1034,76 @@ def settings_command(argv):
             utter(f"Saved flight_titles = {value}. " + {
                 "hover": "Agent titles stay hidden while threads are in flight and appear only when you hover a fish or planet.",
                 "always": "Agent titles show whenever the threads in flight are visible."}[value])
+        return
+    if key == "headset_claim":
+        value = value.strip().lower()
+        old = settings.headset_claim_in_force(saved)[0]
+        if value == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            value = previous[key]
+        if value not in settings.HEADSET_CLAIM_MODES:
+            leave(f"headset_claim must be {', '.join(settings.HEADSET_CLAIM_MODES)}. {value} is not one of them.")
+        save_checked({**saved, key: value}, {**previous, key: old}, updated={key})
+        answer = ask_rook("headset")
+        if answer is None:
+            utter(f"Saved headset_claim = {value}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved headset_claim = {value}. The running Rook did not take it ({answer.get('error')}), so it "
+                  "takes effect at Rook's next start.")
+        else:
+            utter(f"Saved headset_claim = {value}. " + {
+                "reply": "The headset button answers Rook during speech and the reply window, and controls media otherwise.",
+                "always": "The headset button always talks to Rook while connected and not in a call."}[value])
+        return
+    if key == "headset_reply_seconds":
+        raw = value.strip().lower()
+        old = settings.headset_reply_seconds_in_force(saved)[0]
+        if raw == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            chosen = previous[key]
+        else:
+            try:
+                chosen = int(raw)
+            except ValueError:
+                low, high = settings.HEADSET_REPLY_SECONDS_RANGE
+                leave(f"headset_reply_seconds must be a whole number from {low} to {high}. {value} is not one.")
+        low, high = settings.HEADSET_REPLY_SECONDS_RANGE
+        if not (low <= chosen <= high):
+            leave(f"headset_reply_seconds must be a whole number from {low} to {high}. {chosen} is outside that range.")
+        save_checked({**saved, key: chosen}, {**previous, key: old}, updated={key})
+        answer = ask_rook("headset")
+        if answer is None:
+            utter(f"Saved headset_reply_seconds = {chosen}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved headset_reply_seconds = {chosen}. The running Rook did not take it ({answer.get('error')}), so it "
+                  "takes effect at Rook's next start.")
+        else:
+            utter(f"Saved headset_reply_seconds = {chosen}. The headset reply window now stays open for {chosen} seconds after Rook speaks.")
+        return
+    if key == "headset_device":
+        raw = value.strip()
+        old = settings.headset_device_in_force(saved)[0]
+        if raw.lower() == "previous":
+            if key not in previous:
+                leave(f"There is no previous {key} to go back to.")
+            chosen = previous[key]
+        else:
+            if "\n" in raw or "\r" in raw or len(raw) > 120:
+                leave("headset_device must be a single line up to 120 characters, or auto.")
+            chosen = settings.HEADSET_DEVICE if (not raw or raw.casefold() == settings.HEADSET_DEVICE) else raw
+        save_checked({**saved, key: chosen}, {**previous, key: old}, updated={key})
+        answer = ask_rook("headset")
+        if answer is None:
+            utter(f"Saved headset_device = {chosen}. Rook is not running, so it takes effect at Rook's next start.")
+        elif not answer.get("ok"):
+            utter(f"Saved headset_device = {chosen}. The running Rook did not take it ({answer.get('error')}), so it "
+                  "takes effect at Rook's next start.")
+        elif chosen == settings.HEADSET_DEVICE:
+            utter("Saved headset_device = auto. Rook will match the Bluetooth headset that sent the button press.")
+        else:
+            utter(f"Saved headset_device = {chosen}. Rook will target that Bluetooth headset card.")
         return
     if key == "planet_colors":  # Only the overlay draws them: no voice reload.
         value = value.strip().lower()

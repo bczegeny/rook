@@ -165,6 +165,12 @@ FLIGHTS_VIEW = "hover"
 # Whether agent titles stay visible on active flights or show only while hovering an individual fish or planet.
 FLIGHT_TITLES_MODES = ("hover", "always")
 FLIGHT_TITLES = "always"
+# Opt-in Bluetooth headset button click-to-talk settings (used when the headset plugin is enabled on Linux).
+HEADSET_CLAIM_MODES = ("reply", "always")
+HEADSET_CLAIM = "reply"
+HEADSET_REPLY_SECONDS_RANGE = (15, 600)
+HEADSET_REPLY_SECONDS = 120
+HEADSET_DEVICE = "auto"
 # All planets start gold. Agent colours apply to the planets, moons, pulses and names together.
 PLANET_COLORS_MODES = ("on", "off")
 PLANET_COLORS = "off"
@@ -216,7 +222,8 @@ SETTINGS = ("voice", "voice_engine", "voice_medium", "font", "light_dust", "them
             "thread_milestones", "talk_sound", "talk_start_sound", "talk_end_sound", "debug_replay", "flights_view", "flight_titles", "planet_colors", "update_check", "nightly_reflection", "memory", "speak_thoughts",
             "call_hold", "voice_muted", "pair_on_loopback", "recording_minutes", "context_trigger_tokens", *RANGES, *AGENT_SETTINGS, AGENT_FALLBACKS,
             "owner_name", "owner_pronouns", "talk_keys", "side_chat", "side_keys", "orchestrator", "projects_folder", "screenshots", "assistant_name",
-            "recogniser_model", "presence_mode", "quick_key", "media_key")
+            "recogniser_model", "presence_mode", "quick_key", "media_key",
+            "headset_claim", "headset_reply_seconds", "headset_device")
 CONFIG_SETTINGS = ("medium_voice_url", "cloud_voice_url", "cloud_voice_model", "cloud_voice", "github_user", "build_threads", "plugins",
                    "realtime_front", "realtime_front_url", "realtime_front_model", "realtime_vision_url",
                    "realtime_audio_input",
@@ -348,6 +355,15 @@ def valid(data):
             found[key] = value.strip().lower()
         elif key == "flight_titles" and isinstance(value, str) and value.strip().lower() in FLIGHT_TITLES_MODES:
             found[key] = value.strip().lower()
+        elif key == "headset_claim" and isinstance(value, str) and value.strip().lower() in HEADSET_CLAIM_MODES:
+            found[key] = value.strip().lower()
+        elif (key == "headset_reply_seconds" and isinstance(value, int) and not isinstance(value, bool)
+              and HEADSET_REPLY_SECONDS_RANGE[0] <= value <= HEADSET_REPLY_SECONDS_RANGE[1]):
+            found[key] = value
+        elif key == "headset_device" and isinstance(value, str) and "\n" not in value and "\r" not in value:
+            cleaned = value.strip()
+            if len(cleaned) <= 120:
+                found[key] = HEADSET_DEVICE if (not cleaned or cleaned.casefold() == HEADSET_DEVICE) else cleaned
         elif key == "planet_colors" and isinstance(value, str) and value.strip().lower() in PLANET_COLORS_MODES:
             found[key] = value.strip().lower()
         elif key == "update_check" and isinstance(value, str) and value.strip().lower() in ("on", "off"):
@@ -860,6 +876,29 @@ def flight_titles_in_force(saved):
     if saved.get("flight_titles") in FLIGHT_TITLES_MODES:
         return saved["flight_titles"], "settings file"
     return FLIGHT_TITLES, "default"
+
+
+def headset_claim_in_force(saved):
+    """Return (headset_claim mode, source): the saved mode while valid, else the default (reply)."""
+    if saved.get("headset_claim") in HEADSET_CLAIM_MODES:
+        return saved["headset_claim"], "settings file"
+    return HEADSET_CLAIM, "default"
+
+
+def headset_reply_seconds_in_force(saved):
+    """Return (headset_reply_seconds, source): the saved integer while valid, else the default (120)."""
+    value = saved.get("headset_reply_seconds")
+    if (isinstance(value, int) and not isinstance(value, bool)
+            and HEADSET_REPLY_SECONDS_RANGE[0] <= value <= HEADSET_REPLY_SECONDS_RANGE[1]):
+        return value, "settings file"
+    return HEADSET_REPLY_SECONDS, "default"
+
+
+def headset_device_in_force(saved):
+    """Return (headset_device, source): the saved device preference while valid, else the default (auto)."""
+    if "headset_device" in (found := valid({"headset_device": saved.get("headset_device")})):
+        return found["headset_device"], "settings file"
+    return HEADSET_DEVICE, "default"
 
 
 def planet_colors_in_force(saved):

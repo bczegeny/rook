@@ -1,0 +1,17 @@
+{
+  "name": "Headset",
+  "version": "0.1.0",
+  "description": "Bluetooth headset button click-to-talk on Linux with temporary PipeWire mic switching.",
+  "activation": "opt-in",
+  "detect": {
+    "platform": "linux"
+  },
+  "skills": ["skills"],
+  "commands": {
+    "module": "commands.py",
+    "names": ["headset"]
+  },
+  "hook_policy": {
+    "relay_commands": ["headset"]
+  }
+}

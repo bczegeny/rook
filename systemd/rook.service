@@ -13,6 +13,8 @@ Type=simple
 WorkingDirectory=%h/.local/share/rook/live
 # AirType's Python, because Rook records through AirType's pipeline.
 ExecStart=%h/.local/share/uv/tools/airtype/bin/python %h/.local/share/rook/live/desktop/rook.py
+# Restore any BlueZ5 headset profile left in call mode if Rook exits or is killed mid-turn.
+ExecStopPost=-/usr/bin/python %h/.local/share/rook/live/desktop/relay.py headset recover
 # Rook exits 0 on a clean stop and non-zero when it or a child keeps failing.
 Restart=on-failure
 RestartSec=5

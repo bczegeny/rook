@@ -577,6 +577,11 @@ def activation():
     return _CACHE
 
 
+def is_active(plugin_id):
+    """Return True when plugin_id is active in the current plugin activation."""
+    return any(plugin.get("id") == plugin_id for plugin in activation().get("active_plugins", ()))
+
+
 def slot_entries(slot):
     """(plugin id, exact text) for each active plugin with a fragment for this slot: bundled first, then user
     plugins, each by id."""
@@ -878,13 +883,16 @@ def check():
         bare_guard = [guard("mcp_fixture_ping"), guard("run_command", {"CommandLine": "echo hi"})]
         assert bare_guard == ["deny", "allow"], bare_guard
         write(users / "fixture", FIXTURE_FILES)
+        headset_reason = "off by default" if sys.platform.startswith("linux") else "its setup was not found on this computer"
+        headset_off = (f"headset: off, {headset_reason}. Bluetooth headset button click-to-talk on Linux "
+                       "with temporary PipeWire mic switching.")
         omarchy_off = ("omarchy: off, its setup was not found on this computer. Omarchy desktop control: omarchy "
                        "skill routing, browser link launcher, terminal folder lookup, and desktop confirmations.")
         herdr_off = ("herdr: off, its setup was not found on this computer. Herdr hand-offs: coding agents in Herdr's "
                      "terminal panes, here and on saved Herdr machines, and Pi's saved sessions.")
         makase_off = ("makase: off, its setup was not found on this computer. Fast local CPU Omarchy settings "
                       "control via Makase with direct apply and safe undo.")
-        assert relay("plugin", "list") == (0, f"{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: off, a plugin you add stays off until you "
+        assert relay("plugin", "list") == (0, f"{headset_off}\n{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: off, a plugin you add stays off until you "
                                               "turn it on. A plugin written without editing Rook.\n")
         assert surface() == bare and relay("--help")[1] == bare_help
         assert relay("fixture-hello")[0] != 0
@@ -998,7 +1006,7 @@ def check():
         started = time.monotonic()
         code, listing = relay("plugin", "check")
         assert time.monotonic() - started < 20, "a FIFO made the plugin check wait"
-        assert code == 1 and listing.startswith(f"{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: on, turned on in settings."), listing
+        assert code == 1 and listing.startswith(f"{headset_off}\n{herdr_off}\n{makase_off}\n{omarchy_off}\nfixture: on, turned on in settings."), listing
         for pid, words in (("dotdot", "must be a plain path"), ("absolute", "must be a plain path"),
                            ("escape", "leads outside the plugin folder"), ("dupget", "the command get is already Rook's"),
                            ("dupskill", "the skill rook is already Rook's"), ("badjson", "is not valid JSON"),

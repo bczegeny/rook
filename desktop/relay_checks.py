@@ -900,6 +900,20 @@ def check_settings():
             assert run_cli("set", "flight_titles", "previous").stdout.strip() == (
                 "Saved flight_titles = always. Agent titles show whenever the threads in flight are visible.")
             assert "flight_titles: always (settings file)" in run_cli("get", "flight_titles").stdout
+            # Headset settings validate cleanly, apply live via the headset verb, and support previous.
+            assert "headset_claim: reply (default)" in run_cli("get", "headset_claim").stdout
+            assert "headset_reply_seconds: 120 (default)" in run_cli("get", "headset_reply_seconds").stdout
+            assert "headset_device: auto (default)" in run_cli("get", "headset_device").stdout
+            asked[:] = []
+            assert "Saved headset_claim = always." in run_cli("set", "headset_claim", "Always").stdout
+            assert "headset_claim must be reply, always" in run_cli("set", "headset_claim", "idle").stderr
+            assert "Saved headset_claim = reply." in run_cli("set", "headset_claim", "previous").stdout
+            assert "Saved headset_reply_seconds = 180." in run_cli("set", "headset_reply_seconds", "180").stdout
+            assert "headset_reply_seconds must be a whole number from 15 to 600" in run_cli("set", "headset_reply_seconds", "5").stderr
+            assert "Saved headset_reply_seconds = 120." in run_cli("set", "headset_reply_seconds", "previous").stdout
+            assert "Saved headset_device = Headset Pro." in run_cli("set", "headset_device", "Headset Pro").stdout
+            assert "Saved headset_device = auto." in run_cli("set", "headset_device", "previous").stdout
+            assert [cmd for cmd, _ in asked] == ["headset"] * 6, asked
             # The agent colours: one setting, off by default, saves, tells only the overlay, and refuses a value that
             # is neither on nor off. An old moon_colors key is ignored, and is no setting any more.
             assert "planet_colors: off (default)" in run_cli("get", "planet_colors").stdout
