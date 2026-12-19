@@ -8496,7 +8496,7 @@ class Companion:
                         self.stream_ended = message
                 else:
                     self.finish_speech(message)
-            if self.realtime_front is not None and not self.voice_texts and not message.get("error"):
+            if self.realtime_front is not None and text is not None and not self.voice_texts and not message.get("error"):
                 self.realtime_front.schedule_flush_deferred()
             if text is not None or was_playing:
                 self.maybe_restore_media_duck(after_speech=was_playing)
@@ -12325,7 +12325,7 @@ class Companion:
 
     def realtime_can_deliver(self):
         return not (self.voice_id or self.voice_texts or self.playing or self.dark or self.dark_muted()
-                    or self.speech_pause is not None or self.realtime_tasks)
+                    or self.speech_pause is not None or self.realtime_tasks or self.pending_turns)
 
     def is_listening(self):
         return bool(self.talking() or self.recording or not self.capture_finished.is_set())

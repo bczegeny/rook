@@ -1577,8 +1577,6 @@ class RealtimeFront:
         (_, item), self._playing_update = self._playing_update, None
         if heard:
             self._run_delivered(item["on_delivered"])
-        else:
-            self._deferred_updates.insert(0, item)
 
     async def deliver_rook_update(self, *, spoken, details="", source="watch", on_delivered=None) -> dict:
         if self._closed:
@@ -2157,7 +2155,8 @@ async def _check_companion():
     c.recording = False
     c.voice_id, c.voice_texts, c.playing = None, {}, set()
     c.dark, c.speech_pause, c.realtime_tasks = None, None, frozenset()
-    for field in ("voice_id", "voice_texts", "playing", "dark", "speech_pause", "realtime_tasks"):
+    c.pending_turns = set()
+    for field in ("voice_id", "voice_texts", "playing", "dark", "speech_pause", "realtime_tasks", "pending_turns"):
         original = getattr(c, field)
         setattr(c, field, True)
         assert not env["realtime_can_deliver"](c)
@@ -3002,19 +3001,17 @@ async def _check():
             await asyncio.gather(*front_def.active_handoffs)
             assert "News after PASS." not in requests[-1]["messages"][-1]["content"]
             assert speech[-1][0] == "News after PASS."
-            # A cut requeues the update. Only the matching playback end closes its stamp.
-            front_def.on_speak = Mock(side_effect=["cut", "retry", "next"])
+            # A cut clears the playing update without replaying it. Only the matching playback end closes its stamp.
+            front_def.on_speak = Mock(side_effect=["cut", "next"])
             await front_def.deliver_rook_update(spoken="First.", on_delivered=lambda: delivered_marks.append("first"))
             await front_def.deliver_rook_update(spoken="Next.", on_delivered=lambda: delivered_marks.append("next"))
             front_def.playback_finished("cut", False)
             await front_def.flush_deferred_updates()
             front_def.playback_finished("cut", True)
             assert delivered_marks == ["closed"]
-            front_def.playback_finished("retry", True)
-            await front_def.flush_deferred_updates()
             front_def.playback_finished("next", True)
-            assert delivered_marks == ["closed", "first", "next"]
-            assert [c.args[0] for c in front_def.on_speak.call_args_list] == ["First.", "First.", "Next."]
+            assert delivered_marks == ["closed", "next"]
+            assert [c.args[0] for c in front_def.on_speak.call_args_list] == ["First.", "Next."]
 
             front_def.on_speak = Mock(return_value=None)
             entered, release = threading.Event(), threading.Event()
