@@ -3085,6 +3085,44 @@ def check():
         return {k: v for k, v in entry.items() if k not in ("made", "changed")}
 
     try:
+        import tomllib
+        from unittest.mock import patch
+        setup_dir = iso / "setup"
+        cfg = setup_dir / "rook"
+        cfg.mkdir(parents=True)
+        (cfg / "machines.json").write_text(json.dumps({"host.test": {"run": [], "t3": "t3"}}))
+        path = cfg / "models.toml"
+
+        def setup_cli(*args):
+            with patch.dict(os.environ, ROOK_T3_MCP_TOKEN=""):
+                result = run_cli(iso / "state", list(args), cfg_dir=setup_dir)
+            assert result.returncode == 0, (args, result)
+            return result.stdout
+
+        assert "host.test" in setup_cli("realtime", "setup", "--dry-run") and not path.exists()
+        assert "After T3 connects" in setup_cli("realtime", "enable", "--no-probe")
+        assert "host.test" in tomllib.loads(path.read_text())["machines"]
+        assert "no changes" in setup_cli("realtime", "setup")
+        for kind, name, alias in (("machine", "host.test", "main box"), ("project", "Example.App", "example"),
+                                  ("model", "sol", "sun")):
+            setup_cli("models", "alias", kind, name, alias)
+        saved = tomllib.loads(path.read_text())
+        assert saved["machines"]["host.test"]["aliases"] == ["main box"]
+        assert saved["projects"]["Example.App"]["aliases"] == ["example"] and saved["aliases"]["sun"] == "sol"
+        (cfg / "machines.json").write_text(json.dumps({"host.test": {"run": [], "t3": "t3"},
+            "other": {"run": ["ssh"], "t3": "t3", "environmentId": "e1"}}))
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(setup_dir)), patch("t3_bridge.load_mcp_credential",
+                return_value={"url": "http://localhost", "token": "test"}), patch("t3_bridge.T3McpBridge") as client:
+            bridge = client.return_value
+            bridge.list_environment_links.return_value = {"links": [{"label": "other-label", "environmentId": "e1",
+                                                                       "status": "reachable", "access": "auto"}]}
+            bridge.list_projects.side_effect = [{"projects": []}, {"projects": [{"title": "Research"}]}]
+            realtime_command(["setup"])
+            online = tomllib.loads(path.read_text())
+            assert online["launch"]["research_project"] == "Research"
+            assert online["machines"]["other"]["t3_label"] == "other-label"
+            assert bridge.list_projects.call_args.kwargs == {"environment_id": "e1"}
+            assert online["aliases"] == saved["aliases"]
         # Confirm the real overlay still parses and caches identically.
         first = light_dusts()
         assert first[0] and first[1], first

@@ -23,7 +23,9 @@ import wave
 
 import desk
 import jobs
+import launch_resolver
 import mailbox
+import models
 import settings
 import speech
 import work
@@ -117,28 +119,8 @@ def _context_files():
 
     return {
         "workspace": Path(OWNER_SKILLS) / "workspace/SKILL.md",
-        "model preferences": desk.config_dir() / "rook/model-preferences.md",
         "memory": memory.memory_dir() / "MEMORY.md",
     }
-
-
-def _model_table_stamp():
-    try:
-        import models
-        return models.stat_stamp()
-    except Exception:
-        return ()
-
-
-def _model_table_section():
-    try:
-        import models
-        import watch
-        live = models.collect_local_live(local_name=watch.local_machine())
-        _, table = models.render_prompt_table(live_by_machine=live)
-        return f"## Live T3 model table\n\n{table}" if table else ""
-    except Exception:
-        return ""
 
 
 def _prompt_stamp(root=ROOT):
@@ -146,12 +128,12 @@ def _prompt_stamp(root=ROOT):
         Path(root) / "prompts/house-style.md",
         Path(root) / FRONT_PROMPT_FILE,
         Path(PERSONALITY),
-        *_context_files().values(),
+        *_context_files().values(), models.OWN, models.SHIPPED,
         Path(speech.PRONUNCIATIONS),
         Path(settings.CONFIG),
     ]
     watched.extend(md for _, md in _skill_files(root))
-    return tuple(_file_stat(path) for path in watched) + (_model_table_stamp(),)
+    return tuple(_file_stat(path) for path in watched)
 
 
 def _read_personality(path=None):
@@ -242,7 +224,11 @@ def _prompt_sections(root, saved, personality_upgrade):
             content = ""
         sections[name] = f"## {name.capitalize()}\n\n{content}" if content else ""
     sections["skills"] = _skill_section(root, owner=owner, pronouns=pronouns)
-    sections["model table"] = _model_table_section()
+    try:
+        data = models.load()
+        sections["roster"] = launch_resolver.roster_summary(data, launch_resolver.load_launch_config(data))
+    except (ValueError, OSError, SystemExit):
+        sections["roster"] = "Rook could not read the model settings."
     return sections
 
 
@@ -254,7 +240,7 @@ def _system_prompt(sections):
     elif personality:
         style = (style + "\n\n" + personality).strip()
     parts = [style, sections["pronunciation"], sections["workspace"],
-             sections["model preferences"], sections.get("model table", ""),
+             sections["roster"],
              sections["memory"], sections["skills"], sections["voice guide"]]
     return "\n\n".join(part for part in parts if part)
 
@@ -521,6 +507,7 @@ TOOL_ACTIVITY = {
     "get_rook_status": "service",
     "get_setting": "Read",
     "read_clipboard": "Read",
+    "get_model_roster": "Read",
     "list_t3_projects": "t3_thread_list",
     "list_t3_threads": "t3_thread_list",
     "read_t3_thread": "t3_thread_read",
@@ -560,6 +547,8 @@ TOOLS = [
     _tool("list_active_work", "List open work and what it waits for."),
     _tool("get_rook_status", "Read the active agent, model, pending handoffs and mute state."),
     _tool("get_setting", "Read a public preference. Omit the key to list preferences.", {"key": {"type": "string"}}),
+    _tool("get_model_roster", "Check a role, model or available models on one T3 machine.",
+          {k: {"type": "string"} for k in ("machine", "role", "query")}),
     _tool("list_t3_projects", "List available T3 Code projects on the local machine or a linked remote machine.",
           {"machine": {"type": "string"}}),
     _tool("list_t3_threads",
@@ -593,12 +582,12 @@ TOOLS = [
           {k: {"type": "string"} for k in ("thread_id", "machine", "verbatim_words", "brief_summary", "new_work_name")},
           ("thread_id", "machine", "verbatim_words")),
     _tool("launch_t3_thread",
-          "Launch a new top-level T3 thread on a project using configured model defaults (role: build, research, plan_lead, design_ui, checker, pr_review, or family:effort like fable, terra:high, astra:medium, sol:high, opus:high, neon:high). Omit title for auto-generated title.",
-          {"project": {"type": "string"}, "verbatim_words": {"type": "string"}, "machine": {"type": "string"},
-           "role": {"type": "string"}, "title": {"type": "string"}, "brief_summary": {"type": "string"},
-           "new_work_name": {"type": "string"},
-           "runtime_mode": {"type": "string", "enum": ["full-access", "approval-required"]}},
-          ("project", "verbatim_words")),
+          "Send project work to its standing thread or start a new one. Pass model or runtime_mode only on request.",
+          {**{k: {"type": "string"} for k in ("project", "verbatim_words", "machine", "role", "model", "title",
+                                             "brief_summary", "new_work_name")},
+           "new_thread": {"type": "boolean", "default": False},
+           "runtime_mode": {"type": "string", "enum": ["inherit", *launch_resolver.MODES]}},
+          ("verbatim_words",)),
     _tool("organize_t3_thread",
           "Settle, unsettle, pin, unpin, archive, unarchive, snooze, unsnooze, or mark_unread one T3 thread directly.",
           {"thread_id": {"type": "string"}, "machine": {"type": "string"},
@@ -939,7 +928,7 @@ def dispatch_receipt(outcomes):
 class RealtimeFront:
     def __init__(self, config, *, dispatch_backend, on_speak, on_thought=None, status_cb=None, root=ROOT,
                  t3_list_cb=None, t3_read_cb=None, t3_send_cb=None,
-                 t3_projects_cb=None, t3_launch_cb=None, t3_organize_cb=None, t3_organize_many_cb=None,
+                 model_roster_cb=None, t3_projects_cb=None, t3_launch_cb=None, t3_organize_cb=None, t3_organize_many_cb=None,
                  t3_update_cb=None, t3_interrupt_cb=None, t3_pending_cb=None,
                  timers_cb=None, personality_upgrade=None,
                  initial_turns=(), on_speak_chunk=None, media_cb=None, timer_manage_cb=None, open_url_cb=None,
@@ -1001,6 +990,7 @@ class RealtimeFront:
         self.t3_list_cb = t3_list_cb
         self.t3_read_cb = t3_read_cb
         self.t3_send_cb = t3_send_cb
+        self.model_roster_cb = model_roster_cb
         self.t3_projects_cb = t3_projects_cb
         self.t3_launch_cb = t3_launch_cb
         self.t3_organize_cb = t3_organize_cb
@@ -1354,6 +1344,11 @@ class RealtimeFront:
             return self.status_cb() if self.status_cb else {}
         if name == "get_setting":
             return await asyncio.to_thread(_preferences, args.get("key", ""))
+        if name == "get_model_roster":
+            if not self.model_roster_cb:
+                return {"error": "The T3 model roster is unavailable."}
+            res = self.model_roster_cb(**{key: args.get(key, "") for key in ("machine", "role", "query")})
+            return await res if inspect.isawaitable(res) else res
         if name == "list_t3_projects":
             if not self.t3_projects_cb:
                 return {"ok": False, "use_handoff": True, "reason": "T3 project list is unavailable."}
@@ -1438,16 +1433,17 @@ class RealtimeFront:
                                          verbatim_words=args["verbatim_words"], brief_summary=args.get("brief_summary", ""),
                                          new_work_name=args.get("new_work_name", ""))
         if name == "launch_t3_thread":
-            if any(not isinstance(args.get(k), str) or not args[k].strip() for k in ("project", "verbatim_words")):
-                return {"error": "Supply the project and exact words."}
+            if not isinstance(args.get("verbatim_words"), str) or not args["verbatim_words"].strip():
+                return {"error": "Supply the exact words."}
             if not self.t3_launch_cb:
                 return {"ok": False, "use_handoff": True, "reason": "Direct T3 thread launch is unavailable."}
             res = self.t3_launch_cb(
                 turn_context=turn_context,
-                project=args["project"].strip(), verbatim_words=args["verbatim_words"],
-                machine=args.get("machine", ""), role=args.get("role", "build"),
+                project=args.get("project", "").strip(), verbatim_words=args["verbatim_words"],
+                machine=args.get("machine", ""), role=args.get("role", ""),
+                model=args.get("model", ""), new_thread=args.get("new_thread", False),
                 title=args.get("title", ""), brief_summary=args.get("brief_summary", ""),
-                new_work_name=args.get("new_work_name", ""), runtime_mode=args.get("runtime_mode", "full-access"))
+                new_work_name=args.get("new_work_name", ""), runtime_mode=args.get("runtime_mode"))
             return await res if inspect.isawaitable(res) else res
         if name == "organize_t3_thread":
             if any(not isinstance(args.get(k), str) or not args[k].strip() for k in ("thread_id", "action")):
@@ -1830,9 +1826,9 @@ class RealtimeFront:
                                 result = await self._call("handoff_to_rook", {
                                     "instruction": args["verbatim_words"], "context": context}, handoffs, False, turn_context)
                             elif name == "launch_t3_thread" and result.get("use_handoff") and not result.get("uncertain"):
-                                role_note = f" Role/model: {args['role']}." if args.get("role") else ""
+                                role_note = f" Role/model: {args.get('model') or args.get('role') or 'default'}."
                                 mach_note = f" on {args['machine']}" if args.get("machine") else ""
-                                context = (f"Use rook:delegate to launch a T3 thread on project {args['project']}{mach_note}."
+                                context = (f"Use rook:delegate to launch a T3 thread on project {args.get('project') or 'from context'}{mach_note}."
                                            f"{role_note} {result.get('reason', '')} {args.get('brief_summary', '')}").strip()
                                 used.append("handoff_to_rook")
                                 result = await self._call("handoff_to_rook", {
@@ -1858,6 +1854,8 @@ class RealtimeFront:
                                     field = "project" if kind == "launch_t3_thread" else "title"
                                     target = result.get(field) or args.get(field) or args.get("thread_id") or "that target"
                                     outcomes.append((kind, target, status))
+                                    if result.get("notice"):
+                                        round_terminal_only = False
                                     if status in ("failed", "uncertain"):
                                         round_had_error = True
                         messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
@@ -1946,7 +1944,6 @@ async def _check_companion():
     import time
     from unittest.mock import AsyncMock, Mock
     import journal
-    import models
     import t3_bridge
 
     path = Path(__file__).with_name("rook.py")
@@ -1956,7 +1953,8 @@ async def _check_companion():
     methods.update({"start_realtime_backend", "queue_realtime_backend", "realtime_backend_loop", "realtime_can_deliver",
                     "realtime_direct_t3_send", "realtime_list_t3_threads", "realtime_read_t3_thread",
                     "_norm_t3_name", "_t3_query_matches", "_upsert_roster_row",
-                    "_t3_linked_environments", "_t3_environment_id",
+                    "_t3_linked_environments", "_t3_environment_id", "_t3_catalog", "_t3_project_list",
+                    "_realtime_brief", "realtime_get_model_roster",
                     "_resolve_t3_machine", "_t3_bridge_for_machine",
                     "realtime_list_t3_projects", "realtime_launch_t3_thread",
                     "realtime_organize_t3_thread", "realtime_organize_t3_threads", "realtime_update_t3_thread",
@@ -1967,7 +1965,7 @@ async def _check_companion():
     tree.body = [n for n in cls.body if getattr(n, "name", None) in methods]
     env = dict(asyncio=asyncio, os=os, uuid4=uuid4, realtime_front=sys.modules[__name__], time=time, Path=Path,
                re=re, watch=Mock(), t3_state=Mock(), t3_bridge=t3_bridge, journal=journal, models=models, work=work,
-               ROOT=ROOT, _desk=desk,
+               ROOT=ROOT, _desk=desk, launch_resolver=launch_resolver,
                settings=settings, relay=Mock(settings=settings), OWNER=settings.OWNER_TOKEN,
                OWNER_START=settings.OWNER_START_TOKEN,
                messages=Mock(), DIAGRAM_MARK=re.compile("never"), undiagrammed=str, unmarked=str, spoken_lead=str,
@@ -2099,7 +2097,9 @@ async def _check_companion():
     c._t3_query_matches = env["_t3_query_matches"]
     c._upsert_roster_row = lambda *a, **kw: env["_upsert_roster_row"](c, *a, **kw)
     c._t3_linked_environments = lambda bridge: env["_t3_linked_environments"](c, bridge)
-    c._t3_environment_id = lambda bridge, machine: env["_t3_environment_id"](c, bridge, machine)
+    c._t3_env_cache, c._t3_projects, c._t3_catalogs, c._t3_session_caps = None, {}, {}, {}
+    for method in ("_t3_environment_id", "_t3_catalog", "_t3_project_list", "_realtime_brief", "realtime_direct_t3_send"):
+        setattr(c, method, env[method].__get__(c))
     assert (await env["realtime_list_t3_threads"](c, "demo"))[0]["waiting_on_owner"]
     assert (await send(c, "test", "local", words))["use_handoff"]
     env["t3_state"].read.return_value = []
@@ -2117,14 +2117,28 @@ async def _check_companion():
     assert receipt["ok"] and receipt["title"] == "Build"
     brief = c.watcher.send_thread.await_args.args[2]
     assert brief.startswith("New work on Rook's list: Check build.\n\n")
-    assert f'verbatim words:\n"{words}"\n\nContext: Latest build\n' in brief and "relay.py tell" in brief
+    assert f'verbatim words:\n"{words}"\n\nRook\'s reading: Latest build\n' in brief and "relay.py tell" in brief
     c.watcher.add.assert_called_once_with("test", "local", "Build", since=3, delivery="started", mark_work=False)
     assert data["entries"][0]["state"] == "running" and data["entries"][0]["thread"] == "test"
     c.roster.rows[("t3", "remote", "rtest")] = {"title": "Remote Build", "project": "Demo"}
     c.watcher.show = AsyncMock(return_value=({"thread": {"status": "idle", "pendingRequestCount": 0}}, None))
+    assert (await send(c, "rtest", "remote", words))["use_handoff"]
+    bridge = Mock()
+    bridge.read_thread.return_value = {"ok": True, "status": "idle"}
+    bridge.send_thread.return_value = {"ok": True, "delivery": "started"}
+    c._t3_mcp_bridge.return_value = bridge
+    env["watch"].linked_environments.return_value = {"remote": {"environmentId": "e", "status": "reachable",
+                                                                "access": "read-only"}}
+    assert "read-only" in (await send(c, "rtest", "remote", words))["error"]
+    bridge.send_thread.assert_not_called()
+    c._t3_env_cache["remote"]["access"] = "auto"
     assert (await send(c, "rtest", "remote", words))["ok"]
-    remote_brief = c.watcher.send_thread.await_args.args[2]
-    assert "For Rook:" in remote_brief and "relay.py tell" not in remote_brief
+    remote_brief = bridge.send_thread.call_args.args[1]
+    assert work.from_send(remote_brief)["wish"] == words and "For Rook:" not in remote_brief and "relay.py tell" not in remote_brief
+    assert (await send(c, "rtest", "remote", words, new_work_name="Review build"))["ok"]
+    assert "For Rook:" in bridge.send_thread.call_args.args[1]
+    c._t3_env_cache = None
+    c._t3_mcp_bridge.return_value = None
     c.timers = [{"label": "Tea", "due": time.time() - 1}]
     assert env["realtime_list_timers"](c) == [{"label": "Tea", "due_in_seconds": 0}]
 
@@ -2259,7 +2273,7 @@ async def _check_companion():
 
     # Verify full T3 MCP delegation methods on Companion (projects, launch with config defaults, organize, rename, interrupt, pending).
     c._resolve_t3_machine = lambda thread_id="", machine="": env["_resolve_t3_machine"](c, thread_id=thread_id, machine=machine)
-    c._t3_bridge_for_machine = lambda machine: env["_t3_bridge_for_machine"](c, machine)
+    c._t3_bridge_for_machine = env["_t3_bridge_for_machine"].__get__(c)
     bridge = Mock()
     bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "demo-research", "workspaceRoot": "/tmp/demo-research", "deletedAt": None}]}
     bridge.launch_thread.return_value = {"ok": True, "thread_id": "t-launched", "run_id": "run:thread:t-launched:ordinal:1", "title": "New thread"}
@@ -2275,7 +2289,11 @@ async def _check_companion():
     projs = await env["realtime_list_t3_projects"](c)
     assert projs["ok"] and projs["projects"][0] == {"project_id": "p1", "name": "demo-research", "path": "/tmp/demo-research"}
     # Verify live MCP realtime_list_t3_threads finds unsettled completed threads across linked machines and matches hyphen/space names.
-    bridge.call_tool.return_value = {"links": [{"label": "workstation-pc", "environmentId": "env-1", "status": "reachable"}]}
+    env["watch"].linked_environments.return_value = {
+        "workstation-pc": {"label": "workstation-pc", "environmentId": "env-1", "status": "reachable", "access": "auto"}}
+    bridge.orchestrator_capabilities.return_value = {"providers": [
+        {"providerInstanceId": "codex", "models": [{"id": "gpt-6.1-terra"}, {"id": "gpt-6.2-sol"}]},
+        {"providerInstanceId": "claudeAgent", "models": [{"id": "claude-sonnet-5-5"}]}]}
     bridge.list_threads.return_value = {
         "threads": [
             {"threadId": "t-done-1", "projectId": "p1", "title": "Research test 1", "status": "completed", "settled": False},
@@ -2295,6 +2313,7 @@ async def _check_companion():
     assert len(live_rr_q) == 2
     # Verify compound spoken query matching ("Acme Portal orchestrator" -> "AcmePortal Orchestrator (6.3)"),
     # default exclusion of subagents and settled threads, and no arbitrary 30-thread cap on top-level threads.
+    c._t3_projects.clear()
     bridge.list_projects.return_value = {"projects": [{"id": "p-1", "title": "acmeportal", "workspaceRoot": "/tmp/acmeportal", "deletedAt": None}]}
     bridge.list_threads.return_value = {
         "threads": [
@@ -2325,6 +2344,7 @@ async def _check_companion():
     assert {t["thread_id"] for t in with_subs} == {"t-orch", "t-sub-1"}
     with_settled = await env["realtime_list_t3_threads"](c, machine="workstation-pc", include_settled=True)
     assert {t["thread_id"] for t in with_settled} == {"t-orch", "t-old-1"}
+    c._t3_projects.clear()
     # Restore demo-research mock for launch/organize assertions below.
     bridge.list_projects.return_value = {"projects": [{"id": "p1", "title": "demo-research", "workspaceRoot": "/tmp/demo-research", "deletedAt": None}]}
     bridge.list_threads.return_value = {
@@ -2334,7 +2354,9 @@ async def _check_companion():
         ],
         "nextCursor": None,
     }
-    launched = await env["realtime_launch_t3_thread"](c, "demo-research", "Research GPU tuning.", role="research")
+    launch = env["realtime_launch_t3_thread"].__get__(c)
+    assert (await launch("demo-research", words))["choices"] == ["local", "workstation-pc"]
+    launched = await launch("", "Research GPU tuning.", role="research", machine="local")
     audit = launched["_audit"]
     assert audit["project_id"] == "p1" and audit["brief"] == bridge.launch_thread.call_args.kwargs["message"]
     assert audit["modelSelection"] == bridge.launch_thread.call_args.kwargs["model_selection"]
@@ -2345,8 +2367,39 @@ async def _check_companion():
     assert ("t3", "local", "t-launched") in c.roster.rows and c.roster.rows[("t3", "local", "t-launched")]["settled"] is False
     c.watcher.add.assert_called_once()
     assert launch_data["entries"][0]["thread"] == "t-launched"
+    assert "Decision needed:" in audit["brief"] and "relay.py tell" in audit["brief"]
+    assert (await env["realtime_get_model_roster"](c, role="research"))["modelSelection"] == audit["modelSelection"]
+    bridge.orchestrator_capabilities.assert_called_once()
+    success = bridge.launch_thread.return_value
+    bridge.launch_thread.reset_mock()
+    bridge.launch_thread.side_effect = [{"ok": False, "error": "runtime_mode_escalation_denied"},
+                                        {"ok": False, "error": "model_not_found"}, success]
+    retry = await launch("demo-research", words, role="research", machine="workstation-pc")
+    attempts = [call.kwargs for call in bridge.launch_thread.call_args_list]
+    assert len({a["client_request_id"] for a in attempts}) == 3
+    assert attempts[0]["runtime_mode"] == "auto" and attempts[1]["runtime_mode"] == "approval-required"
+    assert attempts[2]["model_selection"] == retry["_audit"]["fallbacks"][0] and "approval" in retry["notice"]
+    assert bridge.orchestrator_capabilities.call_args.kwargs["environment_id"] == "env-1"
+    bridge.launch_thread.side_effect = t3_bridge.McpHttpError("Timeout", uncertain=True)
+    assert (await launch("demo-research", words, machine="workstation-pc", role="research"))["uncertain"]
+    assert bridge.launch_thread.call_count == 4 and bridge.launch_thread.call_args.kwargs["runtime_mode"] == "approval-required"
+    c._upsert_roster_row("local", "standing", title="demo-research", project="demo-research", status="idle")
+    bridge.read_thread.return_value = {"ok": True, "title": "demo-research", "settled": False, "pending_requests": 1,
+                                       "thread": {"projectId": "p1", "threadId": "standing", "settled": False,
+                                                  "pendingRequestCount": 1}}
+    assert not (await launch("demo-research", words, machine="local"))["ok"]
+    bridge.send_thread.assert_not_called()
+    bridge.read_thread.return_value["pending_requests"] = 0
+    bridge.read_thread.return_value["thread"]["pendingRequestCount"] = 0
+    bridge.read_thread.return_value["thread"]["projectId"] = "other"
+    assert not (await launch("demo-research", words, machine="local"))["ok"]
+    bridge.read_thread.return_value["thread"]["projectId"] = "p1"
+    bridge.send_thread.return_value = {"ok": True, "delivery": "steered"}
+    redirected = await launch("demo-research", words, machine="local")
+    assert redirected["redirected"] and redirected["ok"] and redirected["_audit"]["reasons"]
+    assert bridge.launch_thread.call_count == 4 and "New work" not in bridge.send_thread.call_args.args[1]
     assert (await env["realtime_launch_t3_thread"](c, "demo-research", "Merge and deploy to main."))["use_handoff"]
-    assert not (await env["realtime_launch_t3_thread"](c, "demo-research", "Test", role="nonexistent_model_xyz"))["ok"]
+    assert not (await env["realtime_launch_t3_thread"](c, "demo-research", "Test", role="nonexistent_model_xyz", machine="local"))["ok"]
     settled = await env["realtime_organize_t3_thread"](c, "t-launched", "settle")
     assert settled["ok"] and c.roster.rows[("t3", "local", "t-launched")]["settled"] is True
     c.watcher.note_settled.assert_called_once_with("local", "t-launched")
@@ -2499,7 +2552,9 @@ async def _check():
     audit = (ROOT / "prompts/realtime-audit.md").read_text()
     assert "Shadow audit" in audit and "Silent action-only handoff" in audit and not re.search("[—–;]", audit)
     assert "Never use em dashes" in prompt and "## Completion updates" in prompt
-    assert "## Live T3 model table" in prompt and "--- Live model table ---" in prompt
+    assert "T3 roster." in prompt and "get_model_roster" in prompt
+    assert "## Live T3 model table" not in prompt and "--- Live model table ---" not in prompt
+    assert "## Model preferences" not in prompt
     assert all(ch not in (ROOT / FRONT_PROMPT_FILE).read_text() for ch in ("—", "–", ";"))
     assert "Silent action-only handoff" in backend_silent_prefix()
     assert all(f"Sample {name}." in prompt for name in _context_files())
@@ -3012,7 +3067,7 @@ async def _check():
             pend_cb = AsyncMock(return_value={"ok": True, "action": "list", "requestIds": ["q1"]})
             front_t3 = RealtimeFront(
                 config, dispatch_backend=dispatch, on_speak=lambda text, **kw: speech.append((text, kw)),
-                t3_projects_cb=proj_cb, t3_launch_cb=launch_cb, t3_organize_cb=org_cb,
+                model_roster_cb=AsyncMock(return_value={"ok": True}), t3_projects_cb=proj_cb, t3_launch_cb=launch_cb, t3_organize_cb=org_cb,
                 t3_organize_many_cb=org_many_cb,
                 t3_update_cb=upd_cb, t3_interrupt_cb=int_cb, t3_pending_cb=pend_cb)
             replies.extend([
@@ -3032,6 +3087,11 @@ async def _check():
             assert proj_cb.await_count == 1 and launch_cb.await_count == 1 and org_cb.await_count == 1 and org_many_cb.await_count == 1
             assert upd_cb.await_count == 1 and int_cb.await_count == 1 and pend_cb.await_count == 1
             # Read-only T3 tools allowed during followups, mutating T3 tools blocked.
+            assert (await front_t3._call("get_model_roster", {"role": "build"}, [], True))["ok"]
+            assert launch_cb.await_args.kwargs["runtime_mode"] is None and not launch_cb.await_args.kwargs["new_thread"]
+            assert (await front_t3._call("launch_t3_thread", {"verbatim_words": "Research", "role": "research",
+                                                               "model": "sol", "new_thread": True}, [], False))["ok"]
+            assert launch_cb.await_args.kwargs["new_thread"] and launch_cb.await_args.kwargs["model"] == "sol"
             assert (await front_t3._call("list_t3_projects", {}, [], True))["ok"]
             assert (await front_t3._call("answer_t3_question", {"action": "list"}, [], True))["ok"]
             assert "error" in await front_t3._call("launch_t3_thread", {"project": "p1", "verbatim_words": "Hi"}, [], True)

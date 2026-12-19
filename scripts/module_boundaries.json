@@ -8,6 +8,7 @@
       "desktop/relay.py",
       "desktop/relay_checks.py",
       "desktop/onboard.py",
+      "desktop/launch_resolver.py",
       "desktop/models.py",
       "desktop/harness.py",
       "desktop/agy_harness.py",
@@ -265,13 +266,6 @@
       "to": "phone/check.py",
       "kind": "phone",
       "reason": "rook --check-phone self-check drives the headless phone browser flow lazily (rook_checks.py)."
-    },
-    {
-      "from": "desktop/realtime_front.py",
-      "function": "_model_table_section",
-      "to": "desktop/watch.py",
-      "kind": "extension",
-      "reason": "realtime_front reads watch.local_machine lazily when rendering the live T3 model table (realtime_front.py)."
     },
     {
       "from": "desktop/realtime_front.py",

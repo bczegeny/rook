@@ -12,6 +12,27 @@ Your context already carries the **Live T3 model table** (reconciled automatical
 - **When a launch rejects a model,** launch the "next" fallback model from the injected table and tell ⟦owner⟧. Call `orchestrator_capabilities` with the machine's `environmentId` and `search` set to the family name (Rook automatically captures its result to update the live table).
 - **Effort.** Always pass the effort in `modelSelection.options`, because T3's own default for most Codex models is low.
 
+## Instant launches
+
+Instant checks each model against the target machine. Use `get_model_roster` to check a role or a named model.
+A named model or `new_thread: true` starts a fresh thread. Research always starts fresh.
+Other requests can continue in a matching standing thread after Rook checks for pending questions.
+
+The private file `~/.config/rook/models.toml` overrides individual defaults.
+
+- `[aliases]` maps spoken model names to families.
+- `[launch]` sets the default role, research role, research project and runtime mode.
+- `[launch.standing]` gives each role its exact thread title. Use `{project}` for the project name.
+- `[machines]` holds one table per machine. Each table can specify `aliases`, `t3_label` and `runtime_mode`.
+- `[projects]` holds one table per project. Each can specify `aliases`, `machine`, `build_thread`, `architect_thread` and `designer_thread`.
+
+Use `relay.py realtime setup --dry-run` to preview missing entries. Run `relay.py realtime setup` to save them.
+Enabling Instant also runs setup. Run it again after pairing T3 if you started offline.
+Rook keeps existing values and comments. Transport details stay in `machines.json`.
+
+Use `relay.py models alias machine NAME "ALIAS"` to save a spoken machine name.
+Replace `machine` with `project` for a project or `model` for a model family.
+
 ## Roles
 
 Pick the role that fits the work. The pick depends on the providers installed on this machine.

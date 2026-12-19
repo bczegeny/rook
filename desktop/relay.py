@@ -192,6 +192,10 @@ relay.py models             List each role's model on the providers installed he
 relay.py models pick ROLE|FAMILY[:EFFORT] [--for t3|herdr]
                             Print the model for a role, such as checker, or a family, such as sol:xhigh: T3's
                             modelSelection, the t3 flags, the Herdr flags, and the next model if a launch fails.
+relay.py models alias machine|project|model NAME "ALIAS"
+                            Save a spoken name in the private model settings.
+relay.py realtime setup [--dry-run]
+                            Add missing machines and the unique research project. Preview changes with --dry-run.
 relay.py models brief       Print the model routing block that a new starter thread's brief carries.
 relay.py models set ROLE "FAMILY:EFFORT,..."
                             Save a role's models, in order, in ~/.config/rook/models.toml. Only that line changes,
@@ -3202,14 +3206,60 @@ def show_command(argv):
     print(answer.get("said") or "Done.")
 
 
+def realtime_setup(dry_run=False):
+    """Discover links without changing the transport settings or replacing user choices."""
+    import models
+    import t3_bridge
+
+    rows = {("machines", name): {} for name in watch.machines()}
+    cred = t3_bridge.load_mcp_credential()
+    try:
+        if not cred:
+            raise ValueError("T3 is not paired.")
+        url = cred.get("url") or t3_mcp_url(json.loads((models.T3_USERDATA / "server-runtime.json").read_text()))
+        bridge = t3_bridge.T3McpBridge(url, cred["token"], timeout=3)
+        links = watch.linked_environments(bridge, models.load()["machines"])
+        targets = [None]
+        for name, link in links.items():
+            rows["machines", name] = {"t3_label": link["label"]} if name != link["label"] else {}
+            if link["status"] == "reachable":
+                targets.append(link["environmentId"])
+        research = []
+        for env_id in targets:
+            result = bridge.list_projects(environment_id=env_id)
+            if not isinstance(result.get("projects"), list):
+                raise ValueError("T3 did not return the project list.")
+            for project in result["projects"]:
+                name = project.get("title") or project.get("name") or ""
+                if not project.get("deletedAt") and "research" in name.casefold():
+                    research.append(name)
+        if len(research) == 1:
+            rows[("launch",)] = {"research_project": research[0]}
+    except (OSError, ValueError, KeyError):
+        print("After T3 connects, run relay.py realtime setup to check linked machines and projects.")
+    try:
+        changes = models.add_rows(rows, dry_run=dry_run)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Rook could not update the model settings. {exc}")
+    if changes:
+        print("Proposed model settings." if dry_run else "Rook added these model settings.")
+        print("\n".join(changes))
+    else:
+        print("The model settings need no changes.")
+
+
 def realtime_command(argv):
-    """relay.py realtime status|enable|disable|probe: opt-in experimental realtime front end setup and linking."""
+    """relay.py realtime status|setup|enable|disable|probe: opt-in experimental realtime front end setup and linking."""
     import realtime_front
-    usage = ("Usage: relay.py realtime status | probe | disable | "
+    usage = ("Usage: relay.py realtime status | setup [--dry-run] | probe | disable | "
              "enable --url URL [--model MODEL] [--audio on|off] [--vision-url URL] [--no-probe]")
-    if not argv or argv[0] not in ("status", "enable", "disable", "probe"):
+    if not argv or argv[0] not in ("status", "setup", "enable", "disable", "probe"):
         sys.exit(usage)
     sub, rest = argv[0], argv[1:]
+    if sub == "setup":
+        if rest not in ([], ["--dry-run"]):
+            sys.exit(usage)
+        return realtime_setup(dry_run=bool(rest))
     saved, previous = read_settings()
     if sub in ("status", "probe"):
         if rest:
@@ -3270,6 +3320,7 @@ def realtime_command(argv):
         if not res.get("ok"):
             sys.exit(f"Could not reach realtime endpoint {cfg['url']} ({res.get('error', 'unreachable')}). "
                      "Start the server, set ROOK_REALTIME_API_KEY if required, or pass --no-probe to save anyway.")
+    realtime_setup()
     write_settings(merged, previous, updated=set(updated))
     print(f"Experimental realtime mode is linked to {updated['realtime_front_url']} and enabled.")
     if merged.get("realtime_audio_input") == "off":

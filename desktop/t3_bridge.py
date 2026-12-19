@@ -656,6 +656,17 @@ class T3McpBridge:
             "raw": res,
         }
 
+    def list_environment_links(self) -> dict:
+        return self.call_tool("t3_environment_links", {})
+
+    def orchestrator_capabilities(self, *, environment_id=None, search=None) -> dict:
+        args = {}
+        if environment_id:
+            args["environmentId"] = environment_id
+        if search:
+            args["search"] = search
+        return self.call_tool("orchestrator_capabilities", args)
+
     def list_projects(self, *, environment_id: str | None = None) -> dict:
         """List T3 projects on the local or linked remote environment."""
         args = {}
@@ -675,16 +686,17 @@ class T3McpBridge:
 
     def launch_thread(self, project_id: str | None = None, *, message: str, title: str = "New thread",
                       generate_title: bool = True, model_selection: dict | None = None,
-                      runtime_mode: str = "full-access", interaction_mode: str = "default",
+                      runtime_mode: str | None = None, interaction_mode: str = "default",
                       scratch: bool = False, environment_id: str | None = None,
                       client_request_id: str | None = None) -> dict:
         """Launch a new top-level T3 thread over MCP with idempotent clientRequestId."""
         args = {
             "title": title or "New thread",
             "message": message,
-            "runtimeMode": runtime_mode,
             "interactionMode": interaction_mode,
         }
+        if runtime_mode is not None:
+            args["runtimeMode"] = runtime_mode
         if scratch:
             args["scratch"] = True
         elif project_id:
@@ -867,6 +879,10 @@ def _check():
                     payload = {"threadId": args["threadId"], "runId": "r2", "status": "completed", "timedOut": False}
                 elif name == "t3_thread_list":
                     payload = {"threads": [{"threadId": "t1", "title": "Build", "status": "completed", "settled": False}]}
+                elif name == "t3_environment_links":
+                    payload = {"links": [{"environmentId": "e", "status": "expired", "access": "read-only"}]}
+                elif name == "orchestrator_capabilities":
+                    payload = args
                 elif name == "t3_project_list":
                     payload = {"projects": [{"projectId": "p1", "name": "demo-research", "path": "/tmp/demo-research"}]}
                 elif name == "t3_thread_launch":
@@ -927,6 +943,13 @@ def _check():
             ln_got = bridge.launch_thread("p1", message="Research TTS", generate_title=True,
                                           model_selection={"instanceId": "antigravity", "model": "gemini-4-neon"})
             assert ln_got["ok"] and ln_got["thread_id"] == "t-new"
+            assert "runtimeMode" not in calls[-1]["params"]["arguments"]
+            bridge.launch_thread("p1", message="Check", environment_id="e", runtime_mode="auto")
+            assert calls[-1]["params"]["arguments"]["runtimeMode"] == "auto"
+            assert bridge.list_environment_links()["links"][0] == {"environmentId": "e", "status": "expired", "access": "read-only"}
+            assert bridge.orchestrator_capabilities(environment_id="e", search="sol") == {"environmentId": "e", "search": "sol"}
+            bridge.list_projects(environment_id="e")
+            assert calls[-1]["params"]["arguments"] == {"environmentId": "e"}
             assert bridge.organize_thread("t1", "settle")["ok"]
             assert bridge.update_thread("t1", "rename", title="Architect")["title"] == "Architect"
             assert bridge.interrupt_thread("t1", reason="Owner asked to stop")["ok"]

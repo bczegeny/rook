@@ -57,3 +57,35 @@ research          = ["terra:high", "sonnet:high", "neon:medium"]
 
 # Huge, long-running, multi-angle broad research swarms
 research_swarm    = ["luna:max", "terra:high", "sonnet:high", "neon:medium"]
+
+[aliases]
+codex = "sol"
+gpt = "sol"
+claude = "opus"
+soul = "sol"
+sole = "sol"
+terror = "terra"
+tera = "terra"
+office = "opus"
+fabel = "fable"
+astro = "astra"
+extra = "astra"
+
+[launch]
+role = "build"
+research_role = "research"
+research_project = ""
+runtime_mode = ""
+legacy_rook_runtime_mode = "auto"
+
+[launch.standing]
+architect = "Architect: {project}"
+plan_lead = "Architect: {project}"
+designer = "Designer: {project}"
+design_ui = "Designer: {project}"
+design_3d = "Designer: {project}"
+build = "{project}"
+lead = "{project}"
+
+[machines]
+[projects]

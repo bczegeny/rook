@@ -28,7 +28,7 @@ EFFORT_OPTIONS = ("effort", "reasoningEffort", "thought_level")
 LIVE_MODEL_CAP = 12  # Max live T3 model slugs printed per provider in the injected prompt block.
 _CACHE_LOCK = threading.Lock()
 USAGE = ("Usage: relay.py models | models pick ROLE|FAMILY[:EFFORT] [--for t3|herdr] | models brief | "
-         "models table | models set ROLE \"FAMILY:EFFORT,...\"")
+         "models table | models alias machine|project|model NAME ALIAS | models set ROLE \"FAMILY:EFFORT,...\"")
 
 
 def load_with_overrides(own=None):
@@ -769,6 +769,93 @@ def summary(data, have):
     return "\n".join(lines)
 
 
+def add_rows(rows, own=None, *, dry_run=False):
+    """Add missing keys under tuple paths. Preserve the original text and verify the entire result."""
+    path = OWN if own is None else own
+    text = path.read_text() if path.exists() else ""
+    expected = tomllib.loads(text)
+    changes = []
+
+    def quote(key):
+        return key if re.fullmatch(r"[A-Za-z0-9_]+", key) else json.dumps(key, ensure_ascii=False)
+
+    for parts, fields in rows.items():
+        table = expected
+        for part in parts[:-1]:
+            table = table.setdefault(part, {})
+        missing = parts[-1] not in table
+        target = table.setdefault(parts[-1], {})
+        header = ".".join(map(quote, parts))
+        additions = {k: v for k, v in fields.items() if k not in target}
+        aliases = [a for a in fields.get("aliases", []) if a not in target.get("aliases", [])] if parts[0] in (
+            "machines", "projects") else []
+        extend = aliases and "aliases" in target
+        if not (missing or additions or extend):
+            continue
+        # Parse headers so quoted names and dots refer to the same keys as the user's file.
+        at = None
+        for line in re.finditer(r"(?m)^[ \t]*\[.+\][ \t]*(?:#.*)?$", text):
+            try:
+                parsed = tomllib.loads(line.group())
+            except ValueError:
+                continue
+            for part in parts:
+                parsed = parsed.get(part) if isinstance(parsed, dict) else None
+            if parsed == {}:
+                at = line.end()
+                break
+        if at is None:
+            text += ("\n" if text.endswith("\n") else "\n\n") if text else ""
+            text += f"[{header}]"
+            at = len(text)
+        if extend:
+            found = re.search(r'(?m)^[ \t]*(?:aliases|"aliases"|\'aliases\')[ \t]*=[ \t]*\[', text[at:])
+            if not found:
+                raise ValueError(f"Cannot extend aliases in {header} safely.")
+            pos = at + found.end()
+            text = text[:pos] + json.dumps(aliases, ensure_ascii=False)[1:-1] + ", " + text[pos:]
+            target["aliases"] = aliases + target["aliases"]
+        target.update(additions)
+        lines = "".join(f"\n{quote(k)} = {json.dumps(v, ensure_ascii=False)}" for k, v in additions.items())
+        text = text[:at] + lines + text[at:]
+        if not text.endswith("\n"):
+            text += "\n"
+        changes.append(f"[{header}]" + lines)
+    if tomllib.loads(text) != expected:
+        raise ValueError("Rook could not preserve the existing model settings.")
+    if changes and not dry_run:
+        atomic_write_text(path, text)
+    return changes
+
+
+def save_alias(kind, name, alias):
+    data = load()
+    alias = alias.strip().casefold()
+    if not alias or not name.strip():
+        sys.exit(USAGE)
+    if kind == "model":
+        name = name.casefold()
+        if name not in data["families"]:
+            sys.exit(f"I could not match the model family {name}.")
+        if (alias in data["roles"] or alias in data["families"] and alias != name
+                or alias in data["aliases"] and data["aliases"][alias] != name):
+            sys.exit(f"The alias {alias} already names another model.")
+        rows = {("aliases",): {alias: name}}
+    elif kind in ("machine", "project"):
+        section = kind + "s"
+        for key, row in data[section].items():
+            if key != name and alias in [v.casefold() for v in (key, *row.get("aliases", []))]:
+                sys.exit(f"The alias {alias} already names {key}.")
+        rows = {(section, name): {"aliases": [alias]}}
+    else:
+        sys.exit(USAGE)
+    try:
+        add_rows(rows)
+    except (ValueError, OSError) as error:
+        sys.exit(str(error))
+    print(f"Rook knows {alias} as {name}.")
+
+
 def set_role(role, value, own=None):
     """Save one role's candidates in the owner's file. Only that role's one-line list under [roles] changes, or the
     line is added; comments and every other line stay. The new file must parse to exactly the old one with that role
@@ -815,6 +902,10 @@ def set_role(role, value, own=None):
 
 def command(argv):
     """relay.py models: the summary, a pick, the brief block, or a saved role."""
+    if argv[:1] == ["alias"]:
+        if len(argv) != 4:
+            sys.exit(USAGE)
+        return save_alias(*argv[1:])
     if argv[:1] == ["set"]:
         if len(argv) != 3:
             sys.exit(USAGE)
@@ -850,6 +941,24 @@ def check():
     comment-safe set, and available = false, in a scratch folder only."""
     import tempfile
     data = load(Path("/nonexistent/models.toml"))
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "models.toml"
+        path.write_text('[launch.standing] # keep\nbuild = "Custom"\n[machines."a.b-c d"]\naliases = ["first"] # note\n')
+        rows = {("machines", "a.b-c d"): {"aliases": ["second"], "t3_label": "a"},
+                ("launch",): {"research_project": "Research"}, ("projects", "x.y"): {}}
+        assert add_rows(rows, path, dry_run=True) and "second" not in path.read_text()
+        assert add_rows(rows, path) and not add_rows(rows, path)
+        merged = load(path)
+        assert merged["launch"]["standing"]["build"] == "Custom" and "designer" in merged["launch"]["standing"]
+        assert merged["machines"]["a.b-c d"]["aliases"] == ["second", "first"]
+        assert "# keep" in path.read_text() and "# note" in path.read_text()
+        assert not add_rows({("launch",): {"research_project": "Other"}}, path)
+        path.write_text("[broken")
+        try:
+            add_rows(rows, path)
+            raise AssertionError("Invalid TOML accepted")
+        except ValueError:
+            assert path.read_text() == "[broken"
     every = {"claudeAgent", "codex", "antigravity"}
 
     def got(have, role, **kwargs):

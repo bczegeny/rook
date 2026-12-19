@@ -238,6 +238,33 @@ def session_changed(before, now):
             and (before.get("kind"), before.get("value")) != (now.get("kind"), now.get("value")))
 
 
+def linked_environments(bridge, configured):
+    """Match transport IDs first. A T3 label may change without changing the machine."""
+    transport = machines()
+    ids = {row["environmentId"]: name for name, row in transport.items() if row.get("environmentId")}
+    labels = {row.get("t3_label", name): name for name, row in configured.items()}
+    local = local_machine()
+    result = {}
+    response = bridge.list_environment_links()
+    if not isinstance(response.get("links"), list):
+        raise ValueError(response.get("error") or "I could not check the linked T3 machines.")
+    for link in response["links"]:
+        eid, label = link.get("environmentId"), link.get("label")
+        if not eid or not label:
+            continue
+        name = ids.get(eid) or labels.get(label, label)
+        known = transport.get(name, {}).get("environmentId")
+        if name == local or known and known != eid:
+            continue
+        if name in result:
+            raise ValueError(f"Multiple T3 links name {name}.")
+        status = link.get("status") or "reachable"
+        if status in ("connected", "online", "ok"):
+            status = "reachable"
+        result[name] = {**link, "status": status}
+    return result
+
+
 def machine_for(environment_id):
     """The machine a T3 tool call acted on. No environment id means this machine."""
     if not environment_id:
@@ -787,17 +814,15 @@ class Watcher:
         now = time.monotonic()
         if now - self._mcp_env_at > 60.0 or machine not in self._mcp_env_cache:
             try:
-                links = bridge.call_tool("t3_environment_links", {})
-                fresh = {}
-                for link in (links.get("links") or ()):
-                    label = str(link.get("label") or "").strip()
-                    eid = str(link.get("environmentId") or "").strip()
-                    if label and eid and link.get("status") != "unreachable":
-                        fresh[label] = eid
-                self._mcp_env_cache = fresh
+                if lookup := getattr(self, "linked_environments", None):
+                    links = lookup(bridge)
+                else:
+                    links = linked_environments(bridge, {})
+                self._mcp_env_cache = {name: row["environmentId"] for name, row in links.items()
+                                       if row["status"] == "reachable"}
                 self._mcp_env_at = now
-            except Exception:
-                pass
+            except (OSError, ValueError):
+                return None, None
         env_id = self._mcp_env_cache.get(machine)
         return (bridge, env_id) if env_id else (None, None)
 
@@ -4433,10 +4458,10 @@ def _check():
             wait_calls = []
 
             class FakeBridge:
-                def call_tool(self, name, args):
-                    if name == "t3_environment_links":
-                        return {"links": [{"label": "remote-box", "environmentId": "env-remote", "status": "reachable"}]}
-                    return {}
+                def list_environment_links(self):
+                    return {"links": [{"label": "remote-box", "environmentId": "env-remote", "status": "reachable"},
+                                      {"label": "renamed", "environmentId": "env-r", "status": "expired",
+                                       "access": "read-only"}]}
 
                 def read_thread_show(self, tid, *, limit=6, environment_id=None):
                     return {"thread": {"threadId": tid, "title": "Architect", "status": "completed", "settled": False,
@@ -4448,6 +4473,10 @@ def _check():
                     return {"threadId": tid, "runId": "run:1", "status": "completed", "timedOut": False}
 
             w.mcp_bridge_factory = lambda: FakeBridge()
+            links = linked_environments(FakeBridge(), {"other": {"t3_label": "remote-box"}})
+            assert links["other"]["environmentId"] == "env-remote"
+            assert links[machine_for("env-r") or "renamed"]["access"] == "read-only"
+            assert w._mcp_bridge_for(machine_for("env-r") or "renamed") == (None, None)
             shown, err = await w.show({"machine": "remote-box", "thread": "t-mcp-1"})
             assert err is None and shown["thread"]["title"] == "Architect"
             many = await w.show_many("remote-box", [{"thread": "t-mcp-1"}, {"thread": "t-mcp-2"}])

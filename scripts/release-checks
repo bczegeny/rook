@@ -257,6 +257,7 @@ run codex-harness "$SYS_PY" desktop/codex_harness.py --check
 run work "$SYS_PY" desktop/work.py
 run t3-state "$SYS_PY" desktop/t3_state.py --check
 run speech-words "$PY" desktop/speech.py --check-words
+run_pure launch-resolver "$SYS_PY" desktop/launch_resolver.py --check
 run models "$SYS_PY" desktop/models.py --check
 run_pure machine "$SYS_PY" desktop/machine.py
 run agent-inbox "$SYS_PY" desktop/agent_inbox.py --check
