@@ -2759,3 +2759,139 @@ fn koi_pond_always_on_stability_entrance_listen_dive_and_twins_first() {
         "every new thinking turn must start on Twin Koi Current (rook)"
     );
 }
+
+#[test]
+fn koi_pond_smooth_transitions_and_speaking_handoffs() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
+    let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
+    let hero_xy = |h: &EngineHandle| -> Vec<[f32; 2]> {
+        let raw = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&raw)[..crate::koi::common::COUNT]
+            .iter()
+            .map(|r| [r[0], r[1]])
+            .collect()
+    };
+    let max_jump = |a: &[[f32; 2]], b: &[[f32; 2]]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]))
+            .fold(0.0_f32, f32::max)
+    };
+
+    // Warm idle at non-zero rest_y to also verify anchor_y transitions never pop.
+    h.command(br#"{"cmd":"rest_y","value":-48}"#).unwrap();
+    h.command(br#"{"cmd":"form_y","value":0}"#).unwrap();
+    for _ in 0..20 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+
+    // 1. Verify EVERY major Koi Pond state transition morphs smoothly with zero frame-1 teleport.
+    let transitions: &[(&str, &[u8], usize)] = &[
+        ("idle->listening", br#"{"cmd":"state","state":"listening"}"#, 45),
+        ("listening->transcribing", br#"{"cmd":"state","state":"transcribing"}"#, 25),
+        ("transcribing->thinking_twins", br#"{"cmd":"state","state":"thinking"}"#, 90),
+        ("twins->fountain", br#"{"cmd":"form","form":"lattice"}"#, 45),
+        ("fountain->lantern", br#"{"cmd":"form","form":"astrolabe"}"#, 45),
+        ("lantern->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
+        ("speaking->result", br#"{"cmd":"form","form":"cloud"}"#, 45),
+        ("result->waiting", br#"{"cmd":"state","state":"waiting"}"#, 45),
+        ("waiting->error", br#"{"cmd":"state","state":"error"}"#, 45),
+        ("error->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
+        ("idle->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
+        ("speaking->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
+    ];
+    for &(label, cmd, settle_ticks) in transitions {
+        let before = hero_xy(&h);
+        h.command(cmd).unwrap();
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let after = hero_xy(&h);
+        let step1 = max_jump(&before, &after);
+        assert!(
+            step1 < 12.0,
+            "{label} snapped/teleported on frame 1 (max_step={step1:.2} px)"
+        );
+        for _ in 1..settle_ticks {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+    }
+
+    // 2. Thinking -> Handoff (send_genesis) -> Speaking promotes stone to transient with zero snap,
+    // and late thread ID binds the existing stone in place without resetting or duplicating it.
+    h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
+    for _ in 0..45 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let before_handoff = hero_xy(&h);
+    h.command(br#"{"cmd":"form","form":"send_genesis"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let step_to_handoff = max_jump(&before_handoff, &hero_xy(&h));
+    assert!(
+        step_to_handoff < 12.0,
+        "thinking->handoff teleported on frame 1 (max_step={step_to_handoff:.2} px)"
+    );
+    assert!(h.gpu.koi.has_flight(), "send_genesis must launch a skipping stone");
+    for _ in 0..15 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    // Switching to Speaking promotes hero stone into transient cloud and morphs hero smoothly to Lotus.
+    let before_speak = hero_xy(&h);
+    h.command(br#"{"cmd":"state","state":"speaking"}"#).unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let step_handoff_speak = max_jump(&before_speak, &hero_xy(&h));
+    assert!(
+        step_handoff_speak < 12.0,
+        "handoff->speaking snapped on frame 1 (max_step={step_handoff_speak:.2} px)"
+    );
+    assert!(
+        h.gpu.koi.has_flight(),
+        "speaking must preserve the in-flight skipping stone as a transient flight"
+    );
+    // Thread ID arrives while stone is already flying transiently -> binds in place, hides until impact, then births!
+    h.command(br#"{"cmd":"snapshot","revision":1,"mode":"overlay","threads":[{"id":"t-bound","size":1.0,"family":1,"seed":7,"moons":[],"name_half":28.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false}}"#).unwrap();
+    h.command(br#"{"cmd":"effect","event_id":10,"effect":"launch","thread_id":"t-bound"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    let hidden = Json::parse(h.layout().as_bytes()).unwrap();
+    assert!(
+        hidden["planets"].list().unwrap().is_empty(),
+        "newly bound launch koi stays hidden until the skipping stone impacts"
+    );
+    // Advance past impact (tick 153) so the stone lands and births t-bound.
+    for _ in 0..160 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let born = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(
+        born["planets"].list().unwrap().len(),
+        1,
+        "bound launch koi must emerge after skipping stone impact"
+    );
+
+    // 3. Direct launch + send effects while Speaking (no prior send_genesis) both spawn transient Skipping Stones.
+    for _ in 0..120 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    assert!(!h.gpu.koi.has_flight(), "previous flight should have completed");
+    h.command(br#"{"cmd":"snapshot","revision":2,"mode":"overlay","threads":[{"id":"t-bound","size":1.0,"family":1,"seed":7,"moons":[],"name_half":28.0,"status":"working"},{"id":"t-speak-launch","size":1.0,"family":2,"seed":9,"moons":[],"name_half":28.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false}}"#).unwrap();
+    h.command(br#"{"cmd":"effect","event_id":11,"effect":"launch","thread_id":"t-speak-launch"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    assert!(
+        h.gpu.koi.has_flight(),
+        "t3_thread_launch while speaking must spawn a transient skipping stone"
+    );
+    h.command(br#"{"cmd":"effect","event_id":12,"effect":"send","thread_id":"t-bound"}"#)
+        .unwrap();
+    assert!(h.tick(DT, None, 1., 384., 224.));
+    assert!(
+        h.gpu.koi.has_flight(),
+        "t3_thread_send while speaking must spawn a transient skipping stone"
+    );
+    // Let both flights finish and verify both koi are visible.
+    for _ in 0..270 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let final_layout = Json::parse(h.layout().as_bytes()).unwrap();
+    assert_eq!(final_layout["planets"].list().unwrap().len(), 2);
+}

@@ -11760,6 +11760,18 @@ class Companion:
             work.supersede(data, item, now)
 
         self.watcher.keep_work(record)
+        _fid = globals().get("flight_id")
+        if callable(_fid) and callable(getattr(self, "flights_surface", None)) and self.flights_surface() is not None:
+            fid = _fid(machine, thread_id)
+            if fid:
+                waking = fid not in self._active_flights()
+                send_row = {"id": req_key, "name": " ".join(str(title).split())[:200], "flight": fid,
+                            "machine": machine, "launch": waking, "outcome": "landed"}
+                if waking:
+                    self._spawn_launched(fid, send_row)
+                with contextlib.suppress(OSError, RuntimeError):
+                    self.show(None, send=[send_row])
+                self.flight_pulse(fid, "out")
         return {"ok": True, "thread_id": thread_id, "machine": machine, "title": title,
                 "delivery": delivery, "run_id": run_id, "_audit": audit}
 
@@ -11924,6 +11936,18 @@ class Companion:
             work.supersede(data, item, now)
 
         self.watcher.keep_work(record)
+        _fid = globals().get("flight_id")
+        if callable(_fid) and callable(getattr(self, "flights_surface", None)) and self.flights_surface() is not None:
+            fid = _fid(target, tid)
+            if fid:
+                msel = audit.get("modelSelection") if isinstance(audit.get("modelSelection"), dict) else {}
+                send_row = {"id": req_key, "name": " ".join(str(res_title or proj_name or "New thread").split())[:200],
+                            "flight": fid, "machine": target, "project": proj_name[:60], "launch": True,
+                            "outcome": "landed", "agent": msel.get("instanceId"), "model": model_spoken}
+                self._spawn_launched(fid, send_row)
+                with contextlib.suppress(OSError, RuntimeError):
+                    self.show(None, send=[send_row])
+                self.flight_pulse(fid, "out")
         notice = "The thread may pause for approval." if target in self._t3_session_caps else ""
         if retried_model:
             notice = f"T3 rejected the first model. I used {model_spoken}. {notice}".strip()

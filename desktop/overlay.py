@@ -5280,7 +5280,8 @@ class FlightsState:
         left, it is born there in a big bang as the burst's wave reaches it, and that row's strand draws back and its
         head and name give way to it; else it condenses there, and a send to it takes the ball's beam. Hidden, it
         simply takes its seat, unless a send's fan is opening the view: then it is born so too."""
-        if not self.visible() and not self._fan_at_loop(scene, now):
+        koi_h = scene._match_koi_handoff(f["id"], now)
+        if not self.visible() and not self._fan_at_loop(scene, now) and koi_h is None:
             return self._add(f, now)
         self._wave(scene, now)  # Its send's wave is due before the planet's bang is timed to it.
         at = now + (1.0 - self.out_p) * DISPATCH_TRAVEL  # Not before the view has opened and its line is whole.
@@ -5294,12 +5295,22 @@ class FlightsState:
                 # The new planet is born at its seat in a big bang as the genesis wave reaches it (familiars._bang).
                 # This send's strand draws back into its port as it lights.
                 self.flock.bang(f["id"], at)
+                if koi_h is not None:
+                    koi_h["fired"] = True
             # Else a thread that exists wakes: its planet condenses at its seat, and _throw gives it the ball's beam.
             if row.get("poured") is None:  # A launch's strand never left (see Scene.handle): it stays in its port.
                 row["poured"] = now - ds.t0
             return b
         b = self._add(f, now)
         b.origin = (0.0, 0.0)  # Born on screen: it condenses at its own seat (Body.origin's value is not used).
+        if koi_h is not None:
+            koi_h["fired"] = True
+            scene.koi_handoff_until = max(scene.koi_handoff_until, now + 4.5)
+            if koi_h["launch"]:
+                self.flock.bang(f["id"], at)
+            else:
+                self.flock.throw(f["id"], now)
+            return b
         if (not (scene.engine and scene.engine.supports("scene_snapshot_v3"))
                 and self.flock.shocked(now) and f["id"] not in scene.woken):
             self.flock.bang(f["id"], at)
@@ -5330,6 +5341,8 @@ class FlightsState:
                 body = self.flock.bodies.get(row["flight"])
                 if body and body.bang_at is None and row.get("outcome") != "not-landed":
                     self.flock.bang(body.tid, now)
+                    if koi_h := scene._match_koi_handoff(body.tid, now, row.get("id")):
+                        koi_h["fired"] = True
             if (row.get("thrown") or row.get("launch") or row["more"] or not row.get("flight")
                     or now > ds.t0 + row["begin"] and not row.get("held") and not ds.orrery):
                 continue  # Thrown already, a new planet's, folded, or its strand has left for its name. A held wake
@@ -5340,6 +5353,22 @@ class FlightsState:
                 continue  # Not a planet in flight: the strand keeps its name.
             row["familiar"] = row["thrown"] = True
             self.flock.throw(b.tid, max(now, ds.t0 + row["begin"]))
+            if koi_h := scene._match_koi_handoff(b.tid, now, row.get("id")):
+                koi_h["fired"] = True
+        if scene._is_koi() and self.visible() and scene.koi_handoffs:
+            for h in list(scene.koi_handoffs.values()):
+                if h["fired"] or not h["flight"] or h["outcome"] in ("not-landed", "unknown"):
+                    continue
+                b = self.flock.bodies.get(h["flight"])
+                if b is None or b.finish_at is not None:
+                    continue
+                h["fired"] = True
+                scene.koi_handoff_until = max(scene.koi_handoff_until, now + 4.5)
+                if h["launch"]:
+                    if b.bang_at is None:
+                        self.flock.bang(b.tid, now)
+                else:
+                    self.flock.throw(b.tid, now)
         # No other throw is left to come: a send torn down, or one a later send replaced.
         due = {(r["flight"], ds.t0 + r["begin"]) for r in ds.rows if r.get("thrown")} if ds is not None else set()
         if any(th[1] > now and th not in due for th in self.flock.throws):
@@ -5469,7 +5498,9 @@ class FlightsState:
             self.flock.expire_events(now)
             return
         peek_always = self.view == "peek" and bool(self.orbit_fit)
-        out = (staged or hovered or fan or ((self.view == "always" or peek_always) and scene.game_origin is None)
+        koi_handoff = scene._koi_handoff_active(now) and not staged and scene.game_origin is None
+        out = (staged or hovered or fan or koi_handoff
+               or ((self.view == "always" or peek_always) and scene.game_origin is None)
                ) and (scene.engine is not None or want is self.flock.stage)
         # Peek can also paint the fitted flight rows in Cairo.
         resting = scene.home and (scene.engine is not None or scene.form == "loop") and not scene.dispatch_active(now)
@@ -5478,7 +5509,7 @@ class FlightsState:
         # way to every form but the resting loop and a send fan.
         give = scene._flights_can_draw() and (
             (self.staged and scene.form not in ("render", "frame")) or resting or self._fan_at_loop(scene, now)
-            or scene._infold())  # The orrery spirals in after its send, not faded in place.
+            or koi_handoff or scene._infold())  # The orrery spirals in after its send, not faded in place.
         if always and scene.engine and scene.game_origin is None:  # The planets stay out through every state.
             give = (scene._flights_can_draw() and not scene.flights_hidden and not scene.flights_card
                     and not scene.flights_panel and scene.state not in ("frame", "permission", "hidden"))
@@ -5956,10 +5987,95 @@ class Scene:
         self.companion_home = None  # The panel scene's presence: its centre from the scene's own centre, and its size.
         self.activity_detail = ""  # What the running tool works on, a file name or a command, from rook.py.
         self.retrying = False  # True while the harness reports an active HTTP 503 capacity retry.
+        self.koi_handoffs = {}  # Koi Pond skipping-stone launches/sends that can overlap speaking or teardown.
+        self.koi_handoff_until = 0.0
+
+    def _is_koi(self):
+        return isinstance(self.pack, dict) and self.pack.get("choreography") == "koi_pond"
+
+    def _koi_handoff_active(self, now=None):
+        if not self._is_koi() or self.dark:
+            return False
+        t = self.last if now is None else now
+        if t < self.koi_handoff_until:
+            return True
+        return any(
+            not h["fired"] and h["outcome"] not in ("not-landed", "unknown") and t - h["at"] < 12.0
+            for h in self.koi_handoffs.values()
+        )
+
+    def _match_koi_handoff(self, fid, now, send_id=None):
+        if not self._is_koi() or not self.koi_handoffs or not fid:
+            return None
+        for key, h in list(self.koi_handoffs.items()):
+            if now - h["at"] > 12.0:
+                del self.koi_handoffs[key]
+        if send_id is not None:
+            h = self.koi_handoffs.get(str(send_id))
+            if h is not None and not h["fired"] and h["outcome"] not in ("not-landed", "unknown"):
+                if not h["flight"] or h["flight"] == fid:
+                    h["flight"] = fid
+                    return h
+        for h in self.koi_handoffs.values():
+            if not h["fired"] and h["flight"] == fid and h["outcome"] not in ("not-landed", "unknown"):
+                return h
+        return None
+
+    def _record_koi_handoffs(self, items, now):
+        """Track launch/send metadata for Koi Pond even when Rook is speaking or tearing down a send fan,
+        so Skipping Stone handoffs always fire without disturbing the Speaking Lotus or touching Devs."""
+        if not self._is_koi() or self.dark or self.quiet or self.state in ("hidden", "listening", "transcribing", "permission"):
+            return
+        for key, h in list(self.koi_handoffs.items()):
+            if now - h["at"] > 12.0:
+                del self.koi_handoffs[key]
+        fl = self.flights
+        live = fl.flock.bodies if fl is not None and fl.flock is not None else {}
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry["id"]) if entry.get("id") is not None else None
+            ename = _clean_dispatch_text(entry.get("name") if "name" in entry else entry.get("thread"))
+            fid = _clean_dispatch_text(entry.get("flight")) or None
+            outcome = _norm_dispatch_outcome(entry.get("outcome")) if "outcome" in entry else None
+            existing = self.koi_handoffs.get(eid) if eid is not None else None
+            if existing is None and ename:
+                existing = next((h for h in self.koi_handoffs.values() if h["name"] == ename and not h["fired"]), None)
+            if existing is not None:
+                if "outcome" in entry:
+                    existing["outcome"] = outcome
+                if fid and not existing["flight"]:
+                    existing["flight"] = fid
+                    existing["at"] = now
+                    if existing["outcome"] not in ("not-landed", "unknown"):
+                        self.koi_handoff_until = max(self.koi_handoff_until, now + 4.5)
+                if entry.get("launch") is True:
+                    existing["launch"] = True
+                continue
+            if not ename and not fid:
+                continue
+            key = eid if eid is not None else f"{fid or ename}:{round(now, 3)}"
+            waking = (bool(fid)
+                      and (fid not in live or live[fid].finish_at is not None)
+                      and outcome not in ("not-landed", "unknown"))
+            is_launch = entry.get("launch") is True or waking
+            self.koi_handoffs[key] = {
+                "id": key,
+                "name": ename,
+                "flight": fid,
+                "launch": is_launch,
+                "outcome": outcome,
+                "at": now,
+                "fired": False,
+            }
+            if outcome not in ("not-landed", "unknown"):
+                self.koi_handoff_until = max(self.koi_handoff_until, now + 4.5)
+        while len(self.koi_handoffs) > 32:
+            self.koi_handoffs.pop(next(iter(self.koi_handoffs)))
 
     def _flights_can_draw(self):
         """Desktop sends keep their orbit through the open answer card, including while docked in the Panel."""
-        desktop_send = self.dispatch is not None and not self.flights_staged and self.game_origin is None
+        desktop_send = (self.dispatch is not None or self._koi_handoff_active()) and not self.flights_staged and self.game_origin is None
         return (not self.dark and self.view is None and (self.spring_gl or self.orbit_fit is not None)
                 and (not self.flights_panel or desktop_send))
 
@@ -6109,6 +6225,8 @@ class Scene:
             self.spring_back()  # The chip's grains back first, as set_pack does.
         self.springs_on_gpu = False
         self.spring_steps.clear()
+        self.koi_handoffs.clear()
+        self.koi_handoff_until = 0.0
         pack_player.ATLAS_LOADER.reset_for_pack(None)
 
     def set_pack(self, name, now=None, themes_dir=None):
@@ -6145,6 +6263,8 @@ class Scene:
         self.pack_name = name
         self.pack = pack
         self.pack_kind = kind
+        self.koi_handoffs.clear()
+        self.koi_handoff_until = 0.0
         self.use_pack_forms(forms, problems)
         _use_pack_text(pack)
         self.refont()
@@ -6604,6 +6724,8 @@ class Scene:
         if "send" in msg:
             raw_send = msg.get("send")
             items = [raw_send] if isinstance(raw_send, dict) else (raw_send if isinstance(raw_send, list) else [])
+            if items:
+                self._record_koi_handoffs(items, now)
             if self.state != "thinking" and not self.dark and self.dispatch_active(now):
                 pass  # The fan's teardown plays out; nothing joins it.
             elif not items or self.state != "thinking" or self.dark or self.quiet:
@@ -12191,7 +12313,7 @@ class _ParticleEngine:
         orbit = scene.flights and scene.flights.visible()
         if self.wide or orbit and (scene.orbit_fit or scene.flights_staged):
             return 0, 0, width, height
-        if orbit:
+        if orbit or (scene._is_koi() and self.layout.get("wide")):
             w, h, y = 768, 448, cy + scene.flights_y_offset()
         elif self.carry:  # Grains trail up to 70 px from the form as the window glides (see carried in motion.wgsl).
             w, h, y = 448, 256, (cy + scene.rest_y_offset() if at_rest else cy)
@@ -23266,9 +23388,53 @@ def _check_points_pack():
     engine.flights(scene)
     thread, = engine.snapshot["threads"]
     assert thread["status"] == "asking" and thread["family"] == 1 and len(thread["moons"]) == 2
+    # Koi Pond launch and send handoffs while speaking (both hover and always views) must emit
+    # native launch/send effects without overwriting the Speaking Lotus or touching Devs.
+    scene.orbit_fit = None
+    engine.pending.clear()
+    engine.events.clear()
+    scene.handle({"state": "speaking", "flights_view": "hover"}, 1.0)
+    scene.handle({"send": [{"id": "k-sp-launch", "name": "Research", "launch": True, "outcome": "pending"}]}, 1.02)
+    assert scene.dispatch is None and scene.state == "speaking"
+    scene.handle({"send": [{"id": "k-sp-launch", "outcome": "landed", "flight": "nobara-pc/t-res"}]}, 1.50)
+    scene.handle({"flights": [
+        dict(id="a", name="Build", state="working", agent="codex"),
+        dict(id="nobara-pc/t-res", name="Research", state="working", agent="claude"),
+    ]}, 1.52)
+    scene.step(1.54, engine=engine)
+    engine.flights(scene)
+    assert any(e["effect"] == "launch" and e["thread_id"] == "nobara-pc/t-res" for e in engine.pending), engine.pending
+    # Send to an already-active thread while speaking emits effect="send" for the Skipping Stone.
+    engine.pending.clear()
+    scene.handle({"send": [{"id": "k-sp-send", "name": "Build", "flight": "a", "launch": False, "outcome": "pending"}]}, 2.0)
+    scene.step(2.02, engine=engine)
+    engine.flights(scene)
+    assert any(e["effect"] == "send" and e["thread_id"] == "a" for e in engine.pending), engine.pending
+    # Launch starting in thinking, switching to speaking (teardown), then returning flight ID still fires launch.
+    engine.pending.clear()
+    scene.handle({"state": "thinking", "flights_view": "always"}, 3.0)
+    scene.handle({"send": [{"id": "k-td-launch", "name": "Teardown", "launch": True, "outcome": "pending"}]}, 3.02)
+    scene.handle({"state": "speaking"}, 3.10)
+    scene.handle({"send": [{"id": "k-td-launch", "outcome": "landed", "flight": "nobara-pc/t-td"}]}, 3.50)
+    scene.handle({"flights": [
+        dict(id="a", name="Build", state="working", agent="codex"),
+        dict(id="nobara-pc/t-res", name="Research", state="working", agent="claude"),
+        dict(id="nobara-pc/t-td", name="Teardown", state="working", agent="codex"),
+    ]}, 3.52)
+    scene.step(3.54, engine=engine)
+    engine.flights(scene)
+    assert any(e["effect"] == "launch" and e["thread_id"] == "nobara-pc/t-td" for e in engine.pending), engine.pending
+    # Devs stays untouched: switching back clears Koi handoffs and sends while speaking emit no effect.
     scene.handle({"theme": "devs"}, scene.last)
     engine.select(scene)
     assert engine.sent["manifest"][1]["manifest"] is None
+    assert not scene.koi_handoffs
+    engine.pending.clear()
+    scene.handle({"state": "speaking", "flights_view": "always"}, 4.0)
+    scene.handle({"send": [{"id": "devs-sp", "name": "Ignored", "flight": "a", "launch": False, "outcome": "pending"}]}, 4.02)
+    scene.step(4.04, engine=engine)
+    engine.flights(scene)
+    assert not engine.pending, engine.pending
 
 
 def _check_particle_snapshots():

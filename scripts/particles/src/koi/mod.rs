@@ -24,7 +24,7 @@ use waiting_error::WaitingErrorState;
 use crate::presence::MAX_GRAINS;
 
 const MAX_TRANSIENT_FLIGHTS: usize = 3;
-const TRANSITION_TICKS: u32 = 34;
+const TRANSITION_TICKS: u32 = 38;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HeroMode {
@@ -77,6 +77,10 @@ pub struct KoiPond {
     from_pose: Box<[KoiState; COUNT]>,
     target_pose: Box<[KoiState; COUNT]>,
     idle_base: Box<[KoiState; COUNT]>,
+    listen_pose: Box<[KoiState; COUNT]>,
+    speaking_pose: Box<[KoiState; COUNT]>,
+    handoff_peel_base: Box<[KoiState; COUNT]>,
+    hero_was_world: bool,
     agent_scratch: Vec<KoiState>,
     transient_scratch: Vec<KoiState>,
     gpu_rows: Vec<[f32; 12]>,
@@ -110,7 +114,11 @@ impl KoiPond {
             handoff_form_triggered: false,
             from_pose: hero.clone(),
             target_pose: hero.clone(),
-            idle_base,
+            idle_base: idle_base.clone(),
+            listen_pose: Box::new([KoiState::default(); COUNT]),
+            speaking_pose: Box::new([KoiState::default(); COUNT]),
+            handoff_peel_base: idle_base,
+            hero_was_world: false,
             hero,
             agent_scratch: Vec::with_capacity(2048),
             transient_scratch: Vec::with_capacity(1024),
@@ -155,6 +163,34 @@ impl KoiPond {
         }
     }
 
+    fn bind_unbound_launch(&mut self, id: &str, pos: V) -> bool {
+        if let Some(flight) = &mut self.hero_flight {
+            if flight.kind() == HandoffKind::Launch && flight.target_id().is_none() {
+                let impacted = flight.bind_target(id.to_owned(), pos);
+                if impacted {
+                    self.pending_births.retain(|b| b != id);
+                    self.agents.trigger_birth(id, flight.target_pos());
+                } else if !self.pending_births.iter().any(|b| b == id) {
+                    self.pending_births.push(id.to_owned());
+                }
+                return true;
+            }
+        }
+        for flight in &mut self.transient_flights {
+            if flight.kind() == HandoffKind::Launch && flight.target_id().is_none() {
+                let impacted = flight.bind_target(id.to_owned(), pos);
+                if impacted {
+                    self.pending_births.retain(|b| b != id);
+                    self.agents.trigger_birth(id, flight.target_pos());
+                } else if !self.pending_births.iter().any(|b| b == id) {
+                    self.pending_births.push(id.to_owned());
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn trigger_launch(&mut self, id: String, bounds: PondBounds) {
         self.handoff_form_triggered = true;
         // Never hide or re-birth an agent koi that is already visibly swimming in the pond.
@@ -163,22 +199,16 @@ impl KoiPond {
             return;
         }
         let pos = self.agents.preview_birth_pos(&id, &bounds);
-        let hero_y = bounds.hero_y;
-        // If a generic hero launch flight started moments before its thread ID arrived, bind it.
-        if let Some(flight) = &self.hero_flight {
-            if flight.kind() == HandoffKind::Launch && flight.target_id().is_none() {
-                self.hero_flight = Some(HandoffFlight::new(
-                    HandoffKind::Launch,
-                    Some(id.clone()),
-                    pos,
-                    hero_y,
-                ));
-                if !self.pending_births.contains(&id) {
-                    self.pending_births.push(id);
-                }
-                return;
-            }
+        // If a generic launch flight started moments before its thread ID arrived, bind it in place
+        // without resetting its spin or trajectory.
+        if self.bind_unbound_launch(&id, pos) {
+            return;
         }
+        let hero_y = if self.anchor_inited {
+            f64::from(self.anchor_y)
+        } else {
+            bounds.hero_y
+        };
         let hero_busy = !matches!(self.mode, HeroMode::Idle | HeroMode::Handoff)
             || self.hero_flight.is_some();
         let flight = HandoffFlight::new(HandoffKind::Launch, Some(id.clone()), pos, hero_y);
@@ -202,7 +232,11 @@ impl KoiPond {
             .target_state(&id)
             .map(|(p, _)| p)
             .unwrap_or_else(|| self.agents.preview_birth_pos(&id, &bounds));
-        let hero_y = bounds.hero_y;
+        let hero_y = if self.anchor_inited {
+            f64::from(self.anchor_y)
+        } else {
+            bounds.hero_y
+        };
         let hero_busy = !matches!(self.mode, HeroMode::Idle | HeroMode::Handoff)
             || self.hero_flight.is_some();
         let flight = HandoffFlight::new(HandoffKind::Send, Some(id), pos, hero_y);
@@ -332,11 +366,16 @@ impl KoiPond {
                 bounds.hero_y + 18.0,
                 0.0,
             );
+            let origin_y = if self.anchor_inited {
+                f64::from(self.anchor_y)
+            } else {
+                f64::from(rest_y)
+            };
             self.hero_flight = Some(HandoffFlight::new(
                 HandoffKind::Launch,
                 None,
                 default_target,
-                f64::from(rest_y),
+                origin_y,
             ));
             self.handoff_form_triggered = true;
         }
@@ -371,6 +410,23 @@ impl KoiPond {
             requested
         };
 
+        let target_anchor = if matches!(effective, HeroMode::Idle | HeroMode::Handoff) {
+            rest_y
+        } else {
+            form_y
+        };
+        let prev_anchor_y = if self.anchor_inited {
+            self.anchor_y
+        } else {
+            target_anchor
+        };
+        if !self.anchor_inited {
+            self.anchor_y = target_anchor;
+            self.anchor_inited = true;
+        } else {
+            self.anchor_y += (target_anchor - self.anchor_y) * 0.14;
+        }
+
         // Detect state switches and prepare smooth living-particle morphs.
         if effective != self.mode {
             let seamless_pair = matches!(
@@ -381,27 +437,27 @@ impl KoiPond {
                     | (HeroMode::Transcribing, HeroMode::ListenDive)
                     | (HeroMode::ListenDive, HeroMode::Listening)
                     | (HeroMode::ListenDive, HeroMode::Transcribing)
-                    | (HeroMode::Idle, HeroMode::Handoff)
-                    | (HeroMode::Handoff, HeroMode::Idle)
             );
-            if !seamless_pair {
+            if effective == HeroMode::Handoff {
+                self.handoff_peel_base.copy_from_slice(self.hero.as_slice());
+                if !self.hero_was_world {
+                    let ay = f64::from(prev_anchor_y);
+                    for r in self.handoff_peel_base.iter_mut() {
+                        r.y += ay;
+                    }
+                }
+            } else if !seamless_pair {
                 self.from_pose.copy_from_slice(self.hero.as_slice());
+                if self.hero_was_world {
+                    let ay = f64::from(self.anchor_y);
+                    for r in self.from_pose.iter_mut() {
+                        r.y -= ay;
+                    }
+                }
                 self.trans_ticks = 0;
                 self.reset_state_for(effective);
             }
             self.mode = effective;
-        }
-
-        let target_anchor = if matches!(effective, HeroMode::Idle | HeroMode::Handoff) {
-            rest_y
-        } else {
-            form_y
-        };
-        if !self.anchor_inited {
-            self.anchor_y = target_anchor;
-            self.anchor_inited = true;
-        } else {
-            self.anchor_y += (target_anchor - self.anchor_y) * 0.14;
         }
 
         // Smooth carry lag (window drag feel) + tether offset.
@@ -419,24 +475,32 @@ impl KoiPond {
             }
         }
 
-        // Advance hero study state.
+        // Advance hero study state. Every non-handoff state steps its own pure pose and
+        // flows smoothly through blend_hero so state switches never snap or teleport.
         let mut target_err = 0.0_f32;
         let mut hero_in_world = false;
         match effective {
             HeroMode::Idle => {
-                self.idle.step(quiet, reduced_motion, &mut self.hero);
-                self.idle_base.copy_from_slice(self.hero.as_slice());
+                self.idle.step(quiet, reduced_motion, &mut self.idle_base);
+                self.target_pose.copy_from_slice(self.idle_base.as_slice());
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Listening => {
                 self.listen
-                    .step(false, f64::from(mic_level), reduced_motion, &mut self.hero);
+                    .step(false, f64::from(mic_level), reduced_motion, &mut self.listen_pose);
+                self.target_pose.copy_from_slice(self.listen_pose.as_slice());
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Transcribing => {
                 self.listen
-                    .step(true, f64::from(mic_level), reduced_motion, &mut self.hero);
+                    .step(true, f64::from(mic_level), reduced_motion, &mut self.listen_pose);
+                self.target_pose.copy_from_slice(self.listen_pose.as_slice());
+                self.blend_hero(reduced_motion);
             }
             HeroMode::ListenDive => {
-                let done = self.listen.step_dive(reduced_motion, &mut self.hero);
+                let done = self.listen.step_dive(reduced_motion, &mut self.listen_pose);
+                self.target_pose.copy_from_slice(self.listen_pose.as_slice());
+                self.blend_hero(reduced_motion);
                 if done {
                     self.from_pose.copy_from_slice(self.hero.as_slice());
                     self.trans_ticks = 0;
@@ -448,31 +512,34 @@ impl KoiPond {
                 self.speaking.step(
                     raw_level.map(f64::from),
                     reduced_motion,
-                    &mut self.hero,
+                    &mut self.speaking_pose,
                 );
+                self.target_pose
+                    .copy_from_slice(self.speaking_pose.as_slice());
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Result => {
                 self.raindrops.step(reduced_motion, &mut self.target_pose);
-                self.blend_direct_target();
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Thinking(icon) => {
                 self.thinking
                     .step(icon, reduced_motion, &mut self.target_pose);
-                self.blend_direct_target();
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Waiting => {
                 self.waiting_error
                     .step_waiting(reduced_motion, &mut self.target_pose);
-                self.blend_direct_target();
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Error => {
                 target_err = self
                     .waiting_error
                     .step_error(reduced_motion, &mut self.target_pose);
-                self.blend_direct_target();
+                self.blend_hero(reduced_motion);
             }
             HeroMode::Handoff => {
-                // Keep calm base idle ticking in world coordinates for the stone's peel & return.
+                // Keep calm base idle ticking in world coordinates for the stone's return.
                 self.idle.step(true, reduced_motion, &mut self.idle_base);
                 let mut world_base = *self.idle_base;
                 let ay = f64::from(self.anchor_y);
@@ -483,7 +550,8 @@ impl KoiPond {
                     let live = flight
                         .target_id()
                         .and_then(|id| self.agents.target_state(id));
-                    let ev = flight.step_hero(&world_base, live, &mut self.hero);
+                    let ev =
+                        flight.step_hero(&self.handoff_peel_base, &world_base, live, &mut self.hero);
                     hero_in_world = true;
                     if ev.impacted {
                         if let Some(tid) = flight.target_id().map(str::to_owned) {
@@ -506,10 +574,12 @@ impl KoiPond {
                         }
                         self.hero_flight = None;
                         self.mode = HeroMode::Idle;
-                        // Convert hero back to local coordinates for seamless next Idle tick.
+                        self.trans_ticks = TRANSITION_TICKS;
+                        // Convert hero back to local coordinates on the same tick so anchor_y stays aligned.
                         for r in self.hero.iter_mut() {
                             r.y -= ay;
                         }
+                        hero_in_world = false;
                     }
                 } else {
                     self.hero.copy_from_slice(self.idle_base.as_slice());
@@ -531,9 +601,10 @@ impl KoiPond {
                         *dst = KoiState::simple(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1);
                     }
                 }
-                self.blend_direct_target();
+                self.blend_hero(reduced_motion);
             }
         }
+        self.hero_was_world = hero_in_world;
 
         // Smooth error ember tint envelope.
         let err_tau: f32 = if target_err > self.err_strength {
@@ -627,7 +698,11 @@ impl KoiPond {
                         break;
                     }
                     let slot = self.gpu_rows.len() as u32;
-                    self.gpu_rows.push(row.to_gpu_row(slot, 0.0, 0.0));
+                    self.gpu_rows.push(row.to_gpu_row(
+                        slot,
+                        self.carry_offset[0] + tether[0],
+                        self.carry_offset[1] + tether[1],
+                    ));
                 }
                 if ev.finished {
                     let finished = self.transient_flights.remove(idx);
@@ -658,10 +733,19 @@ impl KoiPond {
 
     fn reset_state_for(&mut self, mode: HeroMode) {
         match mode {
-            HeroMode::Idle => self.idle.reset(),
-            HeroMode::Listening | HeroMode::Transcribing => self.listen.reset(),
+            HeroMode::Idle => {
+                self.idle.reset();
+                self.idle_base.fill(KoiState::default());
+            }
+            HeroMode::Listening | HeroMode::Transcribing => {
+                self.listen.reset();
+                self.listen_pose.fill(KoiState::default());
+            }
             HeroMode::ListenDive => {}
-            HeroMode::Speaking => self.speaking.reset(),
+            HeroMode::Speaking => {
+                self.speaking.reset();
+                self.speaking_pose.fill(KoiState::default());
+            }
             HeroMode::Result => self.raindrops.reset(),
             HeroMode::Thinking(_) => self.thinking.reset(),
             HeroMode::Waiting | HeroMode::Error => self.waiting_error.reset(),
@@ -669,34 +753,86 @@ impl KoiPond {
         }
     }
 
-    fn blend_direct_target(&mut self) {
-        if self.trans_ticks >= TRANSITION_TICKS {
+    fn blend_hero(&mut self, reduced_motion: bool) {
+        if reduced_motion || self.trans_ticks >= TRANSITION_TICKS {
             self.hero.copy_from_slice(self.target_pose.as_slice());
+            self.trans_ticks = TRANSITION_TICKS;
             return;
         }
+        self.trans_ticks += 1;
         let clock = self.trans_ticks as f64 / TRANSITION_TICKS as f64;
         for i in 0..COUNT {
-            let lag = 0.22 * noise_hash(i as u32 + 777);
+            let lag = 0.24 * noise_hash(i as u32 + 777);
             let u = sat((clock - lag) / (1.0 - lag));
-            let e = 1.0 - (1.0 - u).powi(3);
+            // Quintic smootherstep: zero velocity and zero acceleration at both ends.
+            let e = u * u * u * (10.0 + u * (-15.0 + u * 6.0));
+            let prev = self.hero[i];
             let from = self.from_pose[i];
             let to = self.target_pose[i];
-            let swirl_angle = i as f64 * 2.399_963_23;
-            let scatter = 8.5 * (TAU * 0.5 * e).sin() * (0.4 + 0.6 * noise_hash(i as u32 + 313));
+            let dx = to.x - from.x;
+            let dy = to.y - from.y;
+            let arc = (TAU * 0.5 * e).sin();
+            let curl_bias = 0.18 * (noise_hash(i as u32 + 509) - 0.5);
+            let swirl_angle = i as f64 * 2.399_963_23 + clock * 1.4;
+            let swirl_mag = 6.5 * (0.4 + 0.6 * noise_hash(i as u32 + 313));
+            let nx = mix(from.x, to.x, e) + arc * (-dy * curl_bias + swirl_mag * swirl_angle.cos());
+            let ny = mix(from.y, to.y, e) + arc * (dx * curl_bias + swirl_mag * swirl_angle.sin());
+            let mut mvx = (nx - prev.x) / DT;
+            let mut mvy = (ny - prev.y) / DT;
+            let mspd = mvx.hypot(mvy);
+            if mspd > 130.0 {
+                let s = 130.0 / mspd;
+                mvx *= s;
+                mvy *= s;
+            }
+            let from_vx = if from.stone_or_crest < 0.0 { 0.0 } else { from.vx };
+            let from_vy = if from.stone_or_crest < 0.0 { 0.0 } else { from.vy };
+            let to_vx = if to.stone_or_crest < 0.0 { 0.0 } else { to.vx };
+            let to_vy = if to.stone_or_crest < 0.0 { 0.0 } else { to.vy };
+            let flow_w = arc;
+            let end_vx = mix(from_vx, to_vx, e);
+            let end_vy = mix(from_vy, to_vy, e);
             let mut out = to;
-            out.x = mix(from.x, to.x, e) + scatter * swirl_angle.cos();
-            out.y = mix(from.y, to.y, e) + scatter * swirl_angle.sin();
-            out.vx = mix(from.vx, to.vx, e);
-            out.vy = mix(from.vy, to.vy, e);
+            out.x = nx;
+            out.y = ny;
+            out.vx = mix(end_vx, mvx, flow_w);
+            out.vy = mix(end_vy, mvy, flow_w);
             out.d = mix(from.d, to.d, e);
             out.z = mix(from.z, to.z, e);
-            if u < 0.5 {
+            out.rad_scale = mix(f64::from(from.rad_scale), f64::from(to.rad_scale), e) as f32;
+            out.shade = mix(f64::from(from.shade), f64::from(to.shade), e) as f32;
+            if (from.mode - to.mode).abs() > 0.5 {
+                out.mode = if e < 0.2 {
+                    from.mode
+                } else if e > 0.8 {
+                    to.mode
+                } else {
+                    MODE_DEFAULT
+                };
+            }
+            if from.stone_or_crest.abs() > 0.001 || to.stone_or_crest.abs() > 0.001 {
+                if e < 0.35 {
+                    out.stone_or_crest = from.stone_or_crest * (1.0 - e / 0.35) as f32;
+                    if from.stone_or_crest < -0.001 {
+                        out.vx = from.vx;
+                        out.vy = from.vy;
+                    }
+                } else if e > 0.65 {
+                    out.stone_or_crest = to.stone_or_crest * ((e - 0.65) / 0.35) as f32;
+                    if to.stone_or_crest < -0.001 {
+                        out.vx = to.vx;
+                        out.vy = to.vy;
+                    }
+                } else {
+                    out.stone_or_crest = 0.0;
+                }
+            }
+            if e < 0.5 {
                 out.tone = from.tone;
-                out.mode = from.mode;
-                out.shade = mix(f64::from(from.shade), f64::from(to.shade), e) as f32;
+                out.family_tone = from.family_tone;
+                out.salt_override = from.salt_override;
             }
             self.hero[i] = out;
         }
-        self.trans_ticks += 1;
     }
 }

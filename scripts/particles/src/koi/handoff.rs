@@ -60,6 +60,21 @@ impl HandoffFlight {
         self.kind
     }
 
+    pub fn target_pos(&self) -> V {
+        self.target
+    }
+
+    /// Bind a newly returned thread ID and pond target to an already-in-flight generic launch stone
+    /// without snapping the stone back to tick 0. Returns true if impact already occurred.
+    pub fn bind_target(&mut self, id: String, target_pos: V) -> bool {
+        let target_pos = V::new(target_pos.x, target_pos.y, 0.0);
+        self.id = Some(id);
+        self.target = target_pos;
+        self.recipient = target_pos;
+        self.direction = (target_pos.y - self.origin.y).atan2(target_pos.x - self.origin.x);
+        self.tick > 153
+    }
+
     pub fn is_active(&self) -> bool {
         self.tick <= 255
     }
@@ -111,19 +126,25 @@ impl HandoffFlight {
 
     pub fn step_hero(
         &mut self,
-        base: &[KoiState; COUNT],
+        peel_base: &[KoiState; COUNT],
+        return_base: &[KoiState; COUNT],
         target_live: Option<(V, V)>,
         out: &mut [KoiState; COUNT],
     ) -> HandoffEvent {
         let (frame, event) = self.advance(target_live, COUNT);
         if event.finished {
-            *out = *base;
+            *out = *return_base;
             return event;
         }
         let fish = &base_sculpture().fish;
         for (i, row) in out.iter_mut().enumerate() {
             let j = i * 811 % COUNT;
-            *row = frame.morph(self, i, j, Some((&base[i], fish[i])));
+            *row = frame.morph(
+                self,
+                i,
+                j,
+                Some((&peel_base[i], &return_base[i], fish[i])),
+            );
             self.velocity(i, row);
         }
         event
@@ -229,7 +250,7 @@ impl Frame {
         f: &HandoffFlight,
         i: usize,
         j: usize,
-        hero: Option<(&KoiState, Grain)>,
+        hero: Option<(&KoiState, &KoiState, Grain)>,
     ) -> KoiState {
         let t = self.t;
         let age = t - LAND;
@@ -363,9 +384,10 @@ impl Frame {
             d = mix(d, energy, open) + 0.036 * bell(age - 0.07, 0.055);
         }
         let mut tone = 2;
-        if let Some((b, g)) = hero {
-            tone = b.tone;
-            let idle = V::new(b.x, b.y, b.z * 48.0);
+        if let Some((peel_b, ret_b, g)) = hero {
+            tone = if back > 0.0 { ret_b.tone } else { peel_b.tone };
+            let peel_pos = V::new(peel_b.x, peel_b.y, peel_b.z * 48.0);
+            let ret_pos = V::new(ret_b.x, ret_b.y, ret_b.z * 48.0);
             let aft = sat((g.p.x + 52.0) / 114.0);
             let peel = if g.part as u8 >= Part::Tail as u8 {
                 g.u
@@ -380,7 +402,7 @@ impl Frame {
                 let flutter = (3.0 * a + close * 5.0).sin() + 0.54 * (7.0 * a - 6.0 * close).sin();
                 let lane = 9.0 * lane + 3.0 * a.sin() + 1.5 * flutter;
                 let spine = bez(
-                    idle,
+                    peel_pos,
                     f.origin
                         .add(V::new(side * 50.0, side * (-46.0 + lane), 8.0)),
                     f.origin
@@ -393,11 +415,11 @@ impl Frame {
                     side * (8.0 + lane * 0.28),
                     5.0 * a.sin(),
                 );
-                p = between(between(idle, p, close), spine, 0.94 * curl).add(band.scale(curl));
+                p = between(between(peel_pos, p, close), spine, 0.94 * curl).add(band.scale(curl));
                 let drift =
                     (0.012 + 0.065 * salt2) * (0.56 + 0.44 * sq((4.0 * a + close * 5.0).sin()));
                 d = mix(
-                    mix(b.d, drift, ramp(close, 0.0, 0.28)),
+                    mix(peel_b.d, drift, ramp(close, 0.0, 0.28)),
                     d,
                     ramp(close, 0.71, 1.0),
                 );
@@ -409,7 +431,7 @@ impl Frame {
                 let curl = home * (1.0 - home) * 4.0;
                 let dest = f
                     .origin
-                    .add(turn_xy(idle.sub(f.origin), -1.46 * (1.0 - home)));
+                    .add(turn_xy(ret_pos.sub(f.origin), -1.46 * (1.0 - home)));
                 let axis = source.sub(f.origin);
                 let normal = turn_xy(axis, TAU * 0.25);
                 let band = normal.scale(0.23 + 0.044 * (3.0 * a).sin() + 0.03 * salt2);
@@ -419,7 +441,7 @@ impl Frame {
                     (0.018 + 0.081 * salt2) * (0.56 + 0.44 * sq((4.0 * a + home * 5.0).sin()));
                 d = mix(
                     mix(d, drift, ramp(home, 0.0, 0.26)),
-                    b.d,
+                    ret_b.d,
                     ramp(home, 0.64, 1.0),
                 );
             }
