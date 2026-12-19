@@ -2804,6 +2804,8 @@ fn koi_pond_smooth_transitions_and_speaking_handoffs() {
         ("waiting->error", br#"{"cmd":"state","state":"error"}"#, 45),
         ("error->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
         ("idle->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
+        ("speaking->listening_interrupt", br#"{"cmd":"state","state":"listening"}"#, 65),
+        ("listening->speaking", br#"{"cmd":"state","state":"speaking"}"#, 45),
         ("speaking->idle", br#"{"cmd":"state","state":"rest"}"#, 45),
     ];
     for &(label, cmd, settle_ticks) in transitions {
@@ -2939,6 +2941,41 @@ fn koi_pond_smooth_transitions_and_speaking_handoffs() {
         h.gpu.koi.agents.len(),
         1,
         "departing koi should clear cleanly once R3 Twilight Surface Breach finishes"
+    );
+
+    // 5b. Peek mode: when one agent fish leaves, remaining fish must keep swimming continuously
+    // without teleporting or sliding vertically into a re-indexed orbital slot.
+    h.command(br#"{"cmd":"snapshot","revision":4,"mode":"peek","threads":[{"id":"p-keep","size":1.0,"family":1,"seed":11,"moons":[],"name_half":28.0,"status":"working"},{"id":"p-drop","size":1.0,"family":2,"seed":13,"moons":[],"name_half":28.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false,"peek_rx":0.5,"peek_ry":0.16}}"#).unwrap();
+    for _ in 0..90 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    let find_y = |h: &EngineHandle, id: &str| -> f32 {
+        let lay = Json::parse(h.layout().as_bytes()).unwrap();
+        lay["planets"]
+            .list()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"].text() == Some(id))
+            .expect("remaining fish present")["y"]
+            .number()
+            .unwrap()
+    };
+    let y_before = find_y(&h, "p-keep");
+    h.command(br#"{"cmd":"snapshot","revision":5,"mode":"peek","threads":[{"id":"p-keep","size":1.0,"family":1,"seed":11,"moons":[],"name_half":28.0,"status":"working"}],"orrery":{"want_open":true,"crescent":false,"peek_rx":0.5,"peek_ry":0.16}}"#).unwrap();
+    let mut prev_y = y_before;
+    for frame in 0..45 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let y_now = find_y(&h, "p-keep");
+        let step_dy = (y_now - prev_y).abs();
+        assert!(
+            step_dy < 3.0,
+            "remaining Peek fish teleported vertically on frame {frame} when peer exited (dy={step_dy:.2})"
+        );
+        prev_y = y_now;
+    }
+    assert!(
+        (prev_y - y_before).abs() < 16.0,
+        "remaining Peek fish slid vertically when peer exited (y_before={y_before:.1}, y_after={prev_y:.1})"
     );
 
     // 6. Active work states (search/find/open/write/timer) route to L3 Banked Pond Current cleanly.

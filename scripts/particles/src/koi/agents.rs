@@ -381,11 +381,102 @@ impl PondBounds {
         }
         let edge = |direction: f64| {
             let mut end = x;
-            for _ in 0..if dense {
-                5
+            for _ in 0..if dense { 10 } else { 48 } {
+                let next = end + direction * 2.0;
+                if next < left || next > right || !inside(next, y - rise) || !inside(next, y + rise)
+                {
+                    break;
+                }
+                end = next;
+            }
+            end
+        };
+        Lane {
+            left: edge(-1.0),
+            right: edge(1.0),
+            y,
+            rise,
+        }
+    }
+
+    /// Adapt an existing swimmer's lane only when pond bounds actually change (window drag,
+    /// resize, or screen-edge detection), preserving its current vertical swimming height
+    /// instead of re-indexing by roster count.
+    fn adapt_lane(&self, current: Lane, slot: usize) -> Lane {
+        let s = self.scale.clamp(0.35, 1.0);
+        let left = self.left + 36.0 * s;
+        let right = self.right - 36.0 * s;
+        let top = self.top + 25.0 * s;
+        let bottom = self.bottom - 25.0 * s;
+        if !self.peek {
+            let y = bounded(current.y, top, bottom);
+            let side = (slot % 6) >= 4;
+            let rightward = matches!(slot % 6, 0 | 1 | 5);
+            let gap = if side || (y - self.hero_y).abs() < 72.0 * s {
+                106.0 * s
             } else {
-                (90 / count.max(1)).max(14)
-            } {
+                28.0 * s
+            };
+            let (lo, hi) = if rightward {
+                (left.max(gap), right)
+            } else {
+                (left, right.min(-gap))
+            };
+            return Lane {
+                left: bounded(lo, left, right),
+                right: bounded(hi, left, right),
+                y,
+                rise: current.rise.min((y - top).min(bottom - y).max(0.0)),
+            };
+        }
+        let span = self.span.clamp(0.0, TAU);
+        let sx = self.rx.abs().max(1.0);
+        let sy = self.ry.abs().max(1.0);
+        let sign = if self.sign < 0.0 { -1.0 } else { 1.0 };
+        let inside = |x: f64, y: f64| {
+            let dx = (x - self.center_x) / sx;
+            let dy = (y - self.center_y) / sy * sign;
+            let diff = (dx.atan2(dy) - self.arc + TAU * 0.5).rem_euclid(TAU) - TAU * 0.5;
+            diff.abs() <= span * 0.5
+                && sq(dx) + sq(dy) <= 1.0
+                && (sq(x / (106.0 * s)) + sq((y - self.hero_y) / (68.0 * s))) >= 1.0
+        };
+        let mut x = bounded((current.left + current.right) * 0.5, left, right);
+        let mut y = bounded(current.y, top, bottom);
+        if !inside(x, y) {
+            // Find the nearest valid pond point to the swimmer's current position when edge
+            // detection pushes the pond sector around the hero.
+            let mut best_d = f64::INFINITY;
+            let mut best_pt = None;
+            for slice in 0..=24 {
+                let angle = self.arc + span * (slice as f64 / 24.0 - 0.5);
+                let (sin, cos) = angle.sin_cos();
+                for step in 6..=16 {
+                    let r = step as f64 / 16.0;
+                    let px = self.center_x + sx * sin * r;
+                    let py = self.center_y + sy * cos * r * sign;
+                    if px < left || px > right || py < top || py > bottom || !inside(px, py) {
+                        continue;
+                    }
+                    let d = sq(px - x) + sq(py - y);
+                    if d < best_d {
+                        best_d = d;
+                        best_pt = Some((px, py));
+                    }
+                }
+            }
+            if let Some((bx, by)) = best_pt {
+                x = bx;
+                y = by;
+            }
+        }
+        let mut rise = (7.0 * s).min((y - top).min(bottom - y).max(0.0));
+        while rise > 0.0 && !(inside(x, y - rise) && inside(x, y + rise)) {
+            rise = (rise - 1.0).max(0.0);
+        }
+        let edge = |direction: f64| {
+            let mut end = x;
+            for _ in 0..48 {
                 let next = end + direction * 2.0;
                 if next < left || next > right || !inside(next, y - rise) || !inside(next, y + rise)
                 {
@@ -776,17 +867,18 @@ impl Swimmer {
         for (j, row) in rows[ANATOMY..SLOTS].iter_mut().enumerate() {
             let rank = noise_hash(j as u32 + 911);
             let age = 0.05 + 0.95 * (j as f64 + 0.5) / 64.0;
-            let mut p = self.past(age * 56.0 * 0.91).notch;
+            // Subtle tail wake trimmed to roughly half the original trail length and visual weight.
+            let mut p = self.past(age * 28.0 * 0.91).notch;
             let sway = ((0.6 + 0.5 * rank) * t + TAU * noise_hash(j as u32 + 77)).sin();
             p.y +=
-                if j % 2 == 1 { 1.0 } else { -1.0 } * (0.15 + rank) * (1.2 + 6.8 * age.powf(0.8))
-                    + sway * (0.25 + 1.6 * age);
-            p.x += (rank - 0.5) * 3.0 + 1.6 * age * (1.15 * t + 31.0 * j as f64).sin();
+                if j % 2 == 1 { 1.0 } else { -1.0 } * (0.15 + rank) * (0.8 + 3.6 * age.powf(0.8))
+                    + sway * (0.15 + 0.9 * age);
+            p.x += (rank - 0.5) * 1.8 + 0.9 * age * (1.15 * t + 31.0 * j as f64).sin();
             let caustic = 0.5 + 0.5 * (11.0 * age - 1.7 * t + 5.0 * rank).sin();
-            let light = 0.23
+            let light = 0.14
                 * tail_light
                 * ease(age / 0.2)
-                * (1.0 - age).powf(1.6)
+                * (1.0 - age).powf(1.8)
                 * (0.48 + 0.52 * caustic.powi(3));
             *row = KoiState::simple(p.x, p.y, 0.0, 0.0, light, p.z, 2);
         }
@@ -1038,7 +1130,11 @@ impl AgentPond {
                 }
                 swimmer.bubbles[spec.children..].fill(Bubble::default());
                 swimmer.spec = spec;
-                swimmer.lane = bounds.lane(swimmer.lane_slot, count.max(swimmer.lane_slot + 1));
+                // Keep swimming continuously from the current lane whenever other fish join or leave;
+                // only adapt the lane when the pond bounds themselves actually changed (edge detection).
+                if self.bounds != Some(*bounds) {
+                    swimmer.lane = bounds.adapt_lane(swimmer.lane, swimmer.lane_slot);
+                }
                 swimmer
             } else {
                 let slot = free.next().unwrap();
@@ -1406,7 +1502,7 @@ impl AgentPond {
         let mut rendered = 0;
         for (i, a) in self.school.iter_mut().enumerate() {
             if i < count && self.bounds != Some(*bounds) {
-                a.lane = bounds.lane(a.lane_slot, count.max(a.lane_slot + 1));
+                a.lane = bounds.adapt_lane(a.lane, a.lane_slot);
             }
             if reduced_motion {
                 a.birth = None;

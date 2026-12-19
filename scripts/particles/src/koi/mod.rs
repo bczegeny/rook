@@ -27,7 +27,8 @@ use crate::presence::MAX_GRAINS;
 
 const MAX_TRANSIENT_FLIGHTS: usize = 3;
 const BASE_TRANSITION_TICKS: u32 = 38;
-const MAX_TRANSITION_TICKS: u32 = 58;
+const BASE_DISPERSE_TICKS: u32 = 48;
+const MAX_TRANSITION_TICKS: u32 = 66;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum HeroMode {
@@ -52,7 +53,7 @@ enum MorphKind {
     Split,
     Bloom,
     Unfurl,
-    General,
+    Disperse,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -270,7 +271,7 @@ impl KoiPond {
         Self {
             mode: HeroMode::Idle,
             outgoing_mode: None,
-            morph_kind: MorphKind::General,
+            morph_kind: MorphKind::Disperse,
             idle,
             listen: ListenState::new(),
             current: CurrentState::new(),
@@ -609,17 +610,18 @@ impl KoiPond {
 
     fn classify_morph(from: HeroMode, to: HeroMode) -> MorphKind {
         match (from, to) {
+            // Explicit custom choreographies:
             (HeroMode::Idle, HeroMode::Listening | HeroMode::Transcribing) => MorphKind::RestToListen,
             (HeroMode::Listening | HeroMode::Transcribing | HeroMode::ListenDive, HeroMode::Idle) => {
                 MorphKind::ListenToRest
             }
-            (
-                HeroMode::Idle | HeroMode::Listening | HeroMode::Transcribing | HeroMode::ListenDive,
-                HeroMode::Thinking(0),
-            ) => MorphKind::Split,
+            (HeroMode::Idle, HeroMode::Thinking(0)) => MorphKind::Split,
             (_, HeroMode::Speaking) => MorphKind::Bloom,
-            (_, HeroMode::Idle) => MorphKind::Unfurl,
-            _ => MorphKind::General,
+            (HeroMode::Speaking, HeroMode::Idle) => MorphKind::Unfurl,
+            // Universal Devs-style particle dispersion and reformation default for every transition
+            // without a custom choreography (including Speaking -> Listening interruption,
+            // Dual Koi <-> Lanterns, and ListenDive -> Dual Koi particle reformation).
+            _ => MorphKind::Disperse,
         }
     }
 
@@ -716,13 +718,14 @@ impl KoiPond {
         let next_perm = match kind {
             MorphKind::RestToListen | MorphKind::ListenToRest => *self.from_perm,
             MorphKind::Split => match_split(&self.from_pose, &self.from_perm, &self.target_pose),
-            MorphKind::Bloom | MorphKind::Unfurl | MorphKind::General => {
+            MorphKind::Bloom | MorphKind::Unfurl | MorphKind::Disperse => {
                 match_sector(&self.from_pose, &self.from_perm, &self.target_pose)
             }
         };
         self.to_perm.copy_from_slice(&next_perm);
 
-        // Compute dynamic duration D based on matched 90th-percentile distance so long moves stay smooth.
+        // Compute dynamic duration D based on matched travel distance so dispersion-reformation
+        // and long moves always breathe smoothly.
         let mut max_dist = 0.0_f64;
         for i in 0..COUNT {
             let a = self.from_pose[self.from_perm[i]];
@@ -731,8 +734,13 @@ impl KoiPond {
                 max_dist = max_dist.max((b.x - a.x).hypot(b.y - a.y));
             }
         }
+        let base_ticks = if kind == MorphKind::Disperse {
+            BASE_DISPERSE_TICKS
+        } else {
+            BASE_TRANSITION_TICKS
+        };
         let extra = ((max_dist - 48.0).max(0.0) * 0.25).round() as u32;
-        self.trans_len = (BASE_TRANSITION_TICKS + extra).min(MAX_TRANSITION_TICKS);
+        self.trans_len = (base_ticks + extra).min(MAX_TRANSITION_TICKS);
         self.trans_ticks = 0;
         self.morph_kind = kind;
         self.outgoing_mode = live_outgoing;
@@ -1253,7 +1261,7 @@ impl KoiPond {
                     (0.24 * dst_aft).min(0.28 * d_sec)
                 }
                 MorphKind::Split => 0.14 * d_sec * aft,
-                MorphKind::General => 0.16 * d_sec * aft,
+                MorphKind::Disperse => 0.22 * d_sec * noise_hash(i as u32 + 173),
             };
 
             let span = (d_sec - delay).max(DT);
@@ -1327,17 +1335,27 @@ impl KoiPond {
                         nz = mix(from.z, to.z, e) + (4.0 / 48.0) * w;
                     }
                 }
-                MorphKind::General => {
-                    // Shared bow along the local normal: 8% of travel capped at 10 HUD px.
-                    let bow = (0.08 * dist).min(10.0);
+                MorphKind::Disperse => {
+                    // Devs-style particle dispersion and reformation: grains peel off on a staggered
+                    // clock, scatter along golden-angle vectors with signed tangential swirl into a
+                    // luminous dust cloud, and gather smoothly into the incoming silhouette.
+                    let env = (std::f64::consts::PI * e).sin();
+                    let s_var = noise_hash(i as u32 + 311);
+                    let spin = if (i & 1) == 0 { 1.0 } else { -1.0 };
+                    let g_ang = (i as f64) * 2.399_963_229_728_653 + 0.65 * spin * e;
+                    let scatter_r = (11.0 + 25.0 * s_var * s_var) * env;
+                    let curl_amp = (0.24 * dist).clamp(6.0, 22.0) * (0.45 + 0.55 * s_var) * spin * env;
                     let (bx, by) = if dist > 1e-3 {
-                        (-dy / dist * bow, dx / dist * bow)
+                        (-dy / dist * curl_amp, dx / dist * curl_amp)
                     } else {
                         (0.0, 0.0)
                     };
-                    nx = mix(from.x, to.x, e) + w * bx;
-                    ny = mix(from.y, to.y, e) + w * by;
-                    nz = mix(from.z, to.z, e);
+                    nx = mix(from.x, to.x, e) + scatter_r * g_ang.cos() + bx;
+                    ny = mix(from.y, to.y, e) + scatter_r * g_ang.sin() + by;
+                    nz = mix(from.z, to.z, e) + 0.14 * (s_var - 0.5) * env;
+                    let dust_lift = 0.36 * to.d * env * (0.45 + 0.55 * s_var);
+                    d_blend = mix(from.d, to.d, e) * (1.0 - 0.24 * env * (1.0 - s_var))
+                        + dust_lift * (1.0 - sat(from.d * 3.0) * 0.72);
                 }
             }
 
