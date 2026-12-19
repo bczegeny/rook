@@ -41,20 +41,30 @@ thread_local! {
     static FOLLOW: Cell<bool> = const { Cell::new(false) };
     static CURSOR: Cell<HCURSOR> = Cell::default();
     static ANSWER: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OUTSIDE_DOWN: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     static DISMISS: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(windows)]
 unsafe extern "system" fn outside_click(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if code == HC_ACTION as i32 && matches!(wp.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN) {
-            let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
-            if ANSWER.with(|cell| {
-                cell.try_borrow().is_ok_and(|rects| {
-                    !rects.is_empty() && !rects.iter().any(|&rect| contains(rect, pt.x, pt.y))
-                })
-            }) {
-                DISMISS.set(true);
+        if code == HC_ACTION as i32 {
+            let msg = wp.0 as u32;
+            if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP {
+                let pt = (*(lp.0 as *const MSLLHOOKSTRUCT)).pt;
+                let outside = ANSWER.with(|cell| {
+                    cell.try_borrow().is_ok_and(|rects| {
+                        !rects.is_empty() && !rects.iter().any(|&rect| contains(rect, pt.x, pt.y))
+                    })
+                });
+                if msg == WM_LBUTTONDOWN {
+                    OUTSIDE_DOWN.set(if outside { Some((pt.x, pt.y)) } else { None });
+                } else if let Some((x0, y0)) = OUTSIDE_DOWN.replace(None)
+                    && outside
+                    && f64::from(pt.x - x0).hypot(f64::from(pt.y - y0)) < 8.0
+                {
+                    DISMISS.set(true);
+                }
             }
         }
         CallNextHookEx(None, code, wp, lp)
@@ -600,6 +610,7 @@ impl Panel {
             if !watching {
                 // Owned<HHOOK> calls UnhookWindowsHookEx here and on every shutdown path.
                 self.answer_hook = None;
+                OUTSIDE_DOWN.set(None);
                 DISMISS.set(false);
             } else if self.answer_hook.is_none() {
                 let module = GetModuleHandleW(None)?.into();

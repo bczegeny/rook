@@ -1057,7 +1057,7 @@ class Host:
         self.session = str(uuid.uuid4()).upper()
         self.revision = self.rx = self.ry = self.min_width = self.min_height = 0
         self.desired = self.current = self.companion_name = self.companion_home = ""
-        self.companion = self.hold = self.follow = self.outside = None
+        self.companion = self.hold = self.follow = self.outside = self._outside_down = None
         self.dust = self.hero_bg = self.tap = self.quick = self.panel = self.web = None
         self.mouse_cache = self.hover_pos = None
         self.hits_version = 0
@@ -1320,11 +1320,23 @@ class Host:
         if not watch and self.outside:
             A.NSEvent.removeMonitor_(self.outside)
             self.outside = None
+            self._outside_down = None
         elif watch and not self.outside:
+            self._outside_down = None
             def clicked(event):
-                if not self.drag.token:
-                    self.js("window.rookPresenceHost?.closeAnswer()")
-            mask = A.NSEventMaskLeftMouseDown | A.NSEventMaskRightMouseDown
+                if self.drag.token:
+                    self._outside_down = None
+                    return
+                ev_type = event.type()
+                loc = A.NSEvent.mouseLocation()
+                if ev_type == A.NSEventTypeLeftMouseDown:
+                    self._outside_down = (float(loc.x), float(loc.y))
+                elif ev_type == A.NSEventTypeLeftMouseUp:
+                    down = self._outside_down
+                    self._outside_down = None
+                    if down is not None and math.hypot(float(loc.x) - down[0], float(loc.y) - down[1]) < 8.0:
+                        self.js("window.rookPresenceHost?.closeAnswer()")
+            mask = A.NSEventMaskLeftMouseDown | A.NSEventMaskLeftMouseUp
             self.outside = A.NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(mask, clicked)
 
     def mouse_targets(self):

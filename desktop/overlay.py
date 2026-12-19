@@ -16,7 +16,7 @@ Protocol, stdin (one JSON object per line):
     last-answer panel, and so does a click on the resting loop, which keeps the last
     answer until the next one arrives. The panel is a terminal-style window of its own:
     its text can be selected and copied, each code block has a copy control, it can be
-    dragged by its header, and closed with an outside click on Hyprland. A link opens in the default browser.
+    dragged by its header, and closed with a clean outside left-click (never a right-click or drag) on Hyprland. A link opens in the default browser.
     The panel keeps the last ANSWER_HISTORY answers, and the arrows in its header step through them.
     {"answers": ["oldest", ..., "newest"]} seeds that history, as the companion does at start.
     {"draft": "the words"} gives a typed message Rook did not send back to the box at the panel's foot, before any
@@ -2773,12 +2773,13 @@ def _quick_bind(chord, instance, suppressed=False):
 
 
 # Each Lua handle removes just its own binding, even when the owner bound the same button.
+# Only plain left-click (mouse:272) press+release is watched so right-clicks, other buttons, and drags never dismiss.
 ANSWER_UNBIND = ('/eval for _, b in pairs(rook_answer_clicks or {}) do b:remove() end rook_answer_clicks = nil')
-ANSWER_BIND = (ANSWER_UNBIND + ' local function press() local pos = hl.get_cursor_pos() '
-               'hl.dispatch(hl.dsp.event("rook-click " .. pos.x .. " " .. pos.y)) end '
+ANSWER_BIND = (ANSWER_UNBIND + ' local function emit(kind) local pos = hl.get_cursor_pos() '
+               'hl.dispatch(hl.dsp.event(kind .. " " .. pos.x .. " " .. pos.y)) end '
                'rook_answer_clicks = {} '
-               'for _, key in ipairs({"mouse:272", "mouse:273"}) do '
-               'rook_answer_clicks[key] = hl.bind(key, press, { non_consuming = true }) end')
+               'rook_answer_clicks.down = assert(hl.bind("mouse:272", function() emit("rook-click-down") end, { non_consuming = true })) '
+               'rook_answer_clicks.up = assert(hl.bind("mouse:272", function() emit("rook-click-up") end, { non_consuming = true, release = true }))')
 
 
 def _classic_clicks(enable):
@@ -2787,16 +2788,20 @@ def _classic_clicks(enable):
     binds = _hypr_socket("j/binds")
     if not isinstance(binds, list):
         return
-    for key in ("mouse:272", "mouse:273"):
-        matches = [b for b in binds if b.get("modmask") == 160 and b.get("key") == key]
-        if enable and not matches:
-            _hypr_socket(f"/keyword bindni MOD3 MOD5,{key},event,rook-click-{os.getpid()}", raw=True)
-        elif not enable and len(matches) == 1 and matches[0].get("dispatcher") == "event" and (
-                matches[0].get("arg") == f"rook-click-{os.getpid()}"):
-            _hypr_socket(f"/keyword unbind MOD3 MOD5,{key}", raw=True)
+    key = "mouse:272"
+    down_ev = f"rook-click-down-{os.getpid()}"
+    up_ev = f"rook-click-up-{os.getpid()}"
+    matches = [b for b in binds if b.get("modmask") == 160 and b.get("key") == key]
+    if enable and not matches:
+        _hypr_socket(f"/keyword bindni MOD3 MOD5,{key},event,{down_ev}", raw=True)
+        _hypr_socket(f"/keyword bindrni MOD3 MOD5,{key},event,{up_ev}", raw=True)
+    elif not enable and matches and all(
+            b.get("dispatcher") == "event" and b.get("arg") in (down_ev, up_ev) for b in matches):
+        _hypr_socket(f"/keyword unbind MOD3 MOD5,{key}", raw=True)
 
 
 def _answer_clicks(overlay, enable):
+    overlay._answer_click_down = None
     if enable:
         if getattr(overlay, "_focus_sock", None) is None or getattr(overlay, "rail_open", False):
             return
@@ -13383,6 +13388,7 @@ class Overlay(Gtk.Application):
         self.outbox = []  # (text, pasted) for each message sent while an image in it was still being saved.
         self._answer_size = None  # ((answer, width), content height), so dragging does not lay the answer out again.
         self._answer_xy = (0, 0)
+        self._answer_click_down = None
         self.panel_pos = None  # Where the owner dragged the panel, kept until the panel closes.
         self._drag = None
         self.bounds = None
@@ -16364,36 +16370,71 @@ class Overlay(Gtk.Application):
             elif self._quick_key and line == f"custom>>rook-quick-{self._instance}".encode():
                 if not self._quick_game:
                     self._emit({"event": "quick_key"})
-            elif self.answer_open and line.startswith(b"custom>>rook-click "):
+            elif self.answer_open and line.startswith((b"custom>>rook-click-down ", b"custom>>rook-click-up ")):
+                parts = line.split()
+                if len(parts) != 3:
+                    continue
                 try:
-                    x, y = map(float, line.split()[1:])
+                    x, y = float(parts[1]), float(parts[2])
                 except ValueError:
                     continue
                 if math.isfinite(x) and math.isfinite(y):
-                    self._answer_press(x, y)
+                    if parts[0] == b"custom>>rook-click-down":
+                        self._answer_press(x, y)
+                    else:
+                        self._answer_release(x, y)
             elif (self.answer_open and not self.rail_open and getattr(self, "_classic_clicks", False)
-                  and line == f"custom>>rook-click-{os.getpid()}".encode()):
-                # Classic events carry no coordinates. Wayland keeps the press surface throughout a drag.
-                pointer = self.win.get_display().get_default_seat().get_pointer()
-                if pointer and pointer.get_surface_at_position()[0] is None:
-                    self._close_answer()
+                  and line in (f"custom>>rook-click-down-{os.getpid()}".encode(),
+                               f"custom>>rook-click-up-{os.getpid()}".encode())):
+                is_down = line.startswith(b"custom>>rook-click-down-")
+                pos = _hypr_socket("j/cursorpos")
+                if (isinstance(pos, dict) and isinstance(pos.get("x"), (int, float))
+                        and isinstance(pos.get("y"), (int, float))
+                        and math.isfinite(pos["x"]) and math.isfinite(pos["y"])):
+                    if is_down:
+                        self._answer_press(float(pos["x"]), float(pos["y"]))
+                    else:
+                        self._answer_release(float(pos["x"]), float(pos["y"]))
+                else:
+                    # Fallback when cursorpos is unavailable: require both press and release off Rook's surface.
+                    pointer = self.win.get_display().get_default_seat().get_pointer()
+                    off_surface = bool(pointer and pointer.get_surface_at_position()[0] is None)
+                    if is_down:
+                        self._answer_click_down = ("classic",) if off_surface else None
+                    else:
+                        was_down = getattr(self, "_answer_click_down", None) == ("classic",)
+                        self._answer_click_down = None
+                        if was_down and off_surface:
+                            self._close_answer()
         return True
 
-    def _answer_press(self, x, y):
+    def _point_outside_answer(self, x, y):
         if self.monitor is None or self.left is None:
-            return
+            return False
         monitors = _hypr_socket("j/monitors")
         if not isinstance(monitors, list):
-            return
+            return False
         mon = next((m for m in monitors if m.get("name") == self.monitor.get_connector()), None)
         if not mon:
-            return
+            return False
         # Layer margins count from the space left by exclusive bars. A fan widens a centred window equally.
         rl, rt = (mon.get("reserved") or [0, 0])[:2]
         origin = mon["x"] + rl, mon["y"] + rt
         left = self.left - (self.win.get_width() - WIDTH) // 2 if self._centred else self.left
         frame = (*self._answer_xy, self.answer_win.get_width(), self.answer_win.get_height())
-        if _outside_answer(x, y, self.rail_open, origin, frame, (left, self.top), [] if self._quick else self._input_rects()):
+        return _outside_answer(x, y, self.rail_open, origin, frame, (left, self.top),
+                               [] if self._quick else self._input_rects())
+
+    def _answer_press(self, x, y):
+        # Record outside left-button press; never dismiss on press-down so drags stay open.
+        self._answer_click_down = (x, y) if self._point_outside_answer(x, y) else None
+
+    def _answer_release(self, x, y):
+        down = getattr(self, "_answer_click_down", None)
+        self._answer_click_down = None
+        if not (isinstance(down, tuple) and len(down) == 2):
+            return
+        if math.hypot(x - down[0], y - down[1]) < DRAG_START and self._point_outside_answer(x, y):
             self._close_answer()
 
     def _follow(self, name, why):
@@ -16788,8 +16829,6 @@ class Overlay(Gtk.Application):
         focus_changed = game != self.game_focused
         float_changed = fs != getattr(self, "game_fullscreen", False) or mon != getattr(self, "game_monitor", None)
         if focus_changed or float_changed:
-            if not game and focus_changed:
-                self._close_answer()
             self.game_focused = game
             self.game_fullscreen = fs
             self.game_monitor = mon
@@ -20547,6 +20586,64 @@ def _check_placement():
     assert not _outside_answer(-1115, 61, False, *regions)
     assert _outside_answer(-1320, 112, False, *regions)
     assert not _outside_answer(10, 10, True, *regions)
+
+    # Answer-card dismissal watches only plain left-click (mouse:272) press+release, never right-click or drags.
+    assert 'hl.bind("mouse:272"' in ANSWER_BIND and "release = true" in ANSWER_BIND
+    assert "mouse:273" not in ANSWER_BIND and "mouse:274" not in ANSWER_BIND
+    classic_calls = []
+    fake_binds = []
+    def fake_classic_hypr(req, raw=False):
+        classic_calls.append(req)
+        if req == "j/binds":
+            return list(fake_binds)
+        if req.startswith("/keyword bindni "):
+            fake_binds.append({"modmask": 160, "key": "mouse:272", "dispatcher": "event", "arg": req.rsplit(",", 1)[1]})
+        elif req.startswith("/keyword bindrni "):
+            fake_binds.append({"modmask": 160, "key": "mouse:272", "dispatcher": "event", "arg": req.rsplit(",", 1)[1]})
+        elif req.startswith("/keyword unbind "):
+            fake_binds.clear()
+        return "ok"
+    with patch.dict(globals(), _hypr_socket=fake_classic_hypr):
+        _classic_clicks(True)
+        assert len(fake_binds) == 2 and all(b["key"] == "mouse:272" for b in fake_binds)
+        assert all("mouse:273" not in c for c in classic_calls)
+        _classic_clicks(False)
+        assert fake_binds == []
+
+    # Verify press-down, drag outside, inside-to-outside drag, and clean single left-click release behavior.
+    closed_count = []
+    card_probe = types.SimpleNamespace(
+        monitor=types.SimpleNamespace(get_connector=lambda: "DP-1"),
+        left=800, top=20, _centred=False, rail_open=False, _quick=False,
+        _answer_xy=(100, 80), _answer_click_down=None,
+        win=types.SimpleNamespace(get_width=lambda: WIDTH),
+        answer_win=types.SimpleNamespace(get_width=lambda: 500, get_height=lambda: 300),
+        _input_rects=lambda: [(5, 9, 30, 40)],
+        _close_answer=lambda: closed_count.append(1),
+    )
+    card_probe._point_outside_answer = lambda x, y: Overlay._point_outside_answer(card_probe, x, y)
+    card_probe._answer_press = lambda x, y: Overlay._answer_press(card_probe, x, y)
+    card_probe._answer_release = lambda x, y: Overlay._answer_release(card_probe, x, y)
+    with patch.dict(globals(), _hypr_socket=lambda req, raw=False: [{"name": "DP-1", "x": 0, "y": 0, "reserved": [0, 32]}]):
+        # Press-down outside must NOT dismiss immediately.
+        card_probe._answer_press(700, 120)
+        assert not closed_count
+        # Dragging outside (>= DRAG_START) must NOT dismiss on release.
+        card_probe._answer_release(700 + DRAG_START + 24, 120)
+        assert not closed_count
+        # Press inside card + release outside must NOT dismiss.
+        card_probe._answer_press(200, 180)
+        card_probe._answer_release(700, 180)
+        assert not closed_count
+        # Press outside + release inside card must NOT dismiss.
+        card_probe._answer_press(98, 180)
+        card_probe._answer_release(101, 180)
+        assert not closed_count
+        # Clean single left-click outside (travel < DRAG_START) MUST dismiss on release.
+        card_probe._answer_press(700, 120)
+        assert not closed_count
+        card_probe._answer_release(702, 121)
+        assert len(closed_count) == 1
 
     class _FakeMon:
         def __init__(self, name):

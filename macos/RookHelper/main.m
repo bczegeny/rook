@@ -626,6 +626,8 @@ static NSPoint screenPoint(NSEvent *event) {
 @property (nonatomic, assign) BOOL atRest;
 @property (nonatomic, assign) BOOL panelOpen;
 @property (nonatomic, strong) id outsideMonitor;
+@property (nonatomic, assign) BOOL hasOutsideDown;
+@property (nonatomic, assign) NSPoint outsideDown;
 @property (nonatomic, assign) BOOL spatialDragging, spatialInFlight, finishing, settling;
 @property (nonatomic, copy) NSString *dragToken;
 @property (nonatomic, copy) NSDictionary *dragOrigin, *pendingSample, *overlayHoldScreen;
@@ -1014,14 +1016,30 @@ static NSInteger dockWidth(NSDictionary *command, NSRect area) {
     if (!watch && self.outsideMonitor) {
         [NSEvent removeMonitor:self.outsideMonitor];
         self.outsideMonitor = nil;
+        self.hasOutsideDown = NO;
     } else if (watch && !self.outsideMonitor) {
+        self.hasOutsideDown = NO;
         __weak typeof(self) weakSelf = self;
         // AppKit delivers global events on the main thread, only for clicks sent to other apps.
-        self.outsideMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
+        // Watch only left-click press+release so right-clicks and drags never dismiss the answer card.
+        self.outsideMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp)
             handler:^(NSEvent *event) {
-                (void)event;
-                if (weakSelf.spatialDragging) return;
-                [weakSelf.webView evaluateJavaScript:@"window.rookPresenceHost?.closeAnswer()" completionHandler:nil];
+                if (weakSelf.spatialDragging) {
+                    weakSelf.hasOutsideDown = NO;
+                    return;
+                }
+                NSPoint loc = [NSEvent mouseLocation];
+                if (event.type == NSEventTypeLeftMouseDown) {
+                    weakSelf.outsideDown = loc;
+                    weakSelf.hasOutsideDown = YES;
+                } else if (event.type == NSEventTypeLeftMouseUp) {
+                    BOOL hadDown = weakSelf.hasOutsideDown;
+                    NSPoint down = weakSelf.outsideDown;
+                    weakSelf.hasOutsideDown = NO;
+                    if (hadDown && hypot(loc.x - down.x, loc.y - down.y) < 8.0) {
+                        [weakSelf.webView evaluateJavaScript:@"window.rookPresenceHost?.closeAnswer()" completionHandler:nil];
+                    }
+                }
             }];
     }
 }
