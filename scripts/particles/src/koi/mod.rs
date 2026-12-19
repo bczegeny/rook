@@ -809,13 +809,25 @@ impl KoiPond {
             self.handoff_form_triggered = true;
         }
 
-        // Seamless Listening -> Transcribing -> Inward Dive finale on the shared L1 clock.
-        // Only dive when moving from Listening/Transcribing into active Thinking/Speaking/ActiveCurrent;
-        // returning directly to Idle uses the volume-preserving ListenToRest glide!
+        // Seamless Listening -> Transcribing -> Swim-to-Center Dive finale:
+        // Leaving Transcribing into any target (including Idle) or leaving Listening into an active
+        // reply/thinking state triggers the signature swim-to-center spiral dive and surface splash.
+        let dive_from_transcribing = self.mode == HeroMode::Transcribing
+            && matches!(
+                requested,
+                HeroMode::Thinking(_)
+                    | HeroMode::Speaking
+                    | HeroMode::ActiveCurrent
+                    | HeroMode::Result
+                    | HeroMode::Idle
+            );
         let dive_friendly_target = matches!(
             requested,
-            HeroMode::Thinking(_) | HeroMode::Speaking | HeroMode::ActiveCurrent | HeroMode::Result
-        );
+            HeroMode::Thinking(_)
+                | HeroMode::Speaking
+                | HeroMode::ActiveCurrent
+                | HeroMode::Result
+        ) || (self.mode == HeroMode::ListenDive && requested == HeroMode::Idle);
         let effective = if self.hero_flight.is_some() {
             self.listen.cancel_dive();
             HeroMode::Handoff
@@ -829,8 +841,8 @@ impl KoiPond {
                 self.listen.cancel_dive();
                 requested
             }
-        } else if matches!(self.mode, HeroMode::Listening | HeroMode::Transcribing)
-            && dive_friendly_target
+        } else if (dive_from_transcribing
+            || (self.mode == HeroMode::Listening && dive_friendly_target))
             && !reduced_motion
         {
             self.listen.start_dive();

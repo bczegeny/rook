@@ -812,7 +812,7 @@ impl Engine {
                     self.presence.is_quiet(),
                     self.reduced_motion,
                     self.time.raw_level(),
-                    self.presence.voice_level(),
+                    self.presence.voice_level().max(self.time.live_mic_level()),
                     self.rest_y,
                     self.presence.form_y,
                     carry,

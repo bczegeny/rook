@@ -2987,3 +2987,143 @@ fn devs_inbound_report_comet_preserves_planet_in_overlay_and_peek() {
         "Peek must also launch an inbound comet on report"
     );
 }
+
+#[test]
+fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
+    let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
+    let hero_rows = |h: &EngineHandle| -> Vec<[f32; 12]> {
+        let raw = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&raw)[..crate::koi::common::COUNT].to_vec()
+    };
+
+    // Enter Listening and settle out of Rest->Listen morph.
+    h.command(br#"{"cmd":"state","state":"listening"}"#).unwrap();
+    for _ in 0..55 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+
+    // 1. Calm poise (no excessive vertical bobbing) over 3 seconds (180 ticks).
+    let mut min_body_y = f32::INFINITY;
+    let mut max_body_y = f32::NEG_INFINITY;
+    for _ in 0..180 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let rows = hero_rows(&h);
+        let (mut sum_y, mut n) = (0.0_f32, 0.0_f32);
+        for (i, r) in rows.iter().enumerate() {
+            if crate::koi::listen::is_l1_body_slot(i) && r[2] > 0.02 {
+                sum_y += r[1];
+                n += 1.0;
+            }
+        }
+        let cy = sum_y / n.max(1.0);
+        min_body_y = min_body_y.min(cy);
+        max_body_y = max_body_y.max(cy);
+    }
+    let bob_span = max_body_y - min_body_y;
+    assert!(
+        bob_span < 5.5,
+        "listening koi vertical bobbing must stay calm and poised (span={bob_span:.2} px)"
+    );
+
+    // 2. Measure silent baseline ripples (centered on koi, both left & right sides lit).
+    let silent = hero_rows(&h);
+    let measure = |rows: &[[f32; 12]]| -> (f32, f32, f32, f32, f32, f32, usize, usize) {
+        let (mut bx, mut by, mut bn) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut rx, mut ry, mut rw, mut rr, mut rn) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut left_lit, mut right_lit) = (0usize, 0usize);
+        for (i, r) in rows.iter().enumerate() {
+            if crate::koi::listen::is_l1_body_slot(i) {
+                if r[2] > 0.02 {
+                    bx += r[0];
+                    by += r[1];
+                    bn += 1.0;
+                }
+            } else {
+                rx += r[0] * r[2];
+                ry += r[1] * r[2];
+                rw += r[2];
+                rr += r[0].hypot(r[1]);
+                rn += 1.0;
+                if r[2] > 0.02 {
+                    if r[0] < -10.0 {
+                        left_lit += 1;
+                    } else if r[0] > 10.0 {
+                        right_lit += 1;
+                    }
+                }
+            }
+        }
+        let bcx = bx / bn.max(1.0);
+        let bcy = by / bn.max(1.0);
+        let rcx = rx / rw.max(1e-4);
+        let rcy = ry / rw.max(1e-4);
+        (bcx, bcy, rcx, rcy, rw, rr / rn.max(1.0), left_lit, right_lit)
+    };
+    let (bcx, bcy, rcx, rcy, silent_energy, silent_r, left_lit, right_lit) = measure(&silent);
+    assert!(
+        (rcx - bcx).abs() < 8.0 && (rcy - bcy).abs() < 8.0,
+        "listening ripples must stay centered on the koi (koi=({bcx:.1},{bcy:.1}), rings=({rcx:.1},{rcy:.1}))"
+    );
+    assert!(
+        left_lit > 60 && right_lit > 60,
+        "centered ripples must illuminate both sides of the koi (left={left_lit}, right={right_lit})"
+    );
+
+    // 3. Live voice amplitude (including 2-tick frames!) must unmistakably brighten and expand ripples.
+    for k in 0..24 {
+        if k % 2 == 0 {
+            h.command(br#"{"cmd":"mic_rms","value":0.14}"#).unwrap();
+        }
+        // Step with 2*DT occasionally to verify multi-step frames never drop mic samples.
+        let step_dt = if k % 3 == 0 { DT * 2.0 } else { DT };
+        assert!(h.tick(step_dt, None, 1., 384., 224.));
+    }
+    let loud = hero_rows(&h);
+    let (_, _, _, _, loud_energy, loud_r, _, _) = measure(&loud);
+    assert!(
+        loud_energy > silent_energy * 2.0,
+        "listening ripples must visibly brighten with voice (silent={silent_energy:.1}, loud={loud_energy:.1})"
+    );
+    assert!(
+        loud_r > silent_r + 2.5,
+        "listening ripples must visibly expand outward with voice (silent_r={silent_r:.2}, loud_r={loud_r:.2})"
+    );
+
+    // 4. Transcribing orbit -> swim-to-center dive when transcribing finishes.
+    h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
+    for _ in 0..35 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+    }
+    h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
+    let mut peak_center_splash = 0.0_f32;
+    let mut min_dive_dist = f32::INFINITY;
+    for _ in 0..46 {
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let rows = hero_rows(&h);
+        let (mut bx, mut by, mut bn) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut center_ring = 0.0_f32;
+        for (i, r) in rows.iter().enumerate() {
+            if crate::koi::listen::is_l1_body_slot(i) {
+                bx += r[0] * r[2];
+                by += r[1] * r[2];
+                bn += r[2];
+            } else if r[0].hypot(r[1]) < 22.0 {
+                center_ring += r[2];
+            }
+        }
+        if bn > 1.0 {
+            min_dive_dist = min_dive_dist.min((bx / bn).hypot(by / bn));
+        }
+        peak_center_splash = peak_center_splash.max(center_ring);
+    }
+    assert!(
+        min_dive_dist < 14.0,
+        "koi must swim cleanly into the center during the transcribing dive (min_dist={min_dive_dist:.2})"
+    );
+    assert!(
+        peak_center_splash > 15.0,
+        "transcribing dive must produce a clear golden center splash (peak={peak_center_splash:.1})"
+    );
+}

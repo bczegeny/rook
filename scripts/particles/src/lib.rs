@@ -45,6 +45,10 @@ pub struct Timeline {
     voice_end: u64,
     floor: f32,
     peak: f32,
+    koi_rms: f32,
+    koi_rms_end: u64,
+    koi_floor: f32,
+    koi_peak: f32,
 }
 
 impl Timeline {
@@ -64,6 +68,10 @@ impl Timeline {
             voice_end: 0,
             floor: 1.,
             peak: 0.,
+            koi_rms: 0.,
+            koi_rms_end: 0,
+            koi_floor: 0.004,
+            koi_peak: 0.04,
         }
     }
 
@@ -71,7 +79,40 @@ impl Timeline {
         (self.tick + 17 == self.voice_end).then_some(self.voice)
     }
 
+    /// Continuous live microphone/voice level for Koi Pond across multi-step frames,
+    /// quiet laptop mics, and first-frame speech (keeps Devs Timeline::mic untouched).
+    pub fn live_mic_level(&self) -> f32 {
+        let std_lvl = if self.tick < self.voice_end {
+            self.voice
+        } else {
+            0.0
+        };
+        let rms_lvl = if self.tick < self.koi_rms_end {
+            let rms = self.koi_rms;
+            if rms < 0.005 {
+                0.0
+            } else {
+                let norm = (rms - self.koi_floor).max(0.0)
+                    / (self.koi_peak - self.koi_floor).max(0.012);
+                norm.clamp(0.0, 1.0).powf(0.55)
+            }
+        } else {
+            0.0
+        };
+        std_lvl.max(rms_lvl)
+    }
+
     pub fn mic(&mut self, rms: f32) {
+        // Track Koi-only sensitive auto-range so speech on frame 1 or quieter mics still reacts clearly.
+        self.koi_rms = rms;
+        self.koi_rms_end = self.tick + 18;
+        if rms < 0.012 {
+            self.koi_floor = self.koi_floor + (rms - self.koi_floor) * 0.08;
+        }
+        self.koi_peak = rms
+            .max(self.koi_floor + 0.018)
+            .max(self.koi_floor + (self.koi_peak - self.koi_floor) * 0.992);
+
         self.floor = self.floor.min(rms);
         self.peak = rms.max(self.floor + (self.peak - self.floor) * 0.994);
         let normalized = (rms - self.floor) / (self.peak - self.floor).max(0.003);
