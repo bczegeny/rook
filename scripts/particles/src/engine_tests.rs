@@ -3068,14 +3068,14 @@ fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
     let (bcx, bcy, rcx, rcy, silent_energy, silent_r, left_lit, right_lit) = measure(&silent);
     assert!(
         (rcx - bcx).abs() < 8.0 && (rcy - bcy).abs() < 8.0,
-        "listening ripples must stay centered on the koi (koi=({bcx:.1},{bcy:.1}), rings=({rcx:.1},{rcy:.1}))"
+        "Option B caustic field must stay centered on the koi (koi=({bcx:.1},{bcy:.1}), caustics=({rcx:.1},{rcy:.1}))"
     );
     assert!(
-        left_lit > 60 && right_lit > 60,
-        "centered ripples must illuminate both sides of the koi (left={left_lit}, right={right_lit})"
+        left_lit >= 10 && right_lit >= 10,
+        "Option B moonlit caustic baseline must softly balance both sides of the koi (left={left_lit}, right={right_lit})"
     );
 
-    // 3. Live voice amplitude (including 2-tick frames!) must unmistakably brighten and expand ripples.
+    // 3. Live voice amplitude (including 2-tick frames!) must unmistakably light up the caustic network on both sides.
     for k in 0..24 {
         if k % 2 == 0 {
             h.command(br#"{"cmd":"mic_rms","value":0.14}"#).unwrap();
@@ -3085,25 +3085,37 @@ fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
         assert!(h.tick(step_dt, None, 1., 384., 224.));
     }
     let loud = hero_rows(&h);
-    let (_, _, _, _, loud_energy, loud_r, _, _) = measure(&loud);
+    let (_, _, _, _, loud_energy, loud_r, loud_left, loud_right) = measure(&loud);
     assert!(
-        loud_energy > silent_energy * 2.0,
-        "listening ripples must visibly brighten with voice (silent={silent_energy:.1}, loud={loud_energy:.1})"
+        loud_energy > silent_energy * 4.0,
+        "Option B caustic field must visibly brighten with voice (silent={silent_energy:.1}, loud={loud_energy:.1})"
     );
     assert!(
-        loud_r > silent_r + 2.5,
-        "listening ripples must visibly expand outward with voice (silent_r={silent_r:.2}, loud_r={loud_r:.2})"
+        loud_left > 80 && loud_right > 80,
+        "voice must illuminate refracted caustic veins across both sides (left={loud_left}, right={loud_right})"
+    );
+    assert!(
+        loud_r > silent_r + 1.0,
+        "voice must visibly swell the caustic field outward (silent_r={silent_r:.2}, loud_r={loud_r:.2})"
     );
 
-    // 4. Transcribing orbit -> swim-to-center dive when transcribing finishes.
+    // 4. End-of-listening caustic swirl around the fish during Transcribing -> seamless downward dive.
     h.command(br#"{"cmd":"state","state":"transcribing"}"#).unwrap();
-    for _ in 0..35 {
+    let mut peak_swirl_energy = 0.0_f32;
+    for _ in 0..28 {
         assert!(h.tick(DT, None, 1., 384., 224.));
+        let (_, _, _, _, w_energy, _, _, _) = measure(&hero_rows(&h));
+        peak_swirl_energy = peak_swirl_energy.max(w_energy);
     }
+    assert!(
+        peak_swirl_energy > silent_energy * 2.0,
+        "ending Listening into Transcribing must bloom the Option B caustic swirl around the fish (peak={peak_swirl_energy:.1}, silent={silent_energy:.1})"
+    );
     h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
-    let mut peak_center_splash = 0.0_f32;
+    let mut peak_center_crest = 0.0_f32;
     let mut min_dive_dist = f32::INFINITY;
-    for _ in 0..46 {
+    let mut min_body_energy = f32::INFINITY;
+    for _ in 0..64 {
         assert!(h.tick(DT, None, 1., 384., 224.));
         let rows = hero_rows(&h);
         let (mut bx, mut by, mut bn) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -3113,21 +3125,22 @@ fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
                 bx += r[0] * r[2];
                 by += r[1] * r[2];
                 bn += r[2];
-            } else if r[0].hypot(r[1]) < 22.0 {
+            } else if r[0].hypot(r[1]) < 32.0 {
                 center_ring += r[2];
             }
         }
+        min_body_energy = min_body_energy.min(bn);
         if bn > 1.0 {
             min_dive_dist = min_dive_dist.min((bx / bn).hypot(by / bn));
         }
-        peak_center_splash = peak_center_splash.max(center_ring);
+        peak_center_crest = peak_center_crest.max(center_ring);
     }
     assert!(
         min_dive_dist < 14.0,
-        "koi must swim cleanly into the center during the transcribing dive (min_dist={min_dive_dist:.2})"
+        "koi must swim cleanly into the center during the Option B downward dive (min_dist={min_dive_dist:.2})"
     );
     assert!(
-        peak_center_splash > 15.0,
-        "transcribing dive must produce a clear golden center splash (peak={peak_center_splash:.1})"
+        peak_center_crest > 8.0,
+        "Option B downward dive must produce the spiral swirl and entry crest (peak={peak_center_crest:.1})"
     );
 }

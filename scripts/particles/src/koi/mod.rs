@@ -891,6 +891,9 @@ impl KoiPond {
                     }
                 }
             } else if !seamless_pair {
+                if effective == HeroMode::Listening {
+                    self.listen.enter_listening();
+                }
                 self.begin_transition(
                     prev_mode,
                     effective,
@@ -1269,8 +1272,8 @@ impl KoiPond {
 
             match kind {
                 MorphKind::RestToListen | MorphKind::ListenToRest => {
-                    // Volume-preserving glide: 1,240 body scales glide in place (zero squash!),
-                    // while 552 outer scales gently dim and re-emerge as expanding acoustic water ripples.
+                    // Volume-preserving glide: 1,180 body scales glide in place (zero squash!),
+                    // while 612 outer scales gently dim and re-emerge as the Moonlit Caustic Field.
                     nx = mix(from.x, to.x, e);
                     ny = mix(from.y, to.y, e);
                     nz = mix(from.z, to.z, e);

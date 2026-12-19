@@ -1,22 +1,34 @@
-//! Poised listening koi with centered voice-reactive pond ripples, transcribing orbit,
-//! swim-to-center dive finale, and L3 banked pond current for active tool work.
+//! Option B Moonlit Caustic Field listening koi with voice-reactive refracted water veins,
+//! end-of-listening caustic swirl around the fish into the downward transcribing dive,
+//! and L3 banked pond current for active tool work.
 use super::common::*;
 use super::idle::{depth_cell, freeze, front_depth};
 use std::sync::OnceLock;
 
-pub const L1_BODY_COUNT: usize = 1240;
+pub const L1_BODY_COUNT: usize = 1180;
+const CAUSTIC_COUNT: usize = COUNT - L1_BODY_COUNT;
 const L3_BODY_COUNT: usize = 1120;
-const DIVE_TICKS: u8 = 44;
-const SPIRAL_N: usize = 256;
-const RING_COUNTS: [usize; 4] = [72, 116, 160, 204]; // sum = 552 = COUNT - L1_BODY_COUNT
-const RING_RADII: [f64; 4] = [21.0, 33.0, 46.0, 59.0];
-const POND_TILT: f64 = 0.36;
+const CURRENT_N: usize = 600;
+const TRANSCRIBE_RATE: f64 = 1.45;
+const TRANSCRIBE_HOLD_DT: f64 = 1.15;
+const TRANSCRIBE_CAP_DT: f64 = 1.38;
+const DIVE_RATE: f64 = 2.65;
+const DIVE_END_DT: f64 = 2.48;
+const DIVE_MAX_DT: f64 = 3.85;
+
+fn rand1(i: usize) -> f64 {
+    noise_hash(i as u32 + 11041)
+}
+
+fn jitter(i: usize) -> f64 {
+    rand1(i) - 0.5
+}
 
 fn eye_angle(p: V) -> f64 {
     (p.y + 3.6).atan2(p.x + 40.0)
 }
 
-// Carry the original indices through both the sampling and the donor swaps.
+// Carry the original sculpture indices through both the sampling and the donor swaps.
 fn sample<const N: usize>(k: usize) -> [usize; N] {
     use Part::*;
     let fish = &base_sculpture().fish;
@@ -81,44 +93,113 @@ fn sample<const N: usize>(k: usize) -> [usize; N] {
     slots
 }
 
+/// Best-candidate disk scatter from Designer's Option B (Moonlit Caustic Field) study.
+/// Avoids both regular lattices and tight clumps across the 612 caustic water grains.
+fn build_caustic_disk() -> [V; CAUSTIC_COUNT] {
+    let mut disk = [V::default(); CAUSTIC_COUNT];
+    for j in 0..CAUSTIC_COUNT {
+        let mut best = -1.0_f64;
+        for m in 0..24 {
+            let seed = 30000 + 24 * j + m;
+            let a = TAU * rand1(seed);
+            let r = 56.0 * rand1(seed + 20000).sqrt();
+            let p = V::new(r * a.cos(), 0.0, r * a.sin());
+            let mut d = 1e6_f64;
+            for b in 0..j {
+                d = d.min(sq(p.x - disk[b].x) + sq(p.z - disk[b].z));
+            }
+            if d > best {
+                best = d;
+                disk[j] = p;
+            }
+        }
+    }
+    disk
+}
+
 #[derive(Clone, Copy)]
-struct RingGrain {
-    ring: usize,
-    angle: f64,
-    jitter: f64,
-    seed: f64,
+struct Station {
+    p: V,
+    yaw: f64,
+    pitch: f64,
+}
+
+/// Arc-length parameterized inward spiral and downward dive path (`Current(1)` in Option B).
+struct CausticPath {
+    lens: [f64; CURRENT_N + 1],
+    start: f64,
+    sweep: f64,
+    radius: f64,
+}
+
+impl CausticPath {
+    fn new() -> Self {
+        let start = -1.16;
+        let sweep = 4.88;
+        let radius = 42.0;
+        let mut path = Self {
+            lens: [0.0; CURRENT_N + 1],
+            start,
+            sweep,
+            radius,
+        };
+        for j in 1..=CURRENT_N {
+            let a = path.at(j as f64 / CURRENT_N as f64).p;
+            let b = path.at((j - 1) as f64 / CURRENT_N as f64).p;
+            path.lens[j] = path.lens[j - 1] + (a.x - b.x).hypot(a.z - b.z);
+        }
+        path
+    }
+
+    #[inline]
+    fn at(&self, u: f64) -> Station {
+        let a = self.start + self.sweep * u;
+        let r = self.radius * (1.0 - u * u);
+        Station {
+            p: V::new(-r * a.cos(), 0.0, -r * a.sin()),
+            yaw: a + TAU * 0.25 + (2.0 * u).atan2(self.sweep * (1.0 - u * u)),
+            pitch: 0.0,
+        }
+    }
+
+    #[inline]
+    fn total_len(&self) -> f64 {
+        self.lens[CURRENT_N]
+    }
+
+    fn station(&self, s: f64) -> Station {
+        if s <= 0.0 {
+            let b = self.at(0.0);
+            let h = b.yaw;
+            let p = b.p.add(V::new(-h.cos(), 0.0, -h.sin()).scale(s));
+            return Station { p, yaw: h, pitch: 0.0 };
+        }
+        let total = self.lens[CURRENT_N];
+        if s >= total {
+            let b = self.at(1.0);
+            let d = s - total;
+            let a = (d / 23.0).min(1.1);
+            let trail = (d - 23.0 * 1.1).max(0.0);
+            let run = 23.0 * a.sin() + 7.0 * (trail * a.cos() / 7.0).tanh();
+            let depth = 23.0 * (1.0 - a.cos()) + trail * a.sin();
+            return Station {
+                p: V::new(-run * b.yaw.cos(), depth, -run * b.yaw.sin()),
+                yaw: b.yaw,
+                pitch: a,
+            };
+        }
+        let j = self.lens.partition_point(|&l| l < s).clamp(1, CURRENT_N);
+        let span = (self.lens[j] - self.lens[j - 1]).max(1e-12);
+        let u = ((j - 1) as f64 + (s - self.lens[j - 1]) / span) / CURRENT_N as f64;
+        self.at(u)
+    }
 }
 
 struct L1Model {
     slot: [usize; COUNT],
     keep: [bool; COUNT],
-    rings: [RingGrain; COUNT - L1_BODY_COUNT],
-}
-
-fn build_ring_grains() -> [RingGrain; COUNT - L1_BODY_COUNT] {
-    let mut out = [RingGrain {
-        ring: 0,
-        angle: 0.0,
-        jitter: 0.0,
-        seed: 0.0,
-    }; COUNT - L1_BODY_COUNT];
-    let mut k = 0;
-    for (ring, &count) in RING_COUNTS.iter().enumerate() {
-        for j in 0..count {
-            let angle = TAU * fract(j as f64 * 0.618_033_988_75 + ring as f64 * 0.13);
-            let v = noise_hash((k + L1_BODY_COUNT) as u32 + 17) * 2.0 - 1.0;
-            let seed = noise_hash((k + L1_BODY_COUNT) as u32 + 972);
-            out[k] = RingGrain {
-                ring,
-                angle,
-                jitter: v * v * v * 2.8,
-                seed,
-            };
-            k += 1;
-        }
-    }
-    debug_assert_eq!(k, COUNT - L1_BODY_COUNT);
-    out
+    disk: [V; CAUSTIC_COUNT],
+    path: CausticPath,
 }
 
 fn l1_model() -> &'static L1Model {
@@ -127,22 +208,27 @@ fn l1_model() -> &'static L1Model {
         let fish = &base_sculpture().fish;
         let mut slot = [0; COUNT];
         let mut keep = [false; COUNT];
-        slot[..L1_BODY_COUNT].copy_from_slice(&sample::<L1_BODY_COUNT>(0));
+        slot[..L1_BODY_COUNT].copy_from_slice(&sample::<L1_BODY_COUNT>(1));
         for &i in &slot[..L1_BODY_COUNT] {
             debug_assert!(!keep[i]);
             keep[i] = true;
         }
-        let rings = build_ring_grains();
-        // Match shed outer scales to ring angles by horizontal side so Rest <-> Listen stays compact.
+        let disk = build_caustic_disk();
+        // Match shed outer scales to caustic disk positions by horizontal side so Rest <-> Listen glides cleanly.
         let mut scales: Vec<_> = (0..COUNT).filter(|&i| !keep[i]).collect();
-        let mut ring_idx: Vec<_> = (0..COUNT - L1_BODY_COUNT).collect();
-        debug_assert_eq!(scales.len(), ring_idx.len());
+        let mut disk_idx: Vec<_> = (0..CAUSTIC_COUNT).collect();
+        debug_assert_eq!(scales.len(), disk_idx.len());
         scales.sort_by(|&a, &b| fish[a].p.x.total_cmp(&fish[b].p.x));
-        ring_idx.sort_by(|&a, &b| rings[a].angle.cos().total_cmp(&rings[b].angle.cos()));
-        for (k, i) in ring_idx.into_iter().zip(scales) {
+        disk_idx.sort_by(|&a, &b| disk[a].x.total_cmp(&disk[b].x));
+        for (k, i) in disk_idx.into_iter().zip(scales) {
             slot[L1_BODY_COUNT + k] = i;
         }
-        L1Model { slot, keep, rings }
+        L1Model {
+            slot,
+            keep,
+            disk,
+            path: CausticPath::new(),
+        }
     })
 }
 
@@ -166,117 +252,508 @@ fn integral(t: f64, duration: f64) -> f64 {
     duration * u * u * u * (1.0 - 0.5 * u) + (t - duration).max(0.0)
 }
 
-/// Inward spiral curve for the signature Transcribing -> Swim-to-Center Dive finale.
-/// Coordinates are in the horizontal pond plane (x_h, z_h):
-/// at a = 0 -> (0, +r) moving left (-1, 0), spiraling into (0, 0) and plunging downward (-z_depth).
-#[derive(Clone)]
-struct Spiral {
-    lengths: [f64; SPIRAL_N + 1],
-    radius: f64,
+/// Option B (Moonlit Caustic Field) koi pose and swim-to-dive kinematics.
+struct CausticScene<'a> {
+    path: &'a CausticPath,
+    t: f64,
+    exit_dt: f64,
+    f: f64,
+    w: f64,
+    scale: f64,
+    tilt: f64,
+    turn: f64,
+    travel: f64,
+    bank: f64,
+    camera: V,
+    origin: V,
+    shade: [V; 22],
 }
 
-impl Spiral {
-    fn new(radius: f64) -> Self {
-        let mut lengths = [0.0; SPIRAL_N + 1];
-        let mut prev = Self::point_raw(radius, 0.0);
-        for j in 1..=SPIRAL_N {
-            let next = Self::point_raw(radius, j as f64 / SPIRAL_N as f64);
-            lengths[j] = lengths[j - 1] + (next.x - prev.x).hypot(next.z - prev.z);
-            prev = next;
+impl<'a> CausticScene<'a> {
+    fn new(path: &'a CausticPath, t: f64, exit_dt: f64) -> Self {
+        let f = t * 1.35;
+        let scale = 0.82;
+        let tilt = 0.52;
+        let turn = ease(exit_dt / 0.62);
+        let cruise = path.total_len() / 1.29;
+        let travel = cruise * integral(exit_dt, 0.62)
+            + (111.0 - cruise) * integral(exit_dt - 1.60, 0.38);
+        let w = 2.6 * t + 0.32 * f.sin() + 0.061 * travel;
+        let bank = 0.05 + 0.062 * f.sin() + 0.075 * turn * (0.047 * travel).sin();
+        let mid = path.station(travel - 54.0 * scale).p;
+        let camera = mid.scale(1.0 - ramp(travel, 3.0, 86.0));
+        let mut scene = Self {
+            path,
+            t,
+            exit_dt,
+            f,
+            w,
+            scale,
+            tilt,
+            turn,
+            travel,
+            bank,
+            camera,
+            origin: V::default(),
+            shade: [V::default(); 22],
+        };
+        for i in 0..22 {
+            scene.shade[i] = scene.swim(V::new(-51.0 + i as f64 * 5.0, 0.0, 0.0));
         }
-        Self { lengths, radius }
+        scene.origin = scene.swim(V::new(-2.0, 0.0, 0.0));
+        scene
     }
 
     #[inline]
-    fn point_raw(radius: f64, q: f64) -> V {
-        let r = radius * (1.0 - q * q.sqrt());
-        let a = 2.24 * q;
-        V::new(-r * a.sin(), 0.0, r * a.cos())
+    fn station(&self, x: f64) -> Station {
+        self.path.station(self.travel - (x + 52.0) * self.scale)
     }
 
-    fn total_len(&self) -> f64 {
-        self.lengths[SPIRAL_N]
+    #[inline]
+    fn axis(&self, mut p: V, x: f64) -> V {
+        let b = self.station(x);
+        rotate(&mut p.y, &mut p.z, self.bank);
+        rotate(&mut p.x, &mut p.y, -b.pitch);
+        rotate(&mut p.x, &mut p.z, b.yaw);
+        rotate(&mut p.y, &mut p.z, -self.tilt);
+        p
     }
 
-    /// Returns `(pos_pond_3d, forward_dir_xz_unit, plunge_depth)`.
-    fn at(&self, s: f64) -> (V, (f64, f64), f64) {
-        if s <= 0.0 {
-            let a = s / self.radius;
-            let (sa, ca) = a.sin_cos();
-            return (V::new(-self.radius * sa, 0.0, self.radius * ca), (-ca, -sa), 0.0);
+    #[inline]
+    fn swim(&self, mut p: V) -> V {
+        let x = p.x;
+        let r = sq(sat((x + 24.0) / 84.0));
+        let beat = self.w - 0.072 * x;
+        let b = self.station(x);
+        p.z += r * (7.0 + 3.0 * self.turn) * beat.sin()
+            + 0.62 * (self.w + 0.6).sin() * sat((-x - 14.0) / 38.0);
+        p.y += r * (2.4 + 1.6 * self.turn) * (beat + 0.73).sin() + 0.18 * beat.sin();
+        p.x = 0.0;
+        let mut center = b.p.add(self.camera.scale(-1.0));
+        rotate(&mut center.y, &mut center.z, -self.tilt);
+        let pos = center.add(self.axis(p.scale(self.scale), x));
+        let lens = 660.0 / (660.0 - pos.z);
+        V::new(pos.x * lens, pos.y * lens, pos.z)
+    }
+
+    fn render(
+        &self,
+        model: &L1Model,
+        level_at: impl Fn(f64) -> f64,
+        state: &mut [KoiState; COUNT],
+    ) {
+        use Part::*;
+        let fish = &base_sculpture().fish;
+        let body = &model.slot[..L1_BODY_COUNT];
+
+        // 1. Koi body (1,180 grains, exact Option B posture, fin tuck, submersion fade).
+        let facing = self.axis(V::new(0.0, 0.0, 1.0), -40.0).z;
+        let head = self.station(-40.0);
+        let pitch = head.pitch;
+        let mut eyes = [V::default(); 2];
+        let mut eye_scale = [1.0_f64; 2];
+        let mut eye_light = [0.0_f64; 2];
+        for side in [-1.0_f64, 1.0_f64] {
+            let j = usize::from(side > 0.0);
+            eyes[j] = self.swim(V::new(-40.0, -4.3, side * (7.3 - 2.5 * ease(pitch))));
+            eye_scale[j] = self.scale * 660.0 / (660.0 - eyes[j].z) * pitch.cos().max(0.0).sqrt();
+            eye_light[j] = ease((side * facing + 0.22 - 0.45 * pitch) / 0.56);
         }
-        let total = self.lengths[SPIRAL_N];
-        if s >= total {
-            let d = s - total;
-            let plunge = (d * 1.38).min(115.0);
-            let r = -6.0 * (d / 10.0).tanh();
-            let (sa, ca) = 2.24_f64.sin_cos();
-            // Dive head-first straight down into the pond center (+y down in screen space, -z deep).
-            return (V::new(-r * sa, plunge * 0.52, r * ca - plunge * 0.25), (-ca, -sa), plunge);
+
+        let mut depth_grid = [-100.0_f64; 4096];
+        for &source in body {
+            let Grain {
+                mut p,
+                part,
+                power,
+                u,
+                v,
+                tone,
+            } = fish[source];
+            let x = p.x;
+            let beat = self.w - 0.077 * x;
+            match part {
+                Tail => {
+                    p.y += (p.y - 1.0)
+                        * u
+                        * (0.105 * (beat - 0.7).sin() + 0.08 * (2.0 * self.f - u).sin());
+                    p.z += u * u * 4.8 * (beat - 1.2 * u).sin();
+                    rotate(&mut p.y, &mut p.z, u * (0.19 * beat.sin() + 0.22 * self.turn));
+                }
+                Fan | Pelvic => {
+                    let side = if p.z > 0.0 { 1.0 } else { -1.0 };
+                    let e = self.w - 0.85 * u + side * 0.45;
+                    p.y += u * 2.6 * e.sin();
+                    p.x += u * 3.1 * e.cos();
+                    p.z += side * u * 4.0 * e.cos();
+                    let tuck = 0.18 + 0.72 * self.turn + 0.08 * (1.0 - facing.abs());
+                    let (wall, root) = if part == Fan {
+                        (8.5, -28.0)
+                    } else {
+                        (4.5, 0.0)
+                    };
+                    p.z = side * (wall + (side * p.z - wall).max(0.0) * (1.0 - 0.8 * tuck));
+                    p.y = 5.0 + (p.y - 5.0) * (1.0 - 0.45 * tuck);
+                    p.x += 7.0 * u * tuck - root;
+                    p.y -= 5.0;
+                    rotate(&mut p.x, &mut p.y, -0.47 * tuck);
+                    p.x += root;
+                    p.y += 5.0;
+                }
+                Dorsal => {
+                    p.y += (p.y + 11.0) * 0.12 * beat.sin();
+                    p.z += 2.2 * u * (beat - 0.6).sin();
+                }
+                Barbel => {
+                    let a = self.w - 2.0 * u + v;
+                    p.y += u * (1.32 * a.sin() + 0.66 * (self.f - u).cos());
+                    p.x += u * 0.9 * a.cos();
+                }
+                _ => {}
+            }
+            let mut pos = self.swim(p);
+            let front = self.axis(V::new(0.0, p.y, p.z), x).z;
+            let mut d = power * (0.41 + 0.85 * ease((front + 7.0) / 14.0));
+            if part == Fan {
+                d *= 1.08 - 0.32 * u * self.turn;
+            } else if part == Tail {
+                d = power * (0.59 + 0.5 * u);
+            }
+            if matches!(part, Dorsal | Arch) {
+                d *= 1.0 + 0.34 * level_at(0.003 * (x + 55.0).max(0.0));
+            }
+            d *= if sparkle(source as u32) {
+                0.59
+            } else {
+                1.13 - 0.25 * salt(source as u32)
+            };
+            if part == Eye {
+                let side_idx = usize::from(v > 0.0);
+                let c = eyes[side_idx];
+                let a = eye_angle(p);
+                let slant = 0.55 + 0.45 * facing.abs();
+                pos = if u == 1.0 {
+                    c.add(V::new(-0.73, -0.87, 2.0).scale(eye_scale[side_idx]))
+                } else {
+                    c.add(
+                        V::new(4.45 * slant * a.cos(), 4.14 * a.sin(), 0.0)
+                            .scale(eye_scale[side_idx]),
+                    )
+                };
+                d = (if u == 1.0 { 5.4 } else { 0.29 }) * eye_light[side_idx];
+            }
+            let sub_depth = match part {
+                Eye => head.p.y,
+                Barbel => self.station(-48.0).p.y,
+                _ => self.station(x).p.y,
+            };
+            d *= (-sub_depth * 0.067).exp()
+                * ramp(sub_depth, 37.0, 20.0)
+                * ramp(self.exit_dt, 2.77, 2.48);
+            let sy = 52.0 * (pos.y / 52.0).tanh();
+            let cell = depth_cell(pos.x, sy);
+            depth_grid[cell] = depth_grid[cell].max(pos.z);
+            state[source] = KoiState::simple(pos.x, sy, 0.0, 0.0, d, pos.z, tone);
         }
-        let j = self.lengths.partition_point(|&l| l < s).clamp(1, SPIRAL_N);
-        let span = (self.lengths[j] - self.lengths[j - 1]).max(1e-12);
-        let q = ((j - 1) as f64 + (s - self.lengths[j - 1]) / span) / SPIRAL_N as f64;
-        let p = Self::point_raw(self.radius, q);
-        let q2 = (q + 0.002).min(1.0);
-        let p2 = Self::point_raw(self.radius, q2);
-        let dx = p2.x - p.x;
-        let dz = p2.z - p.z;
-        let l = dx.hypot(dz).max(1e-6);
-        (p, (dx / l, dz / l), 0.0)
+
+        // 2. Moonlit Caustic Field + end-of-listening swirl around the fish + dive entry crest (612 grains).
+        let follow = ramp(self.exit_dt, 0.74, -0.08);
+        let whisper_env = ramp(self.exit_dt, 0.40, -0.10);
+        let eddy = ramp(self.exit_dt, 0.0, 0.45) * ramp(self.exit_dt, 0.94, 0.45);
+        let curl = ramp(self.exit_dt, 0.0, 2.04);
+        let gather = ramp(self.exit_dt, 1.71, 2.44);
+        let age = self.exit_dt - 2.59;
+        let spread = 1.0 - (-(age.max(0.0)) * 1.96).exp();
+
+        for j in 0..CAUSTIC_COUNT {
+            let slot_idx = model.slot[L1_BODY_COUNT + j];
+            let p = model.disk[j];
+            let a_rand = TAU * rand1(j + 1700);
+            let seed = rand1(j + 2700);
+            let h = jitter(j + 700) + jitter(j + 3700);
+            let lace = (3.0 * a_rand + self.f).sin()
+                + 0.6 * (6.0 * a_rand - 1.3 * self.f).sin()
+                + 0.28 * (13.0 * a_rand + 0.8 * self.f).sin();
+            let whisper = 0.008 * sq((4.0 * a_rand + self.f).sin()) * seed * whisper_env;
+
+            let mut x = p.x;
+            let mut z = p.z;
+            let a1 = 0.16 * x + 0.8 * (0.13 * z + self.f).sin() + self.f * 0.54;
+            let a2 = 0.14 * z + (0.13 * x - self.f * 0.72).sin() - self.f * 0.6;
+            let vein = a1.sin() + a2.cos() + 0.44 * (a1 + a2 + 0.7).sin();
+            let focus = (-sq(vein / 0.40)).exp();
+            let refraction = 2.7 * (vein * 1.7).tanh();
+            x -= refraction * (a1.cos() + 0.44 * (a1 + a2 + 0.7).cos());
+            z -= refraction * (-a2.sin() + 0.44 * (a1 + a2 + 0.7).cos());
+            let mut a = z.atan2(x);
+            let mut r = x.hypot(z);
+
+            let lag = (0.0029 * (r - 14.0) - 0.028 * vein).max(0.0);
+            let wave = level_at(lag);
+            // Organic caustic swell + exact Option B end-of-listening swirl around the fish.
+            a += curl * (2.25 - 0.03 * r);
+            r = (r + 1.25 * (a1 - a2).sin() + 3.2 * wave * (0.35 + 0.65 * focus))
+                * (1.0 - 0.62 * curl);
+            let thread = (0.5 + 0.5 * (3.0 * a + 0.19 * r - 6.0 * self.t).cos()).powi(3);
+            let y = -wave * (1.4 + 3.4 * focus) + 1.4 * a2.sin();
+            // Quiet moonlit whisper at rest; bright refracted caustic network on live voice;
+            // luminous 3-arm spiral swirl around the koi as Listening ends into the dive.
+            let mut d = whisper * 0.33
+                + (0.024 + 1.27 * focus) * (0.055 * (1.0 - curl) + wave) * (0.32 + 0.68 * seed)
+                + eddy * (0.032 + 0.34 * thread);
+
+            let cx = self.origin.x * follow * (1.0 - curl);
+            let cy = self.origin.y * follow * (1.0 - curl);
+            let mut sx = cx + r * a.cos();
+            let mut sy = cy + 0.62 * r * a.sin() + y + 1.8 * h;
+
+            // Single delicate surface entry crest ring where the tail submerges.
+            let a_disk = p.z.atan2(p.x);
+            let rim = 5.0 + 49.0 * spread + (0.64 + 1.5 * spread) * h + lace * (0.35 + spread);
+            sx = mix(sx, rim * a_disk.cos(), gather);
+            sy = mix(sy, rim * 0.36 * a_disk.sin() + h * 0.59, gather);
+
+            // Keep a crisp dark silhouette around the koi body.
+            let mut clearance = 100.0_f64;
+            for b in 0..22 {
+                let width = if b < 15 {
+                    3.0 + self.scale * koi_radius((1.0 + 5.0 * b as f64) / 76.0)
+                } else {
+                    4.0
+                };
+                clearance = clearance.min((sx - self.shade[b].x).hypot(sy - self.shade[b].y) - width);
+            }
+            d *= ease((clearance - 3.0) / 7.0) * (1.0 - gather);
+            d += ramp(age, 0.04, 0.24)
+                * ramp(age, 1.16, 0.37)
+                * (0.022 + 0.115 * sq((2.0 * a_disk + 0.7 * lace + self.f).sin()))
+                * (0.4 + 0.6 * seed)
+                * (0.72 + 0.28 * a_disk.sin());
+            d *= (if sparkle(slot_idx as u32) { 0.35 } else { 1.52 })
+                / (1.0 + 1.22 * salt(slot_idx as u32));
+
+            let tone = if (L1_BODY_COUNT + j) % 4 == 1 { 1 } else { 2 };
+            state[slot_idx] = KoiState::simple(sx, sy, 0.0, 0.0, d, -26.0, tone);
+        }
+
+        // 3. Shared depth occlusion, eye clearance, depth mapping, and micro-shimmer (`pond.cpp:440-463`).
+        for (idx, &slot_idx) in model.slot.iter().enumerate() {
+            let p = &mut state[slot_idx];
+            let is_body = idx < L1_BODY_COUNT;
+            let is_eye = is_body && fish[slot_idx].part == Eye;
+            if !is_eye {
+                let front = front_depth(&depth_grid, depth_cell(p.x, p.y));
+                p.d *= 1.0 - 0.85 * ease((front - p.z - 3.0) / 11.0);
+                for side_idx in 0..2 {
+                    let e = eyes[side_idx];
+                    let ey = 52.0 * (e.y / 52.0).tanh();
+                    let dist = (e.x - p.x).hypot(ey - p.y) / eye_scale[side_idx].max(1e-3);
+                    p.d *= 1.0 - eye_light[side_idx] * ease((5.45 - dist) / 1.4);
+                }
+            }
+            p.z = (p.z / 146.0 - 0.37).min(0.12);
+            if is_body {
+                let sub = self.station(fish[slot_idx].p.x).p.y;
+                p.z -= 0.86 * ease(sub / 22.0);
+            }
+            let a = TAU * salt(slot_idx as u32) + self.f;
+            p.x += 0.14 * a.cos();
+            p.y += 0.14 * a.sin();
+            let h = (slot_idx as u32).wrapping_mul(2_654_435_761);
+            p.d *= if h % 100 < 14 {
+                let freq = if h & 256 != 0 { 2.0 } else { 1.0 };
+                0.9 + 0.52 * (freq * self.f + TAU * salt(slot_idx as u32) * 0.25).sin()
+            } else {
+                0.95
+            };
+        }
     }
 }
 
-struct DiveContext {
-    tick: u8,
-    base_angle: f64,
-    radius: f64,
-    speed: f64,
-    hold_start: f64,
-    base_phase: f64,
-    spiral: Spiral,
+// Keep the two preceding samples so the shutter can use a centered difference.
+struct Frames {
+    previous: Box<[(f64, f64, f64)]>,
+    middle: Box<[KoiState]>,
 }
 
-struct Scene {
+impl Frames {
+    fn new(frame: &[KoiState]) -> Self {
+        Self {
+            previous: frame.iter().map(|p| (p.x, p.y, p.d)).collect(),
+            middle: Box::from(frame),
+        }
+    }
+
+    fn present(&mut self, next: &mut [KoiState], smooth_light: bool) {
+        for ((prev, mid), out) in self
+            .previous
+            .iter_mut()
+            .zip(self.middle.iter_mut())
+            .zip(next)
+        {
+            let vx = 30.0 * (out.x - prev.0);
+            let vy = 30.0 * (out.y - prev.1);
+            let shutter = 0.42_f64.min(39.0 / vx.hypot(vy).max(1.0));
+            let light = prev.2 + 2.0 * mid.d + out.d;
+            *prev = (mid.x, mid.y, mid.d);
+            std::mem::swap(out, mid);
+            out.vx = vx * shutter;
+            out.vy = vy * shutter;
+            if smooth_light {
+                out.d = 0.25 * light;
+            }
+        }
+    }
+}
+
+pub struct ListenState {
+    t_sec: f64,
+    exit_dt: f64,
+    diving: bool,
+    levels: [f64; 64],
+    tick: usize,
+    frames: Option<Frames>,
+}
+
+impl ListenState {
+    pub fn new() -> Self {
+        Self {
+            t_sec: 0.0,
+            exit_dt: 0.0,
+            diving: false,
+            levels: [0.0; 64],
+            tick: 0,
+            frames: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Prepare a fresh poised Listening session when entering from a non-listening mode.
+    pub fn enter_listening(&mut self) {
+        self.exit_dt = 0.0;
+        self.diving = false;
+        self.levels = [0.0; 64];
+        self.frames = None;
+    }
+
+    /// Begin or continue the Option B swirl-to-dive sequence from the live pose.
+    pub fn start_dive(&mut self) {
+        if self.frames.is_none() {
+            return;
+        }
+        self.diving = true;
+    }
+
+    pub fn cancel_dive(&mut self) {
+        self.diving = false;
+    }
+
+    pub fn step_dive(&mut self, reduced_motion: bool, state: &mut [KoiState; COUNT]) -> bool {
+        if reduced_motion {
+            self.still(state);
+            return true;
+        }
+        if !self.diving {
+            return true;
+        }
+        self.exit_dt = (self.exit_dt + DT * DIVE_RATE).min(DIVE_MAX_DT);
+        self.advance(0.0, state);
+        self.exit_dt >= DIVE_END_DT
+    }
+
+    pub fn step(
+        &mut self,
+        transcribing: bool,
+        mic_level: f64,
+        reduced_motion: bool,
+        state: &mut [KoiState; COUNT],
+    ) {
+        if reduced_motion {
+            self.still(state);
+            return;
+        }
+        self.diving = false;
+        if self.frames.is_none() {
+            self.render(state);
+            self.frames = Some(Frames::new(state));
+        }
+        if transcribing {
+            // Start the swirl around the fish immediately when Listening ends, and gently hold
+            // just before the downward plunge if transcription takes longer than 1.15 s.
+            if self.exit_dt < TRANSCRIBE_HOLD_DT {
+                self.exit_dt = (self.exit_dt + DT * TRANSCRIBE_RATE).min(TRANSCRIBE_HOLD_DT);
+            } else {
+                self.exit_dt += (TRANSCRIBE_CAP_DT - self.exit_dt) * (1.0 - (-DT * 1.4).exp());
+            }
+        } else if self.exit_dt > 0.0 {
+            self.exit_dt = (self.exit_dt - DT * 2.2).max(0.0);
+        }
+        self.advance(if transcribing { 0.0 } else { mic_level }, state);
+    }
+
+    fn still(&mut self, state: &mut [KoiState; COUNT]) {
+        self.reset();
+        self.render(state);
+        freeze(state);
+    }
+
+    fn advance(&mut self, mic_level: f64, state: &mut [KoiState; COUNT]) {
+        let prev = self.levels[self.tick % 64];
+        let level = if mic_level.is_finite() {
+            sat(mic_level)
+        } else {
+            0.0
+        };
+        // Fast attack and snappy release keep every spoken syllable crisp on the caustic web.
+        let tau = if level > prev { 0.022 } else { 0.065 };
+        self.tick = (self.tick + 1) % 1920;
+        self.levels[self.tick % 64] = mix(prev, level, 1.0 - (-DT / tau).exp());
+        self.t_sec += DT;
+        if self.t_sec > 3600.0 {
+            self.t_sec -= 3600.0;
+        }
+        self.render(state);
+        if let Some(frames) = &mut self.frames {
+            frames.present(state, true);
+        }
+    }
+
+    fn swell_at(&self, lag_secs: f64) -> f64 {
+        let lag = (lag_secs * 60.0).clamp(0.0, 63.0);
+        let i = (self.tick + 64 - lag as usize) % 64;
+        mix(self.levels[i], self.levels[(i + 63) % 64], fract(lag))
+    }
+
+    fn render(&self, state: &mut [KoiState; COUNT]) {
+        let model = l1_model();
+        let scene = CausticScene::new(&model.path, self.t_sec, self.exit_dt);
+        scene.render(model, |lag| self.swell_at(lag), state);
+    }
+}
+
+// ---- L3 Banked Pond Current (active search/find/open/write/timer/tool work) ----
+
+struct CurrentScene {
     f: f64,
     w: f64,
     bank: f64,
-    yaw: f64,
-    pitch: f64,
-    center: V,
-    orbit: Option<f64>,
+    orbit: f64,
 }
 
-impl Scene {
-    /// Calm, poised, attentive listening posture with minimal vertical bobbing.
-    fn poised(f: f64) -> Self {
-        Self {
-            f,
-            w: 3.0 * f + 0.16 * (2.0 * f).sin(),
-            bank: -0.10 + 0.04 * (f - 0.6).sin(),
-            yaw: -0.17 + 0.045 * (f + 0.55).sin(),
-            pitch: 0.03 + 0.035 * (f + 0.65).cos(),
-            center: V::new(-0.8 + 1.2 * f.sin(), 1.6 * (f + 0.32).sin(), 2.2 * f.cos()),
-            orbit: None,
-        }
-    }
-
-    fn angle(&self, orbit: f64, x: f64) -> f64 {
-        orbit - 0.0205 * x + 0.055 * (0.055 * x + self.f).sin()
+impl CurrentScene {
+    fn angle(&self, x: f64) -> f64 {
+        self.orbit - 0.0205 * x + 0.055 * (0.055 * x + self.f).sin()
     }
 
     fn axis(&self, mut p: V, x: f64) -> V {
         rotate(&mut p.y, &mut p.z, self.bank);
-        if let Some(orbit) = self.orbit {
-            let a = self.angle(orbit, x);
-            let b = (32.0 * a.cos()).atan2(38.0 * a.sin());
-            rotate(&mut p.x, &mut p.z, -b);
-            view(p)
-        } else {
-            rotate(&mut p.x, &mut p.y, self.pitch);
-            rotate(&mut p.x, &mut p.z, self.yaw);
-            p
-        }
+        let a = self.angle(x);
+        let b = (32.0 * a.cos()).atan2(38.0 * a.sin());
+        rotate(&mut p.x, &mut p.z, -b);
+        view(p)
     }
 
     fn swim(&self, mut p: V) -> V {
@@ -285,37 +762,30 @@ impl Scene {
         let beat = self.w - 0.077 * x;
         p.z += r * 8.4 * beat.sin() + 0.65 * (self.w + 0.6).sin() * sat((-x - 14.0) / 38.0);
         p.y += r * 4.2 * (beat + 0.73).sin() + 0.24 * beat.sin();
-        if let Some(orbit) = self.orbit {
-            let path = |x| {
-                let a = self.angle(orbit, x);
-                view(V::new(
-                    38.0 * a.cos(),
-                    3.6 * (2.0 * a + 0.54).sin() + 2.0 * self.f.sin(),
-                    32.0 * a.sin(),
-                ))
-            };
-            p.x = 0.0;
-            let mut pos = path(x).add(self.axis(p.scale(0.8), x));
-            if x > 18.0 {
-                let bend = ramp(orbit, 0.1, 1.09) * ramp(orbit, 2.35, 1.54);
-                let mut trail = V::new(x - 18.0, p.y, p.z);
-                rotate(&mut trail.x, &mut trail.y, 0.44 + 0.045 * beat.sin());
-                rotate(&mut trail.x, &mut trail.z, -0.97);
-                pos = between(pos, path(18.0).add(trail.scale(0.8)), bend);
-            }
-            p = pos;
-        } else {
-            p.z += (0.052 * x - self.w).sin() * ease((x + 39.0) / 70.0) * 3.8;
-            p = self.axis(p.scale(0.978), x).add(self.center);
+        let path = |x| {
+            let a = self.angle(x);
+            view(V::new(
+                38.0 * a.cos(),
+                3.6 * (2.0 * a + 0.54).sin() + 2.0 * self.f.sin(),
+                32.0 * a.sin(),
+            ))
+        };
+        p.x = 0.0;
+        let mut pos = path(x).add(self.axis(p.scale(0.8), x));
+        if x > 18.0 {
+            let bend = ramp(self.orbit, 0.1, 1.09) * ramp(self.orbit, 2.35, 1.54);
+            let mut trail = V::new(x - 18.0, p.y, p.z);
+            rotate(&mut trail.x, &mut trail.y, 0.44 + 0.045 * beat.sin());
+            rotate(&mut trail.x, &mut trail.z, -0.97);
+            pos = between(pos, path(18.0).add(trail.scale(0.8)), bend);
         }
-        let lens = 520.0 / (520.0 - p.z);
-        V::new(p.x * lens, p.y * lens, p.z)
+        let lens = 520.0 / (520.0 - pos.z);
+        V::new(pos.x * lens, pos.y * lens, pos.z)
     }
 
     fn koi(&self, sources: &[usize], light: impl Fn(f64) -> f64, state: &mut [KoiState]) {
         use Part::*;
         let fish = &base_sculpture().fish;
-        let current = self.orbit.is_some();
         let facing = self.axis(V::new(0.0, 0.0, 1.0), -40.0).z;
         let eyes = [-1.0, 1.0].map(|side| self.swim(V::new(-40.0, -4.3, side * 7.3)));
         let mut depth = [-100.0_f64; 4096];
@@ -336,14 +806,12 @@ impl Scene {
                         * u
                         * (0.105 * (beat - 0.7).sin() + 0.06 * (2.0 * self.f - u).sin());
                     p.z += u * u * 4.4 * (beat - 1.2 * u).sin();
-                    if let Some(orbit) = self.orbit {
-                        let a = self.angle(orbit, x);
-                        rotate(
-                            &mut p.y,
-                            &mut p.z,
-                            u * (0.55 * a.sin() + 0.26 * a.cos() + 0.11 * beat.sin()),
-                        );
-                    }
+                    let a = self.angle(x);
+                    rotate(
+                        &mut p.y,
+                        &mut p.z,
+                        u * (0.55 * a.sin() + 0.26 * a.cos() + 0.11 * beat.sin()),
+                    );
                 }
                 Fan | Pelvic => {
                     let side = if p.z > 0.0 { 1.0 } else { -1.0 };
@@ -377,7 +845,7 @@ impl Scene {
                 _ => {}
             }
             let mut pos = self.swim(p);
-            if current && matches!(part, Fan | Pelvic) {
+            if matches!(part, Fan | Pelvic) {
                 let t = sat((p.x + 52.0) / 76.0);
                 let belly = self
                     .swim(V::new(p.x, koi_spine(t) + 0.88 * koi_radius(t), 0.0))
@@ -389,7 +857,7 @@ impl Scene {
             let front = self.axis(V::new(0.0, p.y, p.z), x).z;
             let mut d = power * (0.37 + 0.83 * ease((front + 7.0) / 14.0));
             if part == Fan {
-                d *= if current { 0.85 - 0.42 * u } else { 1.16 };
+                d *= 0.85 - 0.42 * u;
             } else if part == Tail {
                 d = power * (0.61 + 0.46 * u);
             }
@@ -413,13 +881,11 @@ impl Scene {
             }
             let cell = depth_cell(pos.x, pos.y);
             depth[cell] = depth[cell].max(pos.z);
-            state[if current { j } else { source }] =
-                KoiState::simple(pos.x, pos.y, 0.0, 0.0, d, pos.z, tone);
+            state[j] = KoiState::simple(pos.x, pos.y, 0.0, 0.0, d, pos.z, tone);
         }
 
-        let count = if current { COUNT } else { sources.len() };
-        for j in 0..count {
-            let p = &mut state[if current { j } else { sources[j] }];
+        for j in 0..COUNT {
+            let p = &mut state[j];
             if j >= sources.len() || fish[sources[j]].part != Eye {
                 let front = front_depth(&depth, depth_cell(p.x, p.y));
                 p.d *= 1.0 - 0.85 * ease((front - p.z - 3.0) / 11.0);
@@ -443,514 +909,6 @@ impl Scene {
     }
 }
 
-/// Project one anatomical koi grain onto the circling Transcribing orbit or inward Spiral Dive.
-/// Keeps dorsal_up.y < -0.72 throughout every frame of circling and diving.
-#[allow(clippy::too_many_arguments)]
-fn orbit_or_dive_pos(
-    g: Grain,
-    f: f64,
-    w: f64,
-    orbit_angle: f64,
-    orbit_radius: f64,
-    dive_sec: f64,
-    travel: f64,
-    spiral: Option<&Spiral>,
-) -> (V, f64, f64) {
-    let mut p = g.p;
-    let x = p.x;
-    let beat = w - 0.085 * x;
-    let dive_calm = 1.0 - 0.45 * ramp(dive_sec, 0.06, 0.34);
-    match g.part {
-        Part::Tail => {
-            p.y += (p.y - 1.0) * g.u * 0.10 * (beat - 0.7).sin();
-            p.z += g.u * g.u * 3.6 * (beat - 1.1 * g.u).sin() * dive_calm;
-        }
-        Part::Fan | Part::Pelvic => {
-            let side = if p.z > 0.0 { 1.0 } else { -1.0 };
-            let e = w - 0.85 * g.u + side * 0.45;
-            p.y += g.u * 2.0 * e.sin() * dive_calm;
-            p.x += g.u * 2.2 * e.cos() * dive_calm;
-            p.z += side * g.u * 2.8 * e.cos() * dive_calm;
-        }
-        Part::Dorsal => {
-            p.y += (p.y + 11.0) * 0.10 * beat.sin();
-            p.z += 1.8 * g.u * (beat - 0.6).sin() * dive_calm;
-        }
-        Part::Barbel => {
-            let a = w - 2.0 * g.u + g.v;
-            p.y += g.u * 1.0 * a.sin();
-            p.x += g.u * 0.7 * a.cos();
-        }
-        _ => {}
-    }
-    let scale = 0.74;
-    let s_body = (p.x + 52.0) * scale;
-    let (mut center, (fx, fz), plunge) = if let Some(sp) = spiral {
-        let (mut c, (tx, tz), pl) = sp.at(travel - s_body);
-        // Rotate spiral frame by the koi's starting orbit angle.
-        let (sa, ca) = orbit_angle.sin_cos();
-        let rx = c.x * ca - c.z * sa;
-        let rz = c.x * sa + c.z * ca;
-        c.x = rx;
-        c.z = rz;
-        let rfx = tx * ca - tz * sa;
-        let rfz = tx * sa + tz * ca;
-        (c, (rfx, rfz), pl)
-    } else {
-        let a = orbit_angle - s_body / orbit_radius;
-        let (sa, ca) = a.sin_cos();
-        (
-            V::new(-orbit_radius * sa, 0.0, orbit_radius * ca),
-            (-ca, -sa),
-            0.0,
-        )
-    };
-
-    // Lateral swim sway along local flank normal (fz, 0, -fx).
-    let rear = sq(sat((x + 24.0) / 84.0));
-    let sway = (0.4 + 5.8 * rear) * beat.sin() * dive_calm;
-    let narrow = (1.0 - 0.52 * ease(plunge / 44.0)) * (1.0 - 0.25 * ramp(dive_sec, 0.10, 0.45));
-    let local_y = p.y * scale * narrow;
-    let local_z = (p.z * scale + sway) * narrow;
-
-    // Right/flank vector in pond horizontal plane: at F = (-1, 0, 0), flank +z points to (0, 0, +1).
-    let (rx, rz) = (fz, -fx);
-    center.x += local_z * rx;
-    center.y += local_y + 1.2 * (2.0 * f - 0.05 * x).sin() * (1.0 - ease(plunge / 24.0));
-    center.z += local_z * rz;
-
-    // Gentle pond-plane tilt toward viewer so the circle reads in 3D while staying strictly upright.
-    rotate(&mut center.y, &mut center.z, POND_TILT);
-    let lens = 460.0 / (460.0 - center.z);
-    let screen = V::new(center.x * lens, center.y * lens, center.z);
-    let depth_fade = (-plunge * 0.058).exp();
-    // Facing factor for eye visibility along camera +z.
-    let eye_face = rz;
-    (screen, depth_fade, eye_face)
-}
-
-// Keep the two preceding samples so the shutter can use a centered difference.
-struct Frames {
-    previous: Box<[(f64, f64, f64)]>,
-    middle: Box<[KoiState]>,
-}
-
-impl Frames {
-    fn new(frame: &[KoiState]) -> Self {
-        Self {
-            previous: frame.iter().map(|p| (p.x, p.y, p.d)).collect(),
-            middle: Box::from(frame),
-        }
-    }
-
-    fn present(&mut self, next: &mut [KoiState], smooth_light: bool) {
-        for ((prev, mid), out) in self
-            .previous
-            .iter_mut()
-            .zip(self.middle.iter_mut())
-            .zip(next)
-        {
-            let vx = 30.0 * (out.x - prev.0);
-            let vy = 30.0 * (out.y - prev.1);
-            let shutter = 0.52_f64.min(36.0 / vx.hypot(vy).max(1.0));
-            let light = prev.2 + 2.0 * mid.d + out.d;
-            *prev = (mid.x, mid.y, mid.d);
-            std::mem::swap(out, mid);
-            out.vx = vx * shutter;
-            out.vy = vy * shutter;
-            if smooth_light {
-                out.d = 0.25 * light;
-            }
-        }
-    }
-}
-
-// Six-unit cells bound the search for a lit grain behind each ripple.
-struct FinGap {
-    first: [usize; 24 * 24],
-    next: [usize; COUNT],
-}
-
-impl FinGap {
-    fn cell(x: f64, y: f64) -> usize {
-        let axis = |x: f64| ((12.0 + x / 6.0) as usize).clamp(1, 22);
-        axis(x) + 24 * axis(y)
-    }
-
-    fn new(body: &[usize], state: &[KoiState]) -> Self {
-        let mut grid = Self {
-            first: [COUNT; 24 * 24],
-            next: [COUNT; COUNT],
-        };
-        for &i in body {
-            let p = state[i];
-            if p.d > 0.04 {
-                let cell = Self::cell(p.x, p.y);
-                grid.next[i] = grid.first[cell];
-                grid.first[cell] = i;
-            }
-        }
-        grid
-    }
-
-    fn clearance(&self, p: V, state: &[KoiState]) -> f64 {
-        let cell = Self::cell(p.x, p.y);
-        let mut gap = 36.0_f64;
-        for row in [cell - 24, cell, cell + 24] {
-            for &first in &self.first[row - 1..=row + 1] {
-                let mut i = first;
-                while i != COUNT {
-                    let g = state[i];
-                    gap = gap.min(sq(g.x - p.x) + sq(g.y - p.y));
-                    if gap <= 6.0 {
-                        return 0.0;
-                    }
-                    i = self.next[i];
-                }
-            }
-        }
-        ramp(gap, 6.0, 36.0)
-    }
-}
-
-pub struct ListenState {
-    turns: f64,
-    orbit_turns: f64,
-    hold_ticks: u8,
-    levels: [f64; 64],
-    tick: usize,
-    frames: Option<Frames>,
-    dive: Option<DiveContext>,
-}
-
-impl ListenState {
-    pub fn new() -> Self {
-        Self {
-            turns: 0.0,
-            orbit_turns: 0.0,
-            hold_ticks: 0,
-            levels: [0.0; 64],
-            tick: 0,
-            frames: None,
-            dive: None,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::new();
-    }
-
-    /// Launch the signature swim-to-center spiral dive directly from the koi's live pose.
-    pub fn start_dive(&mut self) {
-        if self.dive.is_some() || self.frames.is_none() {
-            return;
-        }
-        let hold = ease(self.hold_ticks as f64 / 30.0);
-        let radius = mix(24.0, 26.5, hold);
-        let base_angle = if hold > 0.05 {
-            TAU * self.orbit_turns
-        } else {
-            0.0
-        };
-        let speed = mix(radius * TAU / 3.4, radius * TAU / 2.0, hold);
-        self.dive = Some(DiveContext {
-            tick: 0,
-            base_angle,
-            radius,
-            speed,
-            hold_start: hold,
-            base_phase: TAU * self.turns,
-            spiral: Spiral::new(radius),
-        });
-    }
-
-    pub fn cancel_dive(&mut self) {
-        self.dive = None;
-    }
-
-    pub fn step_dive(&mut self, reduced_motion: bool, state: &mut [KoiState; COUNT]) -> bool {
-        if reduced_motion {
-            self.still(state);
-            return true;
-        }
-        if self.dive.is_none() {
-            return true;
-        }
-        self.advance(0.0, state);
-        let done = if let Some(ctx) = &mut self.dive {
-            ctx.tick += 1;
-            ctx.tick >= DIVE_TICKS
-        } else {
-            true
-        };
-        if done {
-            self.dive = None;
-            self.hold_ticks = 0;
-            self.orbit_turns = 0.0;
-        }
-        done
-    }
-
-    pub fn step(
-        &mut self,
-        transcribing: bool,
-        mic_level: f64,
-        reduced_motion: bool,
-        state: &mut [KoiState; COUNT],
-    ) {
-        if reduced_motion {
-            self.still(state);
-            return;
-        }
-        self.dive = None;
-        if self.frames.is_none() {
-            self.render(state);
-            self.frames = Some(Frames::new(state));
-        }
-        let prev_hold = self.hold_ticks;
-        self.hold_ticks = if transcribing {
-            (self.hold_ticks + 1).min(30)
-        } else {
-            self.hold_ticks.saturating_sub(1)
-        };
-        if prev_hold == 0 && self.hold_ticks > 0 {
-            // Start circling from angle 0 (front of pond facing left) so entry matches poised koi.
-            self.orbit_turns = 0.0;
-        }
-        self.advance(mic_level, state);
-    }
-
-    fn still(&mut self, state: &mut [KoiState; COUNT]) {
-        self.reset();
-        self.render(state);
-        freeze(state);
-    }
-
-    fn advance(&mut self, mic_level: f64, state: &mut [KoiState; COUNT]) {
-        let prev = self.levels[self.tick % 64];
-        let level = if mic_level.is_finite() {
-            sat(mic_level)
-        } else {
-            0.0
-        };
-        // Fast attack and snappy release keep every spoken syllable distinct on the centered rings.
-        let time = if level > prev { 0.022 } else { 0.065 };
-        self.tick = (self.tick + 1) % 1920;
-        self.levels[self.tick % 64] = mix(prev, level, 1.0 - (-DT / time).exp());
-        let hold = ease(self.hold_ticks as f64 / 30.0);
-        self.turns = fract(self.turns + DT / 6.0);
-        if hold > 0.0 && self.dive.is_none() {
-            self.orbit_turns = fract(self.orbit_turns + DT * mix(1.0 / 3.8, 1.0 / 2.1, hold));
-        }
-        self.render(state);
-        if let Some(frames) = &mut self.frames {
-            frames.present(state, false);
-        }
-    }
-
-    fn swell_at(&self, lag_secs: f64) -> f64 {
-        let lag = (lag_secs * 60.0).clamp(0.0, 63.0);
-        let i = (self.tick + 64 - lag as usize) % 64;
-        mix(self.levels[i], self.levels[(i + 63) % 64], fract(lag))
-    }
-
-    fn render(&mut self, state: &mut [KoiState; COUNT]) {
-        let model = l1_model();
-        let body = &model.slot[..L1_BODY_COUNT];
-        let fish = &base_sculpture().fish;
-        let f = TAU * self.turns;
-        let hold = ease(self.hold_ticks as f64 / 30.0);
-
-        // Compute poised listening koi pose first (100% calm upright posture).
-        let scene = Scene::poised(f);
-        scene.koi(body, |x| self.swell_at(0.005 * (x + 55.0).max(0.0)), state);
-        // Center the acoustic ripples directly on the live koi's actual center of mass.
-        let (mut bx, mut by, mut bn) = (0.0, 0.0, 0.0);
-        for &source in body {
-            let r = state[source];
-            if r.d > 0.02 {
-                bx += r.x;
-                by += r.y;
-                bn += 1.0;
-            }
-        }
-        let poised_center = if bn > 0.0 {
-            V::new(bx / bn, by / bn, 0.0)
-        } else {
-            scene.swim(V::new(-4.0, -1.0, 0.0))
-        };
-
-        // Blend smoothly into circling Transcribing orbit (hold > 0) or inward Spiral Dive (dive.is_some()).
-        let dive_sec = self.dive.as_ref().map_or(-1.0, |ctx| ctx.tick as f64 / 60.0);
-        let orbit_blend = if let Some(ctx) = &self.dive {
-            ctx.hold_start.max(ease(dive_sec / 0.16))
-        } else {
-            hold
-        };
-        let mut tail_screen = V::default();
-        if orbit_blend > 0.001 {
-            let (angle, radius, travel, w, spiral) = if let Some(ctx) = &self.dive {
-                let fast = (ctx.spiral.total_len() - ctx.speed * 0.085) / 0.36;
-                let anticipation = 1.6 * ramp(dive_sec, 0.0, 0.075) * ramp(dive_sec, 0.17, 0.075);
-                let tr = ctx.speed * dive_sec
-                    + (fast - ctx.speed) * integral(dive_sec, 0.17)
-                    - anticipation
-                    + (205.0 - fast) * integral(dive_sec - 0.42, 0.14);
-                let w = ctx.base_phase * 3.0 + 6.0 * integral(dive_sec, 0.18);
-                (ctx.base_angle, ctx.radius, tr, w, Some(&ctx.spiral))
-            } else {
-                let r = mix(32.0, 25.5, hold);
-                let a = TAU * self.orbit_turns;
-                let w = 3.0 * f + TAU * self.orbit_turns * 3.0;
-                (a, r, 0.0, w, None)
-            };
-
-            let (t_pos, _, _) = orbit_or_dive_pos(
-                Grain {
-                    p: V::new(45.0, 0.0, 0.0),
-                    part: Part::Tail,
-                    ..Grain::default()
-                },
-                f,
-                w,
-                angle,
-                radius,
-                dive_sec.max(0.0),
-                travel,
-                spiral,
-            );
-            tail_screen = t_pos;
-
-            for &source in body {
-                let g = fish[source];
-                let (opos, depth_fade, eye_face) = orbit_or_dive_pos(
-                    g,
-                    f,
-                    w,
-                    angle,
-                    radius,
-                    dive_sec.max(0.0),
-                    travel,
-                    spiral,
-                );
-                let dst = &mut state[source];
-                dst.x = mix(dst.x, opos.x, orbit_blend);
-                dst.y = mix(dst.y, opos.y, orbit_blend);
-                dst.z = mix(dst.z, (opos.z / 120.0).clamp(-1.0, 0.18), orbit_blend);
-                if g.part == Part::Eye {
-                    let vis = ease((g.v * eye_face + 0.30) / 0.55);
-                    dst.d = mix(dst.d, dst.d * (0.25 + 0.75 * vis), orbit_blend);
-                }
-                if dive_sec >= 0.0 {
-                    dst.d *= depth_fade * (1.0 - 0.20 * ramp(dive_sec, 0.08, 0.35));
-                }
-            }
-        }
-
-        // Centered, voice-reactive golden acoustic pond ripples around the koi.
-        let gap = FinGap::new(body, state);
-        let ring_center = between(poised_center, V::default(), orbit_blend);
-        let dive_age = dive_sec - 0.38;
-        let dive_calm = if dive_sec >= 0.0 {
-            ramp(dive_age, 0.02, 0.42)
-        } else {
-            0.0
-        };
-
-        for (k, rg) in model.rings.iter().enumerate() {
-            let i = model.slot[L1_BODY_COUNT + k];
-            let ring = rg.ring;
-            let base = RING_RADII[ring];
-            let a = rg.angle
-                + 0.12 * (f + 0.45 * rg.seed).sin()
-                + 0.04 * (4.0 * rg.angle - 2.0 * f + ring as f64).sin();
-            let dr = rg.jitter
-                + 0.55 * (3.0 * a + 2.0 * f - ring as f64).sin()
-                + 0.45 * (5.0 * a - f + ring as f64).sin();
-            let dist = base + dr;
-
-            // Live voice wave travels outward from the koi across all 4 centered rings!
-            let pulse = self.swell_at(dist / 84.0);
-            let lift = self.swell_at(dist / 84.0 + 0.075);
-            let reach = (20.0 / (dist + 10.0)).sqrt();
-            let idle_ripple =
-                0.75 * (2.0 * f - 0.12 * base).sin() + 0.40 * (3.0 * f + ring as f64).cos();
-            let mut r = dist
-                + idle_ripple
-                + reach * (4.2 * pulse + 7.2 * lift)
-                + 3.4 * pulse
-                - hold * (ring as f64 * 1.4 + 1.8);
-            let crest = 0.52
-                + 0.31 * (3.0 * a + ring as f64 - 2.0 * f).cos()
-                + 0.17 * (7.0 * a - 3.0 * f + ring as f64).sin();
-
-            // Quiet calm baseline during silence; unmistakable bright golden wave when Matt speaks.
-            let mut light = (0.085 + 0.11 * crest) * (0.65 + 0.35 * rg.seed);
-            light += pulse * (1.35 + 0.85 * crest) * reach.sqrt() * (-0.06 * sq(dr)).exp();
-            light += 0.35 * lift * reach.sqrt();
-
-            let mut z = -14.0 + 0.42 * r * a.sin() + 5.5 * pulse;
-
-            // Transcribing wake glow along the water behind the circling koi's tail.
-            if hold > 0.01 && dive_sec < 0.0 {
-                let rx = ring_center.x + r * a.cos();
-                let ry = ring_center.y + 0.64 * r * a.sin();
-                let d_tail = (rx - tail_screen.x).hypot(ry - tail_screen.y);
-                let wake = (-d_tail / 16.0).exp() * hold;
-                light += 0.55 * wake;
-                z += 4.0 * wake;
-            }
-
-            // Signature Dive splash flash at center (ring 0) + expanding splash ripple (rings 1..3).
-            if dive_sec >= 0.0 {
-                light *= 1.0 - 0.72 * dive_calm;
-                if ring == 0 {
-                    let draw = ramp(dive_sec, 0.14, 0.36);
-                    let spread = 1.0 - (-dive_age.max(0.0) * 4.5).exp();
-                    let flash = ramp(dive_age, -0.03, 0.07)
-                        * (-(dive_age - 0.075).max(0.0) * 3.1).exp();
-                    r = mix(
-                        r,
-                        3.2 + 16.5 * spread + dr * (0.34 + 0.32 * spread),
-                        draw,
-                    );
-                    z += flash * 14.0;
-                    light = light * (1.0 - draw)
-                        + (0.05 + 0.34 * (1.0 - spread) + flash * (2.2 + crest)) * draw;
-                } else {
-                    let wave = ramp(dive_age, 0.01, 0.18) * bell(dive_age - 0.011 * base, 0.13);
-                    r += wave * 4.2;
-                    light += wave * 0.52;
-                    if ring == 1 {
-                        light *= 1.0 - 0.65 * ramp(dive_age, 0.0, 0.28);
-                    }
-                }
-            }
-
-            let pos = V::new(
-                ring_center.x + r * a.cos(),
-                ring_center.y + 0.64 * r * a.sin() + 1.0 * pulse * (3.0 * a - 2.0 * f).sin(),
-                z,
-            );
-            if sparkle(i as u32) {
-                light *= 0.45;
-            }
-            if light > 0.0 {
-                let clear = 0.22 + 0.78 * gap.clearance(pos, state);
-                // Let the center dive splash shine cleanly right where the koi submerged.
-                let splash_bypass = if ring == 0 && dive_sec >= 0.0 {
-                    ramp(dive_age, 0.0, 0.18)
-                } else {
-                    0.0
-                };
-                light *= mix(clear, 1.0, splash_bypass);
-            }
-            let tone = if ring == 0 || k % 4 == 0 { 2 } else { 1 };
-            state[i] = KoiState::simple(pos.x, pos.y, 0.0, 0.0, light, pos.z / 48.0, tone);
-        }
-    }
-}
-
 fn current_pulse(f: f64) -> f64 {
     0.28 + 0.16 * (2.0 * f).sin() + 0.10 * (3.0 * f + 0.7).cos()
 }
@@ -958,23 +916,19 @@ fn current_pulse(f: f64) -> f64 {
 fn current_frame(tick: usize, state: &mut [KoiState]) {
     let f = TAU * tick as f64 / 360.0;
     let orbit = f - 2.14 + 0.105 * (2.0 * f - 0.6).sin() + 0.06 * f.sin();
-    let scene = Scene {
+    let scene = CurrentScene {
         f,
         w: 4.0 * f + 0.28 * (2.0 * f).sin(),
         bank: 0.06 + 0.105 * (2.0 * f - 0.7).sin(),
-        orbit: Some(orbit),
-        yaw: 0.0,
-        pitch: 0.0,
-        center: V::default(),
+        orbit,
     };
     let pulse = current_pulse(f);
-    let rand = |j: usize| noise_hash(j as u32 + 11041);
     for (j, out) in state[L3_BODY_COUNT..].iter_mut().enumerate() {
         let i = j + L3_BODY_COUNT;
         let b = TAU * fract(j as f64 * 0.754_877_666_25 + 0.47);
         let u = fract(j as f64 * 0.618_033_988_75 + 0.19);
-        let h = rand(j + 72) - 0.5;
-        let depth = 2.0 * rand(j + 500);
+        let h = rand1(j + 72) - 0.5;
+        let depth = 2.0 * rand1(j + 500);
         let age = u + 0.02 * (8.0 * u + 2.0 * f + b).sin();
         let a =
             orbit - 1.24 - (2.85 + 0.21 * depth) * age + 0.31 * (f + depth).sin() + 0.22 * depth;
@@ -990,7 +944,7 @@ fn current_frame(tick: usize, state: &mut [KoiState]) {
             + 4.3 * (4.0 * age + depth).sin();
         let y = 3.7 * (2.0 * a + 0.54).sin()
             + 1.6 * (4.0 * a + f + depth * 0.8).sin()
-            + 1.25 * (rand(j + 394) - 0.5);
+            + 1.25 * (rand1(j + 394) - 0.5);
         let p = view(V::new(r * a.cos(), y, 0.85 * r * a.sin()));
         let lace = sq((2.0 * a + 2.0 * f + depth * 1.1).sin());
         let mut d = 0.60
@@ -998,7 +952,7 @@ fn current_frame(tick: usize, state: &mut [KoiState]) {
             * (0.08 + 1.06 * lace)
             * (0.05 + 0.95 * (0.5 * TAU * sat(age)).sin());
         d *= (if sparkle(i as u32) { 0.32 } else { 1.42 }) / (1.0 + 1.45 * salt(i as u32))
-            * (0.5 + rand(j + 901));
+            * (0.5 + rand1(j + 901));
         let tone = if i % 4 == 1 { 1 } else { 2 };
         *out = KoiState::simple(p.x, p.y, 0.0, 0.0, d, p.z, tone);
     }
