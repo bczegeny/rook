@@ -45,13 +45,31 @@ query {
         isDraft
         updatedAt
         headRefName
+        mergeable
         reviewDecision
-        repository { nameWithOwner }
+        author { login }
+        repository { nameWithOwner viewerPermission }
         commits(last: 1) {
           nodes {
             commit {
+              committedDate
+              pushedDate
               statusCheckRollup { state }
             }
+          }
+        }
+        reviews(last: 10) {
+          nodes {
+            state
+            body
+            submittedAt
+            author { __typename login }
+          }
+        }
+        comments(last: 10) {
+          nodes {
+            createdAt
+            author { __typename login }
           }
         }
       }
@@ -59,6 +77,9 @@ query {
   }
 }
 """.strip()
+
+MERGE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN", "WRITE"})
+BOT_TYPENAMES = frozenset({"Bot", "Mannequin"})
 
 CI_STATES = {
     "SUCCESS": "passing",
@@ -240,22 +261,89 @@ def _thread_pr_urls(thread):
     return [_normalize_pr_url(u) for u in urls if _normalize_pr_url(u)]
 
 
-def parse_pull_requests(payload, now):
+def _is_bot_author(author):
+    if not isinstance(author, dict):
+        return True
+    if author.get("__typename") in BOT_TYPENAMES:
+        return True
+    login = (author.get("login") or "").strip().lower()
+    return not login or login.endswith("[bot]")
+
+
+def _has_upstream_feedback(node, pr_author, latest_commit_ts):
+    """True when an upstream PR has unaddressed human reviewer feedback or CHANGES_REQUESTED."""
+    if (node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED":
+        return True
+    if latest_commit_ts is None:
+        return False
+    for review in ((node.get("reviews") or {}).get("nodes") or []):
+        if not isinstance(review, dict):
+            continue
+        author = review.get("author")
+        if _is_bot_author(author):
+            continue
+        login = (author.get("login") or "").strip().lower()
+        if pr_author and login == pr_author:
+            continue
+        state = (review.get("state") or "").upper()
+        if state in ("DISMISSED", "PENDING"):
+            continue
+        body = (review.get("body") or "").strip()
+        if state == "APPROVED" and not body:
+            continue
+        ts = parse_iso(review.get("submittedAt"))
+        if ts is not None and ts > latest_commit_ts:
+            return True
+    for comment in ((node.get("comments") or {}).get("nodes") or []):
+        if not isinstance(comment, dict):
+            continue
+        author = comment.get("author")
+        if _is_bot_author(author):
+            continue
+        login = (author.get("login") or "").strip().lower()
+        if pr_author and login == pr_author:
+            continue
+        ts = parse_iso(comment.get("createdAt"))
+        if ts is not None and ts > latest_commit_ts:
+            return True
+    return False
+
+
+def parse_pull_requests(payload, now, author=None):
     """Convert raw gh GraphQL JSON into normalized PR dicts."""
     nodes = (((payload or {}).get("data") or {}).get("search") or {}).get("nodes") or []
+    default_author = (author or "").strip().lower()
     prs = []
     for node in nodes:
         if not isinstance(node, dict) or not node.get("number"):
             continue
-        repo = (node.get("repository") or {}).get("nameWithOwner") or ""
+        repo_obj = node.get("repository") or {}
+        repo = repo_obj.get("nameWithOwner") or ""
+        if "viewerPermission" in repo_obj:
+            can_merge = str(repo_obj.get("viewerPermission") or "").upper() in MERGE_PERMISSIONS
+        else:
+            can_merge = True
         commits = ((node.get("commits") or {}).get("nodes") or [])
-        rollup = {}
+        commit_obj = {}
         if commits and isinstance(commits[-1], dict):
-            rollup = (commits[-1].get("commit") or {}).get("statusCheckRollup") or {}
+            commit_obj = commits[-1].get("commit") or {}
+        rollup = commit_obj.get("statusCheckRollup") or {}
         raw_ci = (rollup.get("state") or "").upper()
         ci = CI_STATES.get(raw_ci, "none")
         is_draft = bool(node.get("isDraft"))
         updated_at = node.get("updatedAt") or ""
+        mergeable = (node.get("mergeable") or "").upper() or None
+        has_conflict = mergeable == "CONFLICTING"
+        pr_author = ((node.get("author") or {}).get("login") or default_author).strip().lower()
+        latest_commit_ts = parse_iso(commit_obj.get("pushedDate") or commit_obj.get("committedDate"))
+        upstream_feedback = (not can_merge) and _has_upstream_feedback(node, pr_author, latest_commit_ts)
+        waiting_on_upstream = (
+            (not can_merge)
+            and (not is_draft)
+            and (ci != "failing")
+            and (not has_conflict)
+            and (not upstream_feedback)
+        )
         prs.append({
             "repo": repo,
             "number": int(node["number"]),
@@ -265,6 +353,11 @@ def parse_pull_requests(payload, now):
             "state": "draft" if is_draft else "ready",
             "ci": ci,
             "review_decision": node.get("reviewDecision") or None,
+            "mergeable": mergeable,
+            "can_merge": can_merge,
+            "has_conflict": has_conflict,
+            "upstream_feedback": upstream_feedback,
+            "waiting_on_upstream": waiting_on_upstream,
             "head_ref": node.get("headRefName") or "",
             "updated_at": updated_at,
             "age": updated_age(updated_at, now),
@@ -300,7 +393,7 @@ def _fetch_prs(run_cmd, deadline, now):
         return [], "github: unreadable response"
     if payload.get("errors") and not (payload.get("data") or {}).get("search"):
         return [], "github: could not reach"
-    return parse_pull_requests(payload, now), None
+    return parse_pull_requests(payload, now, author=author), None
 
 
 def _needs_show_check(thread):
@@ -666,9 +759,10 @@ def pr_ref_of(pr):
 
 
 def apply_overlays(data, overlays, *, show_all=False):
-    """Filter ignored or snoozed pull requests out of data. Return (filtered_data, hidden_counts)."""
-    if not overlays or show_all:
+    """Filter ignored, snoozed, and clean upstream maintainer-waiting PRs out of data. Return (filtered_data, hidden_counts)."""
+    if show_all:
         return data, {"ignored": 0, "snoozed": 0}
+    overlays = overlays or {}
     kept = []
     hidden = {"ignored": 0, "snoozed": 0}
     for pr in data.get("pull_requests") or []:
@@ -679,6 +773,8 @@ def apply_overlays(data, overlays, *, show_all=False):
         if overlay and overlay.get("state") == "snoozed":
             hidden["snoozed"] += 1
             continue
+        if pr.get("waiting_on_upstream"):
+            continue
         kept.append(pr)
     return {**data, "pull_requests": kept}, hidden
 
@@ -688,6 +784,12 @@ def _pr_line(pr, overlay=None):
     review = REVIEW_LABELS.get(pr.get("review_decision"))
     if review:
         parts.append(review)
+    if pr.get("has_conflict"):
+        parts.append("merge conflict")
+    if pr.get("upstream_feedback") and pr.get("review_decision") != "CHANGES_REQUESTED":
+        parts.append("new reviewer comment")
+    if pr.get("waiting_on_upstream"):
+        parts.append("waiting on upstream")
     if overlay and overlay.get("state") in ("dismissed", "snoozed"):
         parts.append("ignored" if overlay["state"] == "dismissed" else "snoozed")
     parts.append(pr["title"])
@@ -725,8 +827,13 @@ def format_inbox(data, now=None, *, hidden_prs=None, pr_overlays=None):
     overlays = pr_overlays or {}
 
     fresh_prs = []
+    upstream_waiting_prs = []
     stale_ages = []
     for pr in prs:
+        if pr.get("waiting_on_upstream"):
+            if pr_overlays is not None:
+                upstream_waiting_prs.append(pr)
+            continue
         age_sec = _pr_age_seconds(pr, now)
         if age_sec is not None and age_sec > STALE_SECONDS:
             stale_ages.append(age_sec)
@@ -748,6 +855,9 @@ def format_inbox(data, now=None, *, hidden_prs=None, pr_overlays=None):
         sections.append(f"PRs with failing CI ({len(failing_prs)}):\n" + "\n".join(_pr_line(pr, overlays.get(pr_ref_of(pr))) for pr in failing_prs))
     if draft_prs:
         sections.append(f"Draft PRs ({len(draft_prs)}):\n" + "\n".join(_pr_line(pr, overlays.get(pr_ref_of(pr))) for pr in draft_prs))
+    if upstream_waiting_prs:
+        sections.append(f"Waiting on upstream maintainers ({len(upstream_waiting_prs)}):\n"
+                        + "\n".join(_pr_line(pr, overlays.get(pr_ref_of(pr))) for pr in upstream_waiting_prs))
     if stale_ages:
         oldest_days = int(max(stale_ages) // 86400)
         count = len(stale_ages)
@@ -1127,6 +1237,178 @@ def check():
         blank = gather(now=now, projects_path=projects_md, work_path=empty_work, machines=fake_machines, run_cmd=empty_run)
         assert blank == {"threads": [], "work": [], "pull_requests": [], "errors": []}, blank
         assert format_inbox(blank, now=now) == "Inbox is empty.", format_inbox(blank, now=now)
+
+        # 6. Upstream maintainer-blocked PRs stay silent when clean, and surface when owner action is needed.
+        upstream_payload = {
+            "data": {
+                "search": {
+                    "nodes": [
+                        {
+                            "number": 101,
+                            "title": "Own repo ready PR",
+                            "url": "https://github.com/octocat/own/pull/101",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(3600),
+                            "headRefName": "feat/own",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "octocat/own", "viewerPermission": "ADMIN"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(3600), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": []},
+                        },
+                        {
+                            "number": 201,
+                            "title": "Clean upstream PR with bot comment",
+                            "url": "https://github.com/upstream/lib/pull/201",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(86400),
+                            "headRefName": "fix/upstream",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(86400), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": [{"state": "COMMENTED", "body": "", "submittedAt": iso_ago(86000),
+                                                   "author": {"__typename": "Bot", "login": "review-bot"}}]},
+                            "comments": {"nodes": [{"createdAt": iso_ago(86000),
+                                                    "author": {"__typename": "Bot", "login": "review-bot"}}]},
+                        },
+                        {
+                            "number": 202,
+                            "title": "Clean old upstream PR",
+                            "url": "https://github.com/upstream/lib/pull/202",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(45 * 86400),
+                            "headRefName": "fix/old-upstream",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(45 * 86400), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": []},
+                        },
+                        {
+                            "number": 203,
+                            "title": "Upstream PR with failing CI",
+                            "url": "https://github.com/upstream/lib/pull/203",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(7200),
+                            "headRefName": "fix/ci",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(7200), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "FAILURE"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": []},
+                        },
+                        {
+                            "number": 204,
+                            "title": "Upstream PR with conflict",
+                            "url": "https://github.com/upstream/lib/pull/204",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(5400),
+                            "headRefName": "fix/conflict",
+                            "mergeable": "CONFLICTING",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(5400), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": []},
+                        },
+                        {
+                            "number": 205,
+                            "title": "Upstream PR with maintainer comment",
+                            "url": "https://github.com/upstream/lib/pull/205",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(1800),
+                            "headRefName": "fix/review",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(3600), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": [{"createdAt": iso_ago(1800),
+                                                    "author": {"__typename": "User", "login": "maintainer"}}]},
+                        },
+                        {
+                            "number": 206,
+                            "title": "Upstream PR addressed after earlier comment",
+                            "url": "https://github.com/upstream/lib/pull/206",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(1200),
+                            "headRefName": "fix/addressed",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": None,
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(1200), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": [{"createdAt": iso_ago(7200),
+                                                    "author": {"__typename": "User", "login": "maintainer"}}]},
+                        },
+                        {
+                            "number": 207,
+                            "title": "Upstream PR with changes requested",
+                            "url": "https://github.com/upstream/lib/pull/207",
+                            "isDraft": False,
+                            "updatedAt": iso_ago(900),
+                            "headRefName": "fix/changes",
+                            "mergeable": "MERGEABLE",
+                            "reviewDecision": "CHANGES_REQUESTED",
+                            "author": {"login": "octocat"},
+                            "repository": {"nameWithOwner": "upstream/lib", "viewerPermission": "READ"},
+                            "commits": {"nodes": [{"commit": {"committedDate": iso_ago(1000), "pushedDate": None,
+                                                              "statusCheckRollup": {"state": "SUCCESS"}}}]},
+                            "reviews": {"nodes": []},
+                            "comments": {"nodes": []},
+                        },
+                    ]
+                }
+            }
+        }
+        up_prs = parse_pull_requests(upstream_payload, now, author="octocat")
+        up_by_num = {pr["number"]: pr for pr in up_prs}
+        assert up_by_num[101]["can_merge"] and not up_by_num[101]["waiting_on_upstream"]
+        assert not up_by_num[201]["can_merge"] and up_by_num[201]["waiting_on_upstream"]
+        assert up_by_num[202]["waiting_on_upstream"]
+        assert not up_by_num[203]["waiting_on_upstream"]
+        assert not up_by_num[204]["waiting_on_upstream"] and up_by_num[204]["has_conflict"]
+        assert not up_by_num[205]["waiting_on_upstream"] and up_by_num[205]["upstream_feedback"]
+        assert up_by_num[206]["waiting_on_upstream"] and not up_by_num[206]["upstream_feedback"]
+        assert not up_by_num[207]["waiting_on_upstream"] and up_by_num[207]["upstream_feedback"]
+
+        up_data = {"threads": [], "work": [], "pull_requests": up_prs, "errors": []}
+        filtered_default, _ = apply_overlays(up_data, {}, show_all=False)
+        assert {pr["number"] for pr in filtered_default["pull_requests"]} == {101, 203, 204, 205, 207}
+        default_text = format_inbox(filtered_default, now=now)
+        assert "octocat/own#101" in default_text
+        assert "upstream/lib#203" in default_text and "PRs with failing CI (1):" in default_text
+        assert "upstream/lib#204" in default_text and "merge conflict" in default_text
+        assert "upstream/lib#205" in default_text and "new reviewer comment" in default_text
+        assert "upstream/lib#207" in default_text and "changes requested" in default_text
+        assert "upstream/lib#201" not in default_text
+        assert "upstream/lib#202" not in default_text
+        assert "upstream/lib#206" not in default_text
+        assert "untouched for over" not in default_text
+
+        # --all view surfaces waiting upstream PRs separately, never in Ready PRs.
+        all_text = format_inbox(up_data, now=now, pr_overlays={})
+        assert "Waiting on upstream maintainers (3):" in all_text
+        assert "upstream/lib#201" in all_text and "waiting on upstream" in all_text
+        assert all_text.index("Ready PRs (4):") < all_text.index("Waiting on upstream maintainers (3):")
 
     print("Agent inbox: all checks passed.")
 
