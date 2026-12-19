@@ -40,6 +40,7 @@ enum HeroMode {
     Speaking,
     Result,
     Thinking(usize),
+    DualSpinExit,
     Waiting,
     Error,
     Handoff,
@@ -578,6 +579,10 @@ impl KoiPond {
                 self.thinking.step(icon, reduced_motion, dst);
                 (0.0, false)
             }
+            HeroMode::DualSpinExit => {
+                let done = self.thinking.step_dual_exit(reduced_motion, dst);
+                (0.0, done)
+            }
             HeroMode::Waiting => {
                 self.waiting.step_waiting(reduced_motion, dst);
                 (0.0, false)
@@ -610,17 +615,20 @@ impl KoiPond {
 
     fn classify_morph(from: HeroMode, to: HeroMode) -> MorphKind {
         match (from, to) {
-            // Explicit custom choreographies:
+            // Finished custom exit animations always spawn the incoming icon out of particles
+            // (matching the ListenDive -> vanish -> particle-spawned Dual Koi grammar).
+            (HeroMode::DualSpinExit, _) => MorphKind::Disperse,
+            (HeroMode::ListenDive, HeroMode::Idle) => MorphKind::ListenToRest,
+            (HeroMode::ListenDive, _) => MorphKind::Disperse,
+            // Explicit paired custom choreographies:
             (HeroMode::Idle, HeroMode::Listening | HeroMode::Transcribing) => MorphKind::RestToListen,
-            (HeroMode::Listening | HeroMode::Transcribing | HeroMode::ListenDive, HeroMode::Idle) => {
-                MorphKind::ListenToRest
-            }
+            (HeroMode::Listening | HeroMode::Transcribing, HeroMode::Idle) => MorphKind::ListenToRest,
             (HeroMode::Idle, HeroMode::Thinking(0)) => MorphKind::Split,
             (_, HeroMode::Speaking) => MorphKind::Bloom,
             (HeroMode::Speaking, HeroMode::Idle) => MorphKind::Unfurl,
             // Universal Devs-style particle dispersion and reformation default for every transition
             // without a custom choreography (including Speaking -> Listening interruption,
-            // Dual Koi <-> Lanterns, and ListenDive -> Dual Koi particle reformation).
+            // Lanterns -> Dual Koi, and post-exit particle spawns).
             _ => MorphKind::Disperse,
         }
     }
@@ -654,8 +662,9 @@ impl KoiPond {
             self.hero_was_world = false;
         }
 
-        // Keep outgoing pose live (unless it was Handoff, which uses the frozen hero snapshot).
-        let live_outgoing = if from_mode == HeroMode::Handoff {
+        // Keep outgoing pose live (unless it was Handoff or a finished vanish exit like DualSpinExit,
+        // which stays anchored at the vanished hero snapshot while the incoming icon births from particles).
+        let live_outgoing = if matches!(from_mode, HeroMode::Handoff | HeroMode::DualSpinExit) {
             self.from_pose.copy_from_slice(self.hero.as_slice());
             self.from_perm = identity_perm();
             None
@@ -838,7 +847,20 @@ impl KoiPond {
         ) || (self.mode == HeroMode::ListenDive && requested == HeroMode::Idle);
         let effective = if self.hero_flight.is_some() {
             self.listen.cancel_dive();
+            self.thinking.cancel_dual_exit();
             HeroMode::Handoff
+        } else if self.mode == HeroMode::DualSpinExit {
+            if matches!(requested, HeroMode::Handoff) || reduced_motion {
+                self.thinking.cancel_dual_exit();
+                requested
+            } else {
+                HeroMode::DualSpinExit
+            }
+        } else if self.mode == HeroMode::Thinking(0)
+            && !matches!(requested, HeroMode::Thinking(0) | HeroMode::Handoff)
+            && !reduced_motion
+        {
+            HeroMode::DualSpinExit
         } else if self.mode == HeroMode::ListenDive {
             if matches!(requested, HeroMode::Listening | HeroMode::Transcribing) {
                 self.listen.cancel_dive();
@@ -886,9 +908,19 @@ impl KoiPond {
                     | (HeroMode::Transcribing, HeroMode::ListenDive)
                     | (HeroMode::ListenDive, HeroMode::Listening)
                     | (HeroMode::ListenDive, HeroMode::Transcribing)
+                    | (HeroMode::Thinking(0), HeroMode::DualSpinExit)
             );
             let prev_mode = self.mode;
-            if effective == HeroMode::Handoff {
+            if effective == HeroMode::DualSpinExit {
+                // Capture the exact currently displayed hero slots so the accelerating 16x inward
+                // whip continues seamlessly from live Dual Koi with zero snap or backward turn.
+                self.thinking.start_dual_exit(&self.hero, &self.to_perm);
+                self.outgoing_mode = None;
+                self.residual_active = false;
+                self.trans_ticks = self.trans_len;
+                self.from_perm = identity_perm();
+                self.to_perm = identity_perm();
+            } else if effective == HeroMode::Handoff {
                 self.outgoing_mode = None;
                 self.residual_active = false;
                 self.handoff_peel_base.copy_from_slice(self.hero.as_slice());
@@ -1050,8 +1082,25 @@ impl KoiPond {
             self.blend_hero(reduced_motion);
 
             if effective == HeroMode::ListenDive && dive_done {
+                if requested == HeroMode::Listening {
+                    self.listen.enter_listening();
+                }
                 self.begin_transition(
                     HeroMode::ListenDive,
+                    requested,
+                    quiet,
+                    reduced_motion,
+                    raw_level,
+                    mic_level,
+                    passthrough_goals,
+                );
+                self.mode = requested;
+            } else if effective == HeroMode::DualSpinExit && dive_done {
+                if requested == HeroMode::Listening {
+                    self.listen.enter_listening();
+                }
+                self.begin_transition(
+                    HeroMode::DualSpinExit,
                     requested,
                     quiet,
                     reduced_motion,

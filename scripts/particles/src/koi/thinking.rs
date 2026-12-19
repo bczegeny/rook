@@ -6,6 +6,9 @@ pub const KOI: usize = 792;
 const TICKS: usize = 360;
 const R: f64 = 33.5;
 const TILT: f64 = 0.65;
+const DUAL_EXIT_PINCH: f64 = 0.62;
+const DUAL_EXIT_END: f64 = 0.70;
+const DUAL_EXIT_TICKS: u32 = 42;
 
 fn rand1(i: usize) -> f64 {
     noise_hash(i as u32 + 11041)
@@ -120,10 +123,30 @@ struct Sample {
     tone: u8,
 }
 
+#[derive(Default, Clone, Copy)]
+struct DualExitGrain {
+    e_r: f64,
+    e_ang: f64,
+    start_z: f64,
+    start_d: f64,
+    aft: f64,
+    seed: f64,
+    lane: f64,
+    prev_x: f64,
+    prev_y: f64,
+    tone: u8,
+    rad_scale: f32,
+    shade: f32,
+    salt_override: f32,
+}
+
 pub struct ThinkingState {
     ticks: [Option<usize>; 3],
     frames: [Vec<Sample>; 3],
     lanterns: [Vec<KoiState>; 2],
+    dual_exit_grains: Vec<DualExitGrain>,
+    dual_exit_tick: u32,
+    dual_exit_active: bool,
 }
 
 impl ThinkingState {
@@ -132,11 +155,164 @@ impl ThinkingState {
             ticks: [None; 3],
             frames: std::array::from_fn(|_| vec![Sample::default(); COUNT]),
             lanterns: Default::default(),
+            dual_exit_grains: Vec::new(),
+            dual_exit_tick: 0,
+            dual_exit_active: false,
         }
     }
     #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.ticks = [None; 3];
+        self.dual_exit_active = false;
+        self.dual_exit_tick = 0;
+    }
+
+    /// Snapshot the exact live Dual Koi hero slots so the inward-whip exit begins with
+    /// zero frame-1 jump and accelerates monotonically in the exact same spin direction.
+    pub fn start_dual_exit(&mut self, hero: &[KoiState; COUNT], to_perm: &[usize; COUNT]) {
+        let fish = model();
+        let tilt_sin = TILT.sin();
+        if self.dual_exit_grains.len() != COUNT {
+            self.dual_exit_grains
+                .resize(COUNT, DualExitGrain::default());
+        }
+        for i in 0..COUNT {
+            let s = hero[i];
+            let src_idx = to_perm[i];
+            let aft = if src_idx < 2 * KOI {
+                let (g, _) = fish[(src_idx + KOI - src_idx / KOI) % KOI];
+                sat((g.p.x + 52.0) / 114.0)
+            } else {
+                0.72 + 0.28 * q(src_idx - 2 * KOI)
+            };
+            let ex = s.x;
+            let ey = s.y / tilt_sin;
+            let e_r = ex.hypot(ey);
+            let e_ang = ey.atan2(ex);
+            let seed = fract(src_idx as f64 * 0.754_877_666_25 + 0.426);
+            let lane = (src_idx as f64 * 2.399_963).sin() + 0.52 * (src_idx as f64 * 0.718).cos();
+            let salt_val = if s.salt_override >= 0.0 {
+                s.salt_override
+            } else {
+                salt(src_idx as u32) as f32
+            };
+            self.dual_exit_grains[i] = DualExitGrain {
+                e_r,
+                e_ang,
+                start_z: s.z,
+                start_d: s.d,
+                aft,
+                seed,
+                lane,
+                prev_x: s.x,
+                prev_y: s.y,
+                tone: s.tone,
+                rad_scale: s.rad_scale,
+                shade: s.shade,
+                salt_override: salt_val,
+            };
+        }
+        self.dual_exit_tick = 0;
+        self.dual_exit_active = true;
+    }
+
+    pub fn cancel_dual_exit(&mut self) {
+        self.dual_exit_active = false;
+        self.dual_exit_tick = 0;
+    }
+
+    /// Conservation-of-angular-momentum 16x inward whip from Spinning Dual Koi into a tight
+    /// center vanish. Returns `true` on the final vanished frame so the caller can spawn the
+    /// next icon cleanly out of particles.
+    pub fn step_dual_exit(&mut self, reduced_motion: bool, out: &mut [KoiState; COUNT]) -> bool {
+        if reduced_motion || !self.dual_exit_active || self.dual_exit_grains.len() != COUNT {
+            self.dual_exit_active = false;
+            return true;
+        }
+        self.dual_exit_tick = (self.dual_exit_tick + 1).min(DUAL_EXIT_TICKS);
+        let elapsed = f64::from(self.dual_exit_tick) * DT;
+        let speed = TAU / 6.0;
+        let boost = 15.0;
+        let w_in = DUAL_EXIT_PINCH - 0.04;
+        let a_in = sat((elapsed - 0.04) / w_in);
+        let spin_in = speed
+            * (elapsed.min(DUAL_EXIT_PINCH)
+                + boost * w_in * (a_in.powi(4) - 0.6 * a_in.powi(5)));
+        let spin_post = if elapsed > DUAL_EXIT_PINCH {
+            let dt_post = elapsed - DUAL_EXIT_PINCH;
+            let span_post = (DUAL_EXIT_END - DUAL_EXIT_PINCH).max(DT);
+            let p = sat(dt_post / span_post);
+            speed * (1.0 + boost) * dt_post * (1.0 - 0.45 * p)
+        } else {
+            0.0
+        };
+        let spin = spin_in + spin_post;
+        let breath = ramp(elapsed, 0.0, 0.10);
+        let wind = ramp(elapsed, 0.10, DUAL_EXIT_PINCH);
+        let light_morph = ramp(elapsed, 0.12, 0.42);
+        let vanish = ramp(elapsed, DUAL_EXIT_PINCH - 0.01, DUAL_EXIT_END);
+        let post_pull = if elapsed > DUAL_EXIT_PINCH {
+            ramp(elapsed, DUAL_EXIT_PINCH, DUAL_EXIT_END)
+        } else {
+            0.0
+        };
+        let flash_env = (-sq((elapsed - DUAL_EXIT_PINCH) / 0.032)).exp();
+        let tilt_sin = TILT.sin();
+        let u_base = sat((elapsed - 0.10) / (DUAL_EXIT_PINCH - 0.10));
+
+        for (i, dst) in out.iter_mut().enumerate() {
+            let g = &mut self.dual_exit_grains[i];
+            let u = sat(u_base + 0.34 * u_base * (1.0 - u_base) * (0.48 - g.aft));
+            let contraction = u * u * (3.0 - 2.0 * u);
+            let r0 = g.e_r + 1.6 * breath;
+            let gem = 0.45 + 2.2 * g.aft + 0.25 * g.lane.abs();
+            let mut radius = mix(r0, gem, contraction);
+            if post_pull > 0.0 {
+                radius = mix(radius, 0.35 + 0.75 * g.aft, post_pull);
+            }
+            // Strictly forward spin: nose leads ahead of tail into a tight twin spiral
+            // while angular speed accelerates smoothly from 1x to 16x (zero backward turn).
+            let ang = g.e_ang + spin + 1.6 * (1.0 - g.aft) * wind;
+            let y_scale = mix(tilt_sin, 1.0, contraction);
+            let nx = radius * ang.cos();
+            let ny = radius * ang.sin() * y_scale;
+            let nz = mix(g.start_z, -0.30 + 0.14 * g.lane, wind);
+
+            let vx = ((nx - g.prev_x) * 60.0 * mix(0.52, 0.36, wind)).clamp(-130.0, 130.0);
+            let vy = ((ny - g.prev_y) * 60.0 * mix(0.52, 0.36, wind)).clamp(-130.0, 130.0);
+            g.prev_x = nx;
+            g.prev_y = ny;
+
+            // Conserve luminance smoothly through the tight center pinch, then vanish cleanly.
+            let mut glow = (0.084
+                + 0.84 * g.seed.powi(7)
+                + 0.24 * f64::from(g.lane.abs() > 0.97))
+                * (1.0 - 0.5 * ramp(g.aft, 0.81, 1.18));
+            if sparkle(i as u32) {
+                glow *= 0.24;
+            }
+            let sheen = 1.0 + 0.29 * (2.0 * ang + 14.0 * elapsed).sin();
+            let pack = contraction;
+            let density = 1.6 * pack + 44.0 * pack.powi(6);
+            let mut light = mix(g.start_d, glow * sheen, light_morph) / (1.0 + density);
+            light *= 1.0 + pack.powi(3) * (3.2 * f64::from(g.seed > 0.9) - 0.55);
+            if g.aft < 0.05 && g.seed > 0.78 {
+                light += flash_env * 0.30;
+            }
+            light *= 1.0 - vanish;
+
+            let mut row = KoiState::simple(nx, ny, vx, vy, light, nz, g.tone);
+            row.rad_scale = g.rad_scale;
+            row.shade = g.shade;
+            row.salt_override = g.salt_override;
+            *dst = row;
+        }
+
+        let done = self.dual_exit_tick >= DUAL_EXIT_TICKS;
+        if done {
+            self.dual_exit_active = false;
+        }
+        done
     }
     pub fn step(&mut self, icon: usize, reduced_motion: bool, out: &mut [KoiState; COUNT]) {
         let icon = icon % 3;

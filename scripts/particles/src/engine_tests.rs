@@ -2485,7 +2485,7 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     let result_px = render(&mut h, 256, 192);
     assert!(lit_pixels(&result_px) > 250, "koi raindrops must draw visible ripples");
 
-    // 5. Thinking Cycle (Twin Koi, Shishi-odoshi Fountain, Floating Lantern)
+    // 5. Thinking Cycle (Twin Koi, Pagoda Lantern, Paper Orb; Dual Koi exits via spin-in vanish + particle spawn)
     for (form, label) in [
         ("rook", "twins"),
         ("lattice", "fountain"),
@@ -2493,7 +2493,7 @@ fn koi_pond_all_states_agents_handoff_and_devs_parity() {
     ] {
         h.command(format!(r#"{{"cmd":"form","form":"{form}"}}"#).as_bytes())
             .unwrap();
-        for _ in 0..40 {
+        for _ in 0..85 {
             assert!(h.tick(1.0 / 60.0, None, 1., 128., 96.));
         }
         let px = render(&mut h, 256, 192);
@@ -3180,4 +3180,127 @@ fn koi_pond_listening_voice_reactivity_calm_poise_centered_ripples_and_dive() {
         peak_center_crest > 8.0,
         "Option B downward dive must produce the spiral swirl and entry crest (peak={peak_center_crest:.1})"
     );
+}
+
+#[test]
+fn koi_pond_dual_koi_spin_in_exit_into_speaking_and_lanterns() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
+    let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
+    let hero_rows = |h: &EngineHandle| -> Vec<[f32; 12]> {
+        let raw = read(&h.gpu, &h.gpu.rows);
+        bytemuck::cast_slice::<_, [f32; 12]>(&raw)[..crate::koi::common::COUNT].to_vec()
+    };
+    let signed_dtheta = |prev: &[[f32; 12]], next: &[[f32; 12]]| -> f32 {
+        let (mut sum, mut n) = (0.0_f32, 0.0_f32);
+        for (a, b) in prev.iter().zip(next) {
+            let r0 = a[0].hypot(a[1]);
+            let r1 = b[0].hypot(b[1]);
+            if r0 > 2.0 && r1 > 2.0 {
+                let cross = a[0] * b[1] - a[1] * b[0];
+                let dot = a[0] * b[0] + a[1] * b[1];
+                sum += cross.atan2(dot);
+                n += 1.0;
+            }
+        }
+        sum / n.max(1.0)
+    };
+    let mean_radius = |rows: &[[f32; 12]]| -> f32 {
+        rows.iter().map(|r| r[0].hypot(r[1])).sum::<f32>() / rows.len() as f32
+    };
+
+    for (label, exit_cmd) in [
+        ("twins->speaking_lotus", &br#"{"cmd":"state","state":"speaking"}"#[..]),
+        ("twins->pagoda_lantern", &br#"{"cmd":"form","form":"lattice"}"#[..]),
+        ("twins->idle", &br#"{"cmd":"state","state":"rest"}"#[..]),
+    ] {
+        // Enter Spinning Dual Koi Thinking and settle into live orbit.
+        h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+        for _ in 0..55 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+        h.command(br#"{"cmd":"state","state":"thinking"}"#).unwrap();
+        for _ in 0..65 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+
+        // Measure live Dual Koi forward rotation rate.
+        let live_a = hero_rows(&h);
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let live_b = hero_rows(&h);
+        let live_omega = signed_dtheta(&live_a, &live_b);
+        assert!(
+            live_omega > 0.005,
+            "{label}: live Dual Koi must rotate positively before exit (live_omega={live_omega:.5})"
+        );
+        let start_r = mean_radius(&live_b);
+        assert!(
+            start_r > 20.0,
+            "{label}: live Dual Koi should start at orbital radius (start_r={start_r:.2})"
+        );
+
+        // Trigger exit from Spinning Dual Koi.
+        h.command(exit_cmd).unwrap();
+        let mut prev = live_b;
+        let mut peak_omega = 0.0_f32;
+        let mut min_r = f32::INFINITY;
+        let mut vanish_energy = f32::INFINITY;
+        for tick in 1..=42 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+            let now = hero_rows(&h);
+            if tick == 1 {
+                let step1 = prev
+                    .iter()
+                    .zip(&now)
+                    .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    step1 < 12.0,
+                    "{label}: DualSpinExit frame 1 snapped (step1={step1:.2} px)"
+                );
+            }
+            if tick <= 37 {
+                let omega = signed_dtheta(&prev, &now);
+                assert!(
+                    omega > 0.0,
+                    "{label}: backward/stalled rotation on whip tick {tick} (omega={omega:.5}, live={live_omega:.5})"
+                );
+                peak_omega = peak_omega.max(omega);
+            }
+            min_r = min_r.min(mean_radius(&now));
+            if tick == 42 {
+                vanish_energy = now.iter().map(|r| r[2]).sum::<f32>();
+            }
+            prev = now;
+        }
+        assert!(
+            peak_omega >= live_omega * 5.0,
+            "{label}: DualSpinExit must accelerate spin sharply inward (peak={peak_omega:.4}, live={live_omega:.4})"
+        );
+        assert!(
+            min_r < 6.0,
+            "{label}: DualSpinExit must collapse tightly into center pinch (min_r={min_r:.2})"
+        );
+        assert!(
+            vanish_energy < 1.0,
+            "{label}: DualSpinExit must vanish cleanly at center before particle spawn (energy={vanish_energy:.3})"
+        );
+
+        // Stage 2: target icon spawns cleanly out of particles.
+        for _ in 0..75 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+        let settled = hero_rows(&h);
+        let lit = settled.iter().filter(|r| r[2] > 0.04).count();
+        assert!(
+            lit > 650,
+            "{label}: target icon must reform brightly out of particles after DualSpinExit (lit={lit})"
+        );
+        assert!(
+            settled
+                .iter()
+                .all(|r| r[0].is_finite() && r[1].is_finite() && r[0].abs() < 80.0 && r[1].abs() < 80.0),
+            "{label}: reformed target icon grains must stay finite and bounded"
+        );
+    }
 }
