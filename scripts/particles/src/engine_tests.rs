@@ -3303,4 +3303,109 @@ fn koi_pond_dual_koi_spin_in_exit_into_speaking_and_lanterns() {
             "{label}: reformed target icon grains must stay finite and bounded"
         );
     }
+
+    // Also verify active command/tool icon (L3 Banked Pond Current, e.g. prompt2_c / search)
+    // swirls smoothly inward into itself to vanish before particle-spawning Speaking Lotus or Thinking.
+    for (label, enter_cmd, exit_cmd) in [
+        (
+            "command->speaking_lotus",
+            &br#"{"cmd":"form","form":"prompt2_c"}"#[..],
+            &br#"{"cmd":"state","state":"speaking"}"#[..],
+        ),
+        (
+            "search->thinking_twins",
+            &br#"{"cmd":"state","state":"search"}"#[..],
+            &br#"{"cmd":"state","state":"thinking"}"#[..],
+        ),
+        (
+            "command->idle",
+            &br#"{"cmd":"form","form":"prompt2_c"}"#[..],
+            &br#"{"cmd":"state","state":"rest"}"#[..],
+        ),
+    ] {
+        h.command(br#"{"cmd":"state","state":"rest"}"#).unwrap();
+        for _ in 0..55 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+        h.command(enter_cmd).unwrap();
+        for _ in 0..65 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+
+        let live_a = hero_rows(&h);
+        assert!(h.tick(DT, None, 1., 384., 224.));
+        let live_b = hero_rows(&h);
+        let live_omega = signed_dtheta(&live_a, &live_b);
+        assert!(
+            live_omega > 0.005,
+            "{label}: live Banked Pond Current must orbit positively before exit (live_omega={live_omega:.5})"
+        );
+        let start_r = mean_radius(&live_b);
+        assert!(
+            start_r > 20.0,
+            "{label}: live Banked Pond Current should start at orbital radius (start_r={start_r:.2})"
+        );
+
+        h.command(exit_cmd).unwrap();
+        let mut prev = live_b;
+        let mut peak_omega = 0.0_f32;
+        let mut min_r = f32::INFINITY;
+        let mut vanish_energy = f32::INFINITY;
+        for tick in 1..=40 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+            let now = hero_rows(&h);
+            if tick == 1 {
+                let step1 = prev
+                    .iter()
+                    .zip(&now)
+                    .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    step1 < 12.0,
+                    "{label}: CurrentSpinExit frame 1 snapped (step1={step1:.2} px)"
+                );
+            }
+            if tick <= 35 {
+                let omega = signed_dtheta(&prev, &now);
+                assert!(
+                    omega > 0.0,
+                    "{label}: backward/stalled rotation on command swirl tick {tick} (omega={omega:.5}, live={live_omega:.5})"
+                );
+                peak_omega = peak_omega.max(omega);
+            }
+            min_r = min_r.min(mean_radius(&now));
+            if tick == 40 {
+                vanish_energy = now.iter().map(|r| r[2]).sum::<f32>();
+            }
+            prev = now;
+        }
+        assert!(
+            peak_omega >= live_omega * 4.5,
+            "{label}: CurrentSpinExit must accelerate swirl sharply inward (peak={peak_omega:.4}, live={live_omega:.4})"
+        );
+        assert!(
+            min_r < 6.0,
+            "{label}: CurrentSpinExit must collapse tightly into center pinch (min_r={min_r:.2})"
+        );
+        assert!(
+            vanish_energy < 1.0,
+            "{label}: CurrentSpinExit must vanish cleanly at center before particle spawn (energy={vanish_energy:.3})"
+        );
+
+        for _ in 0..75 {
+            assert!(h.tick(DT, None, 1., 384., 224.));
+        }
+        let settled = hero_rows(&h);
+        let lit = settled.iter().filter(|r| r[2] > 0.04).count();
+        assert!(
+            lit > 650,
+            "{label}: target icon must reform brightly out of particles after CurrentSpinExit (lit={lit})"
+        );
+        assert!(
+            settled
+                .iter()
+                .all(|r| r[0].is_finite() && r[1].is_finite() && r[0].abs() < 80.0 && r[1].abs() < 80.0),
+            "{label}: reformed target icon grains must stay finite and bounded"
+        );
+    }
 }

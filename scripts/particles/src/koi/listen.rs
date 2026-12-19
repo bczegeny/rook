@@ -9,6 +9,10 @@ pub const L1_BODY_COUNT: usize = 1280;
 const CAUSTIC_COUNT: usize = COUNT - L1_BODY_COUNT;
 const L3_BODY_COUNT: usize = 1120;
 const CURRENT_N: usize = 600;
+const CURRENT_ROLL: f64 = -0.145;
+const CURRENT_EXIT_PINCH: f64 = 0.58;
+const CURRENT_EXIT_END: f64 = 0.66;
+const CURRENT_EXIT_TICKS: u32 = 40;
 const TRANSCRIBE_RATE: f64 = 1.45;
 const TRANSCRIBE_HOLD_DT: f64 = 1.15;
 const TRANSCRIBE_CAP_DT: f64 = 1.38;
@@ -1066,9 +1070,29 @@ fn cap_fins(state: &mut [KoiState]) {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct CurrentExitGrain {
+    e_r: f64,
+    e_ang: f64,
+    start_z: f64,
+    start_d: f64,
+    aft: f64,
+    seed: f64,
+    lane: f64,
+    prev_x: f64,
+    prev_y: f64,
+    tone: u8,
+    rad_scale: f32,
+    shade: f32,
+    salt_override: f32,
+}
+
 pub struct CurrentState {
     tick: usize,
     frames: Option<Frames>,
+    exit_grains: Vec<CurrentExitGrain>,
+    exit_tick: u32,
+    exit_active: bool,
 }
 
 impl CurrentState {
@@ -1076,11 +1100,164 @@ impl CurrentState {
         Self {
             tick: 0,
             frames: None,
+            exit_grains: Vec::new(),
+            exit_tick: 0,
+            exit_active: false,
         }
     }
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Snapshot the exact live Banked Pond Current hero slots so the inward swirl-into-itself
+    /// exit continues seamlessly with zero frame-1 pop and strictly forward accelerating spin.
+    pub fn start_exit(&mut self, hero: &[KoiState; COUNT], to_perm: &[usize; COUNT]) {
+        let fish = &base_sculpture().fish;
+        let model = current_model();
+        let y_ratio = (32.0 / 38.0) * 0.57_f64.sin();
+        if self.exit_grains.len() != COUNT {
+            self.exit_grains
+                .resize(COUNT, CurrentExitGrain::default());
+        }
+        for i in 0..COUNT {
+            let s = hero[i];
+            let src_idx = to_perm[i];
+            let aft = if src_idx < L3_BODY_COUNT {
+                sat((fish[model[src_idx]].p.x + 52.0) / 114.0)
+            } else {
+                let j = src_idx - L3_BODY_COUNT;
+                0.55 + 0.45 * fract(j as f64 * 0.618_033_988_75 + 0.19)
+            };
+            let mut ex = s.x;
+            let mut ey = s.y;
+            rotate(&mut ex, &mut ey, -CURRENT_ROLL);
+            ey /= y_ratio;
+            let e_r = ex.hypot(ey);
+            let e_ang = ey.atan2(ex);
+            let seed = fract(src_idx as f64 * 0.754_877_666_25 + 0.426);
+            let lane = (src_idx as f64 * 2.399_963).sin() + 0.52 * (src_idx as f64 * 0.718).cos();
+            let salt_val = if s.salt_override >= 0.0 {
+                s.salt_override
+            } else {
+                salt(src_idx as u32) as f32
+            };
+            self.exit_grains[i] = CurrentExitGrain {
+                e_r,
+                e_ang,
+                start_z: s.z,
+                start_d: s.d,
+                aft,
+                seed,
+                lane,
+                prev_x: s.x,
+                prev_y: s.y,
+                tone: s.tone,
+                rad_scale: s.rad_scale,
+                shade: s.shade,
+                salt_override: salt_val,
+            };
+        }
+        self.exit_tick = 0;
+        self.exit_active = true;
+    }
+
+    pub fn cancel_exit(&mut self) {
+        self.exit_active = false;
+        self.exit_tick = 0;
+    }
+
+    /// Accelerating inward swirl-into-itself collapse for active command/tool work
+    /// (L3 Banked Pond Current). Returns `true` once vanished at the center so the next
+    /// icon can spawn cleanly out of particles.
+    pub fn step_exit(&mut self, reduced_motion: bool, out: &mut [KoiState; COUNT]) -> bool {
+        if reduced_motion || !self.exit_active || self.exit_grains.len() != COUNT {
+            self.exit_active = false;
+            return true;
+        }
+        self.exit_tick = (self.exit_tick + 1).min(CURRENT_EXIT_TICKS);
+        let elapsed = f64::from(self.exit_tick) * DT;
+        let speed = TAU / 6.0;
+        let boost = 13.0;
+        let w_in = CURRENT_EXIT_PINCH - 0.04;
+        let a_in = sat((elapsed - 0.04) / w_in);
+        let spin_in = speed
+            * (elapsed.min(CURRENT_EXIT_PINCH)
+                + boost * w_in * (a_in.powi(4) - 0.6 * a_in.powi(5)));
+        let spin_post = if elapsed > CURRENT_EXIT_PINCH {
+            let dt_post = elapsed - CURRENT_EXIT_PINCH;
+            let span_post = (CURRENT_EXIT_END - CURRENT_EXIT_PINCH).max(DT);
+            let p = sat(dt_post / span_post);
+            speed * (1.0 + boost) * dt_post * (1.0 - 0.45 * p)
+        } else {
+            0.0
+        };
+        let spin = spin_in + spin_post;
+        let breath = ramp(elapsed, 0.0, 0.09);
+        let wind = ramp(elapsed, 0.09, CURRENT_EXIT_PINCH);
+        let light_morph = ramp(elapsed, 0.11, 0.40);
+        let vanish = ramp(elapsed, CURRENT_EXIT_PINCH - 0.01, CURRENT_EXIT_END);
+        let post_pull = if elapsed > CURRENT_EXIT_PINCH {
+            ramp(elapsed, CURRENT_EXIT_PINCH, CURRENT_EXIT_END)
+        } else {
+            0.0
+        };
+        let flash_env = (-sq((elapsed - CURRENT_EXIT_PINCH) / 0.030)).exp();
+        let y_ratio = (32.0 / 38.0) * 0.57_f64.sin();
+        let u_base = sat((elapsed - 0.09) / (CURRENT_EXIT_PINCH - 0.09));
+
+        for (i, dst) in out.iter_mut().enumerate() {
+            let g = &mut self.exit_grains[i];
+            let u = sat(u_base + 0.34 * u_base * (1.0 - u_base) * (0.48 - g.aft));
+            let contraction = u * u * (3.0 - 2.0 * u);
+            let r0 = g.e_r + 1.4 * breath;
+            let gem = 0.45 + 2.1 * g.aft + 0.25 * g.lane.abs();
+            let mut radius = mix(r0, gem, contraction);
+            if post_pull > 0.0 {
+                radius = mix(radius, 0.35 + 0.70 * g.aft, post_pull);
+            }
+            let ang = g.e_ang + spin + 1.55 * (1.0 - g.aft) * wind;
+            let y_scale = mix(y_ratio, 1.0, contraction);
+            let roll = mix(CURRENT_ROLL, 0.0, contraction);
+            let mut nx = radius * ang.cos();
+            let mut ny = radius * ang.sin() * y_scale;
+            rotate(&mut nx, &mut ny, roll);
+            let nz = mix(g.start_z, -0.28 + 0.14 * g.lane, wind);
+
+            let vx = ((nx - g.prev_x) * 60.0 * mix(0.52, 0.36, wind)).clamp(-130.0, 130.0);
+            let vy = ((ny - g.prev_y) * 60.0 * mix(0.52, 0.36, wind)).clamp(-130.0, 130.0);
+            g.prev_x = nx;
+            g.prev_y = ny;
+
+            let mut glow = (0.084
+                + 0.84 * g.seed.powi(7)
+                + 0.24 * f64::from(g.lane.abs() > 0.97))
+                * (1.0 - 0.5 * ramp(g.aft, 0.81, 1.18));
+            if sparkle(i as u32) {
+                glow *= 0.24;
+            }
+            let sheen = 1.0 + 0.29 * (2.0 * ang + 14.0 * elapsed).sin();
+            let pack = contraction;
+            let density = 1.6 * pack + 44.0 * pack.powi(6);
+            let mut light = mix(g.start_d, glow * sheen, light_morph) / (1.0 + density);
+            light *= 1.0 + pack.powi(3) * (3.2 * f64::from(g.seed > 0.9) - 0.55);
+            if g.aft < 0.05 && g.seed > 0.78 {
+                light += flash_env * 0.28;
+            }
+            light *= 1.0 - vanish;
+
+            let mut row = KoiState::simple(nx, ny, vx, vy, light, nz, g.tone);
+            row.rad_scale = g.rad_scale;
+            row.shade = g.shade;
+            row.salt_override = g.salt_override;
+            *dst = row;
+        }
+
+        let done = self.exit_tick >= CURRENT_EXIT_TICKS;
+        if done {
+            self.exit_active = false;
+        }
+        done
     }
 
     pub fn step(&mut self, reduced_motion: bool, state: &mut [KoiState; COUNT]) {
