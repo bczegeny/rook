@@ -4694,7 +4694,6 @@ class Companion:
                   + _slot("modes") +  # Additive paragraph slot: fragment must end with "\n\n".
                   f"To show {OWNER} a picture or a video on {pn('his')} screen, use the rook:show skill.\n\n"
                   "To check, pause, play, or toggle media in Chromium, Spotify, VLC, or mpv, use the rook:media skill or relay.py media.\n\n"
-                  "To design or bake a new animated icon or theme for your presence, use the rook:forge skill.\n\n"
                   f"When {OWNER} asks how you work inside or where something of yours is kept, read the rook:rook "
                   "skill before you search your code. A request to change you goes to a build thread without it.\n\n"
                   "A note in a later request may say that a skill, your personality notes, your own instructions, "

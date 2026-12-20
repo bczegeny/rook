@@ -1,5 +1,5 @@
 {
-  "tracked_dirs": ["desktop", "wow", "phone", "stage", "themes/forge", "skills"],
+  "tracked_dirs": ["desktop", "wow", "phone", "stage", "skills"],
   "classes": {
     "core": [
       "desktop/rook.py",
@@ -100,10 +100,6 @@
       "stage/probe.py",
       "stage/scene.py",
       "stage/today.py",
-      "themes/forge/bake.py",
-      "themes/forge/dust_preview.py",
-      "themes/forge/forge.py",
-      "themes/forge/preview.py",
       "wow/channel.py",
       "wow/check_prices.py",
       "wow/game.py",

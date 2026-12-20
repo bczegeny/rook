@@ -1172,13 +1172,6 @@ def build_hook_cases(tree: Path, scratch_env: ScratchProfileEnv) -> list[tuple[s
         cmd_case("relay/restart-denied", f"{relay} restart"),
         cmd_case("relay/reload-denied", f"{relay} reload overlay"),
         cmd_case("relay/daily-restart-denied", f"{relay} daily-restart"),
-        # 3. Forge cases
-        cmd_case("forge/relay-forge-help", f"{relay} forge --help"),
-        cmd_case("forge/relay-forge-list", f"{relay} forge list"),
-        cmd_case("forge/direct-bake", f"/usr/bin/python {root}/themes/forge/bake.py --help"),
-        cmd_case("forge/direct-forge", f"/usr/bin/python {root}/themes/forge/forge.py --help"),
-        cmd_case("forge/direct-preview", f"/usr/bin/python {root}/themes/forge/preview.py --help"),
-        cmd_case("forge/xdg-override", f"XDG_CONFIG_HOME=/tmp {relay} forge list"),
         # 4. Game commands (active vs absent wow/)
         cmd_case("wow/relay-wow-note", f'{relay} wow-note "parity test"'),
         cmd_case("wow/relay-wow-data", f"{relay} wow-data gear"),

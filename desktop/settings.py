@@ -719,7 +719,7 @@ def theme_packs():
                 data = json.loads(manifest.read_text())
             except (OSError, ValueError):
                 continue
-            if isinstance(data, dict):
+            if isinstance(data, dict) and data.get("kind", "points") == "points":
                 seen[entry.name] = {
                     "name": entry.name,
                     "title": str(data.get("title") or entry.name),

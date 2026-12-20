@@ -41,7 +41,7 @@ FILES = {"/": "index.html", "/app.css": "app.css", "/app.js": "app.js", "/presen
          "/forms.json": "forms.json", "/icon.svg": "icon.svg", "/manifest.webmanifest": "manifest.webmanifest"}
 # The stage's own files, served from the repo's stage folder as the real server serves them.
 FILES.update({"/stage/stage.js": "../stage/stage.js", "/stage/stage.css": "../stage/stage.css",
-              "/stage/art/rook-dust.js": "../stage/art/rook-dust.js", "/stage/art/nova-rook.png": "../stage/art/nova-rook.png"})
+              "/stage/art/rook-dust.js": "../stage/art/rook-dust.js"})
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
          ".js": "text/javascript; charset=utf-8", ".webmanifest": "application/manifest+json",
          ".json": "application/json", ".png": "image/png", ".webp": "image/webp"}

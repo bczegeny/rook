@@ -1,5 +1,4 @@
 // Standalone transparent presence host page for desktop web views (macOS RookHelper.app).
-// Points packs share the native flight layer. Only flipbooks use the forge player.
 "use strict";
 
 (() => {
@@ -78,7 +77,7 @@
   const ANCHOR_TOP = 110;
   const spatialFrames = window.rookSpatialFrames === true;
   const SEND_SETTLE = 1.2;  // Seconds after the send form starts that a send's throws leave: its grains have arrived.
-  let liveFlights = (typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
+  const liveFlights = (typeof RookPresence !== "undefined" && typeof RookFlights !== "undefined")
     ? RookFlights.create() : null;
   let flights = liveFlights;
   let flightHits = "";
@@ -2426,16 +2425,11 @@
 
   async function boot() {
     if (pack && packManifest === undefined) await selectPack(pack);
-    const flipbook = packManifest?.kind === "flipbook" && typeof ThemePresence !== "undefined";
-    document.body.classList.toggle("pack-mode", flipbook);
     if (guideDismiss) guideDismiss.addEventListener("click", dismissGuide);
     document.body.classList.toggle("spatial", host.spatial);
     bindAnswerPanel();
     const canvas = document.getElementById("dust");
-    if (flipbook) {
-      flights = liveFlights = null;
-      presence = ThemePresence.phone({ base: `/themes/${pack}/` });
-    } else if (typeof RookPresence !== "undefined") {
+    if (typeof RookPresence !== "undefined") {
       presence = RookPresence;
     }
     if (presence) {
@@ -2444,7 +2438,7 @@
       if (peekLayout) presence.setPeek?.(peekLayout);
       // The native surface follows the reported stage transform. Measure its canvas before that transform.
       if (presence.stats?.metalV2) document.body.prepend(canvas);
-      if (presence === RookPresence && flights) {
+      if (flights) {
         presence.setLayer(flightsFrame, metalLayout);
       }
       state.ready = true;

@@ -156,7 +156,6 @@ import urllib.parse
 import weakref
 from array import array
 from bisect import bisect_right
-from collections import OrderedDict
 from functools import lru_cache
 from ctypes import CDLL
 
@@ -187,7 +186,7 @@ import devs_pack  # Data-driven Devs theme pack manifest and 3D form registry.
 import icons_wow2  # The icons' shared evaluator: where an icon's grains wait before they leave (Scene.form_start).
 import panel_feed
 import panel_prs  # The Panel's pull requests and their checks, polled only while it is open.
-import pack_player  # Switchable theme pack loader and flipbook atlas player (FORMAT.md).
+import pack_player
 import constellation  # A diagram the model writes as one line, drawn by the presence's own grains.
 import peek
 import settings
@@ -592,7 +591,7 @@ def _caption_w():
     return CAPTION_W if PEEK_CAPTION_W is None else PEEK_CAPTION_W
 _FONT_ENTRY = None  # The voice font in force, or None for fonts.json's first entry, the default.
 
-# A pack's own lettering: the manifest's "text" block (themes/forge/FORMAT.md), resolved by _pack_lettering. LETTERING
+# A pack's own lettering: the manifest's "text" block, resolved by _pack_lettering. LETTERING
 # is that block while it applies, else None for today's lettering. It applies in the dark theme with the default voice
 # font: the light theme keeps its ink labels and caption plates, and a font the owner picked by voice wins.
 LETTERING = None
@@ -1770,7 +1769,7 @@ _REVEAL_TONES = ((0.949, 0.698, 0.278), (0.976, 0.812, 0.490), (1.0, 0.922, 0.69
 # to the top centre, run along the edge both ways and settle into a thin frame that closes at the bottom; at rest the
 # frame breathes faintly. A tag such as CLAUDE · BASH sits in a gap of the top edge. The headline is the tool's own
 # summary in the Devs lettering, the request is in quiet mono, and Allow and Decline are live from the start. Only the
-# Devs lettering (LETTERING) draws it; Nova and the light theme keep the plain card.
+# Devs lettering (LETTERING) draws it; the light theme keeps the plain card.
 CARD_W, CARD_PAD = 440, 18  # The card's width and inner padding, in logical px.
 CARD_FALL = 48  # Clear room above the plate, where the dust falls in, as tall as in the approved clip. No clicks.
 CARD_INSET = 2.5  # The dust line's distance inside the plate's edge.
@@ -3943,11 +3942,9 @@ SEND_TRACE_ON = os.environ.get("ROOK_SEND_TRACE") == "1"
 # The states a turn moves on to after a send: the fan's teardown plays before their form. Any other state ends it at once.
 FAN_TEARDOWN_STATES = ("speaking", "result", "ready", "error")
 
-# Lit gold oklch(88% 0.11 84) and Nova core-pink mix, plus quiet outcome-mark colours (stage/dispatch.md).
+# Lit gold and quiet outcome marks.
 _DISPATCH_DEVS_INK = (0.957, 0.824, 0.522)
 _DISPATCH_DEVS_QUIET = (190 / 255.0, 184 / 255.0, 170 / 255.0)
-_DISPATCH_NOVA_INK = (1.0, 0.650, 0.920)
-_DISPATCH_NOVA_QUIET = (196 / 255.0, 170 / 255.0, 230 / 255.0)
 _DISPATCH_LIGHT_QUIET = (0.78, 0.76, 0.72)
 
 
@@ -4226,120 +4223,8 @@ class DispatchState:
         return bool(self.rows) and (self.hold == 0.0 or (now - self.t0) < self.total)
 
     def leaving(self, now: float) -> bool:
-        """True once the hold finishes and the fan is fading/draining out (triggers Nova reverse dispatch_in)."""
+        """True once the hold finishes and the fan is fading/draining out."""
         return bool(self.rows) and self.hold > 0.0 and (now - self.t0) >= self.end_at
-
-    def tip_levels(self, now: float) -> dict[int, float]:
-        """Per-side tip glow level {1: right, -1: left} in [0, 1] matching themes/forge/presence.js."""
-        tips = {1: 0.0, -1: 0.0}
-        if not self.rows:
-            return tips
-        t = max(0.0, now - self.t0)
-        for row in self.rows:
-            s_in = _smooth(max(0.0, min(1.0, (t - row["begin"] + 0.12) / 0.12)))
-            s_out = 1.0 - _smooth(max(0.0, min(1.0, (t - row["begin"] - DISPATCH_TRAVEL - 0.25) / 0.35)))
-            side_i = 1 if row["side"] > 0 else -1
-            tips[side_i] = max(tips[side_i], s_in * s_out)
-        return tips
-
-    def nova_strand_data(self, now: float, tip_at: dict | None = None, y_off: float = 0.0) -> list[dict]:
-        """Sample Nova plasma strands (originating at icons.dispatch.tips) + comet head positions/angles."""
-        if not self.rows or self.orrery:
-            return []
-        t = max(0.0, now - self.t0)
-        out = 0.0 if self.hold == 0.0 else pack_player._ease_in_out_cubic((t - self.end_at) / DISPATCH_OUT)
-        if out >= 0.999:
-            return []
-        fade = 1.0 - out
-        tips = tip_at or {1: (0.83, 0.5), -1: (0.17, 0.5)}
-        out_list = []
-        for row in self.rows:
-            tl = t - row["begin"]
-            if tl < 0.0:
-                continue
-            head, _arrive, since = self._row_timing(row, t)
-            arrived = tl >= DISPATCH_TRAVEL
-            drain = _smooth(max(0.0, min(1.0, since / 0.70))) if (row["outcome"] == "not-landed" and since >= 0.0) else 0.0
-            to_u = head * (1.0 - drain)
-            side = row["side"]
-            side_i = 1 if side > 0 else -1
-            ta = tips.get(side_i, (0.83, 0.5) if side > 0 else (0.17, 0.5))
-            sx = (ta[0] - 0.5) * pack_player.REAL_SIZE
-            sy = (ta[1] - 0.5) * pack_player.REAL_SIZE + y_off
-            ex = row["ex"]
-            ey = row["y_off"] + y_off
-            path = (sx, sy, sx + side * (DISPATCH_REACH * 0.5), sy, ex - side * (DISPATCH_REACH * 0.45), ey, ex, ey)
-            pts = []
-            if to_u > 0.005:
-                steps = 40
-                for k in range(steps + 1):
-                    pts.append(self._at3(path, to_u * k / steps))
-            head_pos = None
-            head_angle = 0.0
-            if not arrived:
-                p0 = self._at3(path, head)
-                p1 = self._at3(path, max(0.0, head - 0.02))
-                head_pos = p0
-                head_angle = math.atan2(p0[1] - p1[1], p0[0] - p1[0])
-            out_list.append({
-                "pts": pts,
-                "alpha": fade * (0.85 if arrived else 1.0),
-                "head_pos": head_pos,
-                "head_angle": head_angle,
-                "head_tl": tl,
-                "head_alpha": fade,
-                "side": side,
-            })
-        return out_list
-
-    def draw_nova_strands_cairo(self, cr, cx: float, cy: float, now: float, palette_dict: dict,
-                                tip_at: dict | None = None):
-        """Draw Nova plasma strands (pink glow, ink underlay, violet->pink gradient, marching white beads) in Cairo."""
-        strands = self.nova_strand_data(now, tip_at=tip_at, y_off=0.0)
-        if not strands:
-            return
-        ink = pack_player._hex_rgb(palette_dict.get("ink", "#150B33"), (0.082, 0.043, 0.200))
-        violet = pack_player._hex_rgb(palette_dict.get("violet", "#8A45FF"), (0.541, 0.271, 1.0))
-        pink = pack_player._hex_rgb(palette_dict.get("pink", "#FF5BD8"), (1.0, 0.357, 0.847))
-        core = pack_player._hex_rgb(palette_dict.get("core", "#FFF4FF"), (1.0, 0.957, 1.0))
-        cr.save()
-        cr.set_operator(cairo.OPERATOR_OVER)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        for st in strands:
-            pts = st["pts"]
-            if len(pts) < 2:
-                continue
-            alpha = st["alpha"]
-            def _trace():
-                cr.new_path()
-                cr.move_to(cx + pts[0][0], cy + pts[0][1])
-                for px, py in pts[1:]:
-                    cr.line_to(cx + px, cy + py)
-            cr.set_dash([])
-            _trace()
-            cr.set_source_rgba(*pink, alpha * 0.16)
-            cr.set_line_width(7.0)
-            cr.stroke()
-            _trace()
-            cr.set_source_rgba(*ink, alpha * 0.55)
-            cr.set_line_width(3.4)
-            cr.stroke()
-            grad = cairo.LinearGradient(cx + pts[0][0], cy + pts[0][1], cx + pts[-1][0], cy + pts[-1][1])
-            grad.add_color_stop_rgba(0.0, *violet, alpha)
-            grad.add_color_stop_rgba(1.0, *pink, alpha)
-            _trace()
-            cr.set_source(grad)
-            cr.set_line_width(1.8)
-            cr.stroke()
-            length = sum(math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]) for k in range(1, len(pts)))
-            phase = ((now / 2.4) % 1.0) * 11.2 * max(1, round(length / 11.2))
-            _trace()
-            cr.set_dash([2.2, 9.0], -phase)
-            cr.set_source_rgba(*core, alpha * 0.90)
-            cr.set_line_width(1.1)
-            cr.stroke()
-        cr.restore()
 
     def update_outcomes(self, items, now: float) -> bool:
         """Update outcomes in place for visible and folded rows; ignore unmatched outcome-only updates without clearing."""
@@ -4530,15 +4415,13 @@ class DispatchState:
                 rows += _reveal_rows(geometry, t_r, "left" if row["side"] > 0 else "right", sx, sy)
         return rows
 
-    def draw_strands_cairo(self, cr, cx: float, cy: float, now: float, palette, is_nova: bool = False):
+    def draw_strands_cairo(self, cr, cx: float, cy: float, now: float, palette):
         """Fast C-native Cairo fallback for strand grains and comet heads (< 0.4 ms)."""
         rows_gl = self.eval_gl_rows(now, 0.0)
         if not rows_gl:
             return
         light = palette["operator"] != cairo.OPERATOR_ADD
-        if is_nova:
-            cols = ((0.541, 0.271, 1.0), (1.0, 0.357, 0.847), (1.0, 0.957, 1.0))
-        elif light:
+        if light:
             lt = devs_pack.LOOK["light"]
             cols = (lt["amber_far"], lt["amber_mid"], lt["amber_near"])
         else:
@@ -4562,7 +4445,7 @@ class DispatchState:
                 cr.fill()
         cr.restore()
 
-    def draw_overlay(self, cr, cx: float, cy: float, now: float, mon_w: float, palette, is_nova: bool = False):
+    def draw_overlay(self, cr, cx: float, cy: float, now: float, mon_w: float, palette):
         """Draw the thread names (plain text, middle-cut, facing the presence), single-send subtitle, and outcome marks."""
         if not self.rows or self.orrery:
             return
@@ -4570,16 +4453,16 @@ class DispatchState:
         out = 0.0 if self.hold == 0.0 else _dispatch_ease((t - self.end_at) / DISPATCH_OUT)
         if out >= 0.999:
             return
-        light = (palette["operator"] != cairo.OPERATOR_ADD) and not is_nova
-        fam = "IBM Plex Sans" if is_nova else (CAPTION_FONT.get_family() or "Noto Serif")
-        wt_main = Pango.Weight.SEMIBOLD if is_nova else Pango.Weight.BOLD
+        light = (palette["operator"] != cairo.OPERATOR_ADD)
+        fam = CAPTION_FONT.get_family() or "Noto Serif"
+        wt_main = Pango.Weight.BOLD
         desc_main = _font(fam, 21, wt_main)
         desc_more = _font(fam, 21, Pango.Weight.NORMAL)
         desc_where = _font(LABEL_FONT.get_family() or fam, 11, Pango.Weight.SEMIBOLD)
-        ink_rgb = _DISPATCH_NOVA_INK if is_nova else _DISPATCH_DEVS_INK
-        quiet_rgb = _DISPATCH_NOVA_QUIET if is_nova else (_DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET)
-        mark_rgb = (1.0, 0.957, 1.0) if is_nova else ((0.44, 0.26, 0.04) if light else (1.0, 0.922, 0.698))
-        shade_rgb = (0.06, 0.03, 0.14) if is_nova else ((0.21, 0.21, 0.21) if light else INK)
+        ink_rgb = _DISPATCH_DEVS_INK
+        quiet_rgb = _DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET
+        mark_rgb = (0.44, 0.26, 0.04) if light else (1.0, 0.922, 0.698)
+        shade_rgb = (0.21, 0.21, 0.21) if light else INK
         room_l, room_r = self.layout_for_canvas(cx, mon_w, mon_w)
         tau = 2.0 * math.pi
 
@@ -4607,53 +4490,7 @@ class DispatchState:
                     and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 cr.save()
-                if is_nova:
-                    # Nova vector marks (presence.js): thin ink rim so every mark holds on dark and light desktops.
-                    nv_ink = (0.082, 0.043, 0.200)
-                    nv_violet = (0.541, 0.271, 1.0)
-                    nv_pink = (1.0, 0.357, 0.847)
-                    nv_core = (1.0, 0.957, 1.0)
-                    nv_quiet = (0.627, 0.549, 0.878)
-                    cr.set_operator(cairo.OPERATOR_OVER)
-                    def _nv_dot(dx_c, dy_c, rad, col, a_val):
-                        cr.new_path()
-                        cr.arc(dx_c, dy_c, rad + 0.6, 0.0, tau)
-                        cr.set_source_rgba(*nv_ink, min(1.0, a_val * 0.60))
-                        cr.fill()
-                        cr.new_path()
-                        cr.arc(dx_c, dy_c, rad, 0.0, tau)
-                        cr.set_source_rgba(*col, min(1.0, a_val))
-                        cr.fill()
-                    if row["outcome"] is None:
-                        br = 0.45 + 0.35 * (0.5 + 0.5 * math.sin(t * 4.0))
-                        _nv_dot(ex, ry, 2.1, nv_violet, m_show * br)
-                    elif row["outcome"] == "landed":
-                        _nv_dot(ex, ry, 2.6, nv_pink, m_show)
-                        g = 1.0 - min(1.0, max(0.0, since) / 0.50)
-                        if g > 0.01 and since > 0.0:
-                            r_g = 7.0 * (0.6 + 0.4 * g)
-                            cr.new_path()
-                            cr.move_to(ex - r_g, ry)
-                            cr.curve_to(ex - r_g * 0.25, ry, ex, ry - r_g * 0.25, ex, ry - r_g)
-                            cr.curve_to(ex, ry - r_g * 0.25, ex + r_g * 0.25, ry, ex + r_g, ry)
-                            cr.curve_to(ex + r_g * 0.25, ry, ex, ry + r_g * 0.25, ex, ry + r_g)
-                            cr.curve_to(ex, ry + r_g * 0.25, ex - r_g * 0.25, ry, ex - r_g, ry)
-                            cr.close_path()
-                            cr.set_source_rgba(*nv_core, min(1.0, m_show * g * _smooth(since / 0.06)))
-                            cr.fill()
-                    elif lost:
-                        cr.new_path()
-                        cr.arc(ex, ry, 3.0, 0.0, tau)
-                        cr.set_source_rgba(*nv_ink, min(1.0, m_show * 0.50))
-                        cr.set_line_width(2.6)
-                        cr.stroke_preserve()
-                        cr.set_source_rgba(*nv_quiet, min(1.0, m_show))
-                        cr.set_line_width(1.3)
-                        cr.stroke()
-                    else:
-                        for n_g in (0, 1, 2):
-                            _nv_dot(ex - side * n_g * 5.0, ry, 1.6, nv_quiet, m_show)
-                elif row["outcome"] is None:
+                if row["outcome"] is None:
                     cr.set_operator(cairo.OPERATOR_OVER if light else cairo.OPERATOR_ADD)
                     br = 0.45 + 0.35 * math.sin(t * 8.0)
                     cr.set_source_rgba(*mark_rgb, min(1.0, m_show * br))
@@ -4695,7 +4532,7 @@ class DispatchState:
 
             # 2) Plain-text middle-cut thread name, facing the presence, with soft shade backing. A pack's lettering
             # draws it crisp from a cached sprite instead, revealed as it arrives, with no backing.
-            if LETTERING and not is_nova:
+            if LETTERING:
                 sprite, geometry = self._lettered_name(row, room, cr.get_target().get_device_scale()[0])
                 sx, sy = _device_round(cr, *_name_spot(row, geometry, ex, ry))
                 t_r = self._reveal_at(row, t)  # The name shows from its strand's landing.
@@ -4762,18 +4599,15 @@ class DispatchState:
                                      Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
                                      GLib.Bytes.new(bytes(img.get_data())), img.get_stride())
 
-    def _get_mark_textures(self, scale: float, palette, is_nova: bool) -> dict:
-        """Render the small static outcome-mark textures once per (palette, is_nova, scale): zero per-frame alloc."""
-        key = (id(palette), bool(is_nova), round(scale, 3))
+    def _get_mark_textures(self, scale: float, palette) -> dict:
+        """Render the small static outcome-mark textures once per (palette, scale): zero per-frame alloc."""
+        key = (id(palette), round(scale, 3))
         cached = self._mark_cache.get(key)
         if cached is not None:
             return cached
-        light = (palette["operator"] != cairo.OPERATOR_ADD) and not is_nova
-        quiet_rgb = _DISPATCH_NOVA_QUIET if is_nova else (_DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET)
-        mark_rgb = (1.0, 0.957, 1.0) if is_nova else ((0.44, 0.26, 0.04) if light else (1.0, 0.922, 0.698))
-        nv_ink, nv_violet, nv_pink, nv_core, nv_quiet = (
-            (0.082, 0.043, 0.200), (0.541, 0.271, 1.0), (1.0, 0.357, 0.847), (1.0, 0.957, 1.0), (0.627, 0.549, 0.878)
-        )
+        light = (palette["operator"] != cairo.OPERATOR_ADD)
+        quiet_rgb = _DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET
+        mark_rgb = (0.44, 0.26, 0.04) if light else (1.0, 0.922, 0.698)
         tau = 2.0 * math.pi
 
         def _make(lw, lh, draw_fn):
@@ -4783,56 +4617,29 @@ class DispatchState:
             draw_fn(c, lw / 2.0, lh / 2.0)
             return self._surface_to_texture(img), lw, lh
 
-        def _dot_nv(c, cx_m, cy_m, r, col):
-            c.new_path(); c.arc(cx_m, cy_m, r + 0.6, 0.0, tau); c.set_source_rgba(*nv_ink, 0.60); c.fill()
-            c.new_path(); c.arc(cx_m, cy_m, r, 0.0, tau); c.set_source_rgba(*col, 1.0); c.fill()
-
         def _draw_pending(c, cx_m, cy_m):
-            if is_nova:
-                _dot_nv(c, cx_m, cy_m, 2.1, nv_violet)
-            else:
-                c.set_source_rgba(*mark_rgb, 1.0); c.arc(cx_m, cy_m, 2.1, 0.0, tau); c.fill()
+            c.set_source_rgba(*mark_rgb, 1.0); c.arc(cx_m, cy_m, 2.1, 0.0, tau); c.fill()
 
         def _draw_landed(c, cx_m, cy_m):
-            if is_nova:
-                _dot_nv(c, cx_m, cy_m, 2.6, nv_pink)
-            else:
-                c.set_source_rgba(*mark_rgb, 1.0); c.arc(cx_m, cy_m, 2.6, 0.0, tau); c.fill()
+            c.set_source_rgba(*mark_rgb, 1.0); c.arc(cx_m, cy_m, 2.6, 0.0, tau); c.fill()
 
         def _draw_glint(c, cx_m, cy_m):
-            if is_nova:
-                r_g = 7.0
-                c.move_to(cx_m - r_g, cy_m)
-                c.curve_to(cx_m - r_g * 0.25, cy_m, cx_m, cy_m - r_g * 0.25, cx_m, cy_m - r_g)
-                c.curve_to(cx_m, cy_m - r_g * 0.25, cx_m + r_g * 0.25, cy_m, cx_m + r_g, cy_m)
-                c.curve_to(cx_m + r_g * 0.25, cy_m, cx_m, cy_m + r_g * 0.25, cx_m, cy_m + r_g)
-                c.curve_to(cx_m, cy_m + r_g * 0.25, cx_m - r_g * 0.25, cy_m, cx_m - r_g, cy_m)
-                c.close_path(); c.set_source_rgba(*nv_core, 1.0); c.fill()
-            else:
-                pat = cairo.RadialGradient(cx_m, cy_m, 0.0, cx_m, cy_m, 14.0)
-                pat.add_color_stop_rgba(0.0, *mark_rgb, 0.70)
-                pat.add_color_stop_rgba(1.0, *mark_rgb, 0.0)
-                c.set_source(pat); c.arc(cx_m, cy_m, 14.0, 0.0, tau); c.fill()
+            pat = cairo.RadialGradient(cx_m, cy_m, 0.0, cx_m, cy_m, 14.0)
+            pat.add_color_stop_rgba(0.0, *mark_rgb, 0.70)
+            pat.add_color_stop_rgba(1.0, *mark_rgb, 0.0)
+            c.set_source(pat); c.arc(cx_m, cy_m, 14.0, 0.0, tau); c.fill()
 
         def _draw_ring(c, cx_m, cy_m):
-            if is_nova:
-                c.arc(cx_m, cy_m, 3.0, 0.0, tau)
-                c.set_source_rgba(*nv_ink, 0.50); c.set_line_width(2.6); c.stroke_preserve()
-                c.set_source_rgba(*nv_quiet, 1.0); c.set_line_width(1.3); c.stroke()
-            else:
-                ring_rgb = (0.36, 0.32, 0.28) if light else quiet_rgb
-                c.arc(cx_m, cy_m, 3.4, 0.0, tau)
-                c.set_source_rgba(*ring_rgb, 0.85); c.set_line_width(1.3); c.stroke()
+            ring_rgb = (0.36, 0.32, 0.28) if light else quiet_rgb
+            c.arc(cx_m, cy_m, 3.4, 0.0, tau)
+            c.set_source_rgba(*ring_rgb, 0.85); c.set_line_width(1.3); c.stroke()
 
         def _draw_unk(side_s):
             def _fn(c, cx_m, cy_m):
                 dot_rgb = (0.36, 0.32, 0.28) if light else quiet_rgb
                 for n_g in (0, 1, 2):
                     dx_c = cx_m - side_s * n_g * 5.0
-                    if is_nova:
-                        _dot_nv(c, dx_c, cy_m, 1.6, nv_quiet)
-                    else:
-                        c.new_path(); c.set_source_rgba(*dot_rgb, 1.0); c.arc(dx_c, cy_m, 1.6, 0.0, tau); c.fill()
+                    c.new_path(); c.set_source_rgba(*dot_rgb, 1.0); c.arc(dx_c, cy_m, 1.6, 0.0, tau); c.fill()
             return _fn
 
         res = {
@@ -4846,30 +4653,30 @@ class DispatchState:
         self._mark_cache[key] = res
         return res
 
-    def _get_row_textures(self, cx: float, canvas_w: float, mon_w: float, scale: float, palette, is_nova: bool) -> list[dict]:
+    def _get_row_textures(self, cx: float, canvas_w: float, mon_w: float, scale: float, palette) -> list[dict]:
         """Bake each row's plain-text name pill + optional subtitle once per layout/theme/scale change (zero per-frame alloc)."""
         room_l, room_r = self.layout_for_canvas(cx, canvas_w, mon_w)
-        key = (self._side_mode, int(round(room_l)), int(round(room_r)), id(palette), bool(is_nova), round(scale, 3),
+        key = (self._side_mode, int(round(room_l)), int(round(room_r)), id(palette), round(scale, 3),
                id(LETTERING))
         cached = self._tex_cache.get(key)
         if cached is not None:
             return cached
-        light = (palette["operator"] != cairo.OPERATOR_ADD) and not is_nova
-        fam = "IBM Plex Sans" if is_nova else (CAPTION_FONT.get_family() or "Noto Serif")
-        wt_main = Pango.Weight.SEMIBOLD if is_nova else Pango.Weight.BOLD
+        light = (palette["operator"] != cairo.OPERATOR_ADD)
+        fam = CAPTION_FONT.get_family() or "Noto Serif"
+        wt_main = Pango.Weight.BOLD
         desc_main = _font(fam, 21, wt_main)
         desc_more = _font(fam, 21, Pango.Weight.NORMAL)
         desc_where = _font(LABEL_FONT.get_family() or fam, 11, Pango.Weight.SEMIBOLD)
-        ink_rgb = _DISPATCH_NOVA_INK if is_nova else _DISPATCH_DEVS_INK
-        quiet_rgb = _DISPATCH_NOVA_QUIET if is_nova else (_DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET)
-        shade_rgb = (0.06, 0.03, 0.14) if is_nova else ((0.21, 0.21, 0.21) if light else INK)
+        ink_rgb = _DISPATCH_DEVS_INK
+        quiet_rgb = _DISPATCH_LIGHT_QUIET if light else _DISPATCH_DEVS_QUIET
+        shade_rgb = (0.21, 0.21, 0.21) if light else INK
         probe = cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4)
         layout = PangoCairo.create_layout(cairo.Context(probe))
         out = []
         for row in self.rows:
             room = room_r if row["side"] > 0 else room_l
             geometry = None
-            if LETTERING and not is_nova:
+            if LETTERING:
                 # A pack's lettering: the name's crisp sprite, placed by its ink box (see _name_spot).
                 sprite, geometry = self._lettered_name(row, room, scale)
                 pad_x, pad_y, tw, th = geometry[0]
@@ -4936,7 +4743,7 @@ class DispatchState:
         return out
 
     def append_gl_overlay(self, snap, cx: float, cy: float, canvas_w: float, now: float, mon_w: float,
-                          scale: float, palette, is_nova: bool = False):
+                          scale: float, palette):
         """Composite cached row name and mark textures via GSK transform + opacity (zero per-frame texture allocs)."""
         if not self.rows or self.orrery:
             return
@@ -4944,8 +4751,8 @@ class DispatchState:
         out = 0.0 if self.hold == 0.0 else _dispatch_ease((t - self.end_at) / DISPATCH_OUT)
         if out >= 0.999:
             return
-        row_texs = self._get_row_textures(cx, canvas_w, mon_w, scale, palette, is_nova)
-        marks = self._get_mark_textures(scale, palette, is_nova)
+        row_texs = self._get_row_textures(cx, canvas_w, mon_w, scale, palette)
+        marks = self._get_mark_textures(scale, palette)
 
         def _blit(tex, x, y, w, h, alpha):
             if alpha <= 0.004:
@@ -4973,18 +4780,16 @@ class DispatchState:
                     and not (row["outcome"] is None and out > 0.001)):
                 m_show = show * _smooth((t - row["begin"] - DISPATCH_TRAVEL) / 0.12)  # It fades in as the strand lands.
                 if row["outcome"] is None:
-                    br = (0.45 + 0.35 * (0.5 + 0.5 * math.sin(t * 4.0))) if is_nova else (0.45 + 0.35 * math.sin(t * 8.0))
+                    br = 0.45 + 0.35 * math.sin(t * 8.0)
                     mtex, mw, mh = marks["pending"]
                     _blit(mtex, ex - mw / 2.0, ry - mh / 2.0, mw, mh, m_show * br)
                 elif row["outcome"] == "landed":
                     mtex, mw, mh = marks["landed"]
                     _blit(mtex, ex - mw / 2.0, ry - mh / 2.0, mw, mh, m_show)
-                    g = 1.0 - min(1.0, max(0.0, since) / 0.50) if is_nova else _glint(since)
+                    g = _glint(since)
                     if g > 0.01 and since > 0.0:
                         gtex, gw, gh = marks["glint"]
-                        sc_g = (0.6 + 0.4 * g) if is_nova else 1.0
-                        g *= _smooth(since / 0.06) if is_nova else 1.0
-                        _blit(gtex, ex - gw * sc_g / 2.0, ry - gh * sc_g / 2.0, gw * sc_g, gh * sc_g, m_show * g)
+                        _blit(gtex, ex - gw / 2.0, ry - gh / 2.0, gw, gh, m_show * g)
                 elif lost:
                     mtex, mw, mh = marks["not-landed"]
                     _blit(mtex, ex - mw / 2.0, ry - mh / 2.0, mw, mh, m_show)
@@ -5985,15 +5790,13 @@ class Scene:
         self.spring_steps, self.spring_kicks, self.spring_back = [], [], None
         self.spring_idx, self.spring_k = None, 1.0  # The grains the chip held at the last step, and their size.
         self.spring_unloose = False
-        # Active presence theme pack ("devs" points engine by default, or any FORMAT.md flipbook pack such as "nova").
+        # Active point theme pack.
         self.pack_name = pack_player.DEFAULT_PACK
         self.pack = pack_player.load_pack(self.pack_name)
         self.pack_kind = self.pack.get("kind", "points")
         _use_pack_text(self.pack)  # Loads its font now, not on the first draw.
         self.think_forms = devs_pack.THINK_OTHERS  # The thinking rotation after the rook: a pack's, then Devs' own.
         self.pack_notes = ()  # The refusals last said for the pack's forms, so a reload says them only when they change.
-        self.flipbook = None
-        self._cairo_flipbook = None
         # Multi-thread send fan (None when idle -> zero per-frame cost).
         self.dispatch = None
         self.dispatch_hold = DISPATCH_HOLD
@@ -6160,11 +5963,6 @@ class Scene:
             return False
         return self.dispatch.leaving(self.last if now is None else now)
 
-    def dispatch_tip_levels(self, now=None):
-        if not self.dispatch_active(now):
-            return {1: 0.0, -1: 0.0}
-        return self.dispatch.tip_levels(self.last if now is None else now)
-
     def rest_y_offset(self):
         """Vertical offset (logical px) from working centre to the resting loop anchor (0 when lift <= 0)."""
         return (self.rest_pad - self.lift - ORB / 2) if self.lift > 0 or self.orbit_fit else 0.0
@@ -6175,8 +5973,6 @@ class Scene:
         return fl.y_anchor if fl is not None and fl.y_anchor is not None else self.rest_y_offset()
 
     def dispatch_y_offset(self):
-        if self.pack_kind == "flipbook" and pack_player.has_dispatch_bake(self.pack):
-            return self.rest_y_offset()
         return self.rest_y_offset() if (self.dispatch is not None and self.dispatch.rest_anchor) else 0.0
 
     def dispatch_canvas_width(self):
@@ -6185,11 +5981,6 @@ class Scene:
         half = min(DISPATCH_R + DISPATCH_REACH + DISPATCH_GAP + DISPATCH_MAX_W + DISPATCH_EDGE, mon_w / 2.0)
         width = max(WIDTH, min(int(math.floor(mon_w)), int(math.ceil(half * 2.0))))
         return width - (width - WIDTH) % 2  # WIDTH's parity: a centred window keeps the presence on whole pixels.
-
-    def dispatch_nova_standin(self, now=None):
-        """True when Nova is active during a dispatch and its forge-baked dispatch flipbook has not landed yet."""
-        return (self.pack_kind == "flipbook" and self.dispatch_active(now)
-                and not pack_player.has_dispatch_bake(self.pack))
 
     def dispatch_gl_rows(self, now=None):
         """The dust engine's extra grains: the flights, the dispatch fan's strands, and the lettering's reveal grains."""
@@ -6217,8 +6008,7 @@ class Scene:
     def draw_dispatch_overlay(self, cr, cx, cy, now):
         if not self.dispatch_active(now):
             return
-        self.dispatch.draw_overlay(cr, cx, cy + self.dispatch_y_offset(), now, self.monitor_width, PALETTE,
-                                   is_nova=(self.pack_kind == "flipbook"))
+        self.dispatch.draw_overlay(cr, cx, cy + self.dispatch_y_offset(), now, self.monitor_width, PALETTE)
 
     def use_pack_forms(self, forms, problems):
         """A user dust pack's own forms come first in the thinking rotation after the rook, then Devs' own. A refused
@@ -6250,15 +6040,12 @@ class Scene:
         self.use_pack_forms({}, [])
         _use_pack_text(self.pack)
         self.refont()
-        self.flipbook = None
-        self._cairo_flipbook = None
         if self.springs_on_gpu and self.spring_back is not None:
             self.spring_back()  # The chip's grains back first, as set_pack does.
         self.springs_on_gpu = False
         self.spring_steps.clear()
         self.koi_handoffs.clear()
         self.koi_handoff_until = 0.0
-        pack_player.ATLAS_LOADER.reset_for_pack(None)
 
     def set_pack(self, name, now=None, themes_dir=None):
         """Switch the active presence theme pack after full validation. Any failure logs once and falls back to Devs."""
@@ -6267,9 +6054,8 @@ class Scene:
         if not isinstance(name, str) or not name.strip():
             self.fallback_to_devs(t, f"invalid theme pack name {name!r}")
             return False
-        pack_player.ATLAS_LOADER.clear_failed()
-        if name == self.pack_name and themes_dir is None and (self.pack_kind != "flipbook" or self.flipbook is not None):
-            if self.pack.get("_user") and self.pack_kind == "points":  # A newly forged form joins without a restart.
+        if name == self.pack_name and themes_dir is None:
+            if self.pack.get("_user") and self.pack_kind == "points":  # A new form joins without a restart.
                 try:
                     self.pack = pack_player.load_pack(name, reload=True)
                     self.use_pack_forms(*pack_player.pack_forms(self.pack))
@@ -6279,14 +6065,6 @@ class Scene:
         try:
             pack = pack_player.validate_pack(name, themes_dir=tdir)
             kind = pack.get("kind", "points")
-            flipbook = None
-            cairo_fb = None
-            pack_player.ATLAS_LOADER.reset_for_pack(pack)
-            if kind == "flipbook":
-                flipbook = pack_player.FlipbookPresence(pack)
-                flipbook.set_state(pack_player.map_overlay_state(self), t)
-                flipbook.prefetch_warm()
-                cairo_fb = pack_player.CairoFlipbookPlayer()
             forms, problems = pack_player.pack_forms(pack)
         except Exception as exc:
             self.fallback_to_devs(t, f"pack '{name}' rejected ({exc})")
@@ -6299,14 +6077,9 @@ class Scene:
         self.use_pack_forms(forms, problems)
         _use_pack_text(pack)
         self.refont()
-        self.flipbook = flipbook
-        self._cairo_flipbook = cairo_fb
-        if kind == "flipbook":
-            self.spring_steps.clear()
-        else:
-            if self.springs_on_gpu and self.spring_back is not None:
-                self.spring_back()
-            self.springs_on_gpu = False
+        if self.springs_on_gpu and self.spring_back is not None:
+            self.spring_back()
+        self.springs_on_gpu = False
         return True
 
     def open_view(self, now, box, media):
@@ -6770,17 +6543,15 @@ class Scene:
                     for e in items
                 )
                 if not outcome_only:
-                    # The strands wait for the send form to assemble; Nova's baked fan keeps its own timing.
-                    lead = DISPATCH_FORM
+                    # The strands wait for the send form to assemble.
                     # One big bang a turn: a send after it rides the burst that fired, and never fires again.
                     spent = self.genesis_fire is not None and now >= self.genesis_fire
                     riding = self.form == "send_genesis" and (now < self.form_at + devs_pack.SEND_FIRE or spent)
-                    if not (self.pack_kind == "flipbook" and pack_player.has_dispatch_bake(self.pack)):
-                        if self.form == "send_genesis" and not riding:
-                            # A send after the genesis burst: the loop closes and fires again for it, from the loop.
-                            self.prev, self.prev_at, self.form_at = self.form, self.form_at, now
-                        start = self.form_at if self.form in devs_pack.SEND_FORMS else now
-                        lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
+                    if self.form == "send_genesis" and not riding:
+                        # A send after the genesis burst: the loop closes and fires again for it, from the loop.
+                        self.prev, self.prev_at, self.form_at = self.form, self.form_at, now
+                    start = self.form_at if self.form in devs_pack.SEND_FORMS else now
+                    lead = max(DISPATCH_FORM, start + devs_pack.SEND_FIRE - now)
                     ds = DispatchState(items, now, hold=self.dispatch_hold, rest_anchor=bool(self.is_home(now)), lead=lead)
                     self.dispatch = ds if ds.rows else None
                     if self.dispatch is not None:  # Before this message's flights: a new or idle thread is not in flight yet.
@@ -7112,18 +6883,7 @@ class Scene:
         fps = VIEW_GL_FPS if self.dust_gl else VIEW_TURN_FPS
         moving = (self.view is None or not self.view.settled(now)
                   or now - self.moved_at > 1 / fps - 0.005)
-        nova_standin = self.dispatch_nova_standin(now)
-        if (self.pack_kind == "flipbook" and self.flipbook is not None and not nova_standin
-                and self.view is None and self.render is None and self.reading is None):
-            # Flipbook pack (e.g. Nova) needs no particle targets, spring integration, or compute queues.
-            if self.springs_on_gpu and self.spring_back is not None:
-                self.spring_back()
-            self.spring_steps.clear()
-            self.springs_on_gpu = False
-            self.moved_at = now
-            # The viewer faded the presence out; it fades back here, since this branch skips the one below.
-            self.swarm_vis = min(1.0, self.swarm_vis + dt / VIEW_SWARM_FADE)
-        elif self.view is not None:
+        if self.view is not None:
             self.swarm_vis = max(0.0, self.swarm_vis - dt / VIEW_SWARM_FADE)
             if self.springs_on_gpu and self.spring_back is not None:
                 self.spring_back()
@@ -7244,8 +7004,6 @@ class Scene:
 
     def _step_labels(self, now, dt):
         target = self.label_text(now)
-        if self.pack_kind == "flipbook" and self.flipbook is not None:
-            self.flipbook.set_state(pack_player.map_overlay_state(self), now)
         if self.label != target:
             self.label_alpha -= dt / 0.18
             if self.label_alpha <= 0:
@@ -7994,43 +7752,6 @@ class Scene:
         centre for the reading surface. zoom shrinks the layout but keeps the grains their real size."""
         use_soft = _OFFSCREEN_SOFT if soft is None else soft
         cx, cy = centre if centre else (w / 2, top + ORB / 2)
-        if (self.pack_kind == "flipbook" and self.flipbook is not None and self.form != "render"
-                and not self.dispatch_nova_standin(now)):
-            try:
-                state_name = pack_player.map_overlay_state(self)
-                self.flipbook.set_state(state_name, now)
-                lv = pack_player.state_level_for_scene(self.pack, state_name, self)
-                rest_dy = self.rest_y_offset()
-                tip_levels = self.dispatch_tip_levels(now)
-                baked_dispatch = pack_player.has_dispatch_bake(self.pack)
-                self._cairo_flipbook.draw(cr, self.flipbook, cx, cy, pack_player.REAL_SIZE / zoom, now, lv,
-                                          tip_levels=tip_levels, rest_dy=rest_dy)
-                if self.dispatch_active(now):
-                    dy_off = self.dispatch_y_offset()
-                    if baked_dispatch:
-                        tip_at = self.flipbook.dispatch_tip_at()
-                        self.dispatch.draw_nova_strands_cairo(cr, cx, cy + dy_off, now, self.flipbook.palette,
-                                                              tip_at=tip_at)
-                        head_quads = []
-                        for st in self.dispatch.nova_strand_data(now, tip_at=tip_at, y_off=0.0):
-                            if st["head_pos"] is not None:
-                                hq = self.flipbook.sprite_quad("strand_head", st["head_tl"], st["head_pos"],
-                                                               30.0 / zoom, st["head_angle"], st["head_alpha"])
-                                if hq is not None:
-                                    head_quads.append(hq)
-                        if head_quads:
-                            self._cairo_flipbook.draw_quads(cr, head_quads, cx, cy + dy_off,
-                                                            pack_player.REAL_SIZE / zoom)
-                    else:
-                        self.dispatch.draw_strands_cairo(cr, cx, cy + dy_off, now, PALETTE, is_nova=True)
-                    self.draw_dispatch_overlay(cr, cx, cy, now)
-                elif label:
-                    self._label(cr, cx, cy, zoom)
-                if label:
-                    self.draw_guide(cr, cx, cy + self.rest_y_offset() + GUIDE_REST_DY, True)
-                return
-            except Exception as exc:
-                self.fallback_to_devs(now, f"Cairo flipbook draw failed ({exc})")
         use_scrim = PARTICLE_VARIANT == "baseline" or bool(devs_pack.LOOK.get("scrim_enabled", False))
         if use_scrim:
             vx, vy, rx, ry = self.vignette
@@ -8070,8 +7791,7 @@ class Scene:
             light = PALETTE["operator"] != cairo.OPERATOR_ADD
             filament.draw(cr, con.elements, con.lines(t, now, light), cx, cy + dy, light)
         if self.dispatch_active(now):
-            self.dispatch.draw_strands_cairo(cr, cx, cy + self.dispatch_y_offset(), now, PALETTE,
-                                             is_nova=(self.pack_kind == "flipbook"))
+            self.dispatch.draw_strands_cairo(cr, cx, cy + self.dispatch_y_offset(), now, PALETTE)
             self.draw_dispatch_overlay(cr, cx, cy, now)
         if label:
             self._label(cr, cx, cy, zoom, grains=True)
@@ -10239,7 +9959,7 @@ def _build_soft_shaders(look):
 layout(location = 0) in vec4 a0;  // x, y, depth_bright, z_norm
 layout(location = 1) in vec4 a1;  // vx, vy, rad_override, base
 layout(location = 2) in vec3 a2;  // size, tone, blue rank
-uniform int spark, light_mode, color_set;
+uniform int spark, light_mode;
 uniform float intensity, share, grow, size_k, scale, err, u_time, glint_k, streak_k;
 uniform vec2 shimmer;
 uniform vec2 origin, size_px;
@@ -10272,8 +9992,7 @@ void main() {{
     float alpha = 1.0;
     vec2 l_off = vec2(0.0);
     vec3 ember = vec3({emb[0]:.4f}, {emb[1]:.4f}, {emb[2]:.4f});
-    vec3 sp_col = color_set == 1 ? vec3(0.96, 0.90, 1.00)
-        : mix(tint(vec3({spk[0]:.4f}, {spk[1]:.4f}, {spk[2]:.4f}), HUE_SPARK[hi], hk, HUE_BRIDGE[hi]), ember, err);
+    vec3 sp_col = mix(tint(vec3({spk[0]:.4f}, {spk[1]:.4f}, {spk[2]:.4f}), HUE_SPARK[hi], hk, HUE_BRIDGE[hi]), ember, err);
     float stretch = 0.0;
     vec2 vdir = vec2(1.0, 0.0);
     if (a2.z < 0.0) {{
@@ -10290,14 +10009,14 @@ void main() {{
         float norm_b = clamp((b - 0.18) / 0.82, 0.0, 1.0);
         float blue_cut = light_mode > 0 ? 0.0 : min(share, {float(look.get("blue_max_share", 0.02)):.4f});
         int t = a2.z < blue_cut ? 3 : int(a2.y) & 3;
-        if (light_mode == 2 && color_set == 0) {{
+        if (light_mode == 2) {{
             // Warm chestnut drop shadow pass for light theme (matches _raster_soft_light).
             rad *= {l_gain * lsh_sc:.4f};
             float d_cl = clamp(d_val, 0.25, 1.35) * intensity;
             alpha = min(0.28, {lsh_al:.4f} * (0.55 + 0.45 * norm_b) * min(1.15, d_cl));
             col = mix(vec3({lsh_rgb[0]:.4f}, {lsh_rgb[1]:.4f}, {lsh_rgb[2]:.4f}), 0.75 * HUE_LIGHT[3 * hi], hk);
             l_off = vec2({float(lsh_off[0]):.4f}, {float(lsh_off[1]):.4f}) * scale;
-        }} else if (light_mode == 1 && color_set == 0) {{
+        }} else if (light_mode == 1) {{
             rad *= {l_gain * 1.02:.4f};
             float d_cl = clamp(d_val, 0.25, 1.35) * intensity;
             alpha = clamp((0.58 + 0.38 * norm_b + (is_spark ? 0.18 : 0.0)) * min(1.25, 0.55 + 0.55 * d_cl), 0.0, 0.98);
@@ -10321,14 +10040,6 @@ void main() {{
             // Silver shadows between the white grains keep the shell legible on paper.
             if (hue == 1 && t == 2 && hk > 0.99) col = mix(vec3(0.19, 0.32, 0.39), col, smoothstep(0.42, 0.83, b));
             col = mix(col, vec3(0.70, 0.18, 0.10), err);
-        }} else if (color_set == 1) {{
-            // Nova plasma stand-in (violet, pink, white-lavender core, cyan) until forge dispatch flipbook lands.
-            int nt = int(gid % 4u);
-            col = nt == 0 ? vec3(0.32, 0.10, 0.98)
-                : nt == 1 ? vec3(0.95, 0.14, 0.72)
-                : nt == 2 ? vec3(0.95, 0.88, 1.00)
-                : vec3(0.10, 0.80, 0.98);
-            col *= (0.45 + 0.55 * norm_b) * d_val * intensity * 1.15;
         }} else {{
             float en_gain = {float(look.get("energy_gain", 1.22)):.4f};
             if (is_spark) {{
@@ -10439,7 +10150,7 @@ void main() {{
 uniform sampler2D hdr_tex;
 uniform sampler2D bloom_tex;
 uniform sampler2D under;
-uniform int has_bloom, has_under, nova_tm;
+uniform int has_bloom, has_under;
 uniform float bloom_strength, dither_k;
 uniform vec2 under_at;
 out vec4 result;
@@ -10454,8 +10165,8 @@ void main() {{
     // The glow and the highlight lean gold, but a cool pixel (a Codex or Antigravity tint) keeps its own hue: gold's
     // blue stays under 0.3 of its red, so the gold's glow is unchanged.
     vec3 bl = has_bloom == 1 ? texture(bloom_tex, uv).rgb : vec3(0.0);
-    float bl_cool = nova_tm == 1 ? 0.0 : smoothstep(0.45, 0.85, bl.b / max(bl.r, 1e-4));
-    vec3 btint = nova_tm == 1 ? vec3(0.75, 0.52, 1.00) : mix(vec3({bt[0]:.4f}, {bt[1]:.4f}, {bt[2]:.4f}), vec3(0.86), bl_cool);
+    float bl_cool = smoothstep(0.45, 0.85, bl.b / max(bl.r, 1e-4));
+    vec3 btint = mix(vec3({bt[0]:.4f}, {bt[1]:.4f}, {bt[2]:.4f}), vec3(0.86), bl_cool);
     rgb += bloom_strength * btint * bl;
     vec4 s = vec4(0.0);
     if (has_under == 1) {{
@@ -10473,9 +10184,8 @@ void main() {{
         float y_tm = 1.0 - exp(-{float(look.get("tonemap_exposure", 1.52)):.4f} * y);
         float t_hot = y / (y + {float(look.get("highlight_knee", 1.55)):.4f});
         float hot = min({float(look.get("highlight_cap", 0.48)):.4f}, t_hot * t_hot * 0.88);
-        float cool = nova_tm == 1 ? 0.0 : smoothstep(0.45, 0.85, rgb.b / max(rgb.r, 1e-4));
-        vec3 htarg = nova_tm == 1 ? vec3(1.00, 0.94, 1.00)
-            : mix(vec3({ht[0]:.4f}, {ht[1]:.4f}, {ht[2]:.4f}), vec3(0.93, 0.95, 1.00), cool);
+        float cool = smoothstep(0.45, 0.85, rgb.b / max(rgb.r, 1e-4));
+        vec3 htarg = mix(vec3({ht[0]:.4f}, {ht[1]:.4f}, {ht[2]:.4f}), vec3(0.93, 0.95, 1.00), cool);
         vec3 lin = rgb * (y_tm / y) * (1.0 - hot) + htarg * (y_tm * hot);
         vec3 sr = vec3(lin2srgb(lin.r), lin2srgb(lin.g), lin2srgb(lin.b));
         if (dither_k > 0.0) {{
@@ -10496,7 +10206,7 @@ _SOFT_VERT, _SOFT_FRAG, _KAWASE_DOWN_FRAG, _TONEMAP_FRAG = _build_soft_shaders(d
 
 _STRAND_VERT = """#version 430 core
 layout(location = 0) in vec4 a_pos_uv;  // screen_x, screen_y, across (-1..+1), alpha_mul
-layout(location = 1) in vec3 a_col;     // linear HDR gold or sRGB Nova plasma color
+layout(location = 1) in vec3 a_col;     // linear HDR gold
 uniform vec2 size_px;
 out float v_across;
 out float v_alpha;
@@ -10518,22 +10228,12 @@ out vec4 result;
 void main() {
     float u2 = v_across * v_across;
     if (u2 >= 1.0) discard;
-    if (light_mode == 2) {
-        // Crisp anti-aliased premultiplied ribbon (Nova plasma core, ink underlay, marching beads).
-        float a = smoothstep(1.0, 0.45, abs(v_across)) * v_alpha;
-        result = vec4(v_col * a, a);
-    } else if (light_mode == 3) {
-        // Soft Gaussian premultiplied glow ribbon (Nova outer plasma halo).
-        float a = exp(-3.5 * u2) * (1.0 - u2) * v_alpha;
+    float w = exp(-4.0 * u2) * (1.0 - u2);
+    if (light_mode == 1) {
+        float a = clamp(0.45 * w, 0.0, 1.0);
         result = vec4(v_col * a, a);
     } else {
-        float w = exp(-4.0 * u2) * (1.0 - u2);
-        if (light_mode == 1) {
-            float a = clamp(0.45 * w, 0.0, 1.0);
-            result = vec4(v_col * a, a);
-        } else {
-            result = vec4(v_col * w, 0.0);
-        }
+        result = vec4(v_col * w, 0.0);
     }
 }
 """
@@ -10604,38 +10304,6 @@ void main() {
     c /= 12.0;
     if (mix_tap > 0.0) c = mix(c, texture(tap_tex, uv).rgb, mix_tap);
     result = vec4(c, 1.0);
-}
-"""
-
-# Flipbook theme pack atlas player (FORMAT.md): one textured quad per live layer/sprite, premultiplied alpha.
-_ATLAS_VERT = """#version 430 core
-uniform vec2 u_origin;     // icon/sprite centre in device pixels
-uniform vec2 u_viewport;   // FBO width, height in device pixels
-uniform vec2 u_pivot;      // normalized pivot inside cell (default 0.5, 0.5)
-uniform vec2 u_grid;       // atlas [cols, rows]
-uniform vec2 u_cell_xy;    // cell [col, row]
-uniform vec2 u_quad_size;  // drawn quad [width, height] in device pixels (supports stretch)
-uniform float u_angle;     // rotation in radians around pivot (0 for icons, tangent angle for sprites)
-out vec2 v_uv;
-void main() {
-    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
-    vec2 local = (corner - u_pivot) * u_quad_size;
-    float ca = cos(u_angle), sa = sin(u_angle);
-    vec2 rot = vec2(local.x * ca - local.y * sa, local.x * sa + local.y * ca);
-    vec2 screen = u_origin + rot;
-    gl_Position = vec4(screen / u_viewport * 2.0 - 1.0, 0.0, 1.0);
-    v_uv = (u_cell_xy + corner) / u_grid;
-}
-"""
-
-_ATLAS_FRAG = """#version 430 core
-in vec2 v_uv;
-uniform sampler2D u_atlas;
-uniform float u_alpha;
-out vec4 result;
-void main() {
-    vec4 c = texture(u_atlas, v_uv);
-    result = vec4(c.rgb * c.a, c.a) * u_alpha;
 }
 """
 
@@ -10808,7 +10476,6 @@ class _DustGL:
 
     FILLS = 29  # 4 colours by 7 levels, then the sparks.
     CAPACITY = 1 << 19  # Squares kept per strip: about five times what the densest frame needs.
-    MAX_ATLAS_VRAM = 44 * 1024 * 1024  # 44 MiB LRU cap for resident flipbook atlases (fits dispatch 27.5 MiB + rook 16 MiB).
 
     def __init__(self, display, context=None):
         """display: GDK's display, for a GL context of GTK's own; or context: one with make_current and
@@ -10833,9 +10500,6 @@ class _DustGL:
         self.kawase_down_prog = self._program((0x8B31, _RESOLVE_VERT), (0x8B30, _KAWASE_DOWN_FRAG))
         self.kawase_up_prog = self._program((0x8B31, _RESOLVE_VERT), (0x8B30, _KAWASE_UP_FRAG))
         self.tonemap_prog = self._program((0x8B31, _RESOLVE_VERT), (0x8B30, _TONEMAP_FRAG))
-        self.atlas_prog = self._program((0x8B31, _ATLAS_VERT), (0x8B30, _ATLAS_FRAG))
-        self.atlas_texs = OrderedDict()  # LRU cache path -> (tex_id, nbytes), bounded by MAX_ATLAS_VRAM.
-        self.atlas_bytes = 0
         self.hdr_tex, self.hdr_size = None, (0, 0)
         self.bloom_texs, self.bloom_size = (), (0, 0)  # (half_a, quarter, half_b) RGBA16F for 2-level Dual Kawase.
         self.uniforms = {}
@@ -10879,7 +10543,6 @@ class _DustGL:
         self.head, self.head_size = None, (0, 0)
         self.dust_key, self.dust_count, self.dust_sparks, self.epoch = None, 0, False, 0.0
         self.free = []  # (texture, sync, size) that GSK has let go of, for the next strips.
-        self.readback = None  # Offscreen callers set a w * h * 4 bytearray: each frame is read into it (BGRA).
         self._check("setting up")
         self.ctx.clear_current()
 
@@ -11275,8 +10938,7 @@ class _DustGL:
         prog = self.soft_prog
         gl.UseProgram(prog)
         look = devs_pack.LOOK
-        cset = 1 if scene.dispatch_nova_standin(scene.last) else 0
-        self._set(prog, light_mode=0, color_set=cset, intensity=float(scene.intensity), share=float(scene.share),
+        self._set(prog, light_mode=0, intensity=float(scene.intensity), share=float(scene.share),
                   grow=float(palette["size"]), size_k=float(scene.size_k), scale=float(scale), err=float(scene.err),
                   u_time=float(scene.last % _TIME_WRAP), glint_k=float(look.get("glint_strength", 1.0)),
                   streak_k=float(look.get("streak_strength", 1.0)), shimmer=_shimmer(scene, scene.last),
@@ -11307,7 +10969,7 @@ class _DustGL:
             finally:
                 gl.BlendEquation(0x8006)  # GL_FUNC_ADD, always: every later pass blends by adding.
             gl.Disable(0x0BE2)
-        # Resolve HDR (+ optional bloom) through the warm-gold (or Nova plasma) tone curve onto out_tex.
+        # Resolve HDR (+ optional bloom) through the warm-gold tone curve onto out_tex.
         gl.BindFramebuffer(0x8D40, self.out_fbo)
         gl.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, out_tex, 0)
         gl.Viewport(0, 0, W, H)
@@ -11330,7 +10992,7 @@ class _DustGL:
         gl.BindTexture(0x0DE1, bloom_tex or hdr)
         gl.ActiveTexture(0x84C2)
         gl.BindTexture(0x0DE1, self.under_tex)
-        self._set(tprog, hdr_tex=0, bloom_tex=1, under=2, has_bloom=1 if bloom_tex else 0, nova_tm=cset,
+        self._set(tprog, hdr_tex=0, bloom_tex=1, under=2, has_bloom=1 if bloom_tex else 0,
                   bloom_strength=float(look.get("bloom_strength", 0.48)),
                   dither_k=float(look.get("dither_strength", 1.0)),
                   has_under=1 if under is not None else 0,
@@ -11354,7 +11016,7 @@ class _DustGL:
         prog = self.soft_prog
         gl.UseProgram(prog)
         look = devs_pack.LOOK
-        self._set(prog, color_set=0, spark=0, intensity=float(scene.intensity), share=0.0,
+        self._set(prog, spark=0, intensity=float(scene.intensity), share=0.0,
                   grow=float(palette["size"]), size_k=float(scene.size_k), scale=float(scale), err=float(scene.err),
                   u_time=float(scene.last % _TIME_WRAP), glint_k=0.0,
                   streak_k=float(look.get("streak_strength", 1.0)), shimmer=_shimmer(scene, scene.last),
@@ -11461,302 +11123,9 @@ class _DustGL:
         finally:
             self.ctx.clear_current()
 
-    def _ensure_atlas(self, path, allow_upload=True):
-        """Return (tex_id, uploaded, error) for one flipbook atlas; decodes off-thread and uploads <= 1/frame."""
-        entry = self.atlas_texs.get(path)
-        if entry is not None:
-            self.atlas_texs.move_to_end(path)
-            return entry[0], False, None
-        fail = pack_player.ATLAS_LOADER.failure(path)
-        if fail is not None:
-            return None, False, fail
-        if not os.path.isfile(path):
-            return None, False, f"atlas missing: {path}"
-        if not allow_upload:
-            pack_player.ATLAS_LOADER.prefetch(path)
-            return None, False, None
-        decoded = pack_player.ATLAS_LOADER.pop_ready(path)
-        if decoded is None:
-            pack_player.ATLAS_LOADER.prefetch(path)
-            return None, False, None
-        raw, aw, ah, rowstride = decoded
-        gl = self.gl
-        tid = (ctypes.c_uint * 1)()
-        gl.GenTextures(1, tid)
-        tex = tid[0]
-        gl.BindTexture(0x0DE1, tex)
-        gl.PixelStorei(0x0CF2, rowstride // 4)
-        gl.TexImage2D(0x0DE1, 0, 0x8058, aw, ah, 0, 0x1908, 0x1401, raw)  # GL_RGBA8 from straight GL_RGBA
-        gl.PixelStorei(0x0CF2, 0)
-        gl.TexParameteri(0x0DE1, 0x2801, 0x2601)  # GL_LINEAR
-        gl.TexParameteri(0x0DE1, 0x2800, 0x2601)  # GL_LINEAR
-        gl.TexParameteri(0x0DE1, 0x2802, 0x812F)  # GL_CLAMP_TO_EDGE
-        gl.TexParameteri(0x0DE1, 0x2803, 0x812F)  # GL_CLAMP_TO_EDGE
-        nbytes = aw * ah * 4
-        self.atlas_texs[path] = (tex, nbytes)
-        self.atlas_bytes += nbytes
-        return tex, True, None
-
-    def _trim_atlases(self, keep_paths, max_bytes=None):
-        """Evict flipbook atlas textures (all when keep_paths is None, or LRU beyond max_bytes)."""
-        if keep_paths is None:
-            if self.atlas_texs:
-                tids = [t for t, _ in self.atlas_texs.values()]
-                self.gl.DeleteTextures(len(tids), (ctypes.c_uint * len(tids))(*tids))
-                self.atlas_texs.clear()
-                self.atlas_bytes = 0
-            pack_player.ATLAS_LOADER.keep_only(None)
-            return
-        if max_bytes is None:
-            stale = [p for p in self.atlas_texs if p not in keep_paths]
-            if stale:
-                tids = []
-                for p in stale:
-                    tex, nb = self.atlas_texs.pop(p)
-                    self.atlas_bytes = max(0, self.atlas_bytes - nb)
-                    tids.append(tex)
-                self.gl.DeleteTextures(len(tids), (ctypes.c_uint * len(tids))(*tids))
-            return
-        evict = []
-        for p in list(self.atlas_texs.keys()):
-            if self.atlas_bytes <= max_bytes:
-                break
-            if p in keep_paths:
-                continue
-            tex, nb = self.atlas_texs.pop(p)
-            self.atlas_bytes = max(0, self.atlas_bytes - nb)
-            evict.append(tex)
-        if evict:
-            self.gl.DeleteTextures(len(evict), (ctypes.c_uint * len(evict))(*evict))
-
-    def _draw_nova_strands_gl(self, gl, scene, W, H, cx_px, cy_px, scale, strands):
-        """Draw Nova plasma strands (pink glow, ink underlay, violet->pink core, marching white beads) on GPU."""
-        if not strands:
-            return
-        pal = scene.flipbook.palette if scene.flipbook else {}
-        ink = pack_player._hex_rgb(pal.get("ink", "#150B33"), (0.082, 0.043, 0.200))
-        violet = pack_player._hex_rgb(pal.get("violet", "#8A45FF"), (0.541, 0.271, 1.0))
-        pink = pack_player._hex_rgb(pal.get("pink", "#FF5BD8"), (1.0, 0.357, 0.847))
-        core = pack_player._hex_rgb(pal.get("core", "#FFF4FF"), (1.0, 0.957, 1.0))
-        prog = self.strand_prog
-        gl.UseProgram(prog)
-        gl.Enable(0x0BE2)
-        gl.BlendFunc(1, 0x0303)  # Premultiplied OVER
-        gl.BindVertexArray(self.strand_vao)
-        self._set(prog, size_px=(float(W), float(H)))
-
-        def _draw_ribbon(pts_px, hw, col_fn, alpha_val, mode):
-            n = len(pts_px)
-            if n < 2:
-                return
-            verts = []
-            for k, (px, py) in enumerate(pts_px):
-                k0, k1 = max(0, k - 1), min(n - 1, k + 1)
-                tx = pts_px[k1][0] - pts_px[k0][0]
-                ty = pts_px[k1][1] - pts_px[k0][1]
-                tl = math.hypot(tx, ty) or 1.0
-                nx, ny = -ty / tl, tx / tl
-                u = k / (n - 1)
-                cr_c, cg_c, cb_c = col_fn(u)
-                verts.extend((px - nx * hw, py - ny * hw, -1.0, alpha_val, cr_c, cg_c, cb_c))
-                verts.extend((px + nx * hw, py + ny * hw, 1.0, alpha_val, cr_c, cg_c, cb_c))
-            arr = (ctypes.c_float * len(verts))(*verts)
-            gl.BindBuffer(0x8892, self.strand_buf)
-            gl.BufferData(0x8892, ctypes.sizeof(arr), arr, 0x88E8)
-            self._set(prog, light_mode=mode)
-            gl.DrawArrays(5, 0, n * 2)
-
-        now = float(scene.last % _TIME_WRAP)
-        for st in strands:
-            pts = st["pts"]
-            if len(pts) < 2:
-                continue
-            pts_px = [(cx_px + x * scale, cy_px + y * scale) for x, y in pts]
-            alpha = float(st["alpha"])
-            # 1) Soft outer pink glow (7 px wide)
-            _draw_ribbon(pts_px, 4.0 * scale, lambda _u: pink, alpha * 0.24, 3)
-            # 2) Ink underlay (3.4 px wide, carries line on light desktop)
-            _draw_ribbon(pts_px, 1.8 * scale, lambda _u: ink, alpha * 0.55, 2)
-            # 3) Violet -> pink plasma core (1.8 px wide)
-            _draw_ribbon(pts_px, 1.05 * scale,
-                         lambda u: (violet[0] + (pink[0] - violet[0]) * u,
-                                    violet[1] + (pink[1] - violet[1]) * u,
-                                    violet[2] + (pink[2] - violet[2]) * u),
-                         alpha, 2)
-            # 4) Marching white core beads (one pass every 2.4 s, spacing 11.2 logical px)
-            cum = [0.0]
-            for k in range(1, len(pts)):
-                cum.append(cum[-1] + math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]))
-            total_l = cum[-1]
-            if total_l > 4.0:
-                step_l = 11.2
-                n_beads = max(1, int(round(total_l / step_l)))
-                phase = ((now / 2.4) % 1.0) * step_l * n_beads
-                pos = phase % step_l
-                bead_hw = 0.85 * scale
-                while pos < total_l - 1.5:
-                    # Locate segment at arc length pos and pos + 2.2
-                    seg_pts = []
-                    for d_l in (pos, min(total_l, pos + 2.2)):
-                        lo, hi = 0, len(cum) - 1
-                        while lo + 1 < hi:
-                            mid = (lo + hi) // 2
-                            if cum[mid] <= d_l:
-                                lo = mid
-                            else:
-                                hi = mid
-                        span = (cum[hi] - cum[lo]) or 1.0
-                        f = max(0.0, min(1.0, (d_l - cum[lo]) / span))
-                        bx = pts_px[lo][0] + (pts_px[hi][0] - pts_px[lo][0]) * f
-                        by = pts_px[lo][1] + (pts_px[hi][1] - pts_px[lo][1]) * f
-                        seg_pts.append((bx, by))
-                    _draw_ribbon(seg_pts, bead_hw, lambda _u: core, alpha * 0.90, 2)
-                    pos += step_l
-        gl.Disable(0x0BE2)
-
-    def _draw_flipbook_gl(self, gl, scene, W, H, centre, scale):
-        """Draw the active FORMAT.md flipbook pack; on any missing/corrupt atlas fall back to Devs on GL."""
-        if self.springs_owned:  # The flipbook draws no grains: the chip's are stale once Python's springs move again.
-            if self.spring_fence is not None:
-                gl.DeleteSync(self.spring_fence)
-            self.springs_owned, self.spring_fence, self.spring_scene = False, None, None
-        try:
-            gl.ClearColor(0.0, 0.0, 0.0, 0.0)
-            gl.Clear(0x4000)
-            presence = scene.flipbook
-            state_name = pack_player.map_overlay_state(scene)
-            presence.set_state(state_name, scene.last)
-            lv = pack_player.state_level_for_scene(scene.pack, state_name, scene)
-            rest_dy = scene.rest_y_offset()
-            tip_levels = scene.dispatch_tip_levels(scene.last)
-            quads = presence.draw_list(scene.last, lv, tip_levels=tip_levels, rest_dy=rest_dy)
-            nxt = presence.peek_next_path(scene.last)
-            if nxt and nxt not in self.atlas_texs:
-                pack_player.ATLAS_LOADER.prefetch(nxt)
-            ox, oy = centre[0] * scale, centre[1] * scale
-            base_px = pack_player.REAL_SIZE * scale
-            keep_paths = set()
-            uploads = 0
-
-            def _render_atlas_quads(qlist, base_ox, base_oy):
-                nonlocal uploads
-                if not qlist:
-                    return True
-                prog = self.atlas_prog
-                gl.UseProgram(prog)
-                gl.BindVertexArray(self.empty_vao)
-                gl.Enable(0x0BE2)  # GL_BLEND
-                gl.ActiveTexture(0x84C0)
-                self._set(prog, u_viewport=(float(W), float(H)), u_atlas=0)
-                for q in qlist:
-                    path = q["path"]
-                    keep_paths.add(path)
-                    tex, did_upload, err = self._ensure_atlas(path, allow_upload=(uploads == 0))
-                    if err is not None:
-                        gl.Disable(0x0BE2)
-                        scene.fallback_to_devs(scene.last, f"flipbook atlas failed ({err})")
-                        self._trim_atlases(None)
-                        return False
-                    if did_upload:
-                        uploads += 1
-                    if tex is None:
-                        continue
-                    cols, rows = q["cols"], q["rows"]
-                    cx_i = q["cell_idx"] % cols
-                    cy_i = q["cell_idx"] // cols
-                    qbase = (float(q["size_px"]) * scale) if q.get("size_px") is not None else base_px
-                    qw = qbase * q["scale"]
-                    qh = qw * q["stretch"]
-                    qox, qoy = q.get("offset") or (0.0, 0.0)
-                    qdy = float(q.get("dy", 0.0))
-                    gl.BindTexture(0x0DE1, tex)
-                    gl.BlendFunc(1, 1 if q["additive"] else 0x0303)  # Premultiplied over (flash too, CP7).
-                    self._set(prog, u_origin=(float(base_ox + qox * scale), float(base_oy + (qdy + qoy) * scale)),
-                              u_pivot=(float(q["pivot"][0]), float(q["pivot"][1])),
-                              u_grid=(float(cols), float(rows)), u_cell_xy=(float(cx_i), float(cy_i)),
-                              u_quad_size=(float(qw), float(qh)), u_angle=float(q.get("angle", 0.0)),
-                              u_alpha=float(q["alpha"]))
-                    gl.DrawArrays(5, 0, 4)
-                gl.Disable(0x0BE2)
-                return True
-
-            if not _render_atlas_quads(quads, ox, oy):
-                return False
-
-            # Baked Nova dispatch: draw plasma strands on GPU, then turn baked strand_head sprites along each tangent.
-            if scene.dispatch_active(scene.last) and pack_player.has_dispatch_bake(scene.pack):
-                tip_at = presence.dispatch_tip_at()
-                dy_px = (centre[1] + scene.dispatch_y_offset()) * scale
-                strands = scene.dispatch.nova_strand_data(scene.last, tip_at=tip_at, y_off=0.0)
-                if strands:
-                    self._draw_nova_strands_gl(gl, scene, W, H, centre[0] * scale, dy_px, scale, strands)
-                    head_quads = []
-                    for st in strands:
-                        if st["head_pos"] is not None:
-                            hq = presence.sprite_quad("strand_head", st["head_tl"], st["head_pos"],
-                                                      30.0, st["head_angle"], st["head_alpha"])
-                            if hq is not None:
-                                head_quads.append(hq)
-                    if head_quads and not _render_atlas_quads(head_quads, centre[0] * scale, dy_px):
-                        return False
-
-            for name in presence.live_icon_names():
-                spec = presence.icons.get(name)
-                if spec and "_image_path" in spec:
-                    keep_paths.add(spec["_image_path"])
-            if nxt:
-                keep_paths.add(nxt)
-            self._trim_atlases(keep_paths, max_bytes=self.MAX_ATLAS_VRAM)
-            pack_player.ATLAS_LOADER.keep_only(keep_paths)
-            return True
-        except Exception as exc:
-            gl.Disable(0x0BE2)
-            scene.fallback_to_devs(scene.last, f"GL flipbook draw failed ({exc})")
-            self._trim_atlases(None)
-            return False
-
     def _draw_main(self, gl, palette, scene, w, h, centre, scale, under, window=False):
         W, H = max(1, math.ceil(w * scale)), max(1, math.ceil(h * scale))
         self._own(scene)
-        reuse_tex = None
-        if (scene.pack_kind == "flipbook" and scene.flipbook is not None and scene.form != "render"
-                and not scene.dispatch_nova_standin(scene.last)):
-            tex = self._window_texture(W, H) if window else self._texture(W, H)
-            gl.Disable(0x0B71)
-            gl.Disable(0x0C11)
-            gl.BindFramebuffer(0x8D40, self.out_fbo)
-            gl.FramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, tex, 0)
-            gl.Viewport(0, 0, W, H)
-            if self._draw_flipbook_gl(gl, scene, W, H, centre, scale):
-                if not pack_player.has_dispatch_bake(scene.pack):
-                    drows = scene.dispatch_gl_rows(scene.last)
-                    if drows:
-                        self._upload(self.dispatch_buf, drows)
-                        prog = self.soft_prog
-                        gl.UseProgram(prog)
-                        gl.Enable(0x0BE2)
-                        gl.BlendFunc(1, 1)
-                        self._set(prog, light_mode=0, color_set=1, spark=0, intensity=float(scene.intensity), share=0.0,
-                                  grow=float(palette["size"]), size_k=float(scene.size_k), scale=float(scale), err=0.0,
-                                  u_time=float(scene.last % _TIME_WRAP), glint_k=0.0, streak_k=1.0,
-                                  origin=(centre[0] * scale, centre[1] * scale), size_px=(float(W), float(H)))
-                        gl.BindVertexArray(self.dispatch_vao)
-                        gl.DrawArraysInstanced(5, 0, 4, len(drows) // 11)
-                        gl.Disable(0x0BE2)
-                if window:
-                    gl.BindFramebuffer(0x8CA8, self.out_fbo)
-                    gl.BindFramebuffer(0x8CA9, 0)
-                    gl.BlitFramebuffer(0, 0, W, H, 0, H, W, 0, 0x4000, 0x2600)
-                    gl.BindFramebuffer(0x8D40, 0)
-                    self._check("drawing the flipbook surface")
-                    return None
-                sync = gl.FenceSync(0x9117, 0)
-                gl.Flush()
-                self._check("drawing the flipbook main window")
-                return self._build(tex, sync, W, H)
-            reuse_tex = tex
-        if self.atlas_texs:
-            self._trim_atlases(None)
         self.poll_springs(scene)
         if not self.springs_owned:
             self._upload_springs(scene, scene.last)
@@ -11769,7 +11138,7 @@ class _DustGL:
             spark_on = any(colours[-4:])
             self.fill_cache = (key, (ctypes.c_float * len(colours))(*colours), (ctypes.c_int * len(adds))(*adds),
                                spark_on)
-        tex = reuse_tex if reuse_tex is not None else (self._window_texture(W, H) if window else self._texture(W, H))
+        tex = self._window_texture(W, H) if window else self._texture(W, H)
         gl.Disable(0x0B71)
         gl.Disable(0x0C11)  # GL_SCISSOR_TEST
         gl.BindFramebuffer(0x8D40, self.out_fbo)
@@ -11777,8 +11146,8 @@ class _DustGL:
         gl.Viewport(0, 0, W, H)
 
         if PARTICLE_VARIANT != "baseline":
-            if palette["operator"] == cairo.OPERATOR_ADD or scene.dispatch_nova_standin(scene.last):
-                # Variants A/B/C dark (or Nova dispatch stand-in): HDR sprites + Kawase bloom + tone map.
+            if palette["operator"] == cairo.OPERATOR_ADD:
+                # Variants A/B/C dark: HDR sprites + Kawase bloom + tone map.
                 self._draw_soft_hdr(gl, palette, scene, W, H, centre, scale, under, tex)
             else:
                 # Variants A/B/C light: direct burnished-amber soft round sprites on GL (premultiplied over).
@@ -12010,11 +11379,6 @@ class _DustGL:
         return out
 
     def _build(self, tex, sync, w, h):
-        if self.readback is not None:  # Offscreen (themes/forge/dust_preview.py): the frame's pixels, no GDK texture.
-            self.gl.BindFramebuffer(0x8D40, self.out_fbo)
-            self.gl.ReadPixels(0, 0, w, h, 0x80E1, 0x1401, (ctypes.c_char * (w * h * 4)).from_buffer(self.readback))
-            self.free.append((tex, sync, (w, h)))
-            return None
         builder = Gdk.GLTextureBuilder()
         builder.set_context(self.ctx)
         builder.set_id(tex)
@@ -12088,7 +11452,7 @@ class _ParticleEngine:
         self.layout_bytes = None
         self.origin, self.update_input = (0, 0), False
         self.anchor = self.glide = self.wide = self.carry = 0.0
-        self.handle = None  # A viewer or flipbook alone never starts Vulkan.
+        self.handle = None  # A viewer alone never starts Vulkan.
 
     def close(self):
         self.last_texture = None
@@ -12557,7 +11921,7 @@ class _ParticleEngine:
 
 
 class _NativeDust(_DustGL):
-    """Rust owns the main points scene. GL draws viewer edges, flipbooks and live diagrams."""
+    """Rust owns the main points scene. GL draws viewer edges and live diagrams."""
 
     @classmethod
     def create(cls, display, context=None):
@@ -15938,10 +15302,10 @@ class Overlay(Gtk.Application):
         self.area.queue_draw()
 
     def _surface_drawing(self):
-        """True while the dust surface draws the main window's dust: it is up, the chip runs the grains (or flipbook),
+        """True while the dust surface draws the main window's dust: it is up, the chip runs the grains,
         and the window shows them whole (no viewer fade, no reading surface, no fade)."""
         return (self._surface is not None and self.companion_stage is None
-                and (self.scene.springs_on_gpu or self.scene.pack_kind == "flipbook")
+                and self.scene.springs_on_gpu
                 and self.opacity == 1.0 and self.scene.swarm_vis >= 1.0
                 and not (self.reader_box is not None and self.reader_ready) and not self._viewer_drawing())
 
@@ -16012,7 +15376,7 @@ class Overlay(Gtk.Application):
             # The dust surface draws the dust; GTK draws only the text over it.
             self._append_labels(snap, w, h, self._monitor_scale())
             return True
-        if ((not scene.springs_on_gpu and scene.pack_kind != "flipbook")
+        if (not scene.springs_on_gpu
                 or (self.reader_box is not None and self.reader_ready) or scene.swarm_vis <= 0.002
                 or self._gl() is None):
             return False
@@ -16158,7 +15522,7 @@ class Overlay(Gtk.Application):
             snap.pop()
         if dispatch is not None:
             dispatch.append_gl_overlay(snap, cx, cy + scene.dispatch_y_offset(), w, scene.last,
-                                       scene.monitor_width, scale, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
+                                       scene.monitor_width, scale, PALETTE)
         self._append_flight_names(snap, cx, cy + scene.flights_y_offset(), scale)
 
     def _caption_dim(self):
@@ -16671,7 +16035,7 @@ class Overlay(Gtk.Application):
             snap.translate(Graphene.Point().init(bx, by))
             snap.scale(k, k)
             scene.dispatch.append_gl_overlay(snap, centre[0], centre[1] + scene.dispatch_y_offset(), bw / k, now,
-                                             stage.w / k, scale * k, PALETTE, is_nova=(scene.pack_kind == "flipbook"))
+                                             stage.w / k, scale * k, PALETTE)
             snap.restore()
         if scene.flights is not None:  # The flights' names and landed lines, at the presence's size, set at that size.
             snap.save()
@@ -17172,7 +16536,7 @@ class Overlay(Gtk.Application):
     def _stage_context(self):
         """The stage follows the presence: its theme, light or dark, its screen, and where the captions end."""
         geo = self.monitor.get_geometry() if self.monitor is not None else None
-        self.stage.set(theme=self.scene.pack_name if self.scene.pack_name in ("devs", "nova") else "devs",
+        self.stage.set(theme="devs",
                        mode=self._theme_now(), monitor=[geo.x, geo.y, geo.width, geo.height] if geo else None,
                        top=round((self.top or 0) + self.scene.lift + ORB_H + CAPTION_H - 24))
 
@@ -17238,7 +16602,7 @@ class Overlay(Gtk.Application):
             self.caption_area.queue_draw()
 
     def _set_pack(self, name):
-        """Switch the active presence theme pack (e.g. 'devs' or 'nova')."""
+        """Switch the active presence theme pack (e.g. 'devs' or 'koi-pond')."""
         self.scene.set_pack(name, time.monotonic())
         self.area.queue_draw()
 
@@ -18923,9 +18287,6 @@ class Overlay(Gtk.Application):
         if (self.scene.captions or self._caption_drawn
                 or self.answer_mix != (1.0 if self.answer_open else 0.0)):
             return 1000 / TICK_MS
-        if (self.scene.pack_kind == "flipbook" and self.scene.flipbook is not None
-                and (self.scene.flipbook.changing(now) or self.scene.dispatch_active(now))):
-            return 1000 / TICK_MS
         if self.scene.idx is self.scene.rest_idx:
             return GAME_REST_FPS if self.game_focused or self.in_game else REST_FPS
         if self.scene.form == "render" and now - self.scene.form_at > 1.5:
@@ -18954,9 +18315,6 @@ class Overlay(Gtk.Application):
     def _clock_fps(self):
         scene = self.scene
         if self._clock_on is self.viewer_area:
-            return VIEW_GL_FPS
-        if (scene.pack_kind == "flipbook" and scene.flipbook is not None
-                and (scene.flipbook.changing(scene.last) or scene.dispatch_active(scene.last))):
             return VIEW_GL_FPS
         if self.flight is not None or self.carry or self._settle or scene.last - scene.shimmer_at < 0.4:
             return VIEW_GL_FPS
@@ -19014,12 +18372,10 @@ class Overlay(Gtk.Application):
         self._step_answer(dt)
         self._vs().dust_gl = self._dust_on_gpu()
         # The main window's springs go to the chip only once GL is known to work here, so a failed start keeps Cairo,
-        # and not while the reading surface draws the grains or while a flipbook pack (Nova) is active.
-        flipbook_active = (self.scene.pack_kind == "flipbook" and self.scene.flipbook is not None
-                           and self.scene.form != "render" and not self.scene.dispatch_nova_standin(now))
-        gl = None if flipbook_active else self._main_gl()
+        # and only while the reading surface is inactive.
+        gl = self._main_gl()
         self.scene.spring_gl = gl is not None and self.reader_box is None
-        if not flipbook_active and self.scene.springs_on_gpu and self.scene.spring_gl:
+        if self.scene.springs_on_gpu and self.scene.spring_gl:
             try:
                 gl.follow(self.scene)
             except Exception as error:
@@ -19048,14 +18404,14 @@ class Overlay(Gtk.Application):
             self.scene.step(now, self._held())
         self._size_canvas(now)
         self._trace_send(now)
-        if (not flipbook_active and len(self.scene.spring_steps) > 30
+        if (len(self.scene.spring_steps) > 30
                 and self._surface is not None and self._surface.gl.springs_owned):
             # No frame has drawn the grains' steps for a while (the screen is locked): the chip runs them now.
             try:
                 self._surface.gl.catch_up(self.scene)
             except Exception as error:
                 self._surface_down("catching up failed", error)
-        if not flipbook_active and len(self.scene.spring_steps) > 30 and isinstance(self._dust_gl, _DustGL):
+        if len(self.scene.spring_steps) > 30 and isinstance(self._dust_gl, _DustGL):
             # No frame has drawn the grains' steps for a while (the screen is locked): the chip runs them now.
             try:
                 self._dust_gl.catch_up(self.scene)
@@ -23993,9 +23349,6 @@ def _check_rust_engine():
             assert blue[0] > blue[2] and dark[0] < dark[2], (dark, blue)
             for cmd in ("mic_rms", "speech_level", "activity", "frame", "manifest"):
                 assert sum(c.args[0] == cmd for c in sent.call_args_list) == 1, cmd
-        assert scene.set_pack("nova")
-        scene.step(scene.last + 1 / 60, engine=engine)
-        assert scene.flipbook and scene.engine is None and not scene.springs_on_gpu
         with patch.dict(os.environ, ROOK_PARTICLES="gl"):
             assert type(_NativeDust.create(None, ctx)) is _DustGL
         marker = desk.data_dir() / "rook/native/use-gl"
@@ -24023,15 +23376,12 @@ def _check_render():
             scene.step(clock[0])
             clock[0] += TICK_MS / 1000
 
-    # Finding shows the prism, plain thinking never does, and a pack with no find icon thinks instead. File search
+    # Finding shows the prism. Plain thinking never does. File search
     # shows the built prism (prism3); a WoW waypoint keeps today's.
     for tool, name in (("Grep", "prism3"), ("Glob", "prism3"), ("find", "prism3"), ("waypoint", "prism")):
         seeker = _simulate(_thinking_on(tool), 3.0, lift=0)[0]
         assert seeker.form == name and devs_pack.eval_targets(name, _form(name), seeker, 3.0) is not None, tool
     assert devs_pack.THINK_OTHERS == ("lattice", "astrolabe", "spinner2_a")
-    flip = pack_player.FlipbookPresence({"icons": {}, "states": {"thinking": {"rook": "rook"}}})
-    flip.set_state("find", 0.0)
-    assert flip.state == "thinking"
     # Writing a file shows the Nib, and editing one the Strike (the owner's picks, 2026-11-27).
     for tool, name in (("Edit", "writing2_b"), ("Write", "writing2_a"), ("NotebookEdit", "writing2_b")):
         pen = _simulate(_thinking_on(tool), 3.0, lift=0)[0]
@@ -24124,7 +23474,7 @@ def _check_render():
     run(RENDER_FADE + 0.5)
     assert scene.render is None and len(scene.x) == GRAINS and not scene.diagram_names(clock[0])
     # Review 38 offscreen guards: Cairo frame cost (dark, light, flight), light GL support, u_time wrap,
-    # broken-pack resilience + stdin watch armor, Nova zero-dust-work, and full Nova tour.
+    # broken-pack resilience + stdin watch armor.
     global PARTICLE_VARIANT
     import tempfile
     assert _DustGL.supports(THEMES["dark"]) and _DustGL.supports(THEMES["light"])
@@ -24228,150 +23578,52 @@ def _check_render():
             FORM_FOR_STATE["listening"] = saved_listen_form
         _use_theme("light" if saved_pal_lit is THEMES["light"] else "dark")
 
-    # Broken-pack resilience: deleted atlas, broken manifest field, unknown theme, and runtime deleted atlas.
-    nova_src = os.path.join(pack_player.THEMES_DIR, "nova")
-    if os.path.isdir(nova_src):
-        with tempfile.TemporaryDirectory(prefix="rook_pack_check_") as tmpdir:
-            # 1) Deleted atlas before switch
-            p_del = os.path.join(tmpdir, "bad_missing")
-            shutil.copytree(nova_src, p_del)
-            os.remove(os.path.join(p_del, "baked", "rest.webp"))
-            s_bp = Scene(0.0)
-            assert not s_bp.set_pack("bad_missing", 0.0, themes_dir=tmpdir)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            # 2) Broken manifest field (fps: 0 and non-dict icons)
-            p_bad = os.path.join(tmpdir, "bad_manifest")
-            shutil.copytree(nova_src, p_bad)
-            mpath = os.path.join(p_bad, "manifest.json")
-            with open(mpath, "r", encoding="utf-8") as f:
-                mdata = json.load(f)
-            mdata["icons"]["rest"]["fps"] = 0
-            with open(mpath, "w", encoding="utf-8") as f:
-                json.dump(mdata, f)
-            assert not s_bp.set_pack("bad_manifest", 0.0, themes_dir=tmpdir)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            mdata["icons"] = []
-            with open(mpath, "w", encoding="utf-8") as f:
-                json.dump(mdata, f)
-            assert not s_bp.set_pack("bad_manifest", 0.0, themes_dir=tmpdir)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            # 3) Unknown theme / pack name via Scene.handle
-            s_bp.handle({"pack": "no_such_pack_999"}, 0.1)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            s_bp.handle({"theme": "no_such_pack_999"}, 0.2)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            # 4) Runtime deleted atlas during Cairo draw falls back to Devs without raising
-            p_rt = os.path.join(tmpdir, "bad_runtime")
-            shutil.copytree(nova_src, p_rt)
-            assert s_bp.set_pack("bad_runtime", 0.3, themes_dir=tmpdir)
-            assert s_bp.pack_kind == "flipbook"
-            os.remove(os.path.join(p_rt, "baked", "rest.webp"))
-            surf_rt = cairo.ImageSurface(cairo.FORMAT_ARGB32, 240, 240)
-            s_bp.draw_swarm(cairo.Context(surf_rt), 240, 0.4)
-            assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
-            # 4b) AtlasLoader rebake recovery, daemon worker, and ready-cache cleanup on pack switch
-            p_rb = os.path.join(tmpdir, "nova_rebake")
-            shutil.copytree(nova_src, p_rb)
-            rb_rest = os.path.join(p_rb, "baked", "rest.webp")
-            rb_orig = open(rb_rest, "rb").read()
-            os.remove(rb_rest)
-            pack_player.ATLAS_LOADER.reset_for_pack(None)
-            pack_player.ATLAS_LOADER.prefetch(rb_rest)
-            for _ in range(40):
-                if pack_player.ATLAS_LOADER.failure(rb_rest):
-                    break
-                time.sleep(0.01)
-            assert pack_player.ATLAS_LOADER.failure(rb_rest) is not None
-            assert pack_player.ATLAS_LOADER._worker is not None and pack_player.ATLAS_LOADER._worker.daemon
-            with open(rb_rest, "wb") as f:
-                f.write(rb_orig)
-            assert s_bp.set_pack("nova_rebake", 0.5, themes_dir=tmpdir)
-            assert pack_player.ATLAS_LOADER.failure(rb_rest) is None
-            time.sleep(0.05)
-            assert s_bp.set_pack("devs", 0.6)
-            assert pack_player.ATLAS_LOADER.ready_bytes == 0
+    # Broken manifest and unknown theme fallback.
+    with tempfile.TemporaryDirectory(prefix="rook_pack_check_") as tmpdir:
+        s_bp = Scene(0.0)
+        assert not s_bp.set_pack("bad_missing", 0.0, themes_dir=tmpdir)
+        assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
+        p_bad = os.path.join(tmpdir, "bad_manifest")
+        shutil.copytree(os.path.join(pack_player.THEMES_DIR, "devs"), p_bad)
+        mpath = os.path.join(p_bad, "manifest.json")
+        with open(mpath, "r", encoding="utf-8") as f:
+            mdata = json.load(f)
+        mdata["kind"] = "unsupported"
+        with open(mpath, "w", encoding="utf-8") as f:
+            json.dump(mdata, f)
+        assert not s_bp.set_pack("bad_manifest", 0.0, themes_dir=tmpdir)
+        assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
+        mdata["kind"] = "points"
+        mdata["icons"] = []
+        with open(mpath, "w", encoding="utf-8") as f:
+            json.dump(mdata, f)
+        assert not s_bp.set_pack("bad_manifest", 0.0, themes_dir=tmpdir)
+        assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
+        # Unknown theme / pack name via Scene.handle
+        s_bp.handle({"pack": "no_such_pack_999"}, 0.1)
+        assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
+        s_bp.handle({"theme": "no_such_pack_999"}, 0.2)
+        assert s_bp.pack_name == "devs" and s_bp.pack_kind == "points"
+    # Stdin watch armor: even a raising handle() never removes the stdin watch.
+    class _StdinStub:
+        _buffer = b""
+        quitting = False
+        def handle(self, _msg):
+            raise RuntimeError("simulated malformed message failure")
 
-        # 5) Stdin watch armor: even a raising handle() never removes the stdin watch.
-        class _StdinStub:
-            _buffer = b""
-            quitting = False
-            def handle(self, _msg):
-                raise RuntimeError("simulated malformed message failure")
+    r_fd, w_fd = os.pipe()
+    try:
+        os.write(w_fd, b'{"pack":"broken"}\n')
+        assert Overlay._on_stdin(_StdinStub(), r_fd, None) is True
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
 
-        r_fd, w_fd = os.pipe()
-        try:
-            os.write(w_fd, b'{"pack":"broken"}\n')
-            assert Overlay._on_stdin(_StdinStub(), r_fd, None) is True
-        finally:
-            os.close(r_fd)
-            os.close(w_fd)
-
-        # 6) Nova skips all dust work + full Nova tour across every state and thinking icon.
-        s_nv = Scene(0.0)
-        assert s_nv.set_pack("nova", 0.0)
-        s_nv.spring_gl = True
-        x_snap = list(s_nv.x)
-        tour_states = [
-            ({"state": "ready"}, 0.2),
-            ({"state": "listening", "level": 0.6}, 0.6),
-            ({"state": "transcribing"}, 0.4),
-            ({"state": "thinking"}, 26.0),
-            ({"state": "speaking", "level": 0.7}, 0.6),
-            ({"state": "thinking", "activity": "handoff"}, 0.4),
-            ({"state": "thinking", "activity": "aperture"}, 0.4),
-            ({"state": "thinking", "activity": "timer"}, 0.4),
-            ({"state": "permission"}, 0.4),
-            ({"state": "error"}, 0.4),
-            ({"state": "listening", "level": 0.5}, 0.6),
-            ({"state": "ready"}, 0.4),
-        ]
-        t_nv = 0.0
-        seen_icons = set()
-        worst_step_ms = 0.0
-        for msg_t, dur_t in tour_states:
-            s_nv.handle(msg_t, t_nv)
-            end_t = t_nv + dur_t
-            while t_nv < end_t:
-                t_a = time.perf_counter()
-                s_nv.step(t_nv)
-                quads = s_nv.flipbook.draw_list(t_nv, pack_player.state_level_for_scene(s_nv.pack, s_nv.flipbook.state, s_nv))
-                worst_step_ms = max(worst_step_ms, (time.perf_counter() - t_a) * 1000.0)
-                for q in quads:
-                    seen_icons.add(q["icon"])
-                assert not s_nv.spring_steps and not s_nv.springs_on_gpu
-                t_nv += 0.25
-        assert s_nv.x == x_snap, "Nova stepped Devs particle positions"
-        for req_icon in ("rest", "listen", "helix", "transcribe", "rook", "lattice", "star", "synapse", "board", "speak", "card", "timer", "error"):
-            assert req_icon in seen_icons, f"Nova full tour missed icon {req_icon!r} (saw {sorted(seen_icons)})"
-        # The viewer shows an animated picture over Nova and closes: Nova fades back in whole and keeps stepping.
-        with tempfile.TemporaryDirectory(prefix="rook_view_nova_") as vtmp:
-            gif = os.path.join(vtmp, "two.gif")
-            with open(gif, "wb") as fh:  # A 1x1 GIF of two looping frames, black then white.
-                fh.write(bytes.fromhex("47494638396101000100800000000000ffffff21ff0b4e45545343415045322e300301000000"
-                                       "21f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001"
-                                       "000002024c01003b"))
-            _, _, pic = _load_media(gif, (0, 0, 1920, 1080), 1.0)
-            assert pic.kind == "animation" and len(pic.frames) == 2, (pic.kind, len(pic.frames))
-            s_nv.open_view(t_nv, (-100, -80, 200, 160), (-90, -70, 180, 140))
-            for _ in range(40):
-                s_nv.step(t_nv)
-                t_nv += 0.05
-            assert s_nv.swarm_vis == 0.0, s_nv.swarm_vis
-            s_nv.close_view(t_nv)
-            pic.close()
-            assert not pic.frames and not pic.textures
-            for _ in range(80):
-                s_nv.step(t_nv)
-                t_nv += 0.05
-            assert s_nv.view is None and s_nv.swarm_vis == 1.0 and _smooth(s_nv.swarm_vis) == 1.0, s_nv.swarm_vis
-            assert s_nv.moved_at == s_nv.last, "Nova stopped stepping after the viewer closed"
-            quads = s_nv.flipbook.draw_list(t_nv, pack_player.state_level_for_scene(s_nv.pack, s_nv.flipbook.state, s_nv))
-            assert quads and max(q["alpha"] for q in quads) > 0.5, "Nova drew nothing after the viewer closed"
-        print(f"cairo guard (base -> C ms): " + ", ".join(f"{k}={b:.2f}->{c:.2f}" for k, (b, c) in cairo_stats.items())
-              + f"; broken packs & stdin armor: ok; nova tour ({len(seen_icons)} icons, worst step {worst_step_ms:.2f} ms): ok")
+    print(f"cairo guard (base -> C ms): " + ", ".join(f"{k}={b:.2f}->{c:.2f}" for k, (b, c) in cairo_stats.items())
+          + "; broken packs & stdin armor: ok")
 
     # Multi-thread dispatch offscreen checks: 0 names, 40 names, long name, markup/control chars,
-    # outcome updates, replacement mid-flight, laptop/ultrawide/narrow widths, light theme, Nova stand-in.
+    # outcome updates, replacement mid-flight, laptop/ultrawide/narrow widths, light theme.
     sd = Scene(0.0)
     sd.handle({"state": "thinking"}, 0.0)
     # 1) Zero names / whitespace-only -> no active fan
@@ -24508,17 +23760,17 @@ def _check_render():
     assert all(r["side"] < 0 for r in ds_edge.rows)
     # Verify GPU-cached row textures build once and reuse across frames with zero new texture allocations.
     snap_chk = Gtk.Snapshot.new()
-    ds_edge.append_gl_overlay(snap_chk, 600.0, 100.0, 1200.0, 0.9, 2000.0, 1.6, PALETTE, is_nova=False)
+    ds_edge.append_gl_overlay(snap_chk, 600.0, 100.0, 1200.0, 0.9, 2000.0, 1.6, PALETTE)
     cache_n = len(ds_edge._tex_cache)
     mark_n = len(ds_edge._mark_cache)
-    ds_edge.append_gl_overlay(snap_chk, 600.0, 100.0, 1200.0, 1.2, 2000.0, 1.6, PALETTE, is_nova=False)
+    ds_edge.append_gl_overlay(snap_chk, 600.0, 100.0, 1200.0, 1.2, 2000.0, 1.6, PALETTE)
     assert len(ds_edge._tex_cache) == cache_n and len(ds_edge._mark_cache) == mark_n
-    # 5) Render cleanly across laptop (2000), ultrawide (5120), narrow (900), light theme, and Nova stand-in
+    # Render across laptop, ultrawide and narrow screens with both packs and light mode.
     saved_pal = PALETTE
     try:
         for mon_w, th_name, pk_name in ((2000.0, "dark", "devs"), (5120.0, "dark", "devs"),
                                         (900.0, "dark", "devs"), (2000.0, "light", "devs"),
-                                        (2000.0, "dark", "nova")):
+                                        (2000.0, "dark", "koi-pond")):
             _use_theme(th_name)
             sd.set_pack(pk_name, 1.3)
             sd.monitor_width = mon_w
@@ -24533,213 +23785,24 @@ def _check_render():
             for _k, (_txt, tw_px, _th_px) in sd.dispatch._fit_cache.items():
                 room_lim = min(DISPATCH_MAX_W, max(80.0, mon_w / 2.0 - (DISPATCH_R + DISPATCH_REACH + DISPATCH_GAP) - DISPATCH_EDGE))
                 assert tw_px <= room_lim + 2 or _k[1] != int(round(room_lim))
-        # 6) Verify Nova CP7: per-icon anchors (no 164 px slide), premultiplied flash, 60 fps changing(),
-        # search state (Devs globe + Nova search + fallback to thinking), baked dispatch lifecycle, and user packs.
-        s_nv_d = Scene(0.0)
-        s_nv_d.lift = 250.0
-        s_nv_d.rest_pad = 128.0
-        s_nv_d.set_pack("nova", 0.0)
-        assert pack_player.has_dispatch_bake(s_nv_d.pack)
-        s_nv_d.handle({"state": "ready"}, 0.0)
-        s_nv_d.home = True
-        s_nv_d.step(0.1)
-        assert s_nv_d.flipbook.cur["name"] == "rest"
-        assert not s_nv_d.flipbook.changing(0.1)
-        # Transition rest -> listening: rest stays at rest_dy while listen and premultiplied flash sit at 0.0 (zero slide).
-        rdy = s_nv_d.rest_y_offset()
-        assert rdy < -100.0
-        s_nv_d.home = False
-        s_nv_d.handle({"state": "listening"}, 0.2)
-        s_nv_d.step(0.2)
-        s_nv_d.step(0.32)
-        assert s_nv_d.flipbook.changing(0.32)
-        q_tr = s_nv_d.flipbook.draw_list(0.32, 0.4, rest_dy=rdy)
-        by_ic = {}
-        for q in q_tr:
-            by_ic.setdefault(q["icon"], []).append(q)
-        assert "rest" in by_ic and all(abs(q["dy"] - rdy) < 1e-6 for q in by_ic["rest"]), by_ic
-        assert "listen" in by_ic and all(abs(q["dy"]) < 1e-6 for q in by_ic["listen"]), by_ic
-        assert "flash" in by_ic and all(not q["additive"] and abs(q["dy"]) < 1e-6 for q in by_ic["flash"]), by_ic
-        s_nv_d.step(0.95)
-        assert not s_nv_d.flipbook.changing(0.95)
-        # Search state: WebSearch & WebFetch -> Nova 'search' (Devs 'globe'); find -> Nova 'find' (Devs 'prism3');
-        # write (Edit/Write/NotebookEdit) -> Nova 'quill'; missing state falls back to thinking.
-        s_nv_d.handle({"state": "thinking", "activity": "Grep"}, 0.96)
-        s_nv_d.step(0.97)
-        assert pack_player.map_overlay_state(s_nv_d) == "find" and s_nv_d.flipbook.cur["name"] == "find"
-        s_nv_d.handle({"state": "thinking", "activity": "Edit"}, 0.98)
-        s_nv_d.step(0.99)
-        assert pack_player.map_overlay_state(s_nv_d) == "write" and s_nv_d.flipbook.cur["name"] == "quill"
-        s_nv_d.handle({"state": "thinking", "activity": "WebSearch"}, 1.0)
-        s_nv_d.step(1.05)
-        assert pack_player.map_overlay_state(s_nv_d) == "search" and s_nv_d.flipbook.cur["name"] == "search"
-        s_nv_d.handle({"activity": "WebFetch"}, 1.1)
-        assert pack_player.map_overlay_state(s_nv_d) == "search"
         sd_web = Scene(0.0)
         sd_web.handle({"state": "thinking", "activity": "WebSearch"}, 0.0)
         sd_web.step(0.1)
         assert sd_web.form in ACTIVITY_FORMS["WebSearch"]
-        # Missing state fallback: walk every companion state & activity against a pack holding only rest + thinking icons.
-        p_minimal = {
-            **s_nv_d.pack,
-            "icons": {k: v for k, v in s_nv_d.pack["icons"].items() if k == "rest" or k == "rook" or v.get("think")},
-            "states": {"rest": "rest", "thinking": s_nv_d.pack["states"]["thinking"]},
-        }
-        fp_min = pack_player.FlipbookPresence(p_minimal)
-        think_set = {"rook"} | {k for k, v in p_minimal["icons"].items() if v.get("think")}
-        s_min = Scene(0.0)
-        for idx_m, m_msg in enumerate([
-            {"state": "ready"},
-            {"state": "listening", "level": 0.4},
-            {"state": "transcribing"},
-            {"state": "thinking"},
-            {"state": "thinking", "activity": "Grep"},
-            {"state": "thinking", "activity": "Glob"},
-            {"state": "thinking", "activity": "find"},
-            {"state": "thinking", "activity": "waypoint"},
-            {"state": "thinking", "activity": "Edit"},
-            {"state": "thinking", "activity": "Write"},
-            {"state": "thinking", "activity": "NotebookEdit"},
-            {"state": "thinking", "activity": "WebSearch"},
-            {"state": "thinking", "activity": "WebFetch"},
-            {"state": "thinking", "activity": "timer"},
-            {"state": "thinking", "activity": "show"},
-            {"state": "thinking", "activity": "t3_thread_send"},
-            {"state": "speaking", "level": 0.7},
-            {"state": "permission"},
-            {"state": "result"},
-            {"state": "error"},
-            {"state": "hidden"},
-        ]):
-            t_m = idx_m * 0.5
-            s_min.handle(m_msg, t_m)
-            s_min.home = m_msg["state"] in ("ready", "result", "hidden")
-            s_min.last = t_m
-            mapped = pack_player.map_overlay_state(s_min)
-            fp_min.set_state(mapped, t_m)
-            got_ic = fp_min.pick(t_m)
-            if mapped == "rest":
-                assert got_ic == "rest", (m_msg, mapped, got_ic)
-            else:
-                assert fp_min.state == "thinking" and got_ic in think_set, (m_msg, mapped, fp_min.state, got_ic)
-        # CP8 speak speech bubble: level 0 -> flat line (stretch 0.1, glow 0, scale 0.96); high level -> tall bright wave.
-        s_nv_d.handle({"state": "speaking", "level": 0.0}, 1.12)
-        s_nv_d.step(1.12)
-        s_nv_d.step(1.15)
-        q_sp0 = s_nv_d.flipbook.draw_list(1.8, 0.0, rest_dy=0.0)
-        assert len(q_sp0) == 2 and abs(q_sp0[0]["scale"] - 0.96) < 1e-4 and abs(q_sp0[1]["stretch"] - 0.1) < 1e-4
-        assert abs(q_sp0[1]["alpha"] - 0.55) < 1e-4
-        q_sp1 = s_nv_d.flipbook.draw_list(1.8, 1.0, rest_dy=0.0)
-        assert len(q_sp1) == 3 and all(abs(q["scale"] - 1.05) < 1e-4 for q in q_sp1)
-        assert abs(q_sp1[1]["alpha"] - 1.0) < 1e-4 and abs(q_sp1[2]["stretch"] - 1.0) < 1e-4
-        # Return to rest, then test baked dispatch lifecycle on an active thinking turn (rest -> dispatch_in -> dispatch).
-        s_nv_d.handle({"state": "ready"}, 1.2)
-        s_nv_d.home = True
-        s_nv_d.step(1.2)
-        s_nv_d.step(1.8)
-        assert s_nv_d.flipbook.cur["name"] == "rest"
-        s_nv_d.handle({"state": "thinking",
-                       "send": [{"id": "n1", "name": "Rook build", "outcome": "pending"},
-                                {"id": "n2", "name": "Phone collapse", "outcome": "failed"}]}, 2.0)
-        s_nv_d.step(2.1)
-        assert not s_nv_d.dispatch_nova_standin(2.1)
-        assert s_nv_d.flipbook.cur["name"] == "dispatch_in" and not s_nv_d.flipbook.cur["reverse"]
-        assert s_nv_d.flipbook.changing(2.1)
-        s_nv_d.step(2.5)
-        assert s_nv_d.flipbook.cur["name"] == "dispatch"
-        tips = s_nv_d.dispatch_tip_levels(2.5)
-        assert tips[1] > 0.1 and tips[-1] > 0.1
-        nstr = s_nv_d.dispatch.nova_strand_data(2.5, tip_at=s_nv_d.flipbook.dispatch_tip_at())
-        assert len(nstr) == 2 and any(st["head_pos"] is not None for st in nstr)
-        surf_nv = cairo.ImageSurface(cairo.FORMAT_ARGB32, s_nv_d.dispatch_canvas_width(), ORB_H)
-        s_nv_d.draw_swarm(cairo.Context(surf_nv), s_nv_d.dispatch_canvas_width(), 2.5, top=0.0)
-        # While n1 is still pending, Nova dispatch holds past 3.0 s; settling n1 at 3.0 schedules leave after the hold.
-        s_nv_d.step(3.0)
-        assert s_nv_d.dispatch_active(3.0) and not s_nv_d.dispatch_leaving(3.0)
-        s_nv_d.handle({"send": [{"id": "n1", "outcome": "landed"}]}, 3.0)
-        s_nv_d.step(3.0 + DISPATCH_HOLD + 0.05)
-        assert s_nv_d.dispatch_leaving(3.0 + DISPATCH_HOLD + 0.05)
-        s_nv_d.step(3.0 + DISPATCH_HOLD + DISPATCH_OUT + 0.05)
-        assert not s_nv_d.dispatch_active(3.0 + DISPATCH_HOLD + DISPATCH_OUT + 0.05)
-        # While Nova is speaking, an incoming send never overrides the speaking bubble.
-        t_sp = 3.0 + DISPATCH_HOLD + DISPATCH_OUT + 0.15
-        s_nv_d.handle({"state": "speaking", "level": 0.6}, t_sp)
-        s_nv_d.handle({"send": [{"id": "n3", "name": "Late send", "outcome": "pending"}]}, t_sp + 0.05)
-        s_nv_d.step(t_sp + 0.1)
-        assert s_nv_d.dispatch is None and pack_player.map_overlay_state(s_nv_d) == "speaking"
-        # 7) User packs in scratch $XDG_CONFIG_HOME/rook/themes/: valid pack inherits base=nova; broken falls back to devs.
         with tempfile.TemporaryDirectory(prefix="rook_user_pack_") as utmp:
             old_xdg = os.environ.get("XDG_CONFIG_HOME")
             os.environ["XDG_CONFIG_HOME"] = utmp
             try:
-                u_good = os.path.join(utmp, "rook", "themes", "nova-custom")
-                os.makedirs(os.path.join(u_good, "baked"), exist_ok=True)
-                # Copy one real Nova atlas + json as a custom think icon
-                nova_dir = os.path.join(pack_player.THEMES_DIR, "nova", "baked")
-                shutil.copyfile(os.path.join(nova_dir, "star.webp"), os.path.join(u_good, "baked", "orbit.webp"))
-                star_meta = json.loads(open(os.path.join(nova_dir, "star.json")).read())
-                star_meta["image"] = "baked/orbit.webp"
-                open(os.path.join(u_good, "baked", "orbit.json"), "w").write(json.dumps(star_meta))
-                open(os.path.join(u_good, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-custom", "title": "Nova Custom", "format": 1, "kind": "flipbook", "base": "nova",
-                    "icons": {"orbit": {"src": "icons/orbit.glsl", "think": True}}, "states": {},
-                }))
-                assert "nova-custom" in pack_player.list_packs()
-                upack = pack_player.validate_pack("nova-custom")
-                assert "orbit" in upack["icons"] and upack["icons"]["orbit"]["_image_path"].startswith(u_good)
-                assert upack["icons"]["rest"]["_image_path"].startswith(os.path.join(pack_player.THEMES_DIR, "nova"))
-                fp_u = pack_player.FlipbookPresence(upack)
-                assert "orbit" in fp_u.thinkers
-                # Broken user pack (missing atlas) -> refused and Scene falls back to devs
-                u_bad = os.path.join(utmp, "rook", "themes", "nova-broken")
-                os.makedirs(u_bad, exist_ok=True)
-                open(os.path.join(u_bad, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-broken", "format": 1, "kind": "flipbook", "base": "nova",
-                    "icons": {"ghost": {"image": "baked/ghost.webp"}}, "states": {},
-                }))
                 s_ub = Scene(0.0)
-                s_ub.set_pack("nova-broken", 0.0)
-                assert s_ub.pack_name == "devs" and s_ub.pack_kind == "points"
-                # Hostile user packs: absolute image path, symlinked pack folder, escaping atlas symlink, 60000x60000 header bomb.
-                u_abs = os.path.join(utmp, "rook", "themes", "nova-abs")
-                os.makedirs(u_abs, exist_ok=True)
-                open(os.path.join(u_abs, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-abs", "format": 1, "kind": "flipbook", "base": "nova",
-                    "icons": {"x": {"image": os.path.join(nova_dir, "star.webp"), "frames": 1, "fps": 12, "grid": [1, 1], "cell": 256}},
-                    "states": {},
-                }))
-                s_ub.set_pack("nova-abs", 0.0)
-                assert s_ub.pack_name == "devs"
+                os.makedirs(os.path.join(utmp, "rook", "themes"))
                 ext_dir = os.path.join(utmp, "outside_pack")
                 os.makedirs(ext_dir, exist_ok=True)
                 open(os.path.join(ext_dir, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-link", "format": 1, "kind": "flipbook", "base": "nova", "icons": {}, "states": {},
+                    "name": "dust-link", "format": 1, "kind": "points", "base": "devs", "icons": {}, "states": {},
                 }))
-                os.symlink(ext_dir, os.path.join(utmp, "rook", "themes", "nova-link"))
-                assert "nova-link" not in pack_player.list_packs()
-                s_ub.set_pack("nova-link", 0.0)
-                assert s_ub.pack_name == "devs"
-                u_sym = os.path.join(utmp, "rook", "themes", "nova-sym-img")
-                os.makedirs(os.path.join(u_sym, "baked"), exist_ok=True)
-                os.symlink(os.path.join(nova_dir, "star.webp"), os.path.join(u_sym, "baked", "x.webp"))
-                open(os.path.join(u_sym, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-sym-img", "format": 1, "kind": "flipbook", "base": "nova",
-                    "icons": {"x": {"image": "baked/x.webp", "frames": 1, "fps": 12, "grid": [1, 1], "cell": 256}},
-                    "states": {},
-                }))
-                s_ub.set_pack("nova-sym-img", 0.0)
-                assert s_ub.pack_name == "devs"
-                u_bomb = os.path.join(utmp, "rook", "themes", "nova-bomb")
-                os.makedirs(os.path.join(u_bomb, "baked"), exist_ok=True)
-                # Minimal 24-byte PNG IHDR claiming 60000 x 60000 (~14.4 GB uncompressed RGBA) -> refused before decode.
-                bomb_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + (60000).to_bytes(4, "big") + (60000).to_bytes(4, "big") + b"\x08\x06\x00\x00\x00"
-                open(os.path.join(u_bomb, "baked", "bomb.png"), "wb").write(bomb_hdr)
-                open(os.path.join(u_bomb, "manifest.json"), "w").write(json.dumps({
-                    "name": "nova-bomb", "format": 1, "kind": "flipbook", "base": "nova",
-                    "icons": {"bomb": {"image": "baked/bomb.png", "frames": 1, "fps": 12, "grid": [1, 1], "cell": 256}},
-                    "states": {},
-                }))
-                s_ub.set_pack("nova-bomb", 0.0)
+                os.symlink(ext_dir, os.path.join(utmp, "rook", "themes", "dust-link"))
+                assert "dust-link" not in pack_player.list_packs()
+                s_ub.set_pack("dust-link", 0.0)
                 assert s_ub.pack_name == "devs"
                 # A dust pack's own form comes first in the thinking rotation, after the rook. Each bad file is
                 # refused in one sentence, and its icon keeps the built-in forms.
@@ -24762,7 +23825,7 @@ def _check_render():
                         open(os.path.join(u_dust, "forms", f"{icon}.json"), "w").write(
                             data if isinstance(data, str) else json.dumps(data))
                 for icon in [*files, "out"]:
-                    forms, problems = dust_pack({icon: "../nova-custom/manifest.json" if icon == "out" else
+                    forms, problems = dust_pack({icon: "../dust-link/manifest.json" if icon == "out" else
                                                  f"forms/{icon}.json"})
                     assert (list(forms) == ["pack:dust-mine/good"] and not problems if icon == "good" else
                             not forms and len(problems) == 1 and problems[0].count(". ") == 1
@@ -24818,7 +23881,7 @@ def _check_render():
         assert not sd.dispatch_active(10.0) and sd.dispatch is None
     finally:
         _use_theme("light" if saved_pal is THEMES["light"] else "dark")
-    print("dispatch fan & CP7 nova notes (anchors/60fps/search/user-packs): ok")
+    print("dispatch fan and user packs: ok")
 
     # The send forms: each builds with GRAINS grains; sends take them in turn; the strands leave their ports; and a
     # frame of either costs well under 1.5 ms of Python. The whole send: from a thinking form a clean flight into the
@@ -25546,7 +24609,7 @@ def _check_send_motion():
 
 def _check_lettering():
     """A pack's lettering: Devs sets its sans serif, a pack's own font file loads, a bad one falls back to today's
-    lettering, Nova keeps today's lettering, the reveal leaves no grains, and long thread names follow the length
+    lettering, the reveal leaves no grains, and long thread names follow the length
     rule."""
     import tempfile
     saved_pal = PALETTE
@@ -25619,16 +24682,17 @@ def _check_lettering():
         devs.set_pack("devs", 0.0)
         assert LETTERING is not None
 
-        # Nova has no text block: its labels, names and captions keep today's lettering, pixel for pixel.
-        nova = Scene(0.0)
-        assert nova.set_pack("nova", 0.0) and LETTERING is None
+        # A pack without a text block keeps the default lettering.
+        plain = Scene(0.0)
+        _use_pack_text({})
+        assert LETTERING is None
         assert (LABEL_FONT.to_string(), CAPTION_FONT.to_string(), LABEL_SPACING, CAPTION_SPACING) == (
             _DEFAULT_FONTS[2].to_string(), _DEFAULT_FONTS[0].to_string(), _DEFAULT_FONTS[3], 0.0)
         probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 4, 4))
         old = _word_sprite(probe, "LISTENING", 1.0, LABEL_FONT, PALETTE["label"], LABEL_SPACING, PALETTE["label_halos"],
                            PALETTE["label_halo"], PALETTE["label_outline"])[0]
-        assert bytes(nova._label_sprite(probe, "LISTENING")[0].get_data()) == bytes(old.get_data())
-        assert nova.dispatch_gl_rows(1.0) == []
+        assert bytes(plain._label_sprite(probe, "LISTENING")[0].get_data()) == bytes(old.get_data())
+        assert plain.dispatch_gl_rows(1.0) == []
 
         # The reveal: a new label spreads in and leaves no grains; the same text again does not replay it.
         scene, t = _simulate(LISTEN, 0.2, lift=0)
@@ -25665,12 +24729,12 @@ def _check_lettering():
         assert all(len(_short_name(n)) <= 22 for n in ("A" * 60, "word " * 20, "Fable"))
     finally:
         _use_theme("light" if saved_pal is THEMES["light"] else "dark")
-    print("lettering (Devs font, fallback, Nova unchanged, reveal, long names): ok")
+    print("lettering (Devs font, fallback, default lettering, reveal, long names): ok")
 
 
 def _check_card():
     """The Devs permission card: its headline rules, Allow and Decline live at once, the queue mark with two cards,
-    its drawing cost, and Nova and the light theme keeping the plain card."""
+    its drawing cost, and the plain card in light mode."""
     import inspect
     saved_pal = PALETTE
     _use_theme("dark")
@@ -25827,7 +24891,7 @@ def _check_card():
             assert not drawn and desk.face is None and desk.redraws and not desk._devs_card(), part
             assert plain_panel(desk) and desk.card_id == f"C-{part}", part
 
-        # The panel: the Devs plate under the Devs lettering; Nova and the light theme keep the plain card's surface.
+        # The panel: the Devs plate under the Devs lettering; the light theme keeps the plain card's surface.
         def centre(pack, theme):
             _use_theme(theme)
             stub = types.SimpleNamespace(face=two, card_at=0.0, scene=Scene(0.0))
@@ -25842,13 +24906,13 @@ def _check_card():
             return stub._devs_card(), (r, g, b)
         devs, rgb = centre(None, "dark")
         assert devs and near(rgb, CARD_PLATE, 0.96), rgb
-        for pack, theme in (("nova", "dark"), (None, "light")):
+        for pack, theme in (("koi-pond", "light"), (None, "light")):
             devs, rgb = centre(pack, theme)
             assert not devs and near(rgb, TERM_BG, 0.97), (pack, theme, rgb)
     finally:
         _use_theme("light" if saved_pal is THEMES["light"] else "dark")
         Scene(0.0)  # The Devs pack again.
-    print("Devs permission card (headlines, both buttons live, queue mark, cost, fallback, scroll reset, Nova and "
+    print("Devs permission card (headlines, both buttons live, queue mark, cost, fallback, scroll reset, "
           "light unchanged): ok")
 
 

@@ -8088,15 +8088,15 @@ def check_speech():
                     {"event": "overlay", "overlay": {"font": "mono", "flights_view": "hover", **colors}},
                     {"event": "overlay", "overlay": {"font": "garamond", "flights_view": "hover", **colors}}]
                 with tempfile.TemporaryDirectory() as folder, patch.object(settings, "user_themes_dir", return_value=Path(folder)):
-                    custom = Path(folder) / "nova/manifest.json"
+                    custom = Path(folder) / "koi-pond/manifest.json"
                     custom.parent.mkdir()
-                    saved_font["theme"] = "nova"
+                    saved_font["theme"] = "koi-pond"
                     for text, expected in (('{"title":"Custom"}', {"title": "Custom"}),
-                                           ("{", json.loads((settings.THEMES_DIR / "nova/manifest.json").read_text()))):
+                                           ("{", json.loads((settings.THEMES_DIR / "koi-pond/manifest.json").read_text()))):
                         custom.write_text(text)
                         Companion.send_font(c)
                         panel = json.loads(piped[-1])["overlay"]
-                        assert panel["pack"] == "nova" and panel["pack_manifest"] == expected
+                        assert panel["pack"] == "koi-pond" and panel["pack_manifest"] == expected
                     saved_font.pop("theme")
                     with patch.object(settings, "THEMES_DIR", Path(folder)):
                         Companion.send_font(c)

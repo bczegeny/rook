@@ -306,101 +306,8 @@ def hidden_program(command):
     return False
 
 
-# The forge may write only under ~/.config/rook/themes/: deny XDG_CONFIG_HOME overrides, path traversal, or
-# out-of-folder --out/--pack-dir targets on any forge, bake, or preview command.
-FORGE_SCRIPTS = {"forge.py", "bake.py", "preview.py"}
-FORGE_INTERPRETERS = {"python", "python3", "uv"}
-
-
-def _own_forge_dirs():
-    dirs = {Path(os.path.realpath(ROOT / "themes/forge"))}
-    for base in _rook_code_roots():
-        dirs.add(Path(os.path.realpath(base / "themes/forge")))
-    return dirs
-
-
-def _is_own_forge_script(raw, cwd=None):
-    word = re.sub(r"^\$(HOME\b|\{HOME\})", lambda _: str(Path.home()), re.sub(r"^file://", "", str(raw)))
-    if not word or "\n" in word or "$" in word or "`" in word:
-        return False
-    if os.path.basename(word) not in FORGE_SCRIPTS:
-        return False
-    base_dir = cwd or os.getcwd()
-    path = Path(os.path.realpath(os.path.join(base_dir, os.path.expanduser(word))))
-    return path.parent in _own_forge_dirs()
-
-
-def _split_simple_commands(words):
-    """Split shell token list into (prog_raw, args) simple commands, stripping leading env assignments and wrappers."""
-    out, cur = [], []
-    for word in words:
-        if word in OPERATORS:
-            if cur:
-                out.append(cur)
-                cur = []
-        else:
-            cur.append(word)
-    if cur:
-        out.append(cur)
-    parsed = []
-    for seg in out:
-        i = 0
-        while i < len(seg):
-            w = seg[i]
-            b = os.path.basename(w)
-            if re.match(r"^\w+=", w):
-                i += 1
-            elif b in WRAPPERS:
-                i += 1
-                while i < len(seg) and seg[i].startswith("-"):
-                    i += 1
-            else:
-                break
-        if i < len(seg):
-            parsed.append((seg[i], seg[i + 1:]))
-    return parsed
-
-
-def denied_forge(command, cwd=None):
-    """Deny direct execution of Rook's own themes/forge/{bake,forge,preview}.py scripts, and HOME/XDG_CONFIG_HOME
-    overrides on relay.py forge commands. Reading, searching, diffing, or running same-named scripts elsewhere pass."""
-    checked = command_line(command)
-    words = words_of(checked.replace("\n", " ; "))
-    cur_cwd = cwd or os.getcwd()
-    is_forge = False
-    for prog_raw, args in _split_simple_commands(words):
-        prog = program_name(prog_raw)
-        if prog == "cd" and args and not args[0].startswith("-"):
-            target = re.sub(r"^\$(HOME\b|\{HOME\})", lambda _: str(Path.home()), args[0])
-            if "$" not in target and "`" not in target:
-                cur_cwd = os.path.realpath(os.path.join(cur_cwd, os.path.expanduser(target)))
-            continue
-        if _is_own_forge_script(prog_raw, cur_cwd):
-            return True
-        if prog.startswith("python") or prog == "uv":
-            # Find the script argument passed to python/uv run (stopping at -c / -m).
-            idx = 1 if (prog == "uv" and args[:1] == ["run"]) else 0
-            while idx < len(args):
-                tok = args[idx]
-                if tok in ("-c", "-m"):
-                    break
-                if tok.startswith("-"):
-                    idx += 2 if tok in ("-W", "-X", "--python") else 1
-                    continue
-                if _is_own_forge_script(tok, cur_cwd):
-                    return True
-                if os.path.basename(tok) == "relay.py" and subcommand(args[idx + 1:])[:1] == ["forge"]:
-                    is_forge = True
-                break
-        elif prog == "relay.py" and subcommand(args)[:1] == ["forge"]:
-            is_forge = True
-    if is_forge and re.search(r"(?:^|[\s;|&(])(?:export\s+)?(?:XDG_CONFIG_HOME|HOME)\s*=", checked):
-        return True
-    return False
-
-
 def denied_command(command):
-    """Whether a shell command runs one of the denied T3, GitHub, restart or out-of-scope forge actions, also behind
+    """Whether a shell command runs one of the denied T3, GitHub or restart actions, also behind
     global options, quotes or bash -c. A quoted heredoc fed to Rook's relay.py or to t3 thread is a brief, so only
     its command line counts."""
     checked = command_line(command)
@@ -409,7 +316,7 @@ def denied_command(command):
     except ValueError:
         flat = checked
     return bool(DENIED_COMMANDS.search(checked) or DENIED_COMMANDS.search(flat) or denied_words(words_of(checked))
-                or stops_rook(checked) or denied_forge(command))
+                or stops_rook(checked))
 
 
 SYSTEMCTL_READS = {"status", "show", "cat", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files"}
@@ -962,12 +869,6 @@ def _guard():
                                                         "variable, such as $T: the guard cannot see what it runs. "
                                                         "Write the command plainly."}))
         return
-    if denied_forge(args.get("CommandLine", ""), cwd):
-        print(json.dumps({"decision": "deny", "reason": "Rook's forge must run through relay.py forge (never bake.py, "
-                                                        "forge.py, or preview.py directly), may write only under "
-                                                        "~/.config/rook/themes/ with plain non-built-in theme and icon "
-                                                        "names, and may not override HOME or XDG_CONFIG_HOME."}))
-        return
     if denied_command(args.get("CommandLine", "")):
         print(json.dumps({"decision": "deny", "reason": owned("Rook's rules deny this command: deleting a T3 "
                                                               "project, linking or unlinking a machine, T3 sign-in "
@@ -1014,7 +915,6 @@ def check():
             assert rook_path(path, roots=roots), path
         assert rook_path(r"..\.codex\auth.json", r"C:\Users\JESSE\other", roots)
         assert not rook_path(r"C:\Users\jesse\.codex-other\auth.json", roots=roots)
-        assert not denied_forge("cd $HOME && python other.py")
     for command in (r"C:\Windows\System32\TASKKILL.EXE /F /IM rook-helper.exe", "Stop-Process -Id 23",
                     "schtasks /Delete /TN Rook", r"reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v test",
                     'powershell -Command "Stop-Service Rook"', r"del C:\Users\jesse\ROOK\state\db",
@@ -1087,7 +987,7 @@ def check():
     with tempfile.TemporaryDirectory() as scratch:
         plain = Path(scratch) / "plain"
         skills(plain, wow=False)
-        for name in ("dark", "delegate", "extend", "forge", "media", "onboarding", "rook", "show"):
+        for name in ("dark", "delegate", "extend", "media", "onboarding", "rook", "show"):
             assert (plain / name / "SKILL.md").read_text().startswith(f"---\nname: {name}\n")
         # agy lists Rook's skills by bare name, so the rendered skills name each other that way too.
         left = [str(f) for f in plain.rglob("*.md") if re.search(r"\brook:[a-z]", f.read_text())]
@@ -1096,7 +996,7 @@ def check():
         assert not (plain / "wow").exists()
         with_wow = Path(scratch) / "wow"
         skills(with_wow, wow=True)
-        expected = ("dark", "delegate", "extend", "forge", "media", "onboarding", "rook", "show") + (("wow",) if has_wow_skill else ())
+        expected = ("dark", "delegate", "extend", "media", "onboarding", "rook", "show") + (("wow",) if has_wow_skill else ())
         for name in expected:
             assert (with_wow / name / "SKILL.md").read_text().startswith(f"---\nname: {name}\n")
         if not has_wow_skill:
@@ -1464,28 +1364,6 @@ def check():
     import ast
     source = re.search(r"^T3_DENIED = (\(.*\))$", (ROOT / "desktop/rook.py").read_text(), re.M)[1]
     assert ast.literal_eval(source) == T3_DENIED_TOOLS, source
-    # Forge policy: relay.py forge (including --help), reading/searching/diffing forge files, and same-named scripts
-    # in other folders pass; running Rook's own themes/forge/{bake,forge,preview}.py directly or overriding
-    # HOME/XDG_CONFIG_HOME on relay.py forge is denied.
-    for good in (f"/usr/bin/python {ROOT}/desktop/relay.py forge list",
-                 f"/usr/bin/python {ROOT}/desktop/relay.py forge --help",
-                 f"/usr/bin/python {ROOT}/desktop/relay.py forge bake mine rook",
-                 f"/usr/bin/python {ROOT}/desktop/relay.py forge bake nova-mine orbit --show",
-                 f"/usr/bin/python {ROOT}/desktop/relay.py forge new nova-mine orbit --think <<'GLSL'\nvec4 icon(vec2 p, float t, int l){{return vec4(0);}}\nGLSL",
-                 f"cat {ROOT}/themes/forge/bake.py",
-                 "git diff -- themes/forge/preview.py",
-                 "grep -n icon forge.py",
-                 "echo forge.py is a file",
-                 "cd ~/Code/other && python preview.py"):
-        assert not denied_forge(good) and not denied_command(good), good
-    for bad in (f"XDG_CONFIG_HOME=/tmp /usr/bin/python {ROOT}/desktop/relay.py forge new nova-mine orbit",
-                f"HOME=/tmp /usr/bin/python {ROOT}/desktop/relay.py forge new nova-mine orbit",
-                f"env HOME=/x /usr/bin/python {ROOT}/desktop/relay.py forge bake nova-mine",
-                f"/usr/bin/python {ROOT}/themes/forge/bake.py nova --all",
-                f"/usr/bin/python {ROOT}/themes/forge/forge.py bake nova-mine",
-                f"/usr/bin/python {ROOT}/themes/forge/preview.py nova sheet --out /tmp/s.png",
-                f"{ROOT}/themes/forge/bake.py nova --all"):
-        assert denied_forge(bad) and denied_command(bad), bad
     print("ok")
 
 

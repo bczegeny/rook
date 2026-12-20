@@ -58,11 +58,6 @@ html, body {
   background: transparent;
 }
 
-body.pack-mode #dust {
-  inline-size: 220px;
-  block-size: 220px;
-}
-
 #flights > div, #label, #read-more, #guide, #caption {
   color: #ffe9b4;
   -webkit-text-stroke: var(--outline);

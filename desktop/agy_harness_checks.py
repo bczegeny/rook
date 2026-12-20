@@ -637,23 +637,12 @@ def check():
                                            "get", "set voice Hugh", "show /tmp/a.png",
                                            "media", "media status", "media pause", "media play", "media toggle",
                                            "media pause chromium",
-                                           "forge list", "forge bake nova-mine orbit --show",
-                                           "forge new nova-mine orbit --base nova --think <<'GLSL'\nvec4 icon(vec2 p, float t, int l){return vec4(0);}\nGLSL",
                                            "work list", "watch abc", "dark on", "dark off",
                                            "set agent claude", "set agent_model gemini-4-neon",
                                            "handoff --print --work 'fix x' --done 'y' - <<'EOF'\nbrief\nEOF",
                                            "handoff --to opus --work 'fix x' --print - <<'EOF'\nbrief\nEOF",
-                                           "handoff --to neon --print --work 'fix x' - <<'EOF'\nbrief\nEOF")] == ["allow"] * 24
+                                           "handoff --to neon --print --work 'fix x' - <<'EOF'\nbrief\nEOF")] == ["allow"] * 21
     assert bash(f"{relay} wow-data gear") == ("allow" if "wow-data " in active_relay else "ask")
-    assert [bash(f"XDG_CONFIG_HOME=/tmp {relay} forge new nova-mine orbit"),
-            bash(f"HOME=/tmp {relay} forge new nova-mine orbit"),
-            bash(f"python3 {antigravity_home.ROOT / 'themes/forge/bake.py'} nova --all"),
-            bash(f"python3 {antigravity_home.ROOT / 'themes/forge/forge.py'} bake nova-mine"),
-            bash(f"python3 {antigravity_home.ROOT / 'themes/forge/preview.py'} nova sheet --out /tmp/s.png")] == ["deny"] * 5
-    assert [bash(f"{relay} forge --help"),
-            bash(f"cat {antigravity_home.ROOT / 'themes/forge/bake.py'}"),
-            bash("git diff -- themes/forge/preview.py"),
-            bash("echo forge.py is a file")] == ["allow"] * 4
     # Read-only in every form: an option that writes, runs a command or waits goes to the card.
     assert [bash(c) for c in ("git show --output=/home/x/.config/hypr/hyprland.conf HEAD", "git diff --output=/tmp/x",
                               "git log --ext-diff", "git diff --textconv", "git -c core.pager=sh log", "git -C /x log",

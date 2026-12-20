@@ -796,7 +796,7 @@ def check_settings():
             assert run_cli("quick-type").returncode == 0 and asked[-1] == ("quick_type", json.dumps({"action": "toggle"}))
             assert "DP-1" in run_cli("set", "presence_mode", "peek").stdout
             assert asked[-1] == ("peek", json.dumps({"action": "open"}))
-            for pack in ("nova", "devs"):
+            for pack in ("koi-pond", "devs"):
                 assert f"theme is now {pack}." in run_cli("set", "theme", pack).stdout
                 assert asked[-1][0] == "apply"
                 assert f"{pack} (current)" in run_cli("themes").stdout and asked[-1][0] == "get"
@@ -3182,35 +3182,6 @@ def check():
             assert light_dusts() == ([{"name": "ink", "description": "Dark ink"}], "ink") and len(parses) == 2
             sample.unlink()
             assert light_dusts() == ([], None)
-            # relay.py forge list finds themes/forge/forge.py from the repository root.
-            forge = run_cli(Path(folder), ["forge", "list"], cfg_dir=Path(folder) / "forge-config")
-            assert forge.returncode == 0 and forge.stdout == "No packs yet.\n", (forge.returncode, forge.stderr)
-            # forge new on the default Devs path: a scene becomes 640 flat rows (or 640 rows directly when Cairo is absent);
-            # a bad file or a mismatch gets one sentence.
-            import importlib.util
-            forge_cfg = Path(folder) / "forge-config"
-            scene = ('{"name": "ring", "parts": [{"id": "ring", "circle": [50, 50, 30]}]}'
-                     if importlib.util.find_spec("cairo") is not None else json.dumps([[0.0, 0.0, 0.0]] * 640))
-            forge = run_cli(Path(folder), ["forge", "new", "dusty", "ring"], stdin_text=scene, cfg_dir=forge_cfg)
-            assert forge.returncode == 0, forge.stderr
-            made = json.loads((forge_cfg / "rook/themes/dusty/forms/ring.json").read_text())
-            assert len(made) == 640 and {r[2] for r in made} == {0.0}, forge.stderr
-            for args, stdin_text, said in (
-                    (["dusty", "orb", "--base", "nova"], "vec4 icon(vec2 p, float t, int l){return vec4(0);}",
-                     "dusty is a points pack on devs. Start a new pack for this icon."),
-                    (["dusty", "huge"], json.dumps([[0, 10 ** 400, 0]] + [[0, 0, 0]] * 639),
-                     "Row 1 of the form lies outside the 124 px form box."),
-                    (["dusty", "deep"], "[" * 30000 + "]" * 30000, None)):
-                forge = run_cli(Path(folder), ["forge", "new", *args], stdin_text=stdin_text, cfg_dir=forge_cfg)
-                assert forge.returncode == 1 and forge.stderr.strip() == (said or forge.stderr.strip().split("\n")[0]) \
-                    and "Traceback" not in forge.stderr, (args, forge.stderr)
-            # A hand-edited manifest that forge cannot add to gets one sentence.
-            (forge_cfg / "rook/themes/handmade").mkdir(parents=True)
-            for broken in ("[]", '{"icons": {}}', '{"base": "devs"}', "{"):
-                (forge_cfg / "rook/themes/handmade/manifest.json").write_text(broken)
-                forge = run_cli(Path(folder), ["forge", "new", "handmade", "ring"], stdin_text=scene, cfg_dir=forge_cfg)
-                assert forge.returncode == 1 and forge.stderr.strip() == (
-                    "The manifest of handmade needs a base theme and an icons object. Start a new pack instead."), forge.stderr
             # Combined handoff --work --print writes the same work entry and prints the same brief bytes as two calls.
             test_cfg = Path(folder) / "config"
             (test_cfg / "rook").mkdir(parents=True, exist_ok=True)

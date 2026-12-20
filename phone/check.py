@@ -1227,8 +1227,7 @@ def check_points(phone, base):
     phone.page.call("Page.navigate", url=base + "presence?pack=sample")
     phone.wait("window.sample && window.rookPresenceHost?.info().connected")
     phone.page.call("Page.removeScriptToEvaluateOnNewDocument", identifier=script["identifier"])
-    assert phone.js("""rookPresenceHost.info().metalV2 && rookPresenceHost.info().flights &&
-        !document.body.classList.contains("pack-mode")""")
+    assert phone.js("rookPresenceHost.info().metalV2 && rookPresenceHost.info().flights")
     phone.js("""
       const host = rookPresenceHost, overlay = overlay => host.apply("overlay", {overlay});
       const last = cmd => commands.findLast(c => c.cmd === cmd);

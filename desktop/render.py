@@ -1,5 +1,5 @@
-"""A dust scene format, a checker for it, and a sampler that turns a scene into grain homes. The forge makes dust icons
-from it (themes/forge/forge.py), and the overlay reads its label type and timings. The old show_scene tool that drew
+"""A dust scene format, a checker for it, and a sampler that turns a scene into grain homes.
+The overlay reads its label type and timings. The old show_scene tool that drew
 these scenes on screen is gone (2026-11-27); diagrams are constellations now (constellation.py, filament.py). Nothing
 here draws on screen. Pure Python, and Cairo for measuring.
 
@@ -74,7 +74,7 @@ the overlay, so the swarm keeps its sides when it arrives from any other form.
 The motion contract. A form (see sample) has, per grain: x, y (its home, in form pixels around the form's centre), part
 (an index into form["parts"]), move (None for a grain that rests, or the tuple below), and bright (1, or the step's
 light). Each entry of form["parts"] carries what its motion needs, in form pixels. Nothing plays these motions now:
-the overlay that ran them for the old scene tool is gone, and the forge reads only each grain's home.
+the overlay that ran them for the old scene tool is gone.
     still  Rests; the engine's own drift and loose grains keep it alive.
     flow   part["paths"]: [{"points": even polyline, "length", "closed"}], part["speed"] in px per second.
            move = (path, phase, side, tail). A grain sits phase of the way along its path, advancing speed / length per

@@ -49,8 +49,6 @@ relay.py themes             List the presence theme packs installed under themes
 relay.py screens            List the connected monitors, for Companion Screen mode. "set companion_screen DP-2" makes
                             that monitor Rook's companion screen: Rook lives on a centred stage there alone, and media
                             opens on the focused monitor. Name it or use words of its description. "off" removes the pin.
-relay.py forge <new|bake|list> ...
-                            Create, bake, or list Rook's own shader icons and theme packs in ~/.config/rook/themes/.
 relay.py set KEY VALUE [--say TEXT]
                             Change one setting and apply it in the running Rook. VALUE may be "previous".
                             call_hold on holds messages during calls. voice_muted on silences Rook's voice.
@@ -3218,19 +3216,6 @@ def call_command(argv):
           "The call holds updates again." if argv[0] == "back" else "Calls hold updates as usual.")
 
 
-def forge_command(argv):
-    """Run themes/forge/forge.py (new, bake, list) headless and muted; bakes run under flock + scripts/capped."""
-    if not argv or argv[0] not in ("new", "bake", "list", "-h", "--help"):
-        sys.exit("Usage: relay.py forge <new|bake|list> ...")
-    forge_script = ROOT / "themes" / "forge" / "forge.py"
-    if not forge_script.is_file():
-        sys.exit(f"Forge script missing: {forge_script}")
-    env = {**os.environ, "SDL_AUDIODRIVER": "dummy", "PULSE_SERVER": "/dev/null", "AUDIODEV": "null"}
-    done = subprocess.run([sys.executable, str(forge_script), *argv], env=env, **desk.subprocess_kwargs())
-    if done.returncode:
-        sys.exit(done.returncode)
-
-
 def media_command(argv):
     import media
     usage = "Usage: relay.py media [status | pause [PLAYER] | play [PLAYER] | toggle [PLAYER]]"
@@ -5476,8 +5461,6 @@ def main():
         return show_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "media":
         return media_command(sys.argv[2:])
-    if len(sys.argv) >= 2 and sys.argv[1] == "forge":
-        return forge_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "clip":
         return clip_command(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "handoff":

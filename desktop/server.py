@@ -121,13 +121,7 @@ PRESENCE_FILES: dict[str, tuple[str, str]] = {
     "/peek.js": ("peek.js", "text/javascript; charset=utf-8"),
     "/flights.js": ("flights.js", "text/javascript; charset=utf-8"),
 }
-THEME_FILE_RE = re.compile(r"^/themes/([a-z0-9_-]+)/(?:(baked)/)?([a-z0-9_.-]+)$")
-THEME_MIME: dict[str, str] = {
-    ".js": "text/javascript; charset=utf-8",
-    ".json": "application/json; charset=utf-8",
-    ".png": "image/png",
-    ".webp": "image/webp",
-}
+THEME_FILE_RE = re.compile(r"^/themes/([a-z0-9_-]+)/manifest\.json$")
 # The stage's own files, the same module the desktop's stage host loads, from the repo's stage folder. A fixed list.
 STAGE_DIR = Path(__file__).resolve().parent.parent / "stage"
 # The Excalidraw slide viewer's page (draw/, desktop/draw.py), for the local viewer window only: loopback, and the page,
@@ -153,7 +147,6 @@ STAGE_FILES: dict[str, tuple[str, str]] = {
     "/stage/stage.js": ("stage.js", "text/javascript; charset=utf-8"),
     "/stage/stage.css": ("stage.css", "text/css; charset=utf-8"),
     "/stage/art/rook-dust.js": ("art/rook-dust.js", "text/javascript; charset=utf-8"),
-    "/stage/art/nova-rook.png": ("art/nova-rook.png", "image/png"),
 }
 if STAGE_DIR.is_dir():  # The public snapshot leaves the shelved stage out.
     STATIC_FILES.update(STAGE_FILES)
@@ -1700,15 +1693,9 @@ class Server:
         match = THEME_FILE_RE.fullmatch(route)
         if not match:
             raise _HttpError(404, "There is nothing at that address.")
-        pack, sub, name = match.groups()
-        if ".." in name or name.startswith("."):
-            raise _HttpError(404, "There is nothing at that address.")
-        ext = Path(name).suffix.lower()
-        content_type = THEME_MIME.get(ext)
-        if not content_type:
-            raise _HttpError(404, "There is nothing at that address.")
+        pack = match.group(1)
         root = self.themes_dir.resolve()
-        candidate = (root / pack / sub / name if sub else root / pack / name).resolve()
+        candidate = (root / pack / "manifest.json").resolve()
         try:
             candidate.relative_to(root)
         except ValueError as exc:
@@ -1719,7 +1706,7 @@ class Server:
             body = await asyncio.to_thread(candidate.read_bytes)
         except OSError as exc:
             raise _HttpError(503, "That theme file is missing.") from exc
-        await self._send_bytes(writer, 200, body, content_type)
+        await self._send_bytes(writer, 200, body, "application/json; charset=utf-8")
 
     async def _handle_pair(
         self,
@@ -3428,24 +3415,24 @@ async def _run_check() -> str:
 
             # 12. Shared presence page, theme player assets, and read-only loopback presence token.
             # Without a local presence token (Linux), the presence page and themes are not served, as before.
-            for route in ("/presence", "/presence.css", "/presence-host.js", "/flights.js", "/peek.js", "/themes/forge/presence.js"):
+            for route in ("/presence", "/presence.css", "/presence-host.js", "/flights.js", "/peek.js", "/themes/koi-pond/manifest.json"):
                 st, _, _ = await _raw_request(port, f"GET {route} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
                 assert st == 401, (route, st)
             server.local_token = "local-presence-check-token"
             st, _, body = await _raw_request(port, f"GET /presence HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
-            assert st == 200 and b"/presence.js" in body and b"/themes/forge/presence.js" in body, st
+            assert st == 200 and b"/presence.js" in body and b"/presence-host.js" in body, st
             st, _, body = await _raw_request(port, f"GET /flights.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
             assert st == 200 and b"RookFlights" in body, st
             st, _, body = await _raw_request(
-                port, f"GET /themes/forge/presence.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+                port, f"GET /themes/koi-pond/manifest.json HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
             )
-            assert st == 200 and b"ThemePresence" in body, st
+            assert st == 200 and json.loads(body)["kind"] == "points", st
             st, _, _ = await _raw_request(
-                port, f"GET /themes/forge/..%2Fforge/presence.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+                port, f"GET /themes/devs/..%2Fdevs/manifest.json HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
             )
             assert st in (400, 404), st
             st, _, _ = await _raw_request(
-                port, f"GET /themes/forge/FORMAT.md HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
+                port, f"GET /themes/devs/presence.js HTTP/1.1\r\nHost: {host}\r\n\r\n".encode()
             )
             assert st == 404, st
             st, _, body = await _raw_request(
