@@ -6,7 +6,8 @@
                    that came while the owner talked. Telling cut-off speech again is the owner's design.
    Run: npx everystate docs/formal/TurnNews.tla (reads TurnNews.cfg). FixSteer, FixNote and FixJoin FALSE give the
    code before each fix; each breaks a promise. Last confirmed against the code at the commit that added it.
-   Left out: phone turns and a stopped voice (the note's messages then stay in the queue), dark mode, a restart.
+   The queue model omits phone turns, dark mode and restarts. PlaybackOK checks the paired mailbox path
+   separately, including repeated cuts, restart, explicit stop, kept updates and dispatch of a linked wish.
    A second part, beside the message and sharing no variable with it, checks one turn line (journal.turn_lines),
    through a turn of its own, restarts included:
      LineNotLost   a line is settled only once a turn that carried it reached the agent and the agent produced
@@ -22,7 +23,7 @@ VARIABLES
     run,        \* The agent's run: "idle", "running", or "ended" with its answer still to play.
     ownerRun,   \* The run holds an owner turn (Companion.matt_turn).
     talking,    \* The owner records (capture_finished is clear).
-    note,       \* The cut note shows the answer that carried it, unheard (cut_note with its entries).
+    note,       \* The cut note shows the answer that carried it, unheard (the delivery with its entries).
     shows,      \* The running owner turn took that note, so its answer shows the message again.
     told,       \* Settled: Inbox.done, or used up.
     toldBy,     \* "none", "own" (a turn that carried it), "merged" (the owner's merged answer), "used", "stop".
@@ -30,20 +31,34 @@ VARIABLES
     timerLine,  \* An owner turn joined a timer's run and was told its result is not told yet.
     line,       \* The turn line: "owed", "carried" by the line turn, or "settled".
     lineRun,    \* The line turn: "idle", "sent" (handed to the agent), "output" (the agent produced output).
+    audio, pending, missed, kept, mailboxOpen, workOpen, heard, dispatched, wish,
     delivered   \* The agent produced output in a turn that carried the line, so it read the line.
 
 msgVars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine>>
 lineVars == <<line, lineRun, delivered>>
-vars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine, line, lineRun, delivered>>
+vars == <<q, holder, run, ownerRun, talking, note, shows, told, toldBy, tells, timerLine, line, lineRun, delivered,
+         audio, pending, missed, kept, mailboxOpen, workOpen, heard, dispatched, wish>>
+
+playVars == <<audio, pending, missed, kept, mailboxOpen, workOpen, heard, dispatched, wish>>
 
 TypeOK ==
+    /\ audio \in {"idle", "playing", "cut", "muted", "failed", "restart", "stop", "played"}
+    /\ pending \in SUBSET (1..3) /\ missed \in 0..3
+    /\ kept \in BOOLEAN /\ mailboxOpen \in BOOLEAN /\ workOpen \in BOOLEAN /\ heard \in BOOLEAN
+    /\ dispatched \in 0..1 /\ wish \in BOOLEAN
     /\ q \in BOOLEAN /\ holder \in {"none", "news", "owner"} /\ run \in {"idle", "running", "ended"}
     /\ ownerRun \in BOOLEAN /\ talking \in BOOLEAN /\ note \in BOOLEAN /\ shows \in BOOLEAN
     /\ told \in BOOLEAN /\ toldBy \in {"none", "own", "merged", "used", "stop"} /\ tells \in 0..3
     /\ timerLine \in BOOLEAN
     /\ line \in {"owed", "carried", "settled"} /\ lineRun \in {"idle", "sent", "output"} /\ delivered \in BOOLEAN
 
+PlayInit ==
+    /\ audio = "idle" /\ pending = {} /\ missed = 0 /\ kept = FALSE
+    /\ mailboxOpen = TRUE /\ workOpen = TRUE /\ heard = FALSE
+    /\ dispatched = 0 /\ wish = TRUE
+
 Init ==
+    /\ PlayInit
     /\ q = TRUE /\ holder = "none" /\ run = "idle" /\ ownerRun = FALSE /\ talking = FALSE
     /\ note = FALSE /\ shows = FALSE /\ told = FALSE /\ toldBy = "none" /\ tells = 0 /\ timerLine = FALSE
     /\ line = "owed" /\ lineRun = "idle" /\ delivered = FALSE
@@ -181,7 +196,49 @@ LineNext == LineSubmit \/ LineOutput \/ LineSettle \/ LineEnd \/ LineRestart
 MsgNext == Deliver \/ TimerRuns \/ OwnerTurn \/ Steer \/ TimerJoin \/ Press \/ StopSettles \/ StopTalking
         \/ EndTurn \/ PlayEnd
 
-Next == (MsgNext /\ UNCHANGED lineVars) \/ (LineNext /\ UNCHANGED msgVars)
+(* One paired work outcome, three successive requests, and a linked wish.
+   This checks the durable playback path separately from unpaired queue and line interleavings.
+   A play represents all pieces of the final answer. A restart loses the active player only. *)
+Submit ==
+    /\ audio \notin {"playing", "played", "stop"} /\ missed < 3
+    /\ audio' = "playing" /\ pending' = pending \cup {missed + 1}
+    /\ UNCHANGED <<missed, kept, mailboxOpen, workOpen, heard, dispatched, wish>>
+
+Interrupt ==
+    /\ audio = "playing" /\ audio' \in {"cut", "muted", "failed", "restart"}
+    /\ missed' = missed + 1
+    /\ UNCHANGED <<pending, kept, mailboxOpen, workOpen, heard, dispatched, wish>>
+
+Restart ==
+    /\ audio \notin {"playing", "played", "stop"} /\ audio' = "restart"
+    /\ UNCHANGED <<pending, missed, kept, mailboxOpen, workOpen, heard, dispatched, wish>>
+
+Keep ==
+    /\ mailboxOpen /\ ~kept /\ kept' = TRUE
+    /\ UNCHANGED <<audio, pending, missed, mailboxOpen, workOpen, heard, dispatched, wish>>
+
+Settle ==
+    /\ audio = "playing" /\ audio' \in {"stop", "played"}
+    /\ heard' = (audio' = "played") /\ pending' = {}
+    /\ mailboxOpen' = (kept \/ ~heard') /\ workOpen' = mailboxOpen'
+    /\ UNCHANGED <<missed, kept, dispatched, wish>>
+
+Dispatch ==
+    /\ wish /\ wish' = FALSE /\ dispatched' = dispatched + 1
+    /\ UNCHANGED <<audio, pending, missed, kept, mailboxOpen, workOpen, heard>>
+
+PlaybackOK ==
+    /\ pending = (IF audio \in {"stop", "played"} THEN {}
+                  ELSE IF audio = "playing" THEN 1..(missed + 1) ELSE 1..missed)
+    /\ heard = (audio = "played")
+    /\ mailboxOpen = (kept \/ ~heard) /\ workOpen = mailboxOpen
+    /\ wish = (dispatched = 0)
+
+Next == \/ PlayInit /\ UNCHANGED playVars
+           /\ ((MsgNext /\ UNCHANGED lineVars) \/ (LineNext /\ UNCHANGED msgVars))
+        \/ q /\ ~talking /\ run = "idle" /\ line = "owed" /\ lineRun = "idle"
+           /\ (Submit \/ Interrupt \/ Restart \/ Keep \/ Settle \/ Dispatch)
+           /\ UNCHANGED <<msgVars, lineVars>>
 
 Spec == Init /\ [][Next]_vars
 

@@ -1947,7 +1947,7 @@ def main():
             "error": error,
             "seconds": 0 if item_mute.is_set() else round(max(0, played[2] - played[1]) / sample_rate, 2),
             **({"alarm": True} if is_alarm else {}),
-            **({"muted": True} if item_mute.is_set() else {}),
+            "muted": item_mute.is_set() or volume <= 0,
             **({"medium_voice": problem} if problem else {}),
         })
 
@@ -2209,7 +2209,8 @@ def main():
         def start():
             nonlocal started
             started = time.monotonic()
-            emit({"id": item_id, "event": "start", **({"alarm": True} if is_alarm else {})})
+            emit({"id": item_id, "event": "start", **({"alarm": True} if is_alarm else {}),
+                  **({"muted": True} if item_mute.is_set() else {})})
 
         def length(seconds):
             emit({"id": item_id, "event": "length", "seconds": seconds, **({"alarm": True} if is_alarm else {})})

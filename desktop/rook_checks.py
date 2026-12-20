@@ -6141,15 +6141,16 @@ def check_speech():
         runner = threading.Thread(target=speech.main, daemon=True)
         runner.start()
         try:
-            send_command("mute", on=True)
             send_command("speak", id="probe", text="Ready.", volume=0)
-            assert report()["id"] == "probe"
+            probe = report()
+            assert probe["id"] == "probe" and probe["muted"] and not synthesized
+            send_command("mute", on=True)
             began = time.monotonic()
             send_command("speak", id="quiet", text="Quiet.", read=0.04)
-            assert report() == {"id": "quiet", "event": "start"}
+            assert report() == {"id": "quiet", "event": "start", "muted": True}
             assert report() == {"id": "quiet", "event": "length", "seconds": 0.04}
             end = report()
-            assert end["id"] == "quiet" and end["error"] is None and end["seconds"] == 0 and not synthesized
+            assert end["id"] == "quiet" and end["muted"] and end["error"] is None and end["seconds"] == 0 and not synthesized
             assert time.monotonic() - began >= 0.04
             send_command("mute", on=False)
             began = time.monotonic()
@@ -6159,9 +6160,9 @@ def check_speech():
             send_command("mute", on=True)
             assert report() == {"id": "playing", "event": "length", "seconds": 0.08}
             end = report()
-            assert end["id"] == "playing" and end["error"] is None and end["seconds"] == 0
+            assert end["id"] == "playing" and end["muted"] and end["error"] is None and end["seconds"] == 0
             assert time.monotonic() - began >= 0.08
-            assert report() == {"id": "queued", "event": "start"} and report()["seconds"] == 30
+            assert report() == {"id": "queued", "event": "start", "muted": True} and report()["seconds"] == 30
             send_command("stop")
             assert report()["id"] == "queued" and synthesized == ["Already playing."]
         finally:
@@ -6445,8 +6446,7 @@ def check_speech():
                                                      ["One. Two. {sli", 'de T [{"id":"a","label":"Three. Four"}'])
         assert " ".join(m["text"] for _, m in speaks) == "One. Two." and response["spoken"] == "One. Two.", (speaks, response)
 
-        # 2b. A cut or a failure tells the owner's next turn what played: what was heard, the sentence in progress as
-        # an estimate, and what was not heard. A turn with no cut carries none of it.
+        # 2b. A cut or failure keeps the heard words, the estimated cut and the unplayed words until an audible answer.
         c, sent, _, _, _, voice, _ = make_companion()
         c.exit.set()
         prompts = []
@@ -6459,6 +6459,7 @@ def check_speech():
                 await asyncio.sleep(0)
 
         async def answered(*pieces):  # The owner's turn ends, and its answer queues as these pieces.
+            c.clear_playback(list(c.deliveries))  # Each playback scenario starts a separate conversation.
             await c.submit("Tell me.", source="spoken")
             c.pending_turns.clear()
             before = len(sent)
@@ -6470,7 +6471,7 @@ def check_speech():
             c.pending_turns.clear()
             await c.submit(words, source="spoken")
             return [line for line in prompts[-1].split("\n")
-                    if ': "' in line or line.startswith(("Your voice was cut", "Your voice failed", "Your answer"))]
+                    if ': "' in line or line.startswith("Playback stopped at ")]
         async def plays(item, ago, length=10.0):  # The piece starts, with its real length, ago seconds back.
             await worker(id=item, event="start")
             await worker(id=item, event="length", seconds=length)
@@ -6478,17 +6479,23 @@ def check_speech():
 
         def parts(lines):  # The quoted words of the heard, middle and not heard lines, "" for a line not there.
             return tuple(next((line.split(': "', 1)[1][:-1] for line in lines if line.split(': "')[0].endswith(name)), "")
-                         for name in ("heard", "timing", "did not hear"))
+                         for name in ("Played audibly", "timing estimate)", "Did not play"))
         plan, abc, last = "Here is the plan.", "Alpha one. Beta two. Gamma three.", "Last piece."
+        # A caption can start while muted. Even an interruption during its reading time heard nothing.
+        first, = await answered(abc)
+        await worker(id=first, event="start", muted=True)
+        c.stop_voice()
+        c.playing.clear()
+        assert parts(await told()) == ("", "", abc)
         # A cut at a piece edge: exact, with no sentence in progress.
         first, second = await answered(plan, abc)
         await worker(id=first, event="start")
         await worker(id=first, seconds=1.0)
         c.stop_voice()
         lines = await told()
-        assert len(lines) == 3 and lines[0].startswith("Your voice was cut off at "), lines
+        assert len(lines) == 3 and lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == (plan, "", abc), lines
-        assert await told("Thanks.") == [], prompts[-1]  # Once: the turn after it, with no cut, carries none.
+        assert parts(await told("Thanks.")) == (plan, "", abc)  # Submission alone settles nothing.
         # A cut inside a piece, halfway through its real length: the sentence in progress, said to be an estimate.
         first, second = await answered(plan, abc)
         await worker(id=first, event="start")
@@ -6517,7 +6524,7 @@ def check_speech():
         await worker(id=third, event="start")
         await worker(id=third, seconds=1.0)
         lines = await told()
-        assert len(lines) == 4 and lines[0].startswith("Your voice failed at "), lines
+        assert len(lines) == 4 and lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == (f"{plan} Alpha one. {last}", "Beta two.", "Gamma three."), lines
         # Two failures in one reply: each failed piece keeps its own part, in spoken order.
         first, second, third = await answered(plan, abc, "Delta four. Echo five.")
@@ -6539,7 +6546,7 @@ def check_speech():
         c.stop_voice()
         c.playing.clear()
         lines = await told()
-        assert lines[0].startswith("Your voice was cut off at "), lines
+        assert lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == (f"{plan} Alpha one.", f"Beta two. {last}", "Gamma three."), lines
         # A late start of a piece a cut dropped never plays, so the next turn is not told the voice speaks.
         first, = await answered(plan)
@@ -6559,6 +6566,7 @@ def check_speech():
             c.capture_finished.set()
         # Text spoken before a tool, then an answer whose first sentence played before the owner pressed: only the
         # rest of the answer was not heard.
+        c.clear_playback(list(c.deliveries))
         await c.submit("Check the log.", source="spoken")
         before = len(sent)
         c.say("Checking the log.", loop=False)
@@ -6569,10 +6577,11 @@ def check_speech():
             await worker(id=item, seconds=1.0)
         await ends_while_talking("Found two errors. Both are fixed.\n\nDetails.")
         lines = await told()
-        assert lines[0].startswith("Your answer came at "), lines
+        assert lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == ("Checking the log. Found two errors.", "", "Both are fixed."), lines
         assert "messages that waited" not in prompts[-1], prompts[-1]  # The answer carried none.
         # The owner cuts the first sentence of a running turn, and the turn ends while he talks: one note holds both.
+        c.clear_playback(list(c.deliveries))
         await c.submit("Check the log.", source="spoken")
         before = len(sent)
         c.say("Found two errors.", loop=False)
@@ -6582,11 +6591,12 @@ def check_speech():
         c.playing.clear()
         await ends_while_talking("Found two errors. Both are fixed.\n\nDetails.")
         lines = await told()
-        assert lines[0].startswith("Your voice was cut off at "), lines
+        assert lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == ("", "Found two errors.", "Both are fixed."), lines
         # A cut, then his words steer the running turn and take the note, then a second cut or an unplayed end: each
         # piece is told in one note only.
         for second_end in ("cut", "unplayed"):
+            c.clear_playback(list(c.deliveries))
             await c.submit("Check the log.", source="spoken")
             before = len(sent)
             c.say("Found two errors.", loop=False)
@@ -6606,32 +6616,32 @@ def check_speech():
             else:
                 await ends_while_talking("Both are fixed.\n\nDetails.")
             notes.append(await told())
-            told_parts = [part for note in notes for part in parts(note) if part]
-            assert told_parts == ["Found two errors.", "Both are fixed."], (second_end, notes)
+            assert len(notes[0]) == 1 and "Found two errors." in notes[0][0]
+            quotes = [line for line in notes[1] if ': "' in line]
+            assert len(quotes) == 2 and "Found two errors." in quotes[0] and "Both are fixed." in quotes[1]
         # A typed turn while the last reply still plays starts a new reply: a note holds the new reply's pieces only.
         first, = await answered(plan)
         await plays(first, 0)
         await c.submit("Something else.", source="typed")
         assert not c.reply_said, c.reply_said
+        c.delivery_ready(next(iter(c.deliveries)))
         await worker(id=first, seconds=1.0)  # The last reply's piece plays to its end.
         c.say(abc, loop=False)
         c.stop_voice()
         lines = await told()
         assert parts(lines) == ("", "", abc), lines
-        # A cut of the last reply's piece after a typed turn makes no note, so the new reply's unplayed answer stands
-        # alone with all its words.
+        # A late cut belongs to the earlier reply. The new reply keeps its own full unplayed answer.
         first, = await answered("Done.")
         await plays(first, 0)
         await c.submit("Run the checks.", source="typed")
         c.stop_voice()
         c.playing.clear()
-        assert c.cut_note is None, c.cut_note
+        assert any(p["state"] == "cut" for note in c.deliveries.values() for p in note["pieces"])
         await ends_while_talking("Done. Both checks passed.\n\nDetails.")
         lines = await told()
-        assert lines[0].startswith("Your answer came at "), lines
-        assert parts(lines) == ("", "", "Done. Both checks passed."), lines
-        # A failure, then a typed turn while the next piece plays, as a new turn and as a steer: that turn's note tells
-        # the piece. A cut of the piece after it makes no second note.
+        assert lines[0].startswith("Playback stopped at "), lines
+        assert parts(lines) == ("", "Done.", "Done. Both checks passed."), lines
+        # A late cut updates the earlier playback record after a new typed turn or a steer.
         for steer in (False, True):
             first, second = await answered(plan, abc)
             await plays(first, 0)
@@ -6640,10 +6650,10 @@ def check_speech():
             if steer:
                 c.pending_turns.add(c.latest_turn)  # The turn still runs.
             await c.submit("Something else.", source="typed")
-            assert parts(prompts[-1].split("\n"))[1] == f"{plan} Beta two." and not c.reply_said, (steer, prompts[-1])
+            assert parts(prompts[-1].split("\n")) == ("", plan, abc) and not c.reply_said, (steer, prompts[-1])
             c.stop_voice()
             c.playing.clear()
-            assert await told() == [], (steer, prompts[-1])
+            assert parts(await told()) == ("Alpha one.", f"{plan} Beta two.", "Gamma three."), prompts[-1]
         # Typed in the answer card's box goes as spoken words go once heard: Enter cuts the speech as the talk key does,
         # so the typed turn carries the cut note; while a turn runs it steers into it at once; at rest it starts a turn.
         c.loop, c.game, c.hyprctl = asyncio.get_running_loop(), None, lambda command: asyncio.sleep(0, {})
@@ -6652,8 +6662,8 @@ def check_speech():
         await plays(first, 5)
         before = len(sent)
         await Companion.ask_typed(c, "Wait, one more thing.")
-        lines = [line for line in prompts[-1].split("\n") if ': "' in line or line.startswith("Your voice was cut")]
-        assert "Wait, one more thing." in prompts[-1] and lines[0].startswith("Your voice was cut off at "), prompts[-1]
+        lines = [line for line in prompts[-1].split("\n") if ': "' in line or line.startswith("Playback stopped at ")]
+        assert "Wait, one more thing." in prompts[-1] and lines[0].startswith("Playback stopped at "), prompts[-1]
         c.playing.clear()
         running = c.latest_turn
         await asyncio.wait_for(Companion.ask_typed(c, "Also check the tests."), 1)
@@ -6823,7 +6833,7 @@ def check_speech():
         voice.feed_eof()
         await reader
         lines = await told()
-        assert lines[0].startswith("Your voice failed at "), lines
+        assert lines[0].startswith("Playback stopped at "), lines
         assert parts(lines) == (f"{plan} Alpha one.", f"Beta two. {last}", "Gamma three."), lines
         # A piece queued in the second before Rook clears a closed worker's queue never plays: the next turn says so.
         voice = asyncio.StreamReader()
@@ -6845,7 +6855,7 @@ def check_speech():
         await reader
         c.exit.set()
         lines = await told()
-        assert lines[0].startswith("Your voice failed at ") and parts(lines) == (plan, "", abc), lines
+        assert lines[0].startswith("Playback stopped at ") and parts(lines) == (plan, "", abc), lines
         assert not c.reply_said, c.reply_said
 
         # 3. Text before a tool call, then a two-sentence final answer.
@@ -8459,8 +8469,7 @@ def check_speech():
         sp_c.last_request = 0.0
         sp_c.presence_saved = 0.0
         sp_c.exit = threading.Event()
-        sp_c.cut_note = None
-        sp_c.cut_news_notes = None
+        sp_c.deliveries = {}
         sp_c.spoke_at = None
         sp_c.asked = False
         sp_c.answered = None
@@ -8521,13 +8530,14 @@ def check_speech():
             sp_c.voice_id = "p2"
             sp_c.voice_texts = {"p2": "Hold on. Almost done."}
             sp_c.reply_said = {"p2": ["Hold on. Almost done.", None]}
+            sp_c.queue_piece("p2", sp_c.voice_texts["p2"])
             sp_c.speech_started = ("p2", time.time() - 1.0, time.monotonic() - 1.0)
             sp_c.speech_length = ("p2", 4.0)
             assert sp_c.pause_speech()["ok"]
             sp_c.speech_pause.update(phase="paused", frame=12000, rate=24000)
             grant = sp_c.restart_request("ask", json.dumps({"who": "deploy", "reason": "test"}))
-            assert grant["ok"] and grant["granted"] is True and sp_c.speech_pause is None and sp_c.cut_note is not None, grant
-            cut_text = sp_c.cut_lines(sp_c.cut_note)
+            assert grant["ok"] and grant["granted"] is True and sp_c.speech_pause is None and sp_c.deliveries, grant
+            cut_text = sp_c.cut_lines(sp_c.deliveries[sp_c.latest_turn])
             assert "paused your speech" in cut_text, cut_text
 
     asyncio.run(run())
@@ -8872,9 +8882,9 @@ def check_mailbox():
     owner = [(name, call.lineno) for name, _, call in calls if any(
         k.arg == "source" and ast.unparse(k.value) in ("'spoken'", "'typed'") for k in call.keywords)
         or any(k.arg == "client" for k in call.keywords)]
-    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 15, calls
-    # Two spoken turns at the desk, the typed turn from the answer card's box, and the device's turn in session.py.
-    assert len(owner) == 4, owner
+    assert sorted({name for name, _, _ in calls}) == ["rook.py", "session.py"] and len(calls) == 17, calls
+    # Three spoken turns at the desk, the typed turn from the answer card's box, and the device's turn in session.py.
+    assert len(owner) == 5, owner
     trees = {path.name: ast.parse(path.read_text()) for path in product}
 
     def handed(call, scope, index, seen=()):
@@ -9061,13 +9071,13 @@ def check_mailbox():
         await c.read_stream()
         await settle()
 
-    async def hear(cut=False):  # The voice plays every queued item, or the owner cuts it off first.
+    async def hear(cut=False, **outcome):  # The voice plays every queued item, or the owner cuts it off first.
         if cut:
             c.stop_voice()
         reader = asyncio.StreamReader()
         for vid in list(c.voice_texts):
             reader.feed_data((json.dumps({"id": vid, "event": "start"}) + "\n"
-                              + json.dumps({"id": vid, "seconds": 1.0}) + "\n").encode())
+                              + json.dumps({"id": vid, "seconds": 1.0, **outcome}) + "\n").encode())
         c.voice.stdout = reader
         task = asyncio.create_task(c.read_voice(c.voice))
         await asyncio.sleep(0.05)
@@ -9414,7 +9424,9 @@ def check_mailbox():
         await c.watcher.poll()
         delivery = asyncio.create_task(c.deliver(), name="deliver")
         await until(lambda: "t-rk" in sent[-1])
-        assert "t-perm" not in sent[-1] and "t-w" not in sent[-1], sent[-1]  # Other tracks still wait.
+        # The live poll adds the other thread to the directory. Its news still waits behind the focus lock.
+        news = sent[-1].replace("- added: t-w | oak | t-w\n", "")
+        assert "t-perm" not in news and "t-w" not in news and "Keep the beta flag?" not in news, news
         await agent(result("The overlay is tidy.\n\nDone."))
         await hear()
         await c.request("tell t-rk2", "The prompt is shorter now.")
@@ -10826,6 +10838,49 @@ def check_mailbox():
         task.cancel()
         for item in mailbox.items(("open", "snoozed")):
             mailbox.done(item["id"])
+
+        # A routine update stays paired through failed playback and stop. Only the unkept one closes.
+        c = companion()
+        with work.changing(STATE / "work.json") as data:
+            numbers = [work.add(data, {"wish": wish, "thread": "t-heard", "state": "done"}, "rook", time.time())["id"]
+                       for wish in ("Check the build", "Check the tests")]
+            draft = work.add(data, {"wish": "Check the package"}, "rook", time.time())
+        wish = mailbox.observe("wish", draft["wish"], work_id=draft["id"])
+        args = {"threadId": "t-package", "message": f"Work {draft['id']} on Rook's list."}
+        assert c.link_send("pkg", "t3_thread_send", "oak", args, None) == draft["id"]
+        assert mailbox.get(wish["id"])["state"] == "open"
+        c.sent_work("pkg", "oak", "t-package", "Package", "started")
+        assert mailbox.get(wish["id"])["state"] == "done"
+        source = {"thread": "t-heard", "run": "r-heard"}
+        for mode in ("muted", "failed", "gate", "stop", "cut", "played"):
+            await c.submit("What finished?", source="spoken")
+            if mode != "played":
+                report = (time.time(), "watch", "Both passed.", [time.time(), lambda: None, source])
+                c.carry((), work_ids=numbers, news=[report])
+                c.carry(())
+                first, kept = c.stamp["mailbox_ids"]
+            else:  # The unified reply inherits the interrupted report only through its pending delivery.
+                assert 'Did not play: "Both passed."' in sent[-1]
+            if mode == "muted":
+                mailbox.keep(kept)
+            await agent(result("Both passed.\n\nDetails."))
+            turn = c.latest_turn
+            if mode == "cut":
+                c.stop_voice()
+            elif mode == "gate":
+                c._drop_late_headset_speech([{"id": c.voice_id}])
+            elif mode == "stop":
+                assert await c.submit("stop", source="spoken") == "stopped"
+                assert not c.voice_texts and not c.deliveries
+            else:
+                await hear(**({"error": "No output"} if mode == "failed" else {"muted": mode == "muted"}))
+            written()
+            if mode in ("muted", "failed", "gate"):
+                assert c.deliveries[turn]["pieces"][0]["state"] == ("muted" if mode == "muted" else "failed")
+            assert [mailbox.get(i)["state"] for i in (first, kept)] == ["done" if mode == "played" else "open", "open"]
+            data = work.load(STATE / "work.json")
+            assert [bool(work.find(data, n)["closed"]) for n in numbers] == [mode == "played", False]
+        mailbox.done(kept)
 
         # 18. Seeing is not telling: building the list changes no row, no file and no mark, even with a snooze whose
         # time has passed and a focus whose end has passed, which other reads would wake and end.
@@ -13364,6 +13419,32 @@ def check_journal():
             export.__globals__["ROOK_LOG"] = str(c.journal.file)
             assert export(seq - 1, 0, time.time())[1:3] == (seq, [])
         await front.close()
+        fresh("instant/interrupted")
+        c = companion()
+        front = c.realtime_front = realtime_front.RealtimeFront(
+            {}, dispatch_backend=c.submit_backend_handoff, on_speak=c.realtime_speak)
+
+        async def interrupted(**kwargs):
+            turn = kwargs["turn_context"].turn_id
+            row, = c.journal.pending_deliveries()
+            assert row["turn"] == turn and row["front"] and row["user_text"] == "What changed?"
+            front.queue_audio(turn, c.realtime_speak_chunk, "The build passed.", first=True, answer=True)
+            await voice(c, end=False)
+            c.stop_voice()
+            c.playing.clear()
+            return {"interrupted": True}
+
+        with patch.object(front, "handle_turn", interrupted):
+            await c.handle_realtime_front("What changed?")
+        flush(c)
+        assert c.journal.pending_deliveries()[0]["delivery"]["pieces"][0]["state"] == "cut"
+        with patch.object(front, "handle_turn", return_value={"fallback": True, "error": "Timeout"}) as fallback:
+            await c.handle_realtime_front("And the tests?")
+        assert "The build passed." in fallback.call_args.kwargs["context_note"] and "The build passed." in sent[-1]
+        await agent(c, result(c, "Both passed.\n\nDetails."))
+        await voice(c)
+        assert not c.journal.pending_deliveries()
+        await front.close()
         fresh("instant/fallback")
         c = companion()
         update_log = Mock()
@@ -13505,8 +13586,26 @@ def check_journal():
         assert states["Check the build."] == ("interrupted", "error"), states
         assert states["Tell me about the halo."] == ("closed", "stopped"), states
         crash(c)
-        text = await report(await start())
+        c = await start()
+        text = await report(c)
         assert "Check the build." not in text and "the halo" not in text, text
+        # A stopped request survives the restart. A second cut keeps both answers until the third plays.
+        first, = c.journal.pending_deliveries()
+        assert first["delivery"]["pieces"][0]["state"] == "queued", first
+        await c.submit("And the tests?", source="spoken")
+        assert 'Did not play: "The halo is a ring of dust."' in sent[-1], sent[-1]
+        await agent(c, result(c, "Both passed.\n\nDetails."))
+        await voice(c, end=False)
+        c.stop_voice()
+        c.playing.clear()
+        flush(c)
+        assert [r["delivery"]["pieces"][0]["state"] for r in c.journal.pending_deliveries()] == ["queued", "cut"]
+        await c.submit("And the build?", source="spoken")
+        assert sent[-1].index("The halo is a ring of dust.") < sent[-1].index("Both passed.")
+        assert len(c.deliveries) == 3
+        await agent(c, result(c, "It all passed.\n\nDetails."))
+        await voice(c)
+        assert not c.journal.pending_deliveries()
         # Two restarts before any report: both cuts are told, once.
         fresh("twice")
         c = await start()
@@ -13749,20 +13848,22 @@ def check_journal():
         c.playing.clear()  # The stand-in voice says nothing more once stopped.
         (arrived, item), = c.inbox.entries()
         key = (arrived, *item[:2])
-        assert c.cut_note["entries"] == [key] and c.cut_news_notes[key]["heard"] == first
+        def played(key):
+            return [p["heard"] for turn in c.news_deliveries([key]) for p in c.deliveries[turn]["pieces"] if p["heard"]]
+        assert played(key) == [first]
         c.inbox.put_nowait(("status", "The mailbox finished its refresh."))
         next_first = "The report is ready now."
         second = next_first + " One check is active. The notes are open.\n\nDetails."
         await watch_turn("cut", second, hear=False, queue=False, steps=(result(c, second),))
-        assert c.turn_source == "batch" and c.cut_news_notes[key]["heard"] == first
-        assert 'heard: "The cut thread merged."' in sent[-1] and '"The tests ran."' in sent[-1], sent[-1]
-        assert 'did not hear: "The report is ready."' in sent[-1] and "answer PASS" in sent[-1], sent[-1]
+        assert c.turn_source == "batch" and played(key) == [first]
+        assert 'Played audibly: "The cut thread merged."' in sent[-1] and '"The tests ran."' in sent[-1], sent[-1]
+        assert 'Did not play: "The report is ready."' in sent[-1] and "answer PASS" in sent[-1], sent[-1]
         await start_partial(next_first)
         c.stop_voice()
         c.playing.clear()
-        assert c.cut_news_notes[key]["heard"] == f"{first} {next_first}"
+        assert played(key) == [first, next_first]
         assert await c.submit("stop", source="spoken") == "stopped"
-        assert reported[-1] == "cut" and c.inbox.empty() and not c.cut_news_notes and c.cut_note is None
+        assert reported[-1] == "cut" and c.inbox.empty() and not c.deliveries
         # The owner asks a question over the news. The follow-up carries what was missed and settles it when heard.
         waiting = mailbox.observe("decision", "Thread t-key: Ship the key branch?", machine="oak", thread="t-key")
         c.inbox.put_nowait(("watch", "The thread \"key\" on oak finished: it merged.", time.time(),
@@ -13774,14 +13875,14 @@ def check_journal():
         await start_partial(first)
         await talk(c, "What else came in?")
         c.playing.clear()  # The stand-in voice says nothing more once stopped.
-        assert 'heard: "The key thread merged."' in sent[-1], sent[-1]
-        assert 'did not hear: "Should it ship?"' in sent[-1] and "only the part" in sent[-1], sent[-1]
-        assert "key" not in reported and c.inbox.empty() and c.cut_news_notes, (reported, c.inbox.entries())
+        assert 'Played audibly: "The key thread merged."' in sent[-1], sent[-1]
+        assert 'Did not play: "Should it ship?"' in sent[-1] and "only the part" in sent[-1], sent[-1]
+        assert "key" not in reported and c.inbox.empty() and c.deliveries, (reported, c.inbox.entries())
         item = mailbox.get(waiting["id"])
         assert item["state"] == "open" and not item["asked_at"], item
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
-        assert reported.count("key") == 1 and c.inbox.empty() and not c.inbox.kept and not c.cut_news_notes
+        assert reported.count("key") == 1 and c.inbox.empty() and not c.inbox.kept and not c.deliveries
 
         async def unsettled(name, words="What else came in?", cancelled=False, takes_cut=False):
             """After a press that heard none of the answer: its news waits in the queue, and is told when it plays."""
@@ -13841,7 +13942,7 @@ def check_journal():
         await voice(c)
         assert not c.playing and not c.voice_texts, (c.playing, c.voice_texts)
         (arrived, item), = c.inbox.entries()
-        assert c.cut_news_notes[(arrived, *item[:2])]["heard"] == "The report is open."
+        assert played((arrived, *item[:2])) == ["The report is open."]
         await unsettled("failed")
         # Blocker 1 Path A: sole piece fails on an ended news turn; stamp clears so a later bare stop never drops it.
         await watch_turn("fail-sole", "The fail-sole thread merged.\n\nDetails.", hear=False)
@@ -13858,7 +13959,7 @@ def check_journal():
         assert c.stamp is None and len(c.inbox.entries()) == 1, (c.stamp, c.inbox.entries())
         assert await watch_turn("fail-stream", "The fail-stream thread merged.\n\nDetails.", queue=False)
         assert reported[-1] == "fail-stream" and c.inbox.empty(), (reported, c.inbox.entries())
-        # Blocker 3: text-only fallback (no_voice) settles cut news without looping; repeated agent errors hit retry cap.
+        # Blocker 3: text-only fallback (no_voice) settles cut news without looping; an agent error preserves the playback record without a retry loop.
         await watch_turn("novoice-cut", "The novoice-cut thread merged. More details.\n\nDetails.", hear=False)
         await voice(c, end=False)
         c.stop_voice()
@@ -13868,51 +13969,21 @@ def check_journal():
             await watch_turn("novoice-cut", "The novoice-cut thread merged.\n\nDetails.", hear=False, queue=False)
         finally:
             c.voice = saved_voice
-        assert reported[-1] == "novoice-cut" and c.inbox.empty() and not c.cut_news_notes, (
-            reported, c.inbox.entries(), c.cut_news_notes)
+        assert reported[-1] == "novoice-cut" and c.inbox.empty() and c.deliveries
         await watch_turn("errcap", "The errcap thread merged. More details.\n\nDetails.", hear=False)
         await voice(c, end=False)
         c.stop_voice()
         c.playing.clear()
         (arrived, item), = c.inbox.entries()
         err_key = (arrived, *item[:2])
-        scheduled = []
-        orig_call_later = c.loop.call_later
-        def spy_call_later(delay, fn, *a):
-            if delay == RETRY_SECONDS:
-                scheduled.append((delay, fn, a))
-            else:
-                return orig_call_later(delay, fn, *a)
-        c.loop.call_later = spy_call_later
-        try:
-            for attempt in range(CUT_NEWS_RETRY_LIMIT + 1):
-                c.spoke_at = None
-                entry = next(e for e in c.inbox.entries() if e[1][0] == "watch")
-                c.inbox.take_where(lambda e: e[1][0] == "watch")
-                await c.submit("News.", source="watch", inbox_entries=[(entry[0], entry[1][0], entry[1][1])])
-                c.carry((), news=[(entry[0], entry[1][0], entry[1][1], list(entry[1][2:]))])
-                steps = ([*streamed("Partial retry beat."),
-                          {"type": "result", "user_message_uuids": sorted(c.pending_turns),
-                           "is_error": True, "result": "Agent failed."}]
-                         if attempt == 0 else
-                         [{"type": "result", "user_message_uuids": sorted(c.pending_turns),
-                           "is_error": True, "result": "Agent failed."}])
-                await agent(c, steps)
-                if c.voice_texts:
-                    await voice(c)
-                if attempt < CUT_NEWS_RETRY_LIMIT:
-                    assert err_key in c.cut_news_notes and scheduled, (attempt, c.cut_news_notes, scheduled)
-                    _, fn, args = scheduled.pop(0)
-                    fn(*args)
-                else:
-                    assert not scheduled and err_key not in (c.cut_news_notes or {}) and reported[-1] == "errcap", (
-                        scheduled, c.cut_news_notes, reported)
-        finally:
-            c.loop.call_later = orig_call_later
-        for arrived, item in c.inbox.take_where(lambda _e: True):
+        def agent_error():
+            yield {"type": "result", "is_error": True, "user_message_uuids": sorted(c.pending_turns),
+                   "result": "Agent failed."}
+        await watch_turn("errcap", "", queue=False, steps=(agent_error(),))
+        assert c.news_deliveries([err_key]) and reported[-1] == "errcap"
+        for arrived, item in c.inbox.take_where(lambda entry: entry[1][0] == "status"):
             c.inbox.done(arrived, item[0], item[1])
-        for row in list(c.inbox.kept):
-            c.inbox.done(row["arrived"], row["event"], row["text"])
+        assert c.inbox.empty(), c.inbox.entries()
         c.agent_healthy = True
         # After a cut gave the news back, the microphone line speaks through say() for the same turn. Its sound does
         # not mark that cut stamp, so a press over it settles nothing.
@@ -14179,13 +14250,13 @@ def check_journal():
         finally:
             c.harness.turn = real_turn
         c.pending_turns.clear()  # The turn never reached the agent, so it never runs.
-        assert c.cut_note and "talk-said" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
+        assert c.deliveries and "talk-said" not in reported and len(c.inbox.entries()) == 1, (reported, c.inbox.entries())
         await talk(c, "What else came in?")
-        assert 'did not hear: "The talk-said thread merged. Nothing needs you."' in sent[-1], sent[-1]
+        assert 'Did not play: "The talk-said thread merged. Nothing needs you."' in sent[-1], sent[-1]
         assert relay.settings.render(f"That answer carried messages that waited. They count as told once {OWNER} hears "
                                      "this answer to its end.") in sent[-1], sent[-1]
         assert "talk-said" not in reported and c.inbox.empty(), (reported, c.inbox.entries())
-        assert c.cut_note is None
+        assert c.deliveries
         await agent(c, result(c, "The talk-said thread merged.\n\nDetails."))
         await voice(c)
         assert reported[-1] == "talk-said" and c.inbox.empty(), (reported, c.inbox.entries())
@@ -14198,7 +14269,7 @@ def check_journal():
         await agent(c, result(c, "The cut-said thread merged. Nothing needs you.\n\nDetails."))
         c.capture_finished.set()
         await talk(c, "What else came in?")
-        assert "Your voice was cut off at " in sent[-1] and 'did not hear: "Nothing needs you."' in sent[-1], sent[-1]
+        assert "Playback stopped at " in sent[-1] and 'Did not play: "Nothing needs you."' in sent[-1], sent[-1]
         assert "cut-said" not in reported and c.inbox.empty(), (reported, c.inbox.entries())
         await agent(c, result(c, "Nothing else.\n\nDetails."))
         await voice(c)
@@ -14231,19 +14302,18 @@ def check_journal():
         await talk(c, "What time is it?")
         assert c.pending_turns and len(c.inbox.entries()) == 1, (c.pending_turns, c.inbox.entries())
         (arrived, item), = c.inbox.entries()
-        assert (c.cut_news_notes or {}).get((arrived, *item[:2]), {}).get("heard") == "The joined-cut thread merged.", (
-            c.cut_news_notes)
+        assert played((arrived, *item[:2])) == ["The joined-cut thread merged."]
         await agent(c, result(c, "It is noon.\n\nDetails."))
         await voice(c)
         assert await watch_turn("joined-cut", "Nothing else to add.\n\nDetails.", queue=False)
-        assert 'heard: "The joined-cut thread merged."' in sent[-1] and reported[-1] == "joined-cut", (sent[-1], reported)
-        # Blocker 4: a failed steered harness.turn() must not pollute cut_news_notes with the running turn's speech.
+        assert 'Played audibly: "The joined-cut thread merged."' in sent[-1] and reported[-1] == "joined-cut", (sent[-1], reported)
+        # Blocker 4: a failed steered harness.turn() must not pollute playback records with the running turn's speech.
         await watch_turn("steer-fail-run", "", hear=False, steps=(streamed("Unrelated running turn speech."),))
         await voice(c)
         c.inbox.put_nowait(("watch", "Fresh watch item.", time.time(), lambda: reported.append("fresh-item"),
                             {"machine": "oak", "thread": "t-fresh"}))
-        c.cut_note = {"at": time.time(), "turn": "older", "why": "cut", "said": {}, "news": time.time(),
-                      "entries": [tuple(c.inbox.entries()[0][:1]) + tuple(c.inbox.entries()[0][1][:2])], "take": True}
+        fresh_key = (c.inbox.entries()[0][0], *c.inbox.entries()[0][1][:2])
+        c.deliveries["older"] = dict(c.new_delivery(), entries=[fresh_key], take=True)
         orig_turn = c.harness.turn
         def boom(*_args, **_kwargs):
             raise RuntimeError("pipe broken")
@@ -14256,15 +14326,14 @@ def check_journal():
                 pass
         finally:
             c.harness.turn = orig_turn
-        assert not any("Unrelated running turn speech." in (n.get("heard") or "")
-                       for n in (c.cut_news_notes or {}).values()), c.cut_news_notes
-        c.cut_note = None
+        assert not played(fresh_key)
+        c.clear_playback(["older"])
         c.inbox.take_where(lambda e: True)
         await agent(c, result(c, "Done.\n\nDetails."))
         await voice(c)
         # The same, while his last note lists that news: the news turn's copy rides with his turn, told once.
         assert await watch_turn("join-note", "The join-note thread merged.\n\nDetails.", talk=True) == []
-        assert c.cut_note and len(c.inbox.entries()) == 1, c.inbox.entries()
+        assert c.deliveries and len(c.inbox.entries()) == 1, c.inbox.entries()
         c.spoke_at, before = None, len(sent)
         delivery = asyncio.create_task(c.deliver())
         for _ in range(500):
