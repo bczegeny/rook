@@ -10,6 +10,7 @@ blocked or done, with the reply from Pi's session file or else the screen. Stand
 """
 
 import asyncio
+from collections import deque
 import contextlib
 from datetime import datetime
 import hashlib
@@ -24,6 +25,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import desk
@@ -46,6 +48,9 @@ LIMIT = 40  # Threads in the list at most. The oldest go first.
 POLL_SECONDS = 60
 # While a watch is fresh, or a watched thread waits on the owner, the watcher polls this often instead.
 FAST_POLL_SECONDS = 15
+ROUTINE_FINISH_GRACE_SECONDS = 2.0
+MCP_WAIT_EVENTS = {"thread.needs_input", "thread.run_settled"}
+MCP_EVENTS = MCP_WAIT_EVENTS | {"thread.input_resolved", "pr.watch_wake"}
 FRESH_SECONDS = 180
 # The global scan for blocked threads: every machine this often, this machine less often while the game has focus.
 GLOBAL_SCAN_SECONDS = 60
@@ -661,6 +666,14 @@ class Watcher:
         self.stream, self.stream_panes, self.pushes = None, [], False  # The subscription to this machine's Herdr.
         self.mcp_bridge_factory = None  # Optional () -> T3McpBridge for event-driven waits and zero-SSH reads.
         self._mcp_waiters = {}  # (machine, thread): asyncio.Task running t3_thread_wait.
+        self._mcp_discovery = None
+        self._mcp_event_names = None
+        self._mcp_event_tasks = {}
+        self._mcp_event_cursors = {}
+        self._mcp_seen = {}
+        self._mcp_active = set()
+        self._mcp_scan = asyncio.Event()
+        self._finish_grace = None  # Only the running watcher can schedule another poll.
         self._mcp_env_cache = {}  # machine -> environmentId
         self._mcp_env_at = 0.0
         self.work_error = None  # The last error from the work list, logged once.
@@ -692,6 +705,8 @@ class Watcher:
 
     def drop(self, key, why):
         """Stop watching a T3 thread. An open promise on its work entries reaches Rook with why."""
+        if self._finish_grace and (pending := self._finish_grace.pop(key, None)):
+            pending[1].cancel()
         self.entries.pop(key, None)
         if self.promises and not key[1].startswith(HERDR):  # The work list names T3 threads only.
             self.promises(*key, why)
@@ -1324,6 +1339,8 @@ class Watcher:
         # A delegated child's news goes to its parent's work entry, and its report names the parent.
         parent = parent_of(thread, entry["machine"])
         state, run = classify(thread), thread.get("latestRunId")
+        if self._finish_grace and state != "finished" and (pending := self._finish_grace.pop(key, None)):
+            pending[1].cancel()
         prev_pending = entry.get("pending") or 0
         entry["pending"] = thread.get("pendingRequestCount") or 0
         # A subagent or background task wakes the thread when it ends. A monitor holds only while T3 awaits it, as a
@@ -1471,11 +1488,35 @@ class Watcher:
         if (state in OUTCOMES and (ordinal(run) or 0) >= floor and mark not in entry["announced"]
                 and (*key, mark) not in self.queued and not unheard):
             said = last_words(messages)
-            reported = entry.pop("reported", None)
+            reported = entry.get("reported")
             told = isinstance(reported, dict) and reported.get("run") == run
             # A finish whose report asks the owner to decide waits on them. So may a run that ended after a question with
             # no user message after it: its request may have lapsed. An approval leaves no message, so this is a maybe.
             asks = (decision(said) or told and reported.get("decision")) if state == "finished" else None
+            settled = state != "needs" and (thread.get("settled") or entry.get("settled"))
+            covered_by_tell = told and (updated(thread) or now) - reported["at"] <= TELL_COVERS_SECONDS
+            # Confirm a routine finish with a fresh read after T3 has had time to continue the run.
+            if self._finish_grace is not None:
+                pending = self._finish_grace.get(key)
+                if state == "finished" and not (held or asks or settled or covered_by_tell or prose_decision(said)):
+                    loop = asyncio.get_running_loop()
+                    if not pending or pending[0] != mark:
+                        if pending:
+                            pending[1].cancel()
+
+                        def recheck():
+                            self.dirty.add(key)
+                            self.pushed.set()
+
+                        due = loop.time() + ROUTINE_FINISH_GRACE_SECONDS
+                        timer = loop.call_later(ROUTINE_FINISH_GRACE_SECONDS, recheck)
+                        self._finish_grace[key] = mark, timer, due
+                        return
+                    if loop.time() < pending[2]:
+                        return
+                if pending:
+                    self._finish_grace.pop(key)[1].cancel()
+            entry.pop("reported", None)
             asked = entry.pop("asked", None) if state != "needs" else None
             before = asked.get("user") if isinstance(asked, dict) else None
             answered = asked and last_user(detail.get("messages")) != before
@@ -1493,8 +1534,7 @@ class Watcher:
             else:
                 self.keep_work(work.thread_news, *key, "decision" if asks else "held" if held else state, said,
                                asks or held or outcome)
-            settled = state != "needs" and (thread.get("settled") or entry.get("settled"))
-            if settled or told and (updated(thread) or now) - reported["at"] <= TELL_COVERS_SECONDS:
+            if settled or covered_by_tell:
                 # The thread's own tell already said this, or the thread is settled. Hide this one outcome, and only
                 # this one. A wait on the owner is never hidden: another thread may wake a settled one and block it.
                 if thread.get("settled") and state != "needs" and not parent:
@@ -1708,6 +1748,7 @@ class Watcher:
         runs. A Herdr event wakes it to read only the panes it named, and the poll keeps its own times. This one loop
         does every read, so two reads of one pane never run at once: an event during a read makes one more read after."""
         loop, full = asyncio.get_running_loop(), True
+        self._finish_grace = {}
 
         def _cleanup_streams(_):
             if self.stream:
@@ -1715,6 +1756,14 @@ class Watcher:
             for task in list(self._mcp_waiters.values()):
                 task.cancel()
             self._mcp_waiters.clear()
+            if self._mcp_discovery:
+                self._mcp_discovery.cancel()
+            for task in self._mcp_event_tasks.values():
+                task.cancel()
+            self._mcp_event_tasks.clear()
+            for _, timer, _ in self._finish_grace.values():
+                timer.cancel()
+            self._finish_grace = None
 
         asyncio.current_task().add_done_callback(_cleanup_streams)  # Ends with the loop.
         while True:
@@ -1722,6 +1771,8 @@ class Watcher:
             self.pushed.clear()
             dirty, self.dirty = self.dirty, set()
             try:
+                if full and self.mcp_bridge_factory and (not self._mcp_discovery or self._mcp_discovery.done()):
+                    self._mcp_discovery = asyncio.create_task(self._discover_mcp_events(local_machine()))
                 self.reconcile_sends()
                 self.sync_build_threads()
                 if self.entries:
@@ -1811,14 +1862,109 @@ class Watcher:
         if self.pushes:
             self.push()
 
+    async def _discover_mcp_events(self, machine):
+        if self._mcp_event_names is None:
+            bridge, _ = await asyncio.to_thread(self._mcp_bridge_for, machine)
+            try:
+                if not bridge or not await asyncio.to_thread(bridge.discover_events):
+                    return
+                self._mcp_event_names = MCP_EVENTS & await asyncio.to_thread(bridge.list_events)
+            except Exception as exc:
+                self.log("watch_mcp_discovery_error", error=str(exc))
+                return
+        for name in self._mcp_event_names:
+            task = self._mcp_event_tasks.get(name)
+            if not task or task.done():
+                self._mcp_event_tasks[name] = asyncio.create_task(self._mcp_event_loop(machine, name))
+
+    def _mcp_event(self, machine, name, event):
+        if event_id := event.get("eventId"):
+            seen = self._mcp_seen.setdefault(machine, deque(maxlen=512))
+            if event_id in seen:
+                return
+            seen.append(event_id)
+        data = event.get("data") or {}
+        thread = data.get("threadId")
+        if not isinstance(thread, str) or not thread or thread.startswith(HERDR):
+            return
+        key = machine, thread
+        if name == "thread.needs_input" and key not in self.entries:
+            self.watch_needs(*key)
+        keys = {key}
+        if name == "thread.run_settled" and data.get("parentThreadId"):
+            keys.add((machine, data["parentThreadId"]))
+        if watched := keys.intersection(self.entries):
+            self.dirty.update(watched)
+            self.pushed.set()
+
+    def _mcp_resync(self):
+        self.wake.set()
+        self._mcp_scan.set()
+
+    async def _mcp_event_loop(self, machine, name):
+        key = machine, name
+        arguments = {"includeSubagentChildren": True} if name.startswith("thread.") else {}
+        backoff = 5
+        while True:
+            bridge, _ = await asyncio.to_thread(self._mcp_bridge_for, machine)
+            if bridge is None:
+                return
+            stop = threading.Event()
+            stream = None
+            try:
+                stream = bridge.stream_events(name, arguments=arguments, cursor=self._mcp_event_cursors.get(key),
+                                              stop_event=stop)
+                while event := await asyncio.to_thread(next, stream, None):
+                    if event.get("cursor") is not None:
+                        self._mcp_event_cursors[key] = event["cursor"]
+                    kind = event["type"]
+                    if kind == "active":
+                        self._mcp_active.add(name)
+                        self.pushed.set()
+                        if event.get("truncated"):
+                            self._mcp_resync()
+                    elif kind in ("heartbeat", "event"):
+                        backoff = 5
+                        if kind == "event":
+                            self._mcp_event(machine, name, event)
+                    elif kind == "terminated":
+                        if (event.get("error") or {}).get("code") == -32024:
+                            if name in self._mcp_active:
+                                self._mcp_resync()
+                            return  # A full poll can try again with a fresh credential.
+                        break
+            except Exception as exc:
+                if getattr(exc, "status", None) in (401, 403):
+                    if name in self._mcp_active:
+                        self._mcp_resync()
+                    return
+                self.log("watch_mcp_stream_error", name=name, error=str(exc))
+            finally:
+                stop.set()
+                if hasattr(stream, "close"):
+                    with contextlib.suppress(ValueError):
+                        stream.close()
+                active = name in self._mcp_active
+                self._mcp_active.discard(name)
+                if active:
+                    self.pushed.set()
+            if active:
+                self._mcp_resync()
+            await asyncio.sleep(backoff)
+            backoff = min(30, backoff * 2)
+
     def listen_mcp(self, full):
         """Maintain one event-driven MCP t3_thread_wait task per active/busy watched T3 thread so completions
         and pending requests wake the watcher in milliseconds instead of waiting for the 15-60 s poll timer."""
         if not callable(getattr(self, "mcp_bridge_factory", None)):
             return
+        here = local_machine()
+        streaming = MCP_WAIT_EVENTS <= self._mcp_active
         wanted = {
             key for key, entry in self.entries.items()
             if not entry["thread"].startswith(HERDR)
+            and not (streaming and key[0] == here)
+            and not (self._finish_grace and key in self._finish_grace)
             and not entry.get("needs_only")
             and (entry.get("busy") or not entry.get("finished_at"))
         }
@@ -1911,11 +2057,17 @@ class Watcher:
         Rook runs. Each machine scans in its own loop, so a slow one never overlaps itself or delays another. await
         playing() says the game has focus: this machine then scans every GAME_SCAN_SECONDS. The scan never waits on a
         turn: it only reads."""
-        await asyncio.sleep(ROSTER_FIRST_SECONDS)
         here = local_machine()
 
         async def one(machine):
+            delay = ROSTER_FIRST_SECONDS
             while True:
+                if machine == here:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._mcp_scan.wait(), delay)
+                    self._mcp_scan.clear()
+                else:
+                    await asyncio.sleep(delay)
                 try:
                     table = projects
                     if table is None:
@@ -1930,9 +2082,10 @@ class Watcher:
                 except Exception as exc:  # The scan must never take Rook down.
                     self.log("scan_error", machine=machine, error=str(exc))
                     slow = False
-                await asyncio.sleep(GAME_SCAN_SECONDS if slow else GLOBAL_SCAN_SECONDS)
+                delay = GAME_SCAN_SECONDS if slow else GLOBAL_SCAN_SECONDS
 
         async def herdr_loop():
+            await asyncio.sleep(ROSTER_FIRST_SECONDS)
             while True:
                 try:
                     for label in (None, *await asyncio.to_thread(herdr.machines)):
@@ -4491,9 +4644,141 @@ def _check():
                 t.cancel()
             await asyncio.gather(*w._mcp_waiters.values(), return_exceptions=True)
 
+        async def mcp_event_check():
+            from unittest.mock import AsyncMock, Mock, call, patch
+            from t3_bridge import McpHttpError
+
+            here = local_machine()
+            parent, child = (here, "parent"), (here, "child")
+            bridge = Mock()
+            w = Watcher(base / "events.json", Mock(), Mock())
+            w.mcp_bridge_factory = lambda: bridge
+            w.keep_work = Mock()
+            w.capture = AsyncMock(return_value=None)
+            w.pending_requests = AsyncMock(return_value=([], True))
+            data = {"threadId": "child", "parentThreadId": "parent", "isSubagentChild": True}
+            add(w.entries, "parent", here, since=1)
+            for name in ("thread.input_resolved", "pr.watch_wake", "thread.run_settled"):
+                w._mcp_event(here, name, {"data": {"threadId": "unknown"}})
+            assert not w.dirty and set(w.entries) == {parent}
+            w._mcp_event(here, "thread.run_settled", {"data": data})
+            assert w.dirty == {parent} and child not in w.entries
+            w.dirty.clear()
+            w._mcp_event(here, "thread.needs_input", {"data": data, "eventId": "e"})
+            assert w.entries[child]["needs_only"] and w.dirty == {child} and w.pushed.is_set()
+            w.dirty.clear()
+            w.pushed.clear()
+            w._mcp_event(here, "thread.needs_input", {"data": data, "eventId": "e"})
+            assert not w.dirty and not w.pushed.is_set() and w._mcp_seen[here].maxlen == 512
+            w._mcp_event(here, "thread.run_settled", {"data": data})
+            assert w.dirty == {parent, child}
+            for name in ("pr.watch_wake", "thread.needs_input", "thread.input_resolved"):
+                w.dirty.clear()
+                w._mcp_event(here, name, {"data": data})
+                assert w.dirty == {child}
+            assert not w.capture.called
+            w.show = AsyncMock(return_value=({"thread": {"status": "running", "pendingRequestCount": 0}}, None))
+            await w.poll(w.dirty)
+            assert child not in w.entries and w.capture.await_args.args[0] is None
+
+            # A gap wakes the poll and the local scan. A revoked session waits for a full poll.
+            name = "thread.run_settled"
+            bridge.stream_events.side_effect = [
+                iter([{"type": "active", "cursor": "1", "truncated": True},
+                      {"type": "heartbeat", "cursor": "2"}, {"type": "event", "cursor": "3", "data": data}]),
+                OSError(), OSError(), OSError(), iter([{"type": "terminated", "error": {"code": -32024}}])]
+            with patch.object(w, "_mcp_resync", wraps=w._mcp_resync) as resync, patch.object(asyncio, "sleep") as sleep:
+                await w._mcp_event_loop(here, name)
+                assert resync.call_count == 2 and w.wake.is_set() and w._mcp_scan.is_set()
+                assert sleep.await_args_list == [call(5), call(10), call(20), call(30)]
+                assert bridge.stream_events.call_args.kwargs["cursor"] == "3" and not w._mcp_active
+                for status in (401, 403):
+                    bridge.stream_events.side_effect = McpHttpError("unpaired", status=status)
+                    await w._mcp_event_loop(here, name)
+                assert sleep.await_count == 4
+
+            stops = {}
+
+            def stream(name, *, arguments, stop_event, **kwargs):
+                stops[name] = arguments, stop_event
+                yield {"type": "active"}
+                stop_event.wait(5)
+
+            bridge.stream_events.side_effect = stream
+            bridge.discover_events.side_effect = [False, True]
+            bridge.list_events.return_value = MCP_EVENTS | {"unrelated"}
+            await w._discover_mcp_events(here)
+            assert not w._mcp_event_tasks
+            w.entries.clear()
+            w.reconcile_work = AsyncMock()
+            w.poll = AsyncMock()
+            w._mcp_wait_loop = AsyncMock()
+            runner = asyncio.create_task(w.run())
+            try:
+                async with asyncio.timeout(2):
+                    while w._mcp_active != MCP_EVENTS:
+                        await asyncio.sleep(0.01)
+                await w._discover_mcp_events(here)
+                bridge.list_events.assert_called_once()
+                assert set(stops) == MCP_EVENTS and stops["pr.watch_wake"][0] == {}
+                assert all(args == {"includeSubagentChildren": True} for n, (args, _) in stops.items() if n != "pr.watch_wake")
+                remote = ("remote-box", "remote")
+                for machine, tid in (parent, remote):
+                    add(w.entries, tid, machine, since=1)
+                w.listen_mcp(False)
+                assert set(w._mcp_waiters) == {remote}
+                stops[name][1].set()  # EOF on the active run_settled stream.
+                async with asyncio.timeout(2):
+                    while call(parent, *parent) not in w._mcp_wait_loop.await_args_list:
+                        await asyncio.sleep(0.01)
+                assert name not in w._mcp_active and set(w._mcp_waiters) == {parent, remote}
+            finally:
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+                await asyncio.sleep(0)
+            assert all(stop.is_set() for _, stop in stops.values()) and not w._mcp_event_tasks
+
+        async def finish_grace_check():
+            from unittest.mock import AsyncMock, Mock
+            here, told = local_machine(), []
+            w = Watcher(base / "grace.json", lambda text, done, source: told.append(source["thread"]), Mock())
+            w.keep_work = Mock()
+            w.reconcile_work = AsyncMock()
+            w.pending_requests = AsyncMock(return_value=([], True))
+            shown = {}
+            for tid in ("routine", "continued", "needs", "decision", "prose", "failed", "interrupted"):
+                add(w.entries, tid, here, since=1)
+                status = tid if tid in STOPPED else "completed"
+                said = {"decision": "Decision needed: Ship?", "prose": "Should I ship?"}.get(tid, "Done.")
+                shown[tid] = ({"thread": {"status": status, "latestRunId": "run:ordinal:1",
+                                          "pendingRequestCount": int(tid == "needs")},
+                               "messages": [{"role": "assistant", "text": said}]}, None)
+            w.show_many = AsyncMock(return_value=shown)
+            w.show = AsyncMock(side_effect=lambda entry: shown[entry["thread"]])
+            started = time.monotonic()
+            runner = asyncio.create_task(w.run())
+            try:
+                async with asyncio.timeout(1):
+                    while not told:
+                        await asyncio.sleep(0.01)
+                assert told == ["needs", "decision", "prose", "failed", "interrupted"]
+                shown["continued"][0]["thread"]["status"] = "running"
+                w.dirty.update({(here, "routine"), (here, "continued")})
+                w.pushed.set()
+                async with asyncio.timeout(3):
+                    while "routine" not in told:
+                        await asyncio.sleep(0.01)
+                assert time.monotonic() - started >= 2 and "continued" not in told
+                assert not w._finish_grace and w.show.await_count == 1
+            finally:
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
+
         try:
             asyncio.run(run())
             asyncio.run(mcp_watch_check())
+            asyncio.run(mcp_event_check())
+            asyncio.run(finish_grace_check())
             roster_check()
         finally:
             MACHINES, settings.CONFIG = saved_machines, saved_config

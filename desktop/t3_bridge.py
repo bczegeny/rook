@@ -1,6 +1,7 @@
 """Shared T3 MCP Streamable HTTP bridge with unrestricted pagination, idempotency, and CLI fallback."""
 
 import base64
+import contextlib
 import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,6 +21,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import desk
 
 PROTOCOL_VERSION = "2025-06-18"
+EVENTS_VERSION = "2026-07-28"
+EVENTS_EXTENSION = "io.modelcontextprotocol/events"
 AUTH_FILE = desk.LazyPath(lambda: desk.state_dir() / "rook/t3-mcp-auth.json")
 SHIPPING_OR_DESTRUCTIVE = re.compile(
     r"\b(?:ship|merge|deploy|release|promote|force[-\s]+push|push\s+--force|"
@@ -489,6 +492,98 @@ class T3McpBridge:
         }, timeout=timeout, request_sent_is_uncertain=request_sent_is_uncertain)
         return _extract_tool_json(result or {})
 
+    @contextlib.contextmanager
+    def _post_events(self, method, params, stop_event=None):
+        """Events negotiate their own protocol on each request, outside the tools session."""
+        parsed = urlsplit(self.url)
+        connection = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(parsed.scheme)
+        if not connection:
+            raise McpHttpError("Unsupported MCP URL.")
+        path = (parsed.path or "/mcp") + ("?" + parsed.query if parsed.query else "")
+        headers = {
+            "Authorization": f"Bearer {self.token}", "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": EVENTS_VERSION,
+            "MCP-Method": method, "User-Agent": "Rook/t3-bridge",
+        }
+        if "name" in params:
+            headers["MCP-Name"] = params["name"]
+        params["_meta"] = {
+            "io.modelcontextprotocol/protocolVersion": EVENTS_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {"extensions": {EVENTS_EXTENSION: {}}},
+            "io.modelcontextprotocol/clientInfo": {"name": "rook", "version": "1"},
+        }
+        body = json.dumps({"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params})
+        conn = connection(parsed.hostname, parsed.port, timeout=self.timeout)
+        done = threading.Event()
+        try:
+            conn.request("POST", path, body.encode(), headers)
+            if method == "events/stream":
+                sock = conn.sock  # getresponse can transfer ownership to the response.
+                sock.settimeout(params["heartbeatMs"] / 1000 * 2 + 5)
+                if stop_event is not None:
+                    def interrupt():
+                        while not done.wait(0.1):
+                            if stop_event.is_set():
+                                with contextlib.suppress(OSError):
+                                    sock.shutdown(socket.SHUT_RDWR)
+                                return
+                    threading.Thread(target=interrupt, daemon=True).start()
+            with conn.getresponse() as response:
+                if response.status >= 400:
+                    raise McpHttpError(f"MCP events HTTP {response.status}.", status=response.status)
+                if method == "events/stream":
+                    yield response
+                else:
+                    raw = response.read()
+                    rpc = (_parse_sse_json(raw) if response.headers.get_content_type() == "text/event-stream"
+                           else json.loads(raw))
+                    if not isinstance(rpc, dict) or not isinstance(rpc.get("result"), dict):
+                        raise McpHttpError("Invalid MCP events response.")
+                    yield rpc["result"]
+        finally:
+            done.set()
+            conn.close()
+
+    def discover_events(self) -> bool:
+        try:
+            with self._post_events("server/discover", {}) as result:
+                versions = result.get("supportedVersions")
+                extensions = result.get("capabilities", {}).get("extensions")
+                return (isinstance(versions, list) and EVENTS_VERSION in versions
+                        and isinstance(extensions, dict) and EVENTS_EXTENSION in extensions)
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
+            return False
+
+    def list_events(self) -> set[str]:
+        with self._post_events("events/list", {}) as result:
+            return {event["name"] for event in result.get("events", ())
+                    if isinstance(event, dict) and event.get("name") and "push" in event.get("delivery", ())}
+
+    def stream_events(self, name, *, cursor=None, arguments=None, heartbeat_ms=30000, stop_event=None):
+        """Yield T3's SSE notifications with their parameters and a short type."""
+        if stop_event is not None and stop_event.is_set():
+            return
+        params = {"name": name, "cursor": cursor, "arguments": arguments or {}, "heartbeatMs": heartbeat_ms}
+        try:
+            with self._post_events("events/stream", params, stop_event) as response:
+                for line in response:
+                    if stop_event is not None and stop_event.is_set():
+                        return
+                    if not line.startswith(b"data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload:
+                        continue
+                    rpc = json.loads(payload)
+                    prefix, _, kind = rpc.get("method", "").rpartition("/")
+                    if prefix == "notifications/events" and kind in ("active", "event", "heartbeat", "terminated"):
+                        yield {**rpc["params"], "type": kind}
+                        if kind == "terminated":
+                            return
+        except (OSError, http.client.HTTPException):
+            if stop_event is None or not stop_event.is_set():
+                raise
+
     @staticmethod
     def _normalize_role(item: dict) -> str | None:
         role = item.get("role")
@@ -844,6 +939,43 @@ def _check():
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(body)
             method = body.get("method")
+            if method in ("server/discover", "events/list", "events/stream"):
+                params = body["params"]
+                assert self.headers["MCP-Method"] == method and self.headers.get("MCP-Name") == params.get("name")
+                assert self.headers["MCP-Protocol-Version"] == "2026-07-28"
+                assert self.headers["Content-Type"] == "application/json"
+                assert self.headers["Accept"] == "application/json, text/event-stream"
+                assert params["_meta"] == {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/events": {}}},
+                    "io.modelcontextprotocol/clientInfo": {"name": "rook", "version": "1"},
+                }
+                if isinstance(mode_flag[0], int):
+                    self.send_error(mode_flag[0])
+                    return
+                self.send_response(200)
+                if method == "events/stream":
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for kind, fields in (("active", {"cursor": "1", "truncated": True}),
+                                         ("event", {"eventId": "e", "data": {"threadId": "t"}}),
+                                         ("heartbeat", {"cursor": "2"}), ("terminated", {"error": {"code": -32024}})):
+                        msg = {"jsonrpc": "2.0", "method": "notifications/events/" + kind, "params": fields}
+                        self.wfile.write(b"data: " + json.dumps(msg).encode() + b"\n\n")
+                        if mode_flag[0] == "idle":
+                            self.connection.settimeout(3)
+                            self.rfile.read(1)
+                            return
+                    return
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                result = ({"supportedVersions": [PROTOCOL_VERSION if mode_flag[0] == "old" else EVENTS_VERSION],
+                           "capabilities": {"extensions": {} if mode_flag[0] == "missing" else {EVENTS_EXTENSION: {}}}}
+                          if method == "server/discover" else
+                          {"events": [{"name": "thread.needs_input", "delivery": ["poll", "push"]},
+                                      {"name": "other", "delivery": ["poll"]}]})
+                self.wfile.write(json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode())
+                return
             if method == "initialize":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -928,6 +1060,28 @@ def _check():
 
             # 2) Read with both nextTextOffset continuation, beforePosition pagination, settled, and role normalization.
             bridge = T3McpBridge(url, "good-token", timeout=0.15)
+            assert bridge.discover_events() and bridge.list_events() == {"thread.needs_input"}
+            args = {"includeSubagentChildren": True}
+            events = list(bridge.stream_events("thread.needs_input", cursor="0", arguments=args))
+            assert [e["type"] for e in events] == ["active", "event", "heartbeat", "terminated"]
+            assert events[0]["truncated"] and events[1]["data"]["threadId"] == "t"
+            assert events[2]["cursor"] == "2" and events[3]["error"]["code"] == -32024
+            params = calls[-1]["params"]
+            assert params["cursor"] == "0" and params["arguments"] == args and params["heartbeatMs"] == 30000
+            for mode in (400, 404, 405, "old", "missing"):
+                mode_flag[0] = mode
+                assert not bridge.discover_events()
+            mode_flag[0] = "idle"
+            stop = threading.Event()
+            stream = bridge.stream_events("thread.needs_input", stop_event=stop)
+            assert next(stream)["type"] == "active"
+            timer = threading.Timer(0.05, stop.set)
+            timer.start()
+            started = time.monotonic()
+            assert list(stream) == [] and time.monotonic() - started < 2
+            timer.join()
+            mode_flag[0] = "json"
+            assert bridge.protocol_version == PROTOCOL_VERSION and not bridge._initialized
             got = bridge.read_thread("t1", limit=2)
             assert got["ok"] and got["settled"] is False and len(got["messages"]) == 2
             assert got["messages"][0]["text"] == "PART1-PART2" and got["messages"][0]["role"] == "assistant"
