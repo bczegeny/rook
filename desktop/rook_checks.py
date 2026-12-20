@@ -13019,6 +13019,8 @@ async def _id_walk(c, flush, depth):
             dirty[0] = False
         c.delegating, c.ids_seen, c.ids_shared = dict(delegating), dict(seen), dict(shared)
         c.latest_turn, c.pending_turns, c.matt_turn, c.strike_notes = latest, set(pending), owner, []
+        c.deliveries, c.reply_said, c.reply_to = {}, {}, ()
+        c.voice_texts.clear()
         return copy.deepcopy(model)
 
     def closed():
