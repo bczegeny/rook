@@ -6128,7 +6128,7 @@ class Companion:
         self.reply_request = text if owner_reply else ""
         if steer and owner_reply:
             self.reply_said = {}
-        if owner_reply and cuts:
+        if owner_reply and cuts and self.voice and self.voice.returncode is None:
             self.save_delivery(turn, self.new_delivery(user_text=text))
         if preload_reloaded:
             self.preload_owed = False
@@ -15153,9 +15153,17 @@ class Companion:
     def close_heard(self, ids):
         """On the record's worker: the owner heard a turn that carried these finished entries to its end. Each entry
         that closes closes its open promises too."""
-        # A separate report may carry work that already has an update, including one the owner kept.
-        paired = {str(item["work_id"]): item["id"] for item in mailbox.waiting() if item["kind"] == "update"}
-        mailbox.clear_heard_updates([paired[str(i)] for i in ids if str(i) in paired])
+        # A separate report may carry work that already has one or more updates, including one the owner kept.
+        paired = {}
+        try:
+            for item in mailbox.waiting():
+                if item["kind"] == "update" and item.get("work_id") is not None:
+                    paired.setdefault(str(item["work_id"]), []).append(item["id"])
+            if update_ids := [mid for i in ids for mid in paired.get(str(i), ())]:
+                mailbox.clear_heard_updates(update_ids)
+        except (mailbox.MailboxError, OSError) as exc:
+            self.log("mailbox_heard_failed", error=type(exc).__name__)
+            paired = {}
         closed = []
         unpaired = {i for i in ids if str(i) not in paired}
         self.keep_work(lambda data, now: closed.extend(work.heard(data, unpaired, now)))
@@ -15205,12 +15213,13 @@ class Companion:
         except (work.Unreadable, OSError):
             return []
 
-    def observe_updates(self, source, text, numbers=None):
+    def observe_updates(self, source, text, numbers=None, entries=None):
         """Pair only finished entries of this report's thread. Replays use the same mailbox identity."""
         updates = {}
         if source.get("item") or source.get("blocked") or source.get("needs_gen") or source.get("held"):
             return updates
-        for entry in self.unheard_work(source.get("machine") or watch.local_machine(), source["thread"]):
+        rows = self.unheard_work(source.get("machine") or watch.local_machine(), source["thread"]) if entries is None else entries
+        for entry in rows:
             if numbers is not None and entry["id"] not in numbers:
                 continue
             try:
@@ -15221,6 +15230,8 @@ class Companion:
                 self.log("mailbox_update_failed", error=type(exc).__name__)
                 break
             updates[entry["id"]] = item["id"]
+        if updates:
+            source["_updates"] = {**(source.get("_updates") or {}), **updates}
         return updates
 
     def unheard_by_thread(self):
@@ -15240,8 +15251,15 @@ class Companion:
         source = work_source(event, extra)
         if not source:
             return text, None
-        return work_told(text, await asyncio.to_thread(self.unheard_work, source[0] or watch.local_machine(), source[1]),
-                         given)
+        raw_source = extra[2] if event == "watch" else extra[0]
+
+        def read_and_pair():
+            entries = self.unheard_work(source[0] or watch.local_machine(), source[1])
+            if isinstance(raw_source, dict) and raw_source.get("thread"):
+                self.observe_updates(raw_source, text, entries=entries)
+            return entries
+
+        return work_told(text, await asyncio.to_thread(read_and_pair), given)
 
     def _active_flights(self):
         """Flight ids currently live in the Orrery (working, asking, or freshly launched/woken)."""
@@ -15748,23 +15766,48 @@ class Companion:
                 self.stamp.setdefault("deferred", []).extend(deferred)
             if work_ids:
                 updates = self.stamp.setdefault("updates", {})
+                wanted = set(work_ids)
                 for arrived, event, text, extra in (*self.stamp["along"], *self.stamp["news"]):
                     if work_source(event, extra):
                         source = extra[2] if event == "watch" else extra[0]
-                        if paired := self.observe_updates(source, text, work_ids):
-                            updates.update(paired)
+                        cached = {k: v for k, v in (source.get("_updates") or {}).items() if k in wanted}
+                        if cached:
+                            updates.update(cached)
                             self.stamp.setdefault("paired", set()).add((arrived, event, text))
+                        missing = wanted - set(cached)
+                        if missing:
+                            stamp = self.stamp
+                            key = (arrived, event, text)
+
+                            def pair_async(src=source, txt=text, nums=missing, st=stamp, k=key):
+                                paired = self.observe_updates(src, txt, nums)
+                                if paired and self.loop and not self.loop.is_closed():
+                                    self.loop.call_soon_threadsafe(self._apply_paired_updates, st, k, paired)
+
+                            self.work_job(pair_async)
                 self.stamp["mailbox_ids"] = list(dict.fromkeys(updates.values()))
             if note := self.deliveries.get(self.latest_turn):
                 self.attach_stamp(note, self.stamp)
                 self.save_delivery(self.latest_turn, note)
 
+    def _apply_paired_updates(self, stamp, key, paired):
+        updates = stamp.setdefault("updates", {})
+        updates.update(paired)
+        stamp.setdefault("paired", set()).add(key)
+        stamp["mailbox_ids"] = list(dict.fromkeys(updates.values()))
+        if (note := self.deliveries.get(stamp["turn"])) and self.stamp is stamp:
+            self.attach_stamp(note, stamp)
+            self.save_delivery(stamp["turn"], note)
+
     def settle_stamp(self, completed, heard, quiet=False):
         """The turn with the stamp ended. heard says whether its answer is speech the owner can hear: not an error, not
         PASS, not silenced or muted. Then the stamp waits for its speech to play to the end. quiet says the answer had
         nothing to say aloud, such as PASS, an error or no running voice, so its own news is used up untold."""
-        if heard and self.latest_turn in completed:
-            self.delivery_ready(self.latest_turn)
+        if self.latest_turn in completed:
+            if heard:
+                self.delivery_ready(self.latest_turn)
+            if (note := self.deliveries.get(self.latest_turn)) and not note["pieces"]:
+                self.clear_playback([self.latest_turn])
         if self.stamp and self.stamp["turn"] in completed:
             if heard:
                 self.stamp["turns"] = set(completed)
@@ -16528,7 +16571,8 @@ class Companion:
                 note.update(at=time.time(), why=state)
                 if self.stamp and item in self.stamp.get("said", ()):
                     note["take"] = bool(self.stamp.get("began")) and state in ("cut", "queued")
-                    self.stamp["speech_failed"] = True
+                    if state in ("failed", "muted"):
+                        self.stamp["speech_failed"] = True
             self.save_delivery(turn, note)
             if state == "played" and note.get("ready"):
                 self.delivery_ready(turn)

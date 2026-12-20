@@ -1330,16 +1330,29 @@ class Journal:
         now = time.time() if at is None else at
         sender = client or self.client
         tool_list = ",".join(str(t) for t in (tools or ()) if t)
-        with self.lock:
-            self.conn.execute(
-                "INSERT INTO front_turns (client, brain, turn_id, at, source, user_text, "
-                "assistant_text, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET "
-                "user_text = coalesce(nullif(front_turns.user_text, ''), excluded.user_text), "
-                "assistant_text = excluded.assistant_text, tools = excluded.tools "
-                "WHERE front_turns.brain = excluded.brain AND front_turns.assistant_text = '' AND front_turns.tools = ''",
-                (sender, self.client, str(turn_id), now, source or "spoken", user_text or "",
-                 assistant_text or "", tool_list),
-            )
+        reply_text = assistant_text or ""
+        with self.lock, self.transaction():
+            existing = self.conn.execute(
+                "SELECT at, source, user_text, assistant_text, tools, delivery, brain "
+                "FROM front_turns WHERE turn_id = ?", (str(turn_id),),
+            ).fetchone()
+            if existing is None:
+                self.conn.execute(
+                    "INSERT INTO front_turns (client, brain, turn_id, at, source, user_text, "
+                    "assistant_text, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (sender, self.client, str(turn_id), now, source or "spoken", user_text or "",
+                     reply_text, tool_list),
+                )
+            elif (existing["brain"] == self.client and not existing["assistant_text"] and not existing["tools"]
+                  and (reply_text or tool_list)):
+                # Move a completed placeholder to a fresh seq so main_cursor never skips it, keeping its delivery.
+                self.conn.execute("DELETE FROM front_turns WHERE turn_id = ?", (str(turn_id),))
+                self.conn.execute(
+                    "INSERT INTO front_turns (client, brain, turn_id, at, source, user_text, "
+                    "assistant_text, delivery, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (sender, self.client, str(turn_id), existing["at"], existing["source"] or source or "spoken",
+                     existing["user_text"] or user_text or "", reply_text, existing["delivery"], tool_list),
+                )
 
     def _cursor_key(self, kind, client=None):
         return f"{kind}:{client or self.client}:{self.client}"
@@ -1374,7 +1387,8 @@ class Journal:
             cur = self._get_cursor(key) or 0
             rows = self.conn.execute(
                 "SELECT seq, turn_id, at, source, user_text, assistant_text, tools FROM front_turns "
-                "WHERE client = ? AND brain = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                "WHERE client = ? AND brain = ? AND seq > ? AND (assistant_text != '' OR tools != '') "
+                "ORDER BY seq ASC LIMIT ?",
                 (sender, self.client, cur, limit),
             ).fetchall()
             items = [dict(r) for r in rows]
@@ -2103,21 +2117,33 @@ def check():
                 pass
         playback.speech("main", "stopped")
         playback.front_turn_start("front", at=base + 1, user_text="Again", delivery=delivery)
+        # In-flight placeholder must stay invisible to main_cursor and must not inject a blank digest.
+        assert playback.peek_front_turns_since_cursor() == ([], 0)
+        playback.front_turn_start("fallback-only", at=base + 1.5, user_text="Fallback", delivery=delivery)
         playback.record_front_turn("front", "Again", "One two", tools=["count"])
         playback.conn.close()
         playback = Journal(playback.path).open()
         playback.settle_start("new", [], lambda row: None)
         assert playback.read("SELECT state FROM requests")[0][0] == "interrupted"
         assert playback.get_delivery("front", front=True) == playback.get_delivery("main") == delivery
-        front = playback.peek_front_turns_since_cursor()[0][0]
+        front_rows, front_seq = playback.peek_front_turns_since_cursor()
+        assert len(front_rows) == 1 and front_rows[0]["turn_id"] == "front" and front_seq == front_rows[0]["seq"]
+        front = front_rows[0]
         assert (front["assistant_text"], front["tools"], front["at"]) == ("One two", "count", base + 1)
-        assert [(r["turn"], r["front"]) for r in playback.pending_deliveries()] == [("main", False), ("front", True)]
+        playback.advance_main_cursor(front_seq)
+        assert playback.peek_front_turns_since_cursor()[0] == []
+        # Even if a placeholder started earlier completes later, it gets a fresh seq above main_cursor.
+        playback.record_front_turn("fallback-only", "Fallback", "Later reply")
+        late_rows, late_seq = playback.peek_front_turns_since_cursor()
+        assert [r["turn_id"] for r in late_rows] == ["fallback-only"] and late_seq > front_seq
+        assert [(r["turn"], r["front"]) for r in playback.pending_deliveries()] == [
+            ("main", False), ("front", True), ("fallback-only", True)]
         assert [r["turn"] for r in playback.pending_deliveries(client="phone")] == ["main"]
         other = Journal(playback.path, client="other").open()
         assert not other.pending_deliveries()
         other.clear_deliveries()
         other.conn.close()
-        playback.clear_deliveries(["main"])
+        playback.clear_deliveries(["main", "fallback-only"])
         assert playback.get_delivery("main") == {**delivery, "pending": False}
         assert [r["turn"] for r in playback.pending_deliveries()] == ["front"]
         playback.clear_deliveries()

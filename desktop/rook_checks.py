@@ -10858,6 +10858,8 @@ def check_mailbox():
                 report = (time.time(), "watch", "Both passed.", [time.time(), lambda: None, source])
                 c.carry((), work_ids=numbers, news=[report])
                 c.carry(())
+                written()
+                await asyncio.sleep(0)
                 first, kept = c.stamp["mailbox_ids"]
             else:  # The unified reply inherits the interrupted report only through its pending delivery.
                 assert 'Did not play: "Both passed."' in sent[-1]
@@ -10881,6 +10883,51 @@ def check_mailbox():
             data = work.load(STATE / "work.json")
             assert [bool(work.find(data, n)["closed"]) for n in numbers] == [mode == "played", False]
         mailbox.done(kept)
+
+        # Regression: close_heard closes EVERY open update sharing a work_id and falls back cleanly on mailbox failure.
+        with work.changing(STATE / "work.json") as data:
+            multi_id = work.add(data, {"wish": "Multi update work", "thread": "t-multi", "state": "done"}, "rook", time.time())["id"]
+            fallback_id = work.add(data, {"wish": "Fallback work", "thread": "t-fb", "state": "done"}, "rook", time.time())["id"]
+        u1 = mailbox.observe("update", "First run done", work_id=multi_id, thread="t-multi", run="r1")
+        u2 = mailbox.observe("update", "Second run done", work_id=multi_id, thread="t-multi", run="r2")
+        c.close_heard({multi_id})
+        assert [mailbox.get(u["id"])["state"] for u in (u1, u2)] == ["done", "done"]
+        assert work.find(work.load(STATE / "work.json"), multi_id)["closed"]
+        saved_waiting = mailbox.waiting
+        try:
+            mailbox.waiting = lambda *a, **kw: (_ for _ in ()).throw(mailbox.Unavailable("db locked"))
+            c.close_heard({fallback_id})
+        finally:
+            mailbox.waiting = saved_waiting
+        assert work.find(work.load(STATE / "work.json"), fallback_id)["closed"]
+
+        # Regression: mid-run barge-in ("cut") must NOT poison stamp["speech_failed"] for a clean merged steer reply.
+        c = companion()
+        c.inbox.put_nowait(("watch", "Build finished.", time.time(), lambda: None, {"thread": "t-steer"}))
+        await c.submit("Any updates?", source="spoken")
+        c.carry((), along=[(time.time(), "watch", "Build finished.", [time.time(), lambda: None, {"thread": "t-steer"}])])
+        c.say("First part.", answer=True)
+        c.speech_started = (c.voice_id, time.time(), time.monotonic())
+        c.take_cut_note("cut")
+        assert not c.stamp.get("speech_failed")
+        await c.submit("And the tests?", source="spoken")
+        await agent(result("Build and tests both finished.\n\nDetails."))
+        await hear()
+        written()
+        assert c.stamp is None and not c.deliveries
+
+        # Regression: text-only (no_voice) mode with a pending delivery never accumulates empty pieces:[] rows.
+        c = companion()
+        await c.submit("First voice turn.", source="spoken")
+        await agent(result("Spoken reply.\n\nDetails."))
+        c.stop_voice()
+        assert len(c.deliveries) == 1
+        c.voice = None
+        for idx in range(3):
+            await c.submit(f"Text follow-up {idx}.", source="typed")
+            await agent(result(f"Text reply {idx}.\n\nDetails."))
+        written()
+        assert len(c.deliveries) == 1 and all(note["pieces"] for note in c.deliveries.values())
 
         # 18. Seeing is not telling: building the list changes no row, no file and no mark, even with a snooze whose
         # time has passed and a focus whose end has passed, which other reads would wake and end.
@@ -13165,7 +13212,12 @@ def check_journal():
         released = asyncio.Event()
         released.cancelled = cancelled
         press = asyncio.create_task(c.record(released))
-        await asyncio.sleep(0.05)
+        for _ in range(10):
+            await asyncio.sleep(0)
+            if c.recording:
+                break
+        if not c.recording:
+            await asyncio.sleep(0.01)
         for value in levels:
             c.level_changed(value)
         released.set()
@@ -13186,7 +13238,12 @@ def check_journal():
             reader.feed_eof()
         c.voice.stdout = reader
         task = asyncio.create_task(c.read_voice(c.voice))
-        await asyncio.sleep(0.05)  # A closed worker's restart waits a second: it is cancelled here, so none starts.
+        for _ in range(40):
+            await asyncio.sleep(0)
+            if not reader._buffer and (not eof or task.done()):
+                break
+        if reader._buffer:
+            await asyncio.sleep(0.02)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         flush(c)
@@ -13203,7 +13260,12 @@ def check_journal():
             reader.feed_data((json.dumps({"id": vid, "seconds": 1.0}) + "\n").encode())
         c.voice.stdout = reader
         task = asyncio.create_task(c.read_voice(c.voice))
-        await asyncio.sleep(0.05)
+        for _ in range(40):
+            await asyncio.sleep(0)
+            if not reader._buffer:
+                break
+        if reader._buffer:
+            await asyncio.sleep(0.02)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         flush(c)
@@ -13212,10 +13274,10 @@ def check_journal():
         """Deliver the queued startup report, answer it, and let its speech play to the end or not at all."""
         before = len(sent)
         delivery = asyncio.create_task(c.deliver())
-        for _ in range(300):
+        for step in range(300):
             if len(sent) > before:
                 break
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0 if step < 20 else 0.005)
         delivery.cancel()
         await asyncio.gather(delivery, return_exceptions=True)
         assert len(sent) == before + 1, "The report never went out."
