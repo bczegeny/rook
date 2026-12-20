@@ -131,15 +131,16 @@ relay.py mailbox list [--all] [--sync] [--json]
                             Each item has a title line and a short description. show ID has the rest.
                             --all includes snoozed and closed items. --sync refreshes live sources first.
 relay.py mailbox show ID    Show every field of one mailbox item.
-relay.py mailbox add --kind reminder|decision|review|needs --summary TEXT [--detail TEXT] [--thread ID]
-                     [--machine NAME] [--project NAME] [--run ID]
+relay.py mailbox add --kind reminder|decision|review|needs|update|wish --summary TEXT [--detail TEXT] [--thread ID]
+                     [--machine NAME] [--project NAME] [--run ID] [--work-id ID]
                             Add a mailbox item and print its id. A T3 thread on this machine may add for itself.
 relay.py mailbox answer ID TEXT
                             Record ⟦owner⟧'s short answer and close the item. Needs entries stay in T3 Code.
 relay.py mailbox dismiss ID [REASON]
                             Dismiss a mailbox item with an optional reason.
+relay.py mailbox keep ID    Keep an item open after the owner hears it.
 relay.py mailbox done ID [REASON]
-                            Mark a mailbox item done.
+                            Mark a mailbox item done and close its linked finished work.
 relay.py mailbox snooze ID [--until TIME|DURATION]
                             Snooze a mailbox item until a clock time, duration, or until ⟦owner⟧ wakes it.
 relay.py mailbox wake ID    Wake a snoozed or dismissed mailbox item back to open.
@@ -2134,8 +2135,9 @@ MAILBOX_ADD_OPTIONS = {
     "--project": "project",
     "--run": "run",
     "--parent-thread": "parent_thread",
+    "--work-id": "work_id",
 }
-MAILBOX_ADD_KINDS = ("reminder", "decision", "review", "needs")
+MAILBOX_ADD_KINDS = ("reminder", "decision", "review", "needs", "update", "wish")
 MAILBOX_DURATION = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
 MAILBOX_MAX_DURATION = 365 * 86400
 
@@ -2249,8 +2251,8 @@ def mailbox_command(argv):
                     fields[MAILBOX_ADD_OPTIONS[opt]] = args[at + 1]
                     at += 2
                 else:
-                    leave("Usage: relay.py mailbox add --kind reminder|decision|review|needs "
-                             "--summary TEXT [--detail TEXT] [--thread ID] [--machine NAME] [--project NAME]")
+                    leave("Usage: relay.py mailbox add --kind reminder|decision|review|needs|update|wish "
+                             "--summary TEXT [--detail TEXT] [--thread ID] [--machine NAME] [--project NAME] [--work-id ID]")
             kind = fields.get("kind")
             if kind not in MAILBOX_ADD_KINDS:
                 leave(f"Use --kind with {', '.join(MAILBOX_ADD_KINDS)}.")
@@ -2266,6 +2268,10 @@ def mailbox_command(argv):
                     leave("A T3 thread can add items only for itself.")
                 if fields.get("machine") and fields["machine"] != local:
                     leave(f"A T3 thread on {local} can add items only for {local}.")
+                if "work_id" in fields:
+                    linked = work.find(work.load(), int(fields["work_id"]))
+                    if not linked or (linked["machine"], linked["thread"]) != (local, thread_env):
+                        leave("A T3 thread can link only its own work.")
                 fields["thread"] = thread_env
                 fields["machine"] = local
             item = mailbox.observe(
@@ -2277,6 +2283,7 @@ def mailbox_command(argv):
                 parent_thread=fields.get("parent_thread"),
                 project=fields.get("project"),
                 run=fields.get("run"),
+                work_id=fields.get("work_id"),
                 observed_at=now,
             )
             utter(item["id"])
@@ -2300,6 +2307,15 @@ def mailbox_command(argv):
             reason_text = " ".join(args[1:]).strip() or None
             item = mailbox.dismiss(args[0], reason_text, now=now)
             utter(f"Dismissed {item['id']}.")
+            return
+
+        if command == "keep":
+            if role == "thread":
+                leave(f"Only Rook or {OWNER} can keep mailbox items.")
+            if len(args) != 1 or args[0].startswith("--"):
+                leave("Usage: relay.py mailbox keep ID")
+            item = mailbox.keep(args[0])
+            utter(f"Kept {item['id']} open.")
             return
 
         if command == "done":
@@ -2466,8 +2482,8 @@ def mailbox_command(argv):
             utter("\n".join(lines))
             return
 
-        leave("Use relay.py mailbox list, show, add, answer, dismiss, done, snooze, wake, asked, pr, focus, or sync.")
-    except (mailbox.MailboxError, ValueError) as error:
+        leave("Use relay.py mailbox list, show, add, answer, dismiss, keep, done, snooze, wake, asked, pr, focus, or sync.")
+    except (mailbox.MailboxError, work.Unreadable, ValueError) as error:
         leave(str(error))
 
 
@@ -2643,7 +2659,7 @@ def status_lines(data, items, roster, watched, builds, held, now):
             if entry["state"] == "waiting":
                 text += " The mailbox holds no open question from its thread."
             row = rows.get(where)
-            if row and row.get("status") and row["status"] not in watch.BUSY:
+            if row and row.get("confirmed") and row.get("status") and row["status"] not in watch.BUSY:
                 text += f" Its thread shows {row['status']} since {work.when(row.get('updated_at') or now, now)}."
             if entry["thread"] and entry["thread"] not in builds and where not in watched:
                 text += " Rook's watcher does not watch its thread."
@@ -2651,9 +2667,18 @@ def status_lines(data, items, roster, watched, builds, held, now):
         elif entry["state"] in ("waiting", "drafted"):
             waiting.append(f"- {work.line(entry, now)}")
     open_threads = {(e["machine"], e["thread"]) for e in shown if e["state"] in work.OPEN}
-    running += [f"- No open work entry: {row['title'] or row['id']} ({row['project'] or 'no project'}, "
-                f"{row['machine']}), {row['status']}." for key, row in sorted(rows.items())
-                if row.get("status") in watch.BUSY and not row.get("settled") and key not in open_threads]
+    cached = 0
+    for key, row in sorted(rows.items()):
+        if row.get("status") not in watch.BUSY or row.get("settled") or key in open_threads:
+            continue
+        if row.get("confirmed"):
+            running.append(f"- No open work entry: {row['title'] or row['id']} ({row['project'] or 'no project'}, "
+                           f"{row['machine']}), {row['status']}.")
+        elif row.get("refreshing"):
+            cached += 1
+    active = part("Running", running)
+    if cached:
+        active += f"\nUnconfirmed cached threads ({cached}). Rook is checking their status."
     finished = [f"- {work.line(entry, now)}" for entry in sorted(work.unheard(data), key=lambda e: e["finished"])]
     waiting = [mailbox_line(item, now) for item in items] + waiting
     if held is None:
@@ -2664,7 +2689,7 @@ def status_lines(data, items, roster, watched, builds, held, now):
         holding = "Held for delivery: they cannot be read now, because this Rook does not answer that question."
     else:
         holding = held_lines(held, now, part)
-    return "\n".join((part("Running", running), part(f"Finished, not yet told to {OWNER}", finished),
+    return "\n".join((active, part(f"Finished, not yet told to {OWNER}", finished),
                       part(f"Waiting on {OWNER}", waiting), holding))
 
 

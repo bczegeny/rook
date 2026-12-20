@@ -23,6 +23,7 @@ import time
 import desk
 import agent_inbox
 import watch
+import work
 import settings  # noqa: E402
 OWNER = settings.OWNER_TOKEN  # The owner's name, filled in when the text leaves Rook.
 OWNER_START = settings.OWNER_START_TOKEN  # The same, as the first word of a sentence.
@@ -44,7 +45,7 @@ CHECKIN_CADENCE = {"needs": (10 * 60, (20 * 60, 30 * 60)), "question": (10 * 60,
 # A focus lock set with no end ends once the owner has not touched it for this long.
 DEFAULT_FOCUS_IDLE_SECONDS = 90 * 60
 
-KINDS = ("question", "needs", "decision", "review", "pr", "reminder")
+KINDS = ("question", "needs", "decision", "review", "pr", "reminder", "update", "wish")
 CHECKIN_KINDS = ("question", "needs", "decision", "review", "reminder")
 ALL_STATES = ("open", "snoozed", "answered", "dismissed", "done")
 CLOSED_STATES = ("answered", "dismissed", "done")
@@ -55,7 +56,7 @@ SQLITE_MAGIC = b"SQLite format 3\x00"
 PR_RE = re.compile(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#(\d+)$")
 REQUIRED_TABLES = frozenset({"items", "focus", "checkin_state"})
 
-# Display order: questions and needs, decisions, things to look at, reminders, pull request overlays.
+# Display order follows GROUP_TITLES.
 KIND_GROUP = {
     "question": 0,
     "needs": 0,
@@ -63,6 +64,8 @@ KIND_GROUP = {
     "review": 1,
     "reminder": 2,
     "pr": 3,
+    "update": 4,
+    "wish": 5,
 }
 KIND_RANK = {
     "question": 0,
@@ -71,12 +74,16 @@ KIND_RANK = {
     "review": 3,
     "reminder": 4,
     "pr": 5,
+    "update": 6,
+    "wish": 7,
 }
 GROUP_TITLES = (
     "Questions and decisions",
     "Things to look at",
     "Reminders",
     "Pull request overlays",
+    "Updates",
+    "Wishes",
 )
 
 SCHEMA_STATEMENTS = (
@@ -108,7 +115,9 @@ SCHEMA_STATEMENTS = (
         observed_at REAL NOT NULL,
         checkin_count INTEGER NOT NULL DEFAULT 0,
         checkin_from REAL,
-        cut INTEGER NOT NULL DEFAULT 0
+        cut INTEGER NOT NULL DEFAULT 0,
+        work_id TEXT,
+        kept INTEGER NOT NULL DEFAULT 0
     )
     """,
     "CREATE INDEX idx_items_state ON items (state)",
@@ -445,6 +454,13 @@ def _connect(path=None, *, create=True):
             raise Unavailable("The mailbox is unavailable: the database schema is incomplete.")
         if version < SCHEMA_VERSION:
             _migrate(conn, version)
+        if not {"work_id", "kept"} <= {row[1] for row in conn.execute("PRAGMA table_info(items)")}:
+            with _write_tx(conn, target):
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(items)")}
+                if "work_id" not in columns:
+                    conn.execute("ALTER TABLE items ADD COLUMN work_id TEXT")
+                if "kept" not in columns:
+                    conn.execute("ALTER TABLE items ADD COLUMN kept INTEGER NOT NULL DEFAULT 0")
         try:
             _single_asks(conn, target)
         except (sqlite3.Error, MailboxError) as exc:  # A tidy-up only: the mailbox opens, and the next open tries again.
@@ -540,6 +556,8 @@ def _row_to_item(row):
         "observed_at": row["observed_at"],
         "checkin_count": row["checkin_count"],
         "checkin_from": row["checkin_from"],
+        "work_id": row["work_id"] if "work_id" in row.keys() else None,
+        "kept": bool(row["kept"]) if "kept" in row.keys() else False,
         # Whether the old store cut its words. A read before the first open since the change has no column yet.
         "cut": bool(row["cut"]) if "cut" in row.keys() else summary_cut(row["summary"]),
     }
@@ -598,7 +616,7 @@ def _build_request(kind, request, request_id, question_ids, request_kind, pendin
     return data or None
 
 
-def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, pr_ref, observed_at):
+def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, pr_ref, observed_at, work_id=None):
     if kind == "question":
         if not machine or not thread:
             raise ValueError("A question item requires a machine and thread id.")
@@ -626,6 +644,11 @@ def _source_key_and_flags(kind, *, summary, machine, thread, run, request_data, 
         if not pr_ref:
             raise ValueError("A pull request item requires owner/repo#number.")
         return f"pr:{pr_ref}", run, False
+    if kind in ("update", "wish"):
+        # A replay of the same result keeps its row. Separate wishes can have the same words.
+        identity = work_id or _norm_hash(summary)
+        event = run or ("" if work_id else observed_at)
+        return f"{kind}:{machine or ''}:{thread or ''}:{event}:{identity}", run, False
     if kind == "reminder":
         day = datetime.fromtimestamp(observed_at).strftime("%Y-%m-%d")
         return f"reminder:{day}:{_norm_hash(summary)}", run, False
@@ -823,6 +846,7 @@ def _observe_in_tx(
     question_ids=None,
     request_kind=None,
     pending_count=None,
+    work_id=None,
     pr=None,
     seen=None,
     observed_at=None,
@@ -847,6 +871,7 @@ def _observe_in_tx(
         run=run,
         request_data=request_data,
         pr_ref=norm_pr,
+        work_id=work_id,
         observed_at=obs_at,
     )
     seen_ts = float(seen) if seen is not None else (obs_at if kind in ("question", "needs", "pr") else None)
@@ -933,6 +958,7 @@ def _observe_in_tx(
                 offered_count = needs_row["offered"]  # Not asked_at: the owner never heard the question itself.
                 schedule = (needs_row["checkin_count"], needs_row["checkin_from"])  # The same wait's check-ins.
                 created = min(needs_row["created"], obs_at)
+                work_id = work_id if work_id is not None else needs_row["work_id"]
                 if needs_row["state"] == "snoozed":
                     state = "snoozed"
                     snoozed_until = needs_row["snoozed_until"]
@@ -946,8 +972,8 @@ def _observe_in_tx(
     conn.execute(
         "INSERT INTO items (id, kind, source_key, state, summary, detail, machine, thread, parent_thread, "
         "project, run, request, pr, created, updated, seen, offered, asked_at, snoozed_until, answer, "
-        "resolution, closed_at, provisional, observed_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)",
+        "resolution, closed_at, provisional, observed_at, work_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?)",
         (
             item_id,
             kind,
@@ -970,6 +996,7 @@ def _observe_in_tx(
             snoozed_until,
             1 if provisional else 0,
             obs_at,
+            work_id,
         ),
     )
     if schedule:
@@ -994,6 +1021,7 @@ def observe(
     question_ids=None,
     request_kind=None,
     pending_count=None,
+    work_id=None,
     pr=None,
     seen=None,
     observed_at=None,
@@ -1003,7 +1031,7 @@ def observe(
     target = _db_path(path)
     with _connect(target) as conn:
         with _write_tx(conn, target):
-            return _observe_in_tx(
+            item = _observe_in_tx(
                 conn,
                 kind,
                 summary,
@@ -1019,10 +1047,24 @@ def observe(
                 question_ids=question_ids,
                 request_kind=request_kind,
                 pending_count=pending_count,
+                work_id=work_id,
                 pr=pr,
                 seen=seen,
                 observed_at=observed_at,
             )
+            if work_id is not None and item["state"] not in CLOSED_STATES:
+                if item["work_id"] is None:
+                    conn.execute("UPDATE items SET work_id = ? WHERE id = ?", (str(work_id), item["id"]))
+                    item["work_id"] = str(work_id)
+                if kind == "wish" and str(work_id).isdecimal():
+                    with work.changing(target.with_name("work.json")) as data:
+                        entry = work.find(data, int(work_id))
+                        if entry and entry["state"] == "drafted" and work.is_open(entry):
+                            entry["mailbox_id"] = item["id"]
+            return item
+
+
+add = capture = observe
 
 
 def revise(item_id, summary, detail=None, *, now=None, path=None):
@@ -1235,6 +1277,8 @@ def _set_closed(item_id, state, reason, now, path):
                 "closed_at = ?, updated = ?, observed_at = ? WHERE id = ?",
                 (state, clean_reason, ts, ts, max(row["observed_at"], ts), row["id"]),
             )
+            if state == "done" and row["work_id"]:
+                work.close_by_ids([row["work_id"]], conn=conn, path=target.with_name("work.json"), now=ts)
             return _row_to_item(conn.execute("SELECT * FROM items WHERE id = ?", (row["id"],)).fetchone())
 
 
@@ -1246,6 +1290,43 @@ def dismiss(item_id, reason=None, *, now=None, path=None):
 def done(item_id, reason=None, *, now=None, path=None):
     """Mark an item done with an optional short reason."""
     return _set_closed(item_id, "done", reason, now, path)
+
+
+def keep(item_id, *, path=None):
+    """Keep an open item until the owner explicitly resolves it."""
+    target = _db_path(path)
+    with _connect(target) as conn, _write_tx(conn, target):
+        row = conn.execute("UPDATE items SET kept = 1, updated = ? WHERE id = ? AND state = 'open' RETURNING *",
+                           (time.time(), str(item_id).strip())).fetchone()
+        if row is None:
+            raise NotFound(f"No open mailbox item {item_id}.")
+        return _row_to_item(row)
+
+
+def clear_heard_updates(item_ids, *, path=None, resolution="heard aloud"):
+    """Close only routine updates that played in full and were not kept."""
+    ids = tuple(item_ids)
+    if not ids:
+        return []
+    target, now = _db_path(path), time.time()
+    with _connect(target) as conn, _write_tx(conn, target):
+        rows = conn.execute(
+            "UPDATE items SET state = 'done', resolution = ?, closed_at = ?, updated = ?, "
+            "observed_at = MAX(observed_at, ?) WHERE kind = 'update' AND state = 'open' AND kept = 0 "
+            f"AND id IN ({','.join('?' * len(ids))}) RETURNING *", (resolution, now, now, now, *ids)).fetchall()
+        work.close_by_ids([row["work_id"] for row in rows], conn=conn, path=target.with_name("work.json"), now=now)
+        return [_row_to_item(row) for row in rows]
+
+
+def close_wishes_for_work(work_id, *, path=None):
+    """A successful dispatch retires the wish. Its work can still be running."""
+    target, now = _db_path(path), time.time()
+    with _connect(target) as conn, _write_tx(conn, target):
+        rows = conn.execute(
+            "UPDATE items SET state = 'done', resolution = 'dispatched', snoozed_until = NULL, "
+            "closed_at = ?, updated = ?, observed_at = MAX(observed_at, ?) WHERE kind = 'wish' "
+            "AND state IN ('open', 'snoozed') AND work_id = ? RETURNING *", (now, now, now, work_id)).fetchall()
+        return [_row_to_item(row) for row in rows]
 
 
 # The one line with which a send names the items it answers: its last line, such as "Closes: mb-1a2b, mb-3c4d". Only
@@ -1332,7 +1413,7 @@ def close_delivered(ids, reason=None, *, now=None, path=None):
     clean_reason = _one_line(reason) if reason else None
     target = _db_path(path)
     placeholders = ", ".join("?" for _ in clean_ids)
-    eligible = "(kind = 'reminder' OR (kind = 'review' AND (run LIKE 'video:%' OR run LIKE 'startup:%')))"
+    eligible = "kept = 0 AND (kind = 'reminder' OR (kind = 'review' AND (run LIKE 'video:%' OR run LIKE 'startup:%')))"
     with _connect(target) as conn:
         due = conn.execute(
             f"SELECT 1 FROM items WHERE id IN ({placeholders}) AND state = 'open' AND {eligible} LIMIT 1",
@@ -1344,9 +1425,10 @@ def close_delivered(ids, reason=None, *, now=None, path=None):
             cur = conn.execute(
                 f"UPDATE items SET state = 'done', resolution = ?, snoozed_until = NULL, "
                 f"closed_at = ?, updated = ?, observed_at = MAX(observed_at, ?) "
-                f"WHERE id IN ({placeholders}) AND state = 'open' AND {eligible}",
+                f"WHERE id IN ({placeholders}) AND state = 'open' AND {eligible} RETURNING work_id",
                 (clean_reason, ts, ts, ts, *clean_ids),
             )
+            work.close_by_ids([row[0] for row in cur], conn=conn, path=target.with_name("work.json"), now=ts)
             return cur.rowcount
 
 
@@ -1986,6 +2068,8 @@ def format_line(item, now, *, failed_sources=None, show_state=False):
             tags.append(item["state"])
     elif item["state"] == "open" and item.get("asked_at") is not None:
         tags.append("asked")
+    if item.get("kept"):
+        tags.append("kept")
     if item["kind"] == "needs":
         tags.append("check in Herdr" if place(item.get("thread")) == "Herdr" else "check in T3")
     if item_source_failed(item, failed_sources):
@@ -2109,6 +2193,42 @@ def check():
 
 def _run_check_body(root, now, relay_script):
         db = root / "state/rook/mailbox.db"
+
+        import journal
+        linked = root / "linked/mailbox.db"
+        work_path = linked.with_name("work.json")
+        with work.changing(work_path) as data:
+            for state in ("done", "live", "drafted"):
+                work.add(data, {"state": state}, "rook", now)
+        with _connect(linked) as conn:
+            for number in (1, 2, 3):
+                journal.add_promise(conn, number, "Report the result")
+            conn.execute("ALTER TABLE items DROP COLUMN work_id")
+            conn.execute("ALTER TABLE items DROP COLUMN kept")
+        first = add("update", "Ready", work_id=1, path=linked)
+        second = capture("update", "Ready", work_id="2", path=linked)
+        wish = add("wish", "Make a preview", work_id=3, path=linked)
+        assert not first["kept"] and keep(second["id"], path=linked)["kept"]
+        assert not checkin(time.time() + 86400, path=linked)[0]
+        review = add("review", "Check the preview", path=linked)
+        ids = [item["id"] for item in items(path=linked)]
+        cleared = clear_heard_updates(ids, path=linked)
+        assert [(item["id"], item["work_id"]) for item in cleared] == [(first["id"], "1")]
+        assert not clear_heard_updates(ids, path=linked)
+        assert {item["id"] for item in items(path=linked)} == {second["id"], wish["id"], review["id"]}
+        assert [e["id"] for e in work.unheard(work.load(work_path))] == [2]
+        done(second["id"], path=linked)
+        with work.changing(work_path) as data:
+            draft = work.find(data, 3)
+            work.reconcile(data, now=now + work.STALE_UNSENT_DRAFT + 1)
+            assert draft["mailbox_id"] == wish["id"] and work.is_open(draft)
+            work.thread_sent(data, draft["machine"], "preview", "Preview", "started", now, 3)
+            assert draft["state"] == "running"
+        assert close_wishes_for_work(3, path=linked)[0]["id"] == wish["id"]
+        assert not close_wishes_for_work(3, path=linked)
+        assert [e.get("closed_by") for e in work.load(work_path)["entries"]] == ["heard", "heard", None]
+        with _connect(linked) as conn:
+            assert [r[0] for r in conn.execute("SELECT work FROM promises WHERE closed IS NULL")] == [3]
 
         # 1. Missing database creates empty with 0600 permissions and 0700 parent folder.
         assert items(path=db, now=now) == []
@@ -3103,6 +3223,8 @@ def _run_check_body(root, now, relay_script):
             ("mailbox", "answer", tid_item, "A"),
             ("mailbox", "dismiss", tid_item),
             ("mailbox", "done", tid_item),
+            ("mailbox", "keep", tid_item),
+            ("mailbox", "add", "--kind", "update", "--summary", "Other", "--work-id", "99"),
             ("mailbox", "snooze", tid_item),
             ("mailbox", "wake", tid_item),
             ("mailbox", "asked", tid_item),

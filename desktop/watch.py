@@ -713,6 +713,8 @@ class Watcher:
 
     def note_build_send(self, machine, thread):
         """Rook sent to a build thread: start a fresh quiet spell even if the run finishes or fails before the next poll."""
+        if self.roster:
+            self.roster.live(machine, thread, "running", settled=False)
         if entry := self.entries.get((machine, thread)):
             entry.pop("idle_since", None)
             entry.pop("quiet_told", None)
@@ -755,6 +757,8 @@ class Watcher:
         had_needs = (any(q[:2] == key and q[2].endswith(":needs") for q in self.queued)
                      or bool(prev and (prev.get("pending") or any(m.endswith(":needs") for m in prev.get("announced", [])))))
         entry = add(self.entries, thread, machine, title, since, delivery, place)
+        if self.roster and (delivery or since is not None) and not thread.startswith(HERDR):
+            self.roster.live(machine, thread, "running", settled=False)
         if had_needs:
             self._clear_needs_wait(key, entry)
         self.save()
@@ -1339,6 +1343,9 @@ class Watcher:
         # A delegated child's news goes to its parent's work entry, and its report names the parent.
         parent = parent_of(thread, entry["machine"])
         state, run = classify(thread), thread.get("latestRunId")
+        if self.roster and thread.get("status") and not parent and not thread.get("parentThreadId"):
+            self.roster.live(*key, thread["status"], since=now, settled=thread.get("settled"),
+                             title=live_title if live_title and not t3_state.is_placeholder_title(live_title) else None)
         if self._finish_grace and state != "finished" and (pending := self._finish_grace.pop(key, None)):
             pending[1].cancel()
         prev_pending = entry.get("pending") or 0
@@ -2124,7 +2131,8 @@ class Roster:
         self.save = save
         self.ready = bool(self.rows)  # Saved rows or one refresh: enough for a directory.
         self.confirmed = False  # Whether a refresh ran in this start. Rows saved before it may be out of date.
-        self.touched = {}  # key: when Rook's own tool call last changed it. A refresh begun before keeps it.
+        self.confirmed_keys = set()  # Only live status observations in this process count.
+        self.touched = {}  # A refresh must preserve later calls and polls.
         # machine: (monotonic time, what t3_state.read gave there, or None) for each other machine, from its refresh.
         self.flights = {}
         self.flights_begun = {}  # machine: monotonic time its last flights read there began.
@@ -2158,7 +2166,22 @@ class Roster:
         self.rows[key] = {**ROSTER_ROW, **self.rows.get(key, {}), **{k: v for k, v in row.items() if v is not None},
                           "updated_at": time.time()}
         self.touched[key] = time.time()
+        if row.get("status"):
+            self.confirmed_keys.add(key)
         self._saved([self.rows[key]], ())
+
+    def live(self, machine, thread, status, *, since=None, settled=None, title=None):
+        """A send or a poll confirms status. Ignore a poll that began before a newer change."""
+        key = ("t3", machine, thread)
+        if since is not None and self.touched.get(key, 0) > since:
+            return
+        old = self.rows.get(key, {})
+        fields = {"status": status, "settled": settled, "title": title}
+        if all(value is None or old.get(field) == value for field, value in fields.items()):
+            self.confirmed_keys.add(key)
+            self.touched[key] = time.time()
+            return
+        self.put({"machine": machine, "id": thread, **fields})
 
     def change(self, orchestrator, machine, thread, **fields):
         """Change a known row only: a thread the roster does not hold waits for the refresh."""
@@ -2168,6 +2191,7 @@ class Roster:
     def drop(self, orchestrator, machine, thread):
         key = (orchestrator, machine, thread)
         self.touched[key] = time.time()
+        self.confirmed_keys.discard(key)
         if self.rows.pop(key, None):
             self._saved((), [key])
 
@@ -2189,6 +2213,8 @@ class Roster:
         mine = {key for key, at in self.touched.items() if at >= since}
         drops = [key for key, row in self.rows.items() if key[:2] == (orchestrator, machine)
                  and row["scope"] in scopes and key not in fresh and key not in mine]
+        self.confirmed_keys.update(fresh.keys() - mine)
+        self.confirmed_keys.difference_update(drops)
         puts = []
         for key, row in fresh.items():
             old = self.rows.get(key)
@@ -2207,7 +2233,8 @@ class Roster:
                 if not row["settled"] and row["title"]}
 
     def listing(self):
-        return sorted((dict(row) for row in self.rows.values()),
+        return sorted((dict(row, confirmed=key in self.confirmed_keys, refreshing=not self.confirmed)
+                       for key, row in self.rows.items()),
                       key=lambda row: (row["settled"], row["machine"], row["project"], row["title"]))
 
 
@@ -2280,7 +2307,7 @@ def note_tool(roster, name, tool_input, result, failed):
                     "title": "" if t3_state.is_placeholder_title(raw_title) else raw_title, "settled": False, "snoozed": False,
                     "status": "running" if tool_input.get("message") else "idle"})
     elif tool == "t3_thread_send":
-        roster.change("t3", machine, thread, status="running")
+        roster.live(machine, thread, "running", settled=False)
     elif tool == "t3_thread_organize" and (action := tool_input.get("action")) == "archive":
         roster.drop("t3", machine, thread)
     elif tool == "t3_thread_organize" and action in ("settle", "unsettle", "snooze", "unsnooze"):
@@ -3135,7 +3162,12 @@ def _check():
             watcher = Watcher(wpath, lambda text, delivered, source=None: announced.append((text, delivered, source)),
                               lambda event, **fields: logged.append((event, fields)))
             tid1 = "mcp:11111111-1111-1111-1111-111111111111"
+            watcher.roster = Roster()
             watcher.add(tid1, title="Alpha task", since=1, delivery="started")
+            sent = watcher.roster.listing()[0]
+            assert sent["confirmed"] and sent["status"] == "running"
+            watcher.roster = Roster(watcher.roster.rows.values())
+            assert not watcher.roster.listing()[0]["confirmed"]
             listed = watcher.listing()
             assert len(listed) == 1 and listed[0]["thread"] == tid1 and listed[0]["machine"] == local, listed
             assert listed[0]["title"] == "Alpha task" and listed[0]["since"] == 1 and listed[0]["sends"] == 1, listed
@@ -3152,6 +3184,8 @@ def _check():
                 }}
             })
             await watcher.poll()
+            polled = watcher.roster.listing()[0]
+            assert polled["confirmed"] and polled["status"] == "completed"
             assert len(announced) == 1, f"watch finish poll: expected 1 announcement, got {announced}"
             text, done_cb, source = announced[0]
             assert "finished its turn" in text and "Built the widget." in text and "Tested: unit checks" in text, text
@@ -4406,6 +4440,7 @@ def _check():
                              ("t3", "host-a", "t2"): ("Fix the halo", "notes", False),
                              ("herdr", "host-a", "claude-site"): ("claude-site", "site", False)}, first
             assert roster.ready and saves and not logs, (saves, logs)
+            assert all(row["confirmed"] and not row["refreshing"] for row in roster.listing())
             text = directory_text(first)
             assert "T3 environment ids: host-a env-a." in text and "- Omarchy Agent | notes | host-a | t1" in text and \
                 "- herdr agent claude-site | site | host-a" in text and "running" not in text and "idle" not in text, text
@@ -4602,7 +4637,15 @@ def _check():
             record.roster_save(roster.listing(), [])
             record.roster_save([], [("t3", "host-a", "t4")])
             again = Roster(record.roster())
+            assert not again.confirmed_keys and all(not row["confirmed"] for row in again.listing())
             assert again.ready and again.rows == {key: row for key, row in roster.rows.items() if key[2] != "t4"}, again.rows
+            key = ("t3", "host-a", "t2")
+            old = {**ROSTER_ROW, "machine": "host-a", "id": "t2", "status": "completed"}
+            since = time.time() - 1
+            again.live(*key[1:], "running")
+            again.replace(*key[:2], {""}, [old], since)
+            again.live(*key[1:], "completed", since=since)
+            assert key in again.confirmed_keys and again.rows[key]["status"] == "running"
             record.conn.close()
 
         async def mcp_watch_check():

@@ -3447,11 +3447,23 @@ def check():
             # relay.py status: four parts, each always shown, from the records alone.
             now = time.time()
             listed[1]["state"] = "running"
-            text = status_lines({"next_id": 3, "entries": listed}, [], [{
+            roster = watch.Roster([{
                 "machine": watch.local_machine(), "id": test_fable, "status": "completed", "updated_at": now,
                 "title": "Fable", "project": "rook", "settled": False}, {
                 "machine": "oak", "id": "t-x", "status": "running", "updated_at": now, "title": "Other",
-                "project": "dashboards", "settled": False}], set(), {test_fable}, None, now)
+                "project": "dashboards", "settled": False}])
+
+            def status():
+                return status_lines({"next_id": 3, "entries": listed}, [], roster.listing(), set(), {test_fable}, None, now)
+
+            cached = status()
+            assert cached.startswith("Running (1)") and "Unconfirmed cached threads (1)" in cached
+            assert "Its thread shows completed" not in cached and "Other" not in cached
+            roster.confirmed = True
+            assert "Unconfirmed" not in status() and status().startswith("Running (1)")
+            roster.replace("t3", "oak", {""}, [roster.rows[("t3", "oak", "t-x")]], now)
+            roster.live(watch.local_machine(), test_fable, "completed")
+            text = status()
             assert text.startswith("Running (2):\n- rook: tune the dust. Running.") and "Its thread shows completed" in text
             assert "- No open work entry: Other (dashboards, oak), running." in text, text
             assert re.search(r"Finished, not yet told to ⟦owner⟧ \(1\):\n- rook( on \S+)?: make the halo glow\. Live since", text), text
@@ -3813,6 +3825,19 @@ def check():
         import journal
         import mailbox
         import sqlite3
+        mail_state = iso / "mail-state"
+        mail_db = mail_state / "rook/mailbox.db"
+        with work.changing(mail_db.with_name("work.json")) as data:
+            work.add(data, {"wish": "Check the export", "state": "done"}, "rook", time.time())
+        wish = run_cli(mail_state, ["mailbox", "add", "--kind", "wish", "--summary", "Try a preview"])
+        assert wish.returncode == 0 and mailbox.get(wish.stdout.strip(), path=mail_db)["kind"] == "wish", wish
+        update = run_cli(mail_state, ["mailbox", "add", "--kind", "update", "--summary", "Export ready", "--work-id", "1"])
+        assert update.returncode == 0, update
+        uid = update.stdout.strip()
+        assert run_cli(mail_state, ["mailbox", "keep", uid]).returncode == 0 and mailbox.get(uid, path=mail_db)["kept"]
+        assert run_cli(mail_state, ["mailbox", "done", uid]).returncode == 0
+        assert work.load(mail_db.with_name("work.json"))["entries"][0]["closed_by"] == "heard"
+
         why_state = iso / "why-state"
         db_path = why_state / "rook/mailbox.db"
         record = journal.Journal(db_path).open()

@@ -41,6 +41,7 @@ TABLES = (
         speech TEXT,
         heard TEXT,
         unheard TEXT,
+        delivery TEXT,
         reason TEXT,
         updated REAL NOT NULL
     )
@@ -74,6 +75,7 @@ TABLES = (
         source TEXT NOT NULL DEFAULT 'spoken',
         user_text TEXT NOT NULL DEFAULT '',
         assistant_text TEXT NOT NULL DEFAULT '',
+        delivery TEXT,
         tools TEXT NOT NULL DEFAULT ''
     )
     """,
@@ -461,6 +463,19 @@ CUT_KEEP_SECONDS = 24 * 3600
 CLIENT = "desktop"  # This machine's Rook. A phone or a remote laptop would write rows as another client.
 
 
+def _delivery_json(delivery):
+    """Playback reports the state. Only a successful, unmuted completion can be played."""
+    if delivery is None:
+        return None
+    for piece in delivery.get("pieces", ()):
+        state = piece["state"]
+        if state not in ("queued", "played", "muted", "failed", "cut"):
+            raise ValueError(f"Unknown playback state {state!r}.")
+        if state == "played" and (piece.get("error") is not None or piece.get("muted", False) is not False):
+            raise ValueError("Muted or failed speech cannot count as played.")
+    return json.dumps(delivery)
+
+
 class Journal:
     def __init__(self, path=None, client=CLIENT):
         self.path, self.client = path, client  # client names this brain: the Rook that owns the session.
@@ -493,6 +508,9 @@ class Journal:
             # brain names the Rook that owns a request, which recovers it at a restart; client is who sent it.
             if "brain" not in {row[1] for row in conn.execute("PRAGMA table_info(requests)")}:
                 conn.execute("ALTER TABLE requests ADD COLUMN brain TEXT")
+            for table in ("requests", "front_turns"):
+                if "delivery" not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN delivery TEXT")
             conn.execute("UPDATE sends SET tool = 't3_thread_launch', project = thread, thread = NULL "
                          "WHERE tool = 'realtime_t3_launch' AND outcome IS NULL")
             high = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'events'").fetchone()
@@ -1263,6 +1281,49 @@ class Journal:
             if gone_events < EVENT_PRUNE_BATCH and gone_commands < EVENT_PRUNE_BATCH:
                 return
 
+    def set_delivery(self, turn, delivery, *, front=False):
+        """Keep playback facts independently of whether the request or speech stream has ended."""
+        table, key = ("front_turns", "turn_id") if front else ("requests", "turn")
+        self.write(f"UPDATE {table} SET delivery = ? WHERE {key} = ? AND coalesce(brain, client) = ?",
+                   (_delivery_json(delivery), turn, self.client))
+
+    def get_delivery(self, turn, *, front=False):
+        table, key = ("front_turns", "turn_id") if front else ("requests", "turn")
+        rows = self.read(f"SELECT delivery FROM {table} WHERE {key} = ? AND coalesce(brain, client) = ?",
+                         (turn, self.client))
+        return json.loads(rows[0][0]) if rows and rows[0][0] else None
+
+    def pending_deliveries(self, *, client=None):
+        """Include stopped and interrupted turns until the owner hears or retires them."""
+        rows = self.read(
+            "SELECT * FROM (SELECT turn, 0 AS front, at, source, text AS user_text, delivery, client "
+            "FROM requests WHERE coalesce(brain, client) = ? AND delivery IS NOT NULL UNION ALL "
+            "SELECT turn_id, 1, at, source, user_text, delivery, client FROM front_turns "
+            "WHERE brain = ? AND delivery IS NOT NULL) WHERE (? IS NULL OR client = ?) "
+            "AND json_type(delivery, '$.pending') = 'true' ORDER BY at, front, turn",
+            (self.client, self.client, client, client))
+        return [dict(turn=r["turn"], front=bool(r["front"]), at=r["at"], source=r["source"],
+                     user_text=r["user_text"], delivery=json.loads(r["delivery"])) for r in rows]
+
+    def clear_deliveries(self, turns=None):
+        ids = None if turns is None else tuple(turns)
+        if ids == ():
+            return
+        with self.lock, self.transaction():
+            for table, key in (("requests", "turn"), ("front_turns", "turn_id")):
+                selected = f" AND {key} IN ({','.join('?' * len(ids))})" if ids else ""
+                self.conn.execute(
+                    f"UPDATE {table} SET delivery = json_set(delivery, '$.pending', json('false')) "
+                    "WHERE coalesce(brain, client) = ? AND delivery IS NOT NULL "
+                    "AND json_type(delivery, '$.pending') = 'true'" + selected, (self.client, *(ids or ())))
+
+    def front_turn_start(self, turn_id, *, at=None, source="voice", user_text="", delivery=None, client=None):
+        """Reserve the turn before playback or a tool call can be interrupted."""
+        self.write("INSERT OR IGNORE INTO front_turns (client, brain, turn_id, at, source, user_text, delivery) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   (client or self.client, self.client, str(turn_id), time.time() if at is None else at,
+                    source, user_text, _delivery_json(delivery)))
+
     def record_front_turn(self, turn_id, user_text, assistant_text, *, source="spoken", tools=(),
                           at=None, client=None):
         """Record a completed real-time front-end turn cleanly so Main Rook digests survive restarts."""
@@ -1271,8 +1332,11 @@ class Journal:
         tool_list = ",".join(str(t) for t in (tools or ()) if t)
         with self.lock:
             self.conn.execute(
-                "INSERT OR IGNORE INTO front_turns (client, brain, turn_id, at, source, user_text, "
-                "assistant_text, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO front_turns (client, brain, turn_id, at, source, user_text, "
+                "assistant_text, tools) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET "
+                "user_text = coalesce(nullif(front_turns.user_text, ''), excluded.user_text), "
+                "assistant_text = excluded.assistant_text, tools = excluded.tools "
+                "WHERE front_turns.brain = excluded.brain AND front_turns.assistant_text = '' AND front_turns.tools = ''",
                 (sender, self.client, str(turn_id), now, source or "spoken", user_text or "",
                  assistant_text or "", tool_list),
             )
@@ -2022,6 +2086,43 @@ def check():
         record.settle_start("s12", [], lambda row: None)
         assert [row["stop_id"] for row in record.read("SELECT stop_id FROM handoffs ORDER BY stop_id")] == [
             "stop-1", "stop-3"]
+        playback = Journal(Path(folder) / "playback.db").open()
+        playback.write("ALTER TABLE requests DROP COLUMN delivery")
+        playback.write("ALTER TABLE front_turns DROP COLUMN delivery")
+        playback.conn.close()
+        playback = Journal(playback.path).open()
+        piece = {"id": "a", "text": "One two", "state": "cut", "heard": "One", "middle": "", "unheard": "two"}
+        delivery = {"pending": True, "pieces": [piece], "mailbox_ids": [], "at": base, "source": "voice"}
+        playback.accept("main", "old", "voice", "Count", at=base, client="phone")
+        playback.set_delivery("main", delivery)
+        for failure in ({"muted": True}, {"error": "output failed"}):
+            try:
+                playback.set_delivery("main", {**delivery, "pieces": [{**piece, "state": "played", **failure}]})
+                raise AssertionError("Inaudible speech counted as played")
+            except ValueError:
+                pass
+        playback.speech("main", "stopped")
+        playback.front_turn_start("front", at=base + 1, user_text="Again", delivery=delivery)
+        playback.record_front_turn("front", "Again", "One two", tools=["count"])
+        playback.conn.close()
+        playback = Journal(playback.path).open()
+        playback.settle_start("new", [], lambda row: None)
+        assert playback.read("SELECT state FROM requests")[0][0] == "interrupted"
+        assert playback.get_delivery("front", front=True) == playback.get_delivery("main") == delivery
+        front = playback.peek_front_turns_since_cursor()[0][0]
+        assert (front["assistant_text"], front["tools"], front["at"]) == ("One two", "count", base + 1)
+        assert [(r["turn"], r["front"]) for r in playback.pending_deliveries()] == [("main", False), ("front", True)]
+        assert [r["turn"] for r in playback.pending_deliveries(client="phone")] == ["main"]
+        other = Journal(playback.path, client="other").open()
+        assert not other.pending_deliveries()
+        other.clear_deliveries()
+        other.conn.close()
+        playback.clear_deliveries(["main"])
+        assert playback.get_delivery("main") == {**delivery, "pending": False}
+        assert [r["turn"] for r in playback.pending_deliveries()] == ["front"]
+        playback.clear_deliveries()
+        assert not playback.pending_deliveries()
+        playback.conn.close()
         # Real-time front_turns and committed client/brain cursors survive restarts.
         record.record_front_turn("ft-1", "What time is it?", "It is noon.", tools=("get_local_time",))
         record.record_front_turn("ft-1", "Duplicate ignored", "Ignored.")

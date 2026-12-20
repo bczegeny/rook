@@ -404,6 +404,20 @@ def heard(data, ids, now):
     return closed
 
 
+def close_by_ids(ids, *, conn, path=None, now=None):
+    """Close finished work and its promises during the mailbox write. A retry also settles outstanding promises."""
+    import journal
+    now = time.time() if now is None else now
+    wanted = {str(number) for number in ids if number is not None}
+    if not wanted:
+        return []
+    with changing(path) as data:
+        finished = [e for e in data["entries"] if str(e["id"]) in wanted and e["state"] in FINISHED]
+        closed = heard(data, {e["id"] for e in finished}, now)
+        journal.close_promises(conn, [e["id"] for e in finished if e.get("closed_by") == "heard"], now)
+        return closed
+
+
 def landing_line(entry):
     """One line for an entry that went live: its project, what landed and its commit."""
     about = (entry.get("name") if isinstance(entry.get("name"), str) and entry.get("name").strip() else None) or display_title(entry)
@@ -643,7 +657,8 @@ def reconcile(data, active_threads=None, now=None, merged_commits=None, settled_
                 entry["closed"], entry["closed_by"] = now, "stale send"
                 touched.append(entry["id"])
                 continue
-            if not entry.get("send") and age >= STALE_UNSENT_DRAFT:
+            if (not entry.get("send") and age >= STALE_UNSENT_DRAFT
+                    and entry.get("kind") != "wish" and not entry.get("mailbox_id")):
                 change(entry, {"state": "dropped", "news": "Retired stale unsent draft."}, "rook", now)
                 entry["closed"], entry["closed_by"] = now, "stale draft"
                 touched.append(entry["id"])
@@ -1184,6 +1199,8 @@ def check():
         e_unconf_fresh["send"] = "call:fresh"
         e_unsent_old = add(rec, {"wish": "old unsent", "project": "rook", "machine": "oak"}, "rook",
                            now - STALE_UNSENT_DRAFT - 60)
+        wishes = [add(rec, fields, "rook", now - STALE_UNSENT_DRAFT - 60)
+                  for fields in ({"kind": "wish"}, {"mailbox_id": "mb-wish"})]
         e_settled_wait = add(rec, {"wish": "settled decision", "project": "rook", "thread": "t-set", "machine": "oak",
                                    "state": "waiting", "waits_on": "decision"}, "rook", now - 3600)
         e_settled_book = add(rec, {"wish": "post-settle bookkeeping", "project": "rook", "thread": "t-set2",
@@ -1198,6 +1215,7 @@ def check():
                   gone_threads={("oak", "t-gone")})
         assert (e_unconf_old["state"], e_unconf_old["closed_by"]) == ("dropped", "stale send"), e_unconf_old
         assert e_unconf_fresh["state"] == "drafted" and is_open(e_unconf_fresh), e_unconf_fresh
+        assert all(e["state"] == "drafted" and is_open(e) for e in wishes)
         assert (e_unsent_old["state"], e_unsent_old["closed_by"]) == ("dropped", "stale draft"), e_unsent_old
         assert (e_settled_wait["state"], e_settled_wait["closed_by"]) == ("done", "settled") and not is_open(e_settled_wait)
         assert (e_settled_book["state"], e_settled_book["closed_by"]) == ("done", "settled") and not is_open(e_settled_book)
