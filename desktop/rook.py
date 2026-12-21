@@ -3376,6 +3376,9 @@ class Companion:
     spoken_from = 0  # Where the owner's pieces start in turn_spoken, once his words joined a run he did not start.
     deliveries = MappingProxyType({})  # Pending playback by originating request, in request order.
     reply_to = ()  # Earlier deliveries included in this reply.
+    dark = None
+    headset_recording = False
+    headset_released = None
     recording_task = None  # The task that records, transcribes, and sends a spoken request.
     recording_released = None  # The event that ends the running key recording, for the stuck-recording watchdog.
     _mac_input_signature = None
@@ -15155,20 +15158,23 @@ class Companion:
         that closes closes its open promises too."""
         # A separate report may carry work that already has one or more updates, including one the owner kept.
         paired = {}
+        cleared_work = []
         try:
             for item in mailbox.waiting():
                 if item["kind"] == "update" and item.get("work_id") is not None:
                     paired.setdefault(str(item["work_id"]), []).append(item["id"])
             if update_ids := [mid for i in ids for mid in paired.get(str(i), ())]:
-                mailbox.clear_heard_updates(update_ids)
+                cleared_work = [int(it["work_id"]) for it in mailbox.clear_heard_updates(update_ids)
+                                if str(it.get("work_id") or "").isdecimal()]
         except (mailbox.MailboxError, OSError) as exc:
             self.log("mailbox_heard_failed", error=type(exc).__name__)
             paired = {}
         closed = []
         unpaired = {i for i in ids if str(i) not in paired}
         self.keep_work(lambda data, now: closed.extend(work.heard(data, unpaired, now)))
-        if closed and getattr(self, "journal", None):
-            self.recorded("close_promises", (closed,))
+        all_closed = list(dict.fromkeys([*cleared_work, *closed]))
+        if all_closed and getattr(self, "journal", None):
+            self.recorded("close_promises", (all_closed,))
 
     def promise_item(self, machine, thread, why):
         """On the record's worker: the watcher let a thread go, or a build thread went quiet. Each open promise on the
@@ -15453,16 +15459,16 @@ class Companion:
                     self.log("flights_unknown", machine=here, why=why)
                 problem, fresh, now = why, watch.ROSTER_SECONDS + watch.LIST_SECONDS, time.time()
                 t3 = {}
-                for machine, (at, data) in self.roster.flights.items():
+                for m_host, (at, data) in self.roster.flights.items():
                     if isinstance(data, list):
-                        last_good_t3[machine] = (at, data)
+                        last_good_t3[m_host] = (at, data)
                     if isinstance(data, list) and begun - at < 3 * watch.REMOTE_FLIGHT_SECONDS:
-                        t3[machine] = data
-                    elif (prev := last_good_t3.get(machine)) and begun - prev[0] < 3 * watch.REMOTE_FLIGHT_SECONDS:
+                        t3[m_host] = data
+                    elif (prev := last_good_t3.get(m_host)) and begun - prev[0] < 3 * watch.REMOTE_FLIGHT_SECONDS:
                         # Hold the last known remote roster across transient SSH timeouts so planets never vanish and respawn.
-                        t3[machine] = prev[1]
+                        t3[m_host] = prev[1]
                     else:
-                        t3[machine] = None
+                        t3[m_host] = None
                 t3[here] = found
                 # Sync T3's auto-generated titles into the roster directory as soon as T3 writes them.
                 for mname, rows_t3 in t3.items():

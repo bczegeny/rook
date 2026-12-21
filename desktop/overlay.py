@@ -6688,7 +6688,7 @@ class Scene:
             # Keep level 0 fresh every frame so both the GPU engine and Python particles stay calm while paused.
             self.pending = 0.0
             self.said = 0.0
-            self.level_at = now
+            self.level_at = time.monotonic()
         if self.flights is not None:
             self.flights.measured = False  # Its names are measured again in the new font as the view shows.
             for line in self.flights.flock.landed.values() if self.flights.flock is not None else ():

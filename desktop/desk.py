@@ -789,7 +789,6 @@ class _Linux:
         import queue
         import subprocess
         import threading
-        import time
         if muted is not None:
             stop = _PlaybackStop(stop, muted)
             if stop.is_set():
