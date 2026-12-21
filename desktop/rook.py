@@ -8109,11 +8109,14 @@ class Companion:
         return AUDIO_DIR
 
     def _away_routed_proactive(self):
-        """True when a proactive/unprompted turn should stay quiet on Mac speakers and play on a connected phone."""
+        """True when a proactive/unprompted turn should stay quiet on Mac speakers and deliver to a paired phone."""
         return bool(
             self.phone
             and self.turn_source not in ("spoken", "typed", "test")
-            and self.phone.is_away_routed()
+            and (
+                self.phone.is_away_routed()
+                or (self.phone_reachable() and not self.matt_here(None))
+            )
         )
 
     def can_speak_stream(self):
@@ -10506,7 +10509,12 @@ class Companion:
 
     def _speak_timer_line(self, line, alarm=True):
         """Speak one timer announcement line, or show it as a caption when the voice is off. Return spoken bool."""
-        away_routed = bool(self.phone and self.phone.is_away_routed())
+        away_routed = bool(
+            self.phone and (
+                self.phone.is_away_routed()
+                or (self.phone_reachable() and not self.matt_here(None))
+            )
+        )
         spoken = bool(self.voice) and self.voice.returncode is None and not away_routed
         if spoken:
             # Its own id, not voice_id, so the line queues behind any speech and leaves the turn's state alone.
@@ -16223,6 +16231,15 @@ class Companion:
         seen = max(self.last_key, self.last_request)
         return locked is not True and seen > 0 and time.monotonic() - seen < PRESENCE_SECONDS
 
+    def phone_reachable(self):
+        """Whether a paired mobile client can receive proactive turns (open SSE stream or Web Push subscription)."""
+        fn = getattr(self.phone, "can_deliver_away", None)
+        return bool(callable(fn) and fn())
+
+    def proactive_reachable(self, event, locked):
+        """Whether a proactive turn can be delivered now: either at the desktop, or to a paired phone while away."""
+        return self.matt_here(locked) or (event != "startup" and self.phone_reachable())
+
     async def deliver_one(self, arrived, event, text, extra):
         """Hand one turn over once, at the same moment, the owner is there, Rook is idle, the speech gap has passed, and no
         call holds the microphone. One loop checks all of them on every pass, so no wait lets a turn past the
@@ -16306,7 +16323,7 @@ class Companion:
                     # once a second here, while the turn waits; the check at the hand-over below reads it again.
                     if probed_at is None or time.monotonic() - probed_at >= 1:
                         probed_at, locked = time.monotonic(), await self.screen_locked()
-                    facts["away"] = self.hold_seen["away"] = not self.matt_here(locked)
+                    facts["away"] = self.hold_seen["away"] = not self.proactive_reachable(event, locked)
                 if clear() and held_since is not None:
                     held += time.monotonic() - held_since
                     held_since, self.holding, self.back_at = None, False, time.time()
@@ -16432,7 +16449,7 @@ class Companion:
                 async with self.turn_lock:  # Held from the last checks to the submit, so no other turn slips in.
                     await self.ensure_agent()
                     probed_at, locked = time.monotonic(), await self.screen_locked()
-                    if delivery(event, urgent, **self.dark_states(), away=not self.matt_here(locked),
+                    if delivery(event, urgent, **self.dark_states(), away=not self.proactive_reachable(event, locked),
                                 busy=bool(self.busy_with(quiet=True)), gap=bool(self.speech_gap()))[0] != "deliver":
                         aborted = True  # Something changed meanwhile: the next pass tries again.
                     elif not urgent and not video_released and time.monotonic() - media_checked_at > 0.5:

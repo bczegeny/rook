@@ -528,7 +528,7 @@ class PhoneSession:
 
     def _phone_session_active(self):
         """True when the owner's last turn came from a paired phone and they have not actively returned to the laptop."""
-        if self._phone_session_at is None or not self.has_connected_client():
+        if self._phone_session_at is None or not self.can_deliver_away():
             return False
         since_phone = max(0.0, time.monotonic() - self._phone_session_at)
         if since_phone > PHONE_SESSION_TTL_SECONDS:
@@ -583,9 +583,23 @@ class PhoneSession:
                 return True
         return False
 
+    def has_push_subscription(self):
+        """True when at least one paired mobile client has an active Web Push subscription."""
+        subs = getattr(self, "push_subs", None)
+        if not subs:
+            return False
+        try:
+            return bool(subs.list())
+        except Exception:
+            return False
+
+    def can_deliver_away(self):
+        """True when proactive updates can reach a paired mobile client via open SSE stream or Web Push."""
+        return bool(self.has_connected_client() or self.has_push_subscription())
+
     def is_away_routed(self):
-        """True when proactive speech should route to a connected mobile client and stay quiet on desktop speakers."""
-        if not self.has_connected_client():
+        """True when proactive speech should route to a paired mobile client and stay quiet on desktop speakers."""
+        if not self.can_deliver_away():
             return False
         platform = getattr(desk, "PLATFORM", None)
         lock_fn = getattr(platform, "screen_locked", None)
