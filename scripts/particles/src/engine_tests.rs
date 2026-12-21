@@ -2404,6 +2404,7 @@ fn planet_trails_match_family_colors() {
 
 #[test]
 fn koi_pond_all_states_agents_handoff_and_devs_parity() {
+    let _gpu = GPU.lock().unwrap_or_else(|err| err.into_inner());
     let manifest = include_bytes!("../../../themes/koi-pond/manifest.json");
     let mut h = EngineHandle::new(&instance(), None, manifest).expect("koi-pond manifest loads");
     let layout = Json::parse(h.layout().as_bytes()).unwrap();
