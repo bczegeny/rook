@@ -16837,7 +16837,7 @@ class Overlay(Gtk.Application):
             cx, cy = self._canvas_cx(w), self.scene.lift + ORB / 2.0
         return abs(x - cx) <= 28.0 and abs(y - cy) <= 28.0
 
-    def _toggle_pause(self, *_):
+    def _toggle_speech_pause(self, *_):
         if getattr(self.scene, "paused", False):
             self._emit({"event": "resume"})
         else:
@@ -17976,7 +17976,7 @@ class Overlay(Gtk.Application):
             if Overlay._stop_mode(self, gesture):
                 Overlay._stop(self)
             else:
-                Overlay._toggle_pause(self)
+                Overlay._toggle_speech_pause(self)
             return
         if from_hero:
             if (abs(x - self.rail_width / 2) <= LOOP_HIT[0] / 2

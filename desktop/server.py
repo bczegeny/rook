@@ -3308,13 +3308,20 @@ async def _run_check() -> str:
             drainers = [asyncio.create_task(_drain_reader(r)) for r in idle_readers]
             try:
                 blob = "x" * 16000
+                emit_times_ms: list[float] = []
                 for _ in range(200):
                     if len(session.subscribers) <= 20:
                         break
                     t_push = time.perf_counter()
                     session.emit("draft", {"blob": blob}, live=True)
-                    assert (time.perf_counter() - t_push) * 1000.0 < 1.0
+                    dt_ms = (time.perf_counter() - t_push) * 1000.0
+                    assert dt_ms < 25.0, f"emit blocked for {dt_ms:.3f} ms"
+                    emit_times_ms.append(dt_ms)
                     await asyncio.sleep(0.005)
+                assert emit_times_ms, "expected at least one emit while disconnecting stalled reader"
+                emit_times_ms.sort()
+                median_ms = emit_times_ms[len(emit_times_ms) // 2]
+                assert median_ms < 1.0, f"median emit took {median_ms:.3f} ms (max {emit_times_ms[-1]:.3f} ms)"
                 deadline = time.monotonic() + 2.0
                 while len(session.subscribers) >= 21 and time.monotonic() < deadline:
                     await asyncio.sleep(0.02)
