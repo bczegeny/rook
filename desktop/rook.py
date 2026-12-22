@@ -16237,8 +16237,9 @@ class Companion:
         return bool(callable(fn) and fn())
 
     def proactive_reachable(self, event, locked):
-        """Whether a proactive turn can be delivered now: either at the desktop, or to a paired phone while away."""
-        return self.matt_here(locked) or (event != "startup" and self.phone_reachable())
+        """Whether a proactive turn can be delivered now: either at the desktop, or to a paired phone while away.
+        Includes 'startup' so a post-restart startup report never head-of-line blocks watcher/timer updates in the FIFO queue."""
+        return self.matt_here(locked) or self.phone_reachable()
 
     async def deliver_one(self, arrived, event, text, extra):
         """Hand one turn over once, at the same moment, the owner is there, Rook is idle, the speech gap has passed, and no

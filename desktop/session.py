@@ -526,21 +526,27 @@ class PhoneSession:
             candidates.append(max(0.0, time.monotonic() - last_key))
         return min(candidates) if candidates else float(DESKTOP_ROUTE_IDLE_SECONDS)
 
-    def _phone_session_active(self):
-        """True when the owner's last turn came from a paired phone and they have not actively returned to the laptop."""
-        if self._phone_session_at is None or not self.can_deliver_away():
+    def _has_recent_phone_session(self):
+        """True when a phone-origin turn happened within PHONE_SESSION_TTL_SECONDS and owner has not returned to laptop."""
+        if self._phone_session_at is None:
             return False
         since_phone = max(0.0, time.monotonic() - self._phone_session_at)
         if since_phone > PHONE_SESSION_TTL_SECONDS:
             self._phone_session_at = None
             return False
         idle = self._desktop_idle_seconds()
-        # A fresh keypress on the laptop *after* the phone turn (within AT_DESK_RETURN_IDLE_SECONDS) means the owner
+        # Fresh input on the laptop *after* the phone turn (within AT_DESK_RETURN_IDLE_SECONDS) means the owner
         # sat back down at the desk -> clear phone-session routing immediately.
         if idle < since_phone and idle < AT_DESK_RETURN_IDLE_SECONDS:
             self._phone_session_at = None
             return False
-        return idle >= BLE_AWAY_MIN_IDLE_SECONDS
+        return True
+
+    def _phone_session_active(self):
+        """True when the owner's last turn came from a paired phone and they have not actively returned to the laptop."""
+        if not self._has_recent_phone_session() or not self.can_deliver_away():
+            return False
+        return self._desktop_idle_seconds() >= BLE_AWAY_MIN_IDLE_SECONDS
 
     def _desktop_away(self):
         """True when the desktop screen is locked, an active phone session is underway, BLE proximity is away with >=10s idle, or HID idle exceeds threshold."""
@@ -594,8 +600,12 @@ class PhoneSession:
             return False
 
     def can_deliver_away(self):
-        """True when proactive updates can reach a paired mobile client via open SSE stream or Web Push."""
-        return bool(self.has_connected_client() or self.has_push_subscription())
+        """True when proactive updates can reach a paired mobile client via open SSE, Web Push, or an active phone session."""
+        return bool(
+            self.has_connected_client()
+            or self.has_push_subscription()
+            or self._has_recent_phone_session()
+        )
 
     def is_away_routed(self):
         """True when proactive speech should route to a paired mobile client and stay quiet on desktop speakers."""

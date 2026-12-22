@@ -616,18 +616,34 @@ class PhoneSessionProximityTests(unittest.TestCase):
         self.assertFalse(comp.proactive_reachable("watch", True))
         self.assertEqual(rook.delivery("watch", away=not comp.proactive_reachable("watch", True)), ("hold", "away"))
 
-        # 2. Locked Mac + active phone SSE stream: watch & timer deliver, startup stays held, desktop stays muted!
+        # 2. Locked Mac + active phone SSE stream: startup, watch & timer all deliver (no startup HOL block), desktop stays muted!
         ps.server = types.SimpleNamespace(
             _streams_by_device={"dev-iphone": [types.SimpleNamespace(closed=False)]}
         )
+        self.assertTrue(comp.proactive_reachable("startup", True))
         self.assertTrue(comp.proactive_reachable("watch", True))
         self.assertTrue(comp.proactive_reachable("timer", True))
-        self.assertFalse(comp.proactive_reachable("startup", True))
+        self.assertEqual(rook.delivery("startup", away=not comp.proactive_reachable("startup", True)), ("deliver", None))
         self.assertEqual(rook.delivery("watch", away=not comp.proactive_reachable("watch", True)), ("deliver", None))
         with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True):
             self.assertTrue(ps.is_away_routed())
             self.assertTrue(comp._away_routed_proactive())
             self.assertEqual(ps._event_route("t-watch-sse", "request"), "phone")
+
+        # 2b. Native iOS briefly drops SSE in background during an active phone session (no Web Push sub):
+        # proactive updates still deliver for SSE reconnect replay and keep desktop speakers muted!
+        ps.server = types.SimpleNamespace(_streams_by_device={})
+        ps.push_subs = types.SimpleNamespace(list=lambda: [])
+        ps._phone_session_at = time.monotonic() - 30.0
+        with mock.patch.object(session.desk.PLATFORM, "screen_locked", return_value=True, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_key", return_value=60.0, create=True), \
+             mock.patch.object(session.desk.PLATFORM, "seconds_since_input", return_value=60.0, create=True):
+            self.assertTrue(ps.can_deliver_away())
+            self.assertTrue(comp.proactive_reachable("watch", True))
+            self.assertTrue(ps.is_away_routed())
+            self.assertTrue(comp._away_routed_proactive())
+            self.assertEqual(ps._event_route("t-watch-bg-ios", "request"), "phone")
+        ps._phone_session_at = None
 
         # 3. Locked Mac + Web Push subscription ONLY (no open SSE): watch delivers, Mac stays muted, Web Push fires!
         ps.server = types.SimpleNamespace(_streams_by_device={})
