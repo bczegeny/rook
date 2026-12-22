@@ -75,6 +75,7 @@
     ],
     "phone": [
       "desktop/ble_proximity.py",
+      "desktop/bonjour.py",
       "desktop/local_tls.py",
       "desktop/server.py",
       "desktop/session.py",
